@@ -148,3 +148,12 @@ test('package imports and self-references honor exact entries ahead of wildcard 
   'types/foo.d.ts': 'export declare const n: string;',
   'types/special.d.ts': 'export declare const n: number;'
 }, ['src/main.ts']))
+
+test('path references bring global declarations into the program', () => compare({
+  'src/app.ts': '/// <reference path="../types/api.d.ts" />\nconst answer = twice(21); const bad = twice("bad");',
+  'types/api.d.ts': 'declare function twice(n: number): number;'
+}, ['src/app.ts']))
+
+test('a missing path reference reports the quoted file location', () => compare({
+  'src/app.ts': '/// <reference path="../types/missing.d.ts" />\nconst value = 0;'
+}, ['src/app.ts']))

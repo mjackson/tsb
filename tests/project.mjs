@@ -101,6 +101,17 @@ for (const [label, text] of Object.entries({
     }
     const read = (x: Shape) => x.area();
     console.log(read(new Square(3)));`,
+  'parameter properties initialize after super and before user statements': `
+    class Base { constructor(public x: number) { console.log('base', this.x) } }
+    class Derived extends Base {
+      flag = Object.hasOwn(this, 'label');
+      constructor(public readonly label: string, private size = 3) {
+        'directive'
+        super(size)
+        console.log(this.label, this.size, this.flag)
+      }
+    }
+    console.log(Object.keys(new Derived('hello')).join(','));`,
   'enum arithmetic, forward and reverse mappings': `
     export enum Status { Zero, Value = 6 * 7, Next, Tag = 'ok', Also = Tag, Both = (1 << 6) | 1 }
     enum Other { Copy = Status.Value, Next }

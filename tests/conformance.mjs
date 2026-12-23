@@ -11,9 +11,7 @@ const oracle = process.argv[2] === '--oracle'
 const binary = resolve(oracle ? '.cache/oracle/node_modules/.bin/tsc' : 'tsb')
 
 const scannerPending = new Set([
-  'scannerClass2',
   'scannerImportDeclaration1',
-  'scannertest1',
 ])
 // The token tests cover these too. End-to-end they need virtual files and project options.
 const projects = ['scannerUnicodeEscapeInKeyword2.ts', 'jsdocInvalidTokens.ts']
