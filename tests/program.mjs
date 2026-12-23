@@ -378,3 +378,23 @@ test('a subclass without a constructor forwards constraints and visibility from 
     const bad = new TextBox(2);
     const hidden = new Hidden(1);`
 }))
+
+test('predicate calls narrow the selected argument, type argument and method receiver', () => compare({
+  'guards.ts':`export declare function check<T>(label: string, v: unknown): v is T;
+    export function word(label: string, value: string | number) { return typeof value === "string"; }
+    export interface Item { valid(): this is Ready }
+    export interface Ready extends Item { value: number }`,
+  'use.ts':`import {check,word,type Item} from "./guards";
+    declare const a: unknown, b: number | string, row: Item;
+    if (check<string>("string",a)) { const str = a; }
+    if (word("input",b)) { const yes = b; } else { const no = b; }
+    if (row.valid()) { const value = row.value; }
+    const f = word;`
+}))
+
+test('invalid predicate targets report the relevant parameter or type span', () => compare({
+  'bad.ts':`function bogus(x: string): x is number { return true; }
+    declare function wrong(x: string): y is number;
+    declare function bad(...rest: unknown[]): rest is string[];
+    declare function pattern({a}: {a:unknown}): a is number;`
+}))

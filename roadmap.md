@@ -36,7 +36,7 @@ services such as completion and rename can build on the compiler separately.
 
 | Area | Result | What the comparison covers |
 | --- | ---: | --- |
-| Blood | 285/285 | Unit and property tests, plus a clean check and lint run |
+| Blood | 287/287 | Unit and property tests, plus a clean check and lint run |
 | Scanner | 55/55 | Token, lexical diagnostic and focused scanner checks |
 | Parser | 894/894 | 819 parser fixtures, 44 async arrow fixtures and 31 type fixtures with interpolation |
 | JSX parser | 209/209 | 3 TSX type fixtures and 206 of 206 JSX fixtures, including all virtual files |
@@ -44,9 +44,9 @@ services such as completion and rename can build on the compiler separately.
 | Full corpus front end | 11,895/13,213 | 15,999 of 17,469 virtual sources matched both parser and binder |
 | Checker | 657/845 | 648/836 single-file and 9/9 multi-file configurations |
 | Additional semantic checks | 444/790 | Class, interface and control-flow suites, including 153 matches with empty traces |
-| Program | 46/46 | Additional project comparisons against one tsgo program per case |
+| Program | 48/48 | Additional project comparisons against one tsgo program per case |
 | Standard libraries | 116/116 | Parser and binder comparisons for every bundled declaration file |
-| Project CLI | 50/50 | Configuration, runtime behavior, diagnostics, source maps and error handling |
+| Project CLI | 51/51 | Configuration, runtime behavior, diagnostics, source maps and error handling |
 | Single-file compilation | 44/44 | Selected diagnostics and emitted JavaScript baselines |
 
 These suites overlap. Their counts cannot be added to estimate compiler
@@ -120,6 +120,9 @@ progress to EOF or a controlled limit without crashes or silent truncation.
   614, 622, 629, 640 and [648](tests/checker-passing.txt). Require all nine eligible projects.
 - [ ] Finish recursive assignability, subtype and identity relations,
   discriminated unions, weak types, variance and overload compatibility.
+- [x] Infer predicates from simple stable parameter tests, specialize
+  explicit generic predicates at calls and narrow the selected argument or
+  method receiver. Compare inferred guard declarations with a separate consumer.
 - [ ] Complete contextual typing, inference across multiple arguments,
   constraints and defaults, instantiation expressions and type predicates.
 - [x] Honor `exactOptionalPropertyTypes` in project settings and the checker
@@ -356,7 +359,7 @@ a source checkout, Go or Node.js installed.
 ## 9. Prove compatibility continuously
 
 - [x] Add `make verify` and [guarded Blood verification](tools/verify.mjs).
-  Run each of nine Tape properties for 1,024 seeds and each of the 276
+  Run each of nine Tape properties for 1,024 seeds and each of the 278
   native tests with release optimization and guarded allocations.
 - [x] [Compare the full compiler and conformance corpus](tests/corpus.mjs)
   for syntax trees and local binding. Use the pinned runner to split virtual

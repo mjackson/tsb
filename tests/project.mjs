@@ -1175,3 +1175,36 @@ export class Other { static #value = 1; }`
   assert.match(bad.stderr, /TS2741.*'#private'/)
   assert.equal(bad.stderr,q.run(tsc,['-p','.', '--pretty','false'],2).stdout)
 })
+
+test('inferred guard declarations give an independent consumer the same narrowing', t => {
+  const api = `export class Box {
+    #value = 1;
+    get(): number { return this.#value; }
+    static has(obj: object) { return #value in obj; }
+}
+export function word(label: string, value: unknown) { return typeof value === "string"; }
+export const isNum = (arg: unknown) => typeof arg === "number";
+export function booleanOnly(x: unknown): boolean { return typeof x === "string"; }
+export function changed(x: unknown) { x = 1; return typeof x === "number"; }`
+  const p = project(t,{
+    'api.ts':api,
+    'tsconfig.json':{compilerOptions:{declaration:true,emitDeclarationOnly:true,target:'esnext',
+      skipLibCheck:true,strict:true,module:'esnext',outDir:'dist'},files:['api.ts']}
+  })
+  p.run(tsb,['-p','.'])
+  p.run(tsc,['-p','.', '--outDir','ref'])
+  const declarations = p.read('dist/api.d.ts')
+  assert.equal(declarations,p.read('ref/api.d.ts').replaceAll('\r\n','\n'))
+  assert.match(declarations,/obj is Box/)
+  assert.match(declarations,/value is string/)
+  const q = project(t,{
+    'api.d.ts':declarations,
+    'tsconfig.json':{compilerOptions:{strict:true,module:'esnext',target:'esnext',noEmit:true,lib:['es2015']},files:['app.ts']},
+    'app.ts':`import {Box, word, isNum} from "./api";
+      declare const v: unknown, candidate: object;
+      if (Box.has(candidate)) { const n: number = candidate.get(); }
+      if (word("name",v)) { const s: string = v; }
+      if (isNum(v)) { const n: number = v; }`
+  })
+  for (const compiler of [tsb,tsc]) q.run(compiler,['-p','.'])
+})
