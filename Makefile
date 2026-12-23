@@ -1,4 +1,5 @@
 BLOOD ?= $(if $(wildcard .cache/blood),.cache/blood,blood)
+export PATH := $(if $(wildcard .cache/go-sdk/go/bin),$(CURDIR)/.cache/go-sdk/go/bin:)$(PATH)
 
 .PHONY: test build scanner parser binder checker conformance oracle
 
@@ -15,7 +16,9 @@ conformance: build
 
 .PHONY: oracle-bin project
 oracle-bin:
-	npm install --prefix .cache/oracle --ignore-scripts --no-audit --no-fund --no-save typescript@7.1.2
+	@if [ ! -f .cache/oracle/node_modules/typescript/package.json ] || ! grep -q '"version": "7.1.2"' .cache/oracle/node_modules/typescript/package.json; then \
+		npm install --prefix .cache/oracle --ignore-scripts --no-audit --no-fund --no-save typescript@7.1.2; \
+	fi
 
 oracle: oracle-bin
 	node tests/conformance.mjs --oracle

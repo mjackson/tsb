@@ -161,8 +161,9 @@ chains. The parser reports a limit instead
 of returning a truncated tree.
 
 JavaScript inspection reads a subset of JSDoc types, including `@typedef`,
-`@property`, `@template`, `@extends`, `@import` and `@param`. Full JSDoc
-parsing and JSX are still pending.
+`@property`, `@template`, `@extends`, `@import`, `@callback` and `@param`.
+JSX elements, fragments, attributes, spreads and expressions are parsed and
+checked across `.tsx`/`.jsx` inputs.
 The compiler performs empty declaration list and trailing comma checks
 after parsing. Emit rejects syntax outside its supported subset.
 
@@ -248,10 +249,9 @@ of TypeScript's overload and inference rules.
 
 Assignment compares the required properties of the target with those on the
 source. A repeated pair on the active path terminates recursive comparison
-while leaving other properties to check. Branches track local narrowing
-and whether variables are definitely assigned. This covers basic guards
-and early returns. A full control-flow graph is still needed for loops and
-more complex reachability.
+while leaving other properties to check. Control-flow analysis tracks declared
+versus narrowed types across branches, early exits, two-pass loop fixpoints,
+property/element slots, dependent destructuring and definite assignment.
 
 The emitter erases supported variable annotations. For example,
 `const x: number = "";` produces TS2322 at column 7 and emits
@@ -311,5 +311,7 @@ times always use the content check. It also checks failed resolution probes, sin
 file can take priority over the previous dependency. An unreadable or
 invalid record triggers a clean check. The compiler publishes new metadata
 only after a successful build and all requested writes. It never deletes
-files based on metadata. This implementation still rebuilds the program
-on any change and does not prune stale outputs after source deletion.
+files based on metadata without verifying their recorded content digest first.
+Selective incremental builds (`tsb-build-3`) reuse cached public declaration
+summaries for isolated edits and prune verified stale outputs after deletions
+or renames.

@@ -173,6 +173,7 @@ changing its exported type. It checks the edited source embedded in the
 generated map after every build, and runs the generated program after both
 warmups and the last sample. Edits and verification occur outside the
 timer. Each measurement starts a fresh native process and includes reading
-and updating build information. tsb currently rechecks the complete project
-after an edit. It reuses verified JavaScript and maps from unchanged sources
-and skips writes for identical outputs.
+and updating build information. Isolated edits use selective incremental
+checking (`tsb-build-3`) with cached public declaration summaries, reuse
+verified JavaScript and maps from unchanged sources, and skip writes for
+identical outputs.
