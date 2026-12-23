@@ -1245,3 +1245,52 @@ test('reopened namespaces preserve live bindings, destructuring, nested exports 
     assert.equal(p.run(process.execPath, ['dist/main.js']).stdout, expected)
   }
 })
+
+test('namespace declarations preserve public types across reopenings and hide private helpers', t => {
+  const p = project(t, {
+    'tsconfig.json': {compilerOptions: {module: 'esnext', strict: true, rootDir: 'src', outDir: 'dist',
+      noEmitOnError: true, declaration: true, declarationMap: true}, files: ['src/api.ts', 'src/simple.ts']},
+    'src/simple.ts': `export namespace MathBox {
+      export let total = 0;
+      export function add(n = 1) { total += n; return total; }
+      export enum Mode { One = 1, Two }
+      export namespace Counters { export class Item { read() { return total; } } }
+    }
+    export namespace MathBox.Counters { export function value(): number { return total; } }`,
+    'src/api.ts': `export namespace API {
+      interface Internal { id: number; extra?: boolean }
+      export interface User { id: number }
+      export const {value, name: label} = {value: 1, name: 'package'};
+      function helper(n: number) { return n; }
+      export function wrap(data: Internal): User { return { id: helper(data.id) }; }
+    }
+    export namespace API.Models { export type Row = {id: number}; }
+    export namespace API { export function get() { return label; } }`
+  })
+  p.run(tsb, ['-p', '.'])
+  p.run(tsc, ['-p', '.', '--outDir', 'ref'])
+  assert.equal(p.read('dist/simple.d.ts'), p.read('ref/simple.d.ts'))
+  for (const name of ['api', 'simple']) {
+    const read = dir => JSON.parse(p.read(`${dir}/${name}.d.ts.map`))
+    assert.deepEqual(read('dist').sources, read('ref').sources)
+    assert.ok(read('dist').mappings.length)
+  }
+  assert.doesNotMatch(p.read('dist/api.d.ts'), /helper|package/)
+  const source = `import { API } from './api.js';
+    import { MathBox } from './simple.js';
+    const row: API.Models.Row = API.wrap({id: API.value});
+    const user: API.User = row;
+    const label: string = API.get();
+    MathBox.total = new MathBox.Counters.Item().read();
+    const result: number = MathBox.add(MathBox.Counters.value());`
+  const consumer = project(t, {
+    'tsconfig.json': {compilerOptions: {strict: true, noEmit: true, module: 'esnext'}, files: ['main.ts']},
+    'main.ts': source, 'api.d.ts': p.read('dist/api.d.ts'), 'simple.d.ts': p.read('dist/simple.d.ts')
+  })
+  for (const binary of [tsb, tsc]) consumer.run(binary, ['-p', '.'])
+  consumer.write('main.ts', source + '\nconst hidden: API.Internal = row;')
+  for (const binary of [tsb, tsc]) {
+    const r = consumer.run(binary, ['-p', '.'], 2)
+    assert.match(r.stdout + r.stderr, /main.ts\(8,19\): error TS2694: .*'Internal'/)
+  }
+})

@@ -36,7 +36,7 @@ services such as completion and rename can build on the compiler separately.
 
 | Area | Result | What the comparison covers |
 | --- | ---: | --- |
-| Blood | 292/292 | Unit and property tests, plus a clean check and lint run |
+| Blood | 293/293 | Unit and property tests, plus a clean check and lint run |
 | Scanner | 55/55 | Token, lexical diagnostic and focused scanner checks |
 | Parser | 894/894 | 819 parser fixtures, 44 async arrow fixtures and 31 type fixtures with interpolation |
 | JSX parser | 209/209 | 3 TSX type fixtures and 206 of 206 JSX fixtures, including all virtual files |
@@ -46,7 +46,7 @@ services such as completion and rename can build on the compiler separately.
 | Additional semantic checks | 444/790 | Class, interface and control-flow suites, including 153 matches with empty traces |
 | Program | 52/52 | Additional project comparisons against one tsgo program per case |
 | Standard libraries | 116/116 | Parser and binder comparisons for every bundled declaration file |
-| Project CLI | 52/52 | Configuration, runtime behavior, diagnostics, source maps and error handling |
+| Project CLI | 53/53 | Configuration, runtime behavior, diagnostics, source maps and error handling |
 | Single-file compilation | 44/44 | Selected diagnostics and emitted JavaScript baselines |
 
 These suites overlap. Their counts cannot be added to estimate compiler
@@ -307,6 +307,9 @@ loading, async behavior and transforms. Check stack traces against source maps.
 - [x] Emit one `#private` marker for a class with private identifiers. Check
   a separate consumer for subclass compatibility, inherited constructors
   and rejection of unrelated objects with the same public properties.
+- [x] Emit nested, dotted and reopened namespace declarations. Keep helper
+  types private, flatten destructured bindings and verify an independent
+  consumer with both compilers. Compare a public namespace with tsgo byte for byte.
 - [ ] Complete declaration maps for nested types and generated names.
 - [ ] Serialize inferred public types, generics, overloads, classes, namespaces,
   re-exports and imported names. Diagnose inaccessible or unnameable types.
@@ -364,7 +367,7 @@ a source checkout, Go or Node.js installed.
 ## 9. Prove compatibility continuously
 
 - [x] Add `make verify` and [guarded Blood verification](tools/verify.mjs).
-  Run each of ten Tape properties for 1,024 seeds and each of the 282
+  Run each of ten Tape properties for 1,024 seeds and each of the 283
   native tests with release optimization and guarded allocations.
 - [x] [Compare the full compiler and conformance corpus](tests/corpus.mjs)
   for syntax trees and local binding. Use the pinned runner to split virtual
