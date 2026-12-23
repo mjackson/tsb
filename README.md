@@ -78,6 +78,9 @@ diagnostics. Set `outDir` to keep generated files separate from the inputs.
 A leading `// @ts-check` or `// @ts-nocheck` overrides the file's JS checking
 setting. Support for JSDoc and CommonJS conventions is partial.
 
+For TSX, set `"jsx": "preserve"` to check component attributes and emit
+`.jsx` files for a separate JSX transform.
+
 For a package build, add `--declaration` to emit types alongside JavaScript.
 To generate only declarations and their maps in a separate directory, run
 

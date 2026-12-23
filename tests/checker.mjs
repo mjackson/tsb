@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { execFileSync, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { existsSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs'
-import { join, resolve } from 'node:path'
+import { basename, join, resolve } from 'node:path'
 import { buildReference, inputs, read, typeCases, revision } from './upstream.mjs'
 import { compareProgram } from './program-compare.mjs'
 
@@ -10,7 +10,7 @@ const reference = buildReference('checker')
 const root = join('.cache', 'checker-' + revision)
 mkdirSync(root, { recursive: true })
 const runner = readFileSync('tests/checker.go')
-const names = ['allowJs', 'checkJs', 'target', 'strict', 'noImplicitAny', 'strictNullChecks', 'strictPropertyInitialization',
+const names = ['jsx', 'allowJs', 'checkJs', 'target', 'strict', 'noImplicitAny', 'strictNullChecks', 'strictPropertyInitialization',
   'noImplicitThis', 'useDefineForClassFields', 'lib', 'module', 'allowUnreachableCode',
   'strictBindCallApply', 'exactOptionalPropertyTypes', 'experimentalDecorators', 'emitDecoratorMetadata',
   'allowUnusedLabels', 'esModuleInterop']
@@ -22,7 +22,7 @@ function config(source) {
     const value = raw.trim().toLowerCase()
     if (name === 'target') options.target = value === 'es6' ? 'es2015' : value.split(',').at(-1).trim()
     else if (name === 'lib') options.lib = value.split(/,\s*/)
-    else if (name === 'module') options.module = value
+    else if (name === 'module' || name === 'jsx') options[name] = value
     else if (['true', 'false'].includes(value)) options[name] = value === 'true'
     else return null
   }
@@ -31,11 +31,51 @@ function config(source) {
 
 const cases = []
 const projects = []
-const excluded = []
+// The bundled declarations are dependencies. Compare the application
+// trace and require that the reference and tsb both load every dependency.
+function applicationTrace(text, name, dependencies) {
+  if (!dependencies.length) return text
+  const found = []
+  const rows = []
+  let current
+  for (const line of text.split('\n')) {
+    if (line.startsWith('file ')) {
+      current = basename(JSON.parse(line.slice(5)))
+      found.push(current)
+    } else if (current === name) rows.push(line)
+    else assert.doesNotMatch(line, /^(error|syntax) /)
+  }
+  assert.deepEqual(found.sort(),[name,...dependencies].sort())
+  return rows.join('\n')
+}
+
+function addTsx(path, unit, options, flags) {
+  // Replace the synthetic absolute /.lib/ mount with a relative ./lib/
+  // in both hosts. Both spellings have the same byte and UTF-16 lengths.
+  const name = unit.name
+  const source = unit.source.replaceAll('/.lib/', './lib/')
+  const files = {[name]: source}
+  const dependencies = []
+  for (const [,dep] of source.matchAll(/<reference path="\.\/lib\/([\w.-]+)"/g)) {
+    files['lib/'+dep] = read('tests/lib/'+dep)
+    dependencies.push(dep)
+  }
+  const input = JSON.stringify({files,roots:[name],options})
+  const key = createHash('sha256').update(runner).update(input).digest('hex')
+  const dir = join(root,key)
+  mkdirSync(join(dir,'lib'),{recursive:true})
+  for (const [file,text] of Object.entries(files)) writeFileSync(join(dir,file),text)
+  const baseline = join(dir,'expected.ref')
+  const expected = execFileSync(reference,['--program'],{input,encoding:'utf8',timeout:30000})
+  writeFileSync(baseline,applicationTrace(expected,name,dependencies))
+  cases.push({path:path.slice('conformance/types/'.length), file:join(dir,name), baseline,
+    flags:[...flags,'--skipLibCheck'],name, dependencies})
+}
 function addCase(path, raw, units, options, suffix) {
   const strict = options.strict ?? true
-  const flags = ['strictNullChecks', 'noImplicitAny', 'strictPropertyInitialization']
+  const flags = ['strictNullChecks', 'noImplicitThis', 'noImplicitAny', 'strictPropertyInitialization']
     .filter(k => !(options[k] ?? strict)).map(k => '--' + k + '=false')
+  if (units.length === 1 && units[0].name.endsWith('.tsx')) return addTsx(path,units[0],options,flags)
   if (units.length > 1) {
     const files = Object.fromEntries(units.map(unit => [unit.name, unit.source]))
     assert.equal(Object.keys(files).length, units.length, path + ' contains colliding file names')
@@ -58,11 +98,7 @@ function addCase(path, raw, units, options, suffix) {
 for (const path of typeCases) {
   const raw = read('tests/cases/' + path).replace(/^\uFEFF/, '')
   const units = inputs(path, raw)
-  if (units.some(unit => unit.name.endsWith('.tsx'))) {
-    excluded.push(path)
-    continue
-  }
-  assert.ok(units.every(unit => /\.[jt]s$/.test(unit.name)), path)
+  assert.ok(units.every(unit => /\.[jt]sx?$/.test(unit.name)), path)
   const matrix = /^(\/\/\s*@strict\s*:\s*)(true\s*,\s*false|false\s*,\s*true)\s*$/im
   const variants = raw.match(matrix)?.[2].split(/,\s*/).map(x => x.trim().toLowerCase()) ?? [null]
   for (const value of variants) {
@@ -72,8 +108,8 @@ for (const path of typeCases) {
     addCase(path, raw, units, options, value ? ' [strict=' + value + ']' : '')
   }
 }
-assert.equal(cases.length, 833, 'Review checker fixture selection when updating the pin')
-assert.equal(excluded.length, 3, 'Review excluded JSX cases')
+assert.equal(cases.length, 836, 'Review checker fixture selection when updating the pin')
+assert.equal(cases.filter(item => item.name?.endsWith('.tsx')).length, 3)
 
 // Compare multisets. A match requires the same number of records, including
 // repeated diagnostics and all named variable declarations at their byte spans.
@@ -91,7 +127,7 @@ for (const item of cases) {
   })
   if (run.error) throw run.error
   if (run.signal || ![0, 2, 3].includes(run.status)) throw new Error(item.path + ': ' + (run.signal || run.stderr))
-  const actual = records(run.stdout)
+  const actual = records(item.dependencies ? applicationTrace(run.stdout,item.name,item.dependencies) : run.stdout)
   const complete = run.status !== 3
   if (!complete) unsupported++
   if (complete && (run.status === 2) !== !!errors(actual)) throw new Error('Invalid checker status for ' + item.path)
@@ -121,7 +157,7 @@ for (const item of projects) {
   }
 }
 console.log('Checker corpus', typeCases.length, 'fixtures,', cases.length, 'single-file and',
-  projects.length, 'multi-file configurations,', excluded.length, 'excluded TSX fixtures')
+  projects.length, 'multi-file configurations, no fixtures excluded')
 console.log('Multi-file matches', projects.length, 'of', projects.length)
 console.log('Single-file diagnostics matched in', diagnostics, 'fixtures. All inferred variables matched in',
   inferred, 'of', withInference, 'files with inference.')

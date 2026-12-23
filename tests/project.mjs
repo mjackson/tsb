@@ -578,3 +578,32 @@ test('JavaScript checking respects project options and file directives', t => {
   assert.match(p.run(tsb,['-p','.'],3).stderr,/overwrite an input/)
   assert.equal(p.read('src/util.js'),'// @ts-nocheck\n'+source)
 })
+
+test('preserved TSX keeps elements and checks imported component attributes', t => {
+  const source = [
+    "import { Item } from './item.jsx';",
+    'const view: JSX.Element = <Item kind="info" />;',
+    'export { view };',''
+  ].join('\n')
+  const p = project(t, {
+    'tsconfig.json':{compilerOptions:{jsx:'preserve',module:'esnext',target:'esnext',lib:['es5'],
+      noEmitOnError:true, rootDir:'src',outDir:'dist',sourceMap:true},files:['src/jsx.d.ts','src/view.tsx']},
+    'src/jsx.d.ts':'declare namespace JSX { interface Element {} interface IntrinsicElements { span: {} } }',
+    'src/item.tsx':'export const Item = (props: {kind: "info" | "warn"}) => <span>{props.kind}</span>;',
+    'src/view.tsx':source
+  })
+  p.run(tsb,['-p','.'])
+  p.run(tsc,['-p','.', '--outDir','reference'])
+  for (const file of ['item.jsx','view.jsx']) {
+    assert.equal(JSON.parse(p.read('dist/'+file+'.map')).file,file)
+    assert.ok(existsSync(join(p.cwd,'reference',file)))
+  }
+  assert.match(p.read('dist/view.jsx'),/<Item kind="info" \/>/)
+  assert.doesNotMatch(p.read('dist/item.jsx'),/props:/)
+  p.write('src/view.tsx',source.replace('kind="info"','kind="bad"'))
+  const actual = p.run(tsb,['-p','.'],2).stderr
+  const expected = p.run(tsc,['-p','.', '--noEmit','--pretty','false'],2).stdout
+  assert.match(expected,/view\.tsx\(2,\d+\): error TS2322/)
+  assert.equal(actual.match(/view.tsx\(2,\d+\): error TS2322/)?.[0],expected.match(/view.tsx\(2,\d+\): error TS2322/)?.[0])
+  assert.match(actual,/error TS2322/)
+})

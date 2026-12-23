@@ -127,12 +127,15 @@ to repeat the randomized check.
 `make checker` compares tsb with a [Go adapter](../tests/checker.go) that
 creates an isolated TypeScript 7.1.2 program with its bundled library.
 The [runner](../tests/checker.mjs) enumerates all 844 fixtures under
-`conformance/types`. It runs 833 single-file and nine multi-file
+`conformance/types`. It runs 836 single-file and nine multi-file
 configurations, including six JavaScript fixtures. The strict-mode matrix
-runs one fixture twice. Three TSX fixtures remain excluded.
+runs one fixture twice. All three TSX fixtures run. Two load pinned React
+declarations. The runner mounts `/.lib/` at `./lib/` in both hosts to preserve
+source offsets, checks that both loaded every requested library and compares
+the application records. Declaration files must have no diagnostics.
 For legacy ES5/ES2015 target pairs the runner selects ES2015. The reference
 receives supported fixture options and uses `skipLibCheck`. tsb receives
-the strict-null, implicit-any and property-initialization settings.
+the strict-null, implicit-any, implicit-this and property-initialization settings.
 
 A combined match requires the same diagnostic codes and byte ranges and
 the same displayed types and byte ranges for all variable declarations with
@@ -142,15 +145,15 @@ every expression type, declaration output or emitted JS. Inference statistics
 only include files containing an unannotated named variable. An incomplete
 check cannot count as a match, even if its partial output happens to agree.
 
-The current regression set contains 638 combined matches across 842 configurations.
+The current regression set contains 641 combined matches across 845 configurations.
 All nine multi-file comparisons are required. When a fixture specifies
 `@noImplicitReferences`, only its final file is a root. Other files remain
 available for resolution. Every compared record includes the file identity.
 
-The single-file suite has 629 matches, including 376 fixtures that require
+The single-file suite has 632 matches, including 378 fixtures that require
 diagnostics and 48 that expect neither diagnostics nor named variable
-records. Diagnostic codes and ranges match in 647 configurations. All inferred
-variables match in 342 of the 470 configurations with inference. These counts apply
+records. Diagnostic codes and ranges match in 651 configurations. All inferred
+variables match in 345 of the 473 configurations with inference. These counts apply
 to the pinned comparison only.
 
 The [regression list](../tests/checker-passing.txt) records single-file matches.
