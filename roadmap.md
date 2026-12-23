@@ -36,17 +36,17 @@ services such as completion and rename can build on the compiler separately.
 
 | Area | Result | What the comparison covers |
 | --- | ---: | --- |
-| Blood | 278/278 | Unit and property tests, plus a clean check and lint run |
+| Blood | 282/282 | Unit and property tests, plus a clean check and lint run |
 | Scanner | 55/55 | Token, lexical diagnostic and focused scanner checks |
 | Parser | 894/894 | 819 parser fixtures, 44 async arrow fixtures and 31 type fixtures with interpolation |
 | JSX parser | 209/209 | 3 TSX type fixtures and 206 of 206 JSX fixtures, including all virtual files |
 | Binder | 1,292/1,292 | File-local symbol tables and binding diagnostics |
 | Full corpus front end | 11,895/13,213 | 15,999 of 17,469 virtual sources matched both parser and binder |
 | Checker | 657/845 | 648/836 single-file and 9/9 multi-file configurations |
-| Additional semantic checks | 411/790 | Class, interface and control-flow suites, including 153 matches with empty traces |
-| Program | 42/42 | Additional project comparisons against one tsgo program per case |
+| Additional semantic checks | 439/790 | Class, interface and control-flow suites, including 153 matches with empty traces |
+| Program | 44/44 | Additional project comparisons against one tsgo program per case |
 | Standard libraries | 116/116 | Parser and binder comparisons for every bundled declaration file |
-| Project CLI | 48/48 | Configuration, runtime behavior, diagnostics, source maps and error handling |
+| Project CLI | 49/49 | Configuration, runtime behavior, diagnostics, source maps and error handling |
 | Single-file compilation | 44/44 | Selected diagnostics and emitted JavaScript baselines |
 
 These suites overlap. Their counts cannot be added to estimate compiler
@@ -145,6 +145,9 @@ progress to EOF or a controlled limit without crashes or silent truncation.
   and static blocks. Account for native field order in ES2022 and later.
 - [x] Check private identifier scope, shadowing, conflicting modifiers,
   method writes, invalid destructuring and private-name membership tests.
+- [x] Validate calls to base constructors and type inherited `super`
+  properties. Track `this` availability through conditionals and loop
+  bodies. Check static initializer receivers under `experimentalDecorators`.
 - [ ] Finish class initialization, polymorphic `this`, accessibility,
   overrides, abstract members, iteration, generators and async functions.
 - [ ] Match diagnostic codes, spans, wording, ordering and related information
@@ -350,7 +353,7 @@ a source checkout, Go or Node.js installed.
 ## 9. Prove compatibility continuously
 
 - [x] Add `make verify` and [guarded Blood verification](tools/verify.mjs).
-  Run each of nine Tape properties for 1,024 seeds and each of the 269
+  Run each of nine Tape properties for 1,024 seeds and each of the 273
   native tests with release optimization and guarded allocations.
 - [x] [Compare the full compiler and conformance corpus](tests/corpus.mjs)
   for syntax trees and local binding. Use the pinned runner to split virtual

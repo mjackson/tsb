@@ -1118,3 +1118,21 @@ test('JSON syntax diagnostics, explicit opt-out and declaration-only projects', 
   assert.deepEqual(readdirSync(join(p.cwd,'dist')),['index.d.ts'])
   assert.match(p.read('dist/index.d.ts'),/n: number;/)
 })
+
+test('decorated static fields distinguish arrows and ordinary function receivers', t => {
+  const p = project(t,{
+    'main.ts':`declare const dec:any;
+      @dec class C { static n = 1;
+        static read = () => this.n;
+        static fn = function() { return this.n; };
+      }`
+  })
+  for (const experimentalDecorators of [true,false]) {
+    p.write('tsconfig.json',{compilerOptions:{experimentalDecorators,noEmit:true,
+      skipLibCheck:true,target:'esnext',strict:true},files:['main.ts']})
+    const actual = p.run(tsb,['-p','.'],2).stderr
+    assert.equal(actual, p.run(tsc,['-p','.', '--pretty','false'],2).stdout)
+    assert.match(actual,/TS2683/)
+    assert.equal(actual.includes('TS2816'),experimentalDecorators)
+  }
+})

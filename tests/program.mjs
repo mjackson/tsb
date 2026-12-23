@@ -325,3 +325,25 @@ test('globalThis uses script variables and functions across files without exposi
   'globals.ts':'var total = 2; const privateCount = 3; function getTotal(): number { return total; }',
   'app.ts':'const a = globalThis.total; const b = globalThis.getTotal(); const c = globalThis.privateCount;'
 }))
+
+test('constructor arguments and super property reads use the base module', () => compare({
+  'base.ts':`export class Base {
+        constructor(n: number) {}
+        field = 1;
+        get title(): string { return "ok"; }
+        run(): number { return 1; }
+    }`,
+  'app.ts':`import {Base} from "./base";
+    class Child extends Base {
+        constructor() { this.run(); super("bad"); }
+        check() { const s = super.title; const n = super.run(); super.field; }
+    }`
+}))
+
+test('conditional super calls account for paths that skip evaluation', () => compare({
+  'flow.ts':`class Base { method(){return 42;} }
+    class X extends Base { constructor(b:boolean){ b ? super():this.method(); this.method(); } }
+    class Y extends Base { constructor(b:boolean){ b && super(); this.method(); } }
+    class Z extends Base { constructor(b:boolean){ while(b) {super(); break;} this.method(); } }
+    class W extends Base { constructor(b:boolean){ if(b) super(); else super(); this.method(); } }`
+}))
