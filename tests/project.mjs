@@ -1871,3 +1871,43 @@ console.log(JSON.stringify(el));`
   assert.ok(rn.read('dist/view.js').includes('<div id="x">'))
   assert.ok(rn.read('ref/view.js').includes('<div id="x">'))
 })
+
+test('isolatedDeclarations and inaccessible public type diagnostics match tsgo', t => {
+  const p = project(t, {
+    'tsconfig.json': {compilerOptions: {declaration: true, emitDeclarationOnly: true, isolatedDeclarations: true, strict: true, skipLibCheck: true},
+      files: ['a.ts']},
+    'a.ts': `export function ok(x: number): number { return x; }
+export const okNum = 42;
+export function badFn(x: number) { if (x > 0) return 1; return 2; }
+export const badVar = 1 + 2;
+export const badArr = [1, 2];
+export class Box {
+  m(x: number) { if (x > 0) return 1; return 2; }
+  get g() { if (Math.random() > 0.5) return 1; return 2; }
+  p = 1 + 2;
+}
+export default 1 + 2;`
+  })
+  const actual = p.run(tsb, ['-p', '.'], 2).stderr
+  const expected = p.run(tsc, ['-p', '.', '--pretty', 'false'], 1).stdout
+  assert.equal(actual, expected)
+  for (const code of ['TS9007', 'TS9010', 'TS9017', 'TS9008', 'TS9009', 'TS9012', 'TS9037']) {
+    assert.ok(actual.includes(code), 'tsb missing ' + code + ': ' + actual)
+    assert.ok(expected.includes(code), 'tsc missing ' + code + ': ' + expected)
+  }
+
+  // isolatedDeclarations without declaration fails cleanly.
+  p.write('tsconfig.json', {compilerOptions: {isolatedDeclarations: true, noEmit: true}, files: ['a.ts']})
+  assert.match(p.run(tsb, ['-p', '.'], 1).stderr, /isolatedDeclarations/)
+  assert.match(p.run(tsc, ['-p', '.', '--pretty', 'false'], 2).stdout, /TS5069/)
+
+  // TS4023 on exported variable using unnameable external type.
+  const q = project(t, {
+    'tsconfig.json': {compilerOptions: {declaration: true, emitDeclarationOnly: true, strict: true, skipLibCheck: true},
+      files: ['b.ts']},
+    'other.ts': 'interface Hidden { k: number }\nexport function make(): Hidden { return { k: 1 }; }\n',
+    'b.ts': 'import { make } from "./other.js";\nexport const leaked = make();\n'
+  })
+  assert.match(q.run(tsb, ['-p', '.'], 2).stderr, /b\.ts\(2,14\): error TS4023:.*'leaked'.*'Hidden'/)
+  assert.match(q.run(tsc, ['-p', '.', '--pretty', 'false'], 1).stdout, /b\.ts\(2,14\): error TS4023:.*'leaked'.*'Hidden'/)
+})
