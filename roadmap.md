@@ -35,12 +35,12 @@ services such as completion and rename can build on the compiler separately.
 
 | Area | Result | What the comparison covers |
 | --- | ---: | --- |
-| Blood | 184/184 | Unit and property tests, plus a clean check and lint run |
+| Blood | 186/186 | Unit and property tests, plus a clean check and lint run |
 | Scanner | 55/55 | Token, lexical diagnostic and focused scanner checks |
 | Parser | 894/894 | 819 parser fixtures, 44 async arrow fixtures and 31 type fixtures with interpolation |
 | Binder | 1,292/1,292 | File-local symbol tables and binding diagnostics |
 | Checker | 630/834 | 622/826 single-file and 8/8 multi-file fixtures |
-| Program | 26/26 | Additional project comparisons against one tsgo program per case |
+| Program | 28/28 | Additional project comparisons against one tsgo program per case |
 | Standard libraries | 116/116 | Parser and binder comparisons for every bundled declaration file |
 | Project CLI | 23/23 | Configuration, runtime behavior, diagnostics, source maps and error handling |
 | Single-file compilation | 44/44 | Selected diagnostics and emitted JavaScript baselines |
@@ -143,6 +143,9 @@ type fixtures and expand to checker cases outside `conformance/types`.
 - [x] Generate [indexes](src/program/library_index.blood) for large installed
   libraries and parse reachable declarations under `skipLibCheck`. Verify
   stale-index recovery and compare selected checks against unindexed builds.
+- [x] Merge reopened ambient namespaces across files. Keep inherited method
+  overloads and distinct accessor read and write types. Check the ES5 and
+  ES2015 library graphs with declaration diagnostics enabled.
 - [ ] Resolve members and signatures on demand. Preserve structural checks,
   overloads, inherited members, global queries and late augmentations.
   Test lazy and eager results against each other and tsgo.

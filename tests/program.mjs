@@ -162,3 +162,14 @@ test('an internal alias follows a nested namespace in another declaration file',
   'api.d.ts': 'declare namespace Outer { export namespace Inner { export const n: number; } }',
   'app.ts': 'import Tools = Outer.Inner; const v = Tools.n; const bad: string = v;'
 }, ['api.d.ts', 'app.ts']))
+
+test('reopened ambient namespaces merge types and resolve unqualified siblings', () => compare({
+  'base.d.ts':'declare namespace App { interface Result { name: string } type Key = number; }',
+  'api.d.ts':'declare namespace App { interface Result { id: Key } function read(id: Key): Result; }',
+  'main.ts':'const a = App.read(1).id; const b = App.read(1).name; const bad: number = b;'
+}))
+
+test('inherited accessor reads and writes use different types', () => compare({
+  'lib.d.ts': 'interface Base { get value(): number; set value(x: string | number); } interface Child extends Base {} declare const child: Child;',
+  'main.ts': 'child.value = "4"; const n = child.value; child.value = true;'
+}))

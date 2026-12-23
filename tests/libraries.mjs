@@ -88,7 +88,7 @@ try {
     const b = new Map<string, number>();
     const s = new Set<number>();
     const time = Promise.resolve(1);
-    const d = "a".codePointAt(0);`)
+    const d = "a".codePointAt(0);`, false)
   compare('reopened generic array methods', 'es2015', `
     const xs = [1,2,3];
     const last = xs.pop();
