@@ -33,6 +33,7 @@ uses explicit batches at a much larger scale. The default batches suffice here.
 | `checker/model.blood`, `library.blood` | Store per-file types and supply a small intrinsic library. |
 | `checker/annotations.blood`, `declarations.blood` | Read annotations, build signatures and check bodies. |
 | `checker/expressions.blood`, `calls.blood`, `patterns.blood` | Infer expression and argument types and bind destructured values. |
+| `checker/common_type.blood` | Reduce inferred alternatives using parameter bounds and structural compatibility. |
 | `checker/narrowing.blood` | Preserve annotated literal types and refine values after truth, equality and predicate checks. |
 | `checker/tuples.blood` | Read tuple slots and determine lengths, element types and rest parameter types. |
 | `checker/spread.blood` | Merge object spread properties across union alternatives. |
@@ -145,6 +146,11 @@ element types. The same slot lookup serves expressions like `pair[0]` and
 indexed access types like `Pair[0]`. Object spread copies own properties,
 merges optional overrides and distributes across alternatives. The checker
 reports an incomplete check if a spread would exceed 128 combinations.
+
+A conditional expression or array can retain its more general type when
+one constituent is a subtype of another. Written unions keep their alternatives
+for later narrowing. A generic parameter narrowed by `instanceof` can retain
+its own type identity through its class constraint.
 
 A mapped or conditional type that depends on a parameter can be held in
 the arena and reduced when that parameter is supplied. For example,

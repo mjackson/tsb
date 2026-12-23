@@ -133,10 +133,10 @@ every expression type, declaration output or emitted JS. Inference statistics
 only include files containing an unannotated named variable. An incomplete
 check cannot count as a match, even if its partial output happens to agree.
 
-The current regression set contains 572 combined matches, including 342
+The current regression set contains 592 combined matches, including 356
 fixtures that require diagnostics and 46 that expect neither diagnostics
-nor named variable records. Diagnostic codes and ranges match in 604 files.
-All inferred variables match in 316 of the 469 files with inference.
+nor named variable records. Diagnostic codes and ranges match in 614 files.
+All inferred variables match in 330 of the 469 files with inference.
 These counts apply to the pinned comparison only.
 
 The [regression list](../tests/checker-passing.txt) records combined matches.

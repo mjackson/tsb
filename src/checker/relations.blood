@@ -40,7 +40,7 @@ priv fn accepts(c: Checker, target: u64, source: u64) -> bool {
 
 // A repeated pair on this path is a recursive edge. The caller still checks
 // every other field. Do not reuse a provisional result in sibling branches.
-priv fn compatible(c: Checker, mut path: Vec<(u64,u64)>, target: u64, source: u64, depth: u64) -> bool {
+priv fn compatible(c: Checker, mut path: Vec<(u64,u64)>, target: u64, source: u64, depth: u64, method_callback: bool = false) -> bool {
     if depth > 64 { return false }
     if target == source || target == ANY || target == UNKNOWN || source == NEVER { return true }
     if c.arena[source].form == .Literal && c.arena[source].base == target { return true }
@@ -48,14 +48,14 @@ priv fn compatible(c: Checker, mut path: Vec<(u64,u64)>, target: u64, source: u6
         if pair.0 == target && pair.1 == source { return true }
     }
     path.push((target, source))
-    let result = compare_types(c, mut path, target, source, depth)
+    let result = compare_types(c, mut path, target, source, depth, method_callback)
     path.pop() ?? { return false }
     result
 }
 
 // The target controls which members are required. A union on the source
 // must satisfy the target for every constituent.
-priv fn compare_types(c: Checker, mut path: Vec<(u64,u64)>, target: u64, source: u64, depth: u64) -> bool {
+priv fn compare_types(c: Checker, mut path: Vec<(u64,u64)>, target: u64, source: u64, depth: u64, method_callback: bool) -> bool {
     let to = underlying(c, target)
     let from = underlying(c, source)
     if same_type(c, to, from) || to == BAD || from == BAD || from == NEVER || to == ANY || to == UNKNOWN { return true }
@@ -186,14 +186,25 @@ priv fn compare_types(c: Checker, mut path: Vec<(u64,u64)>, target: u64, source:
                 !compatible(c, mut path, want.ty, UNDEFINED, depth + 1) { return false }
             if a.generics.is_empty() && b.generics.contains(want.ty) && c.arena[want.ty].base == BAD && !b.generics.contains(b.base) { continue }
             if a.generics.contains(given.ty) && b.generics.contains(want.ty) { continue }
-            if !compatible(c, mut path, want.ty, given.ty, depth + 1) { return false }
+            // A method may accept a narrower input. For an explicit callback
+            // its inputs instead describe values supplied by the method.
+            // Keep the original parameter kind after substituting T with a function.
+            let callback = a.method_signature && !given.parameter_type && !want.parameter_type &&
+                c.arena[underlying(c, given.ty)].form == .Function && c.arena[underlying(c, want.ty)].form == .Function
+            if compatible(c, mut path, want.ty, given.ty, depth + 1, callback) { continue }
+            if !a.method_signature || callback || !compatible(c, mut path, given.ty, want.ty, depth + 1) { return false }
         }
         if a.generics.contains(a.base) && b.generics.contains(b.base) { return true }
-        return a.base == VOID || compatible(c, mut path, a.base, b.base, depth + 1)
+        return a.base == VOID || compatible(c, mut path, a.base, b.base, depth + 1) ||
+            (method_callback && compatible(c, mut path, b.base, a.base, depth + 1))
     }
     if a.form == .Record {
         if b.form == .Parameter && b.base == BAD && c.options.strict_nulls { return false }
         if a.generic_origin != BAD && a.generic_origin == b.generic_origin && a.arguments == b.arguments { return true }
+        if a.generic_origin != BAD && a.generic_origin == b.generic_origin && a.arguments.len() == 1 && b.arguments.len() == 1 &&
+            (c.arena[a.generic_origin].name == "Promise" || c.arena[a.generic_origin].name == "PromiseLike") {
+            return compatible(c, mut path, a.arguments[0], b.arguments[0], depth + 1)
+        }
         if a.base != 0 && b.form == .Function {
             for field in a.fields {
                 if field.name.is_empty() && !compatible(c, mut path, field.ty, from, depth + 1) { return false }
@@ -345,6 +356,11 @@ priv fn instantiate(mut c: Checker, id: u64, args: Map<u64,u64>, mut memo: Map<u
     } else if !t.generics.is_empty() && !t.name.is_empty() {
         t.generic_origin = id
         for g in t.generics { t.arguments.push(args.lookup(g) ?? g) }
+    }
+    if tag == .Union {
+        let combined = union_of(mut c, t.parts)
+        memo.insert(id, combined)
+        return combined
     }
     if tag == .Alias && (t.base <= OBJECT || c.arena[t.base].form == .Literal ||
         c.arena[c.arena[id].base].form == .Conditional && !deferred(c, t.base)) {
@@ -544,6 +560,18 @@ priv fn signature_fits(mut c: Checker, target: u64, source: u64) -> bool {
     if accepts(c, target, source) { return true }
     let to = underlying(c, target)
     let from = underlying(c, source)
+    if c.arena[to].form == .Function && !c.arena[to].generics.is_empty() &&
+        c.arena[from].form == .Record && c.arena[from].base != BAD {
+        // An overload set has no single signature from which to infer
+        // parameters. Compare each candidate to the erased target instead.
+        let choices = [f.ty for f in c.arena[from].fields if f.name.is_empty()]
+        if choices.len() > 1 {
+            let erased: Map<u64,u64> = Map.new()
+            for param in c.arena[to].generics { erased.insert(param, ANY) }
+            let instance = substitute(mut c, to, erased, 0)
+            for candidate in choices { if accepts(c, instance, candidate) { return true } }
+        }
+    }
     if c.arena[from].form != .Function || c.arena[from].generics.is_empty() { return false }
     if c.arena[to].form == .Record {
         let signatures = [f.ty for f in c.arena[to].fields if f.name.is_empty()]
@@ -562,7 +590,17 @@ priv fn signature_fits(mut c: Checker, target: u64, source: u64) -> bool {
         } else { env.insert(param, if bound == BAD { UNKNOWN } else { bound }) }
     }
     let instance = substitute(mut c, from, env, 0)
-    accepts(c, to, instance)
+    if accepts(c, to, instance) { return true }
+    let overloaded_callback = for p in c.arena[to].parameters {
+        let callback = c.arena[underlying(c, p.ty)]
+        if callback.form == .Record && callback.base != BAD && callback.fields.len() > 1 { break true }
+    } else { false }
+    if !overloaded_callback { return false }
+    for param in params {
+        if env.lookup(param) == .Some(UNKNOWN) { env.insert(param, ANY) }
+    }
+    let erased = substitute(mut c, from, env, 0)
+    accepts(c, to, erased)
 }
 
 priv fn weak_mismatch(c: Checker, target: u64, source: u64) -> bool {
