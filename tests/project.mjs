@@ -741,6 +741,34 @@ test('explicit CommonJS files use .cjs and support import and export assignments
   assert.equal(p.read('dist/twice.d.cts'), p.read('ref/twice.d.cts'))
 })
 
+async function withWatcher(p, args, check) {
+  const child = spawn(tsb,args, {cwd:p.cwd,stdio:['ignore','ignore','pipe'],
+    env:{...process.env,TSB_LIB_DIR:libs}})
+  const closed = once(child,'close')
+  const lines = createInterface({input:child.stderr})[Symbol.asyncIterator]()
+  const limit = setTimeout(() => child.kill('SIGKILL'),35000)
+  async function read(expected) {
+    const messages = []
+    for (;;) {
+      const {value,done} = await lines.next()
+      assert.equal(done,false,messages.join('\n'))
+      const end = value.match(/build finished \(exit (\d+)\)/)
+      if (end) {
+        assert.equal(Number(end[1]),expected,messages.join('\n'))
+        return messages.join('\n')
+      }
+      messages.push(value)
+    }
+  }
+  try {
+    await check(read)
+  } finally {
+    clearTimeout(limit)
+    child.kill()
+    await closed
+  }
+}
+
 test('watch mode recovers after edits, missing dependencies, new roots and config errors', {timeout:45000}, async t => {
   const base = {compilerOptions:{lib:['es5'],strict:true,rootDir:'.',outDir:'dist',noEmitOnError:true}}
   const p = project(t,{
@@ -748,27 +776,13 @@ test('watch mode recovers after edits, missing dependencies, new roots and confi
     'base.json':base,
     'src/app.ts':"import {value} from '../lib/value.js'; export const answer: number = value;"
   })
-  const child = spawn(tsb,['-p','.', '--watch'],{cwd:p.cwd,stdio:['ignore','ignore','pipe'],
-    env:{...process.env,TSB_LIB_DIR:libs}})
-  const closed = once(child,'close')
-  const lines = createInterface({input:child.stderr})[Symbol.asyncIterator]()
-  const read = async status => {
-    const errors = []
-    for (;;) {
-      const {value,done} = await lines.next()
-      assert.equal(done,false,'watcher exited: '+errors.join('\n'))
-      const end = value.match(/build finished \(exit (\d+)\)/)
-      if (end) {
-        assert.equal(Number(end[1]),status,errors.join('\n'))
-        const clean = p.run(tsb,['-p','.', '--noEmit'],status)
-        assert.equal(errors.join('\n'),clean.stderr.trim())
-        return errors.join('\n')
-      }
-      errors.push(value)
+  await withWatcher(p,['-p','.', '--watch'],async next => {
+    async function read(status) {
+      const diagnostic = await next(status)
+      const clean = p.run(tsb,['-p','.', '--noEmit'],status)
+      assert.equal(diagnostic,clean.stderr.trim())
+      return diagnostic
     }
-  }
-  const limit = setTimeout(() => child.kill('SIGKILL'),35000)
-  try {
     assert.match(await read(2),/TS2307/)
     p.write('lib/value.ts','export const value = 42;')
     await read(0)
@@ -788,11 +802,7 @@ test('watch mode recovers after edits, missing dependencies, new roots and confi
     assert.ok(existsSync(join(p.cwd,'dist/src/new.js')))
     rmSync(join(p.cwd,'lib/value.ts'))
     assert.match(await read(2),/TS2307/)
-  } finally {
-    clearTimeout(limit)
-    child.kill()
-    await closed
-  }
+  })
 })
 
 test('build compiles references once in dependency order and rechecks consumers of changed declarations', t => {
@@ -871,4 +881,35 @@ test('solution clean previews outputs and preserves source, edited and unrelated
   p.write('dist/tsconfig.tsbbuildinfo','broken')
   assert.match(p.run(tsb,clean,1).stderr,/preserving unrecognized/)
   assert.equal(p.read('dist/value.js'),good)
+})
+
+test('solution watch rechecks consumers on public changes and recovers from cycles', {timeout:45000}, async t => {
+  const compilerOptions = {composite:true,rootDir:'src',outDir:'dist',lib:['es5'],skipLibCheck:true,
+    strict:true,noEmitOnError:true}
+  const base = {compilerOptions,files:['src/lib.ts']}
+  const p = project(t,{
+    'tsconfig.json':{files:[],references:[{path:'app'}]},
+    'base/tsconfig.json':base,
+    'base/src/lib.ts':'export function read(n: number): number { return n; }',
+    'app/tsconfig.json':{compilerOptions,files:['src/app.ts'],references:[{path:'../base'}]},
+    'app/src/app.ts':"import {read} from '../../base/dist/lib.js'; export const n = read(42);"
+  })
+  await withWatcher(p,['-b','-w'],async read => {
+    await read(0)
+    const info = join(p.cwd,'app/dist/tsconfig.tsbbuildinfo')
+    utimesSync(info,1,1)
+    p.write('base/src/lib.ts','export function read(n: number): number { return n+1; }')
+    await read(0)
+    assert.match(p.read('base/dist/lib.js'),/n\+1/)
+    assert.equal(statSync(info).mtimeMs,1000)
+    p.write('base/src/lib.ts','export function read(n: string): string { return n; }')
+    assert.match(await read(2),/app\/src\/app.ts.*TS2345/)
+    p.write('base/src/lib.ts','export function read(n: number): number { return n*2; }')
+    await read(0)
+    assert.notEqual(statSync(info).mtimeMs,1000)
+    p.write('base/tsconfig.json',{...base,references:[{path:'../app'}]})
+    assert.match(await read(1), /Circular project reference/)
+    p.write('base/tsconfig.json',base)
+    await read(0)
+  })
 })

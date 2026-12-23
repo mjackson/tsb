@@ -142,13 +142,15 @@ outputs. The build checks for cycles and stops at the first failed project.
 ./tsb -b path/to/solution --dry
 ./tsb -b path/to/solution --verbose
 ./tsb -b path/to/solution --force
+./tsb -b path/to/solution --watch
 ./tsb -b path/to/solution --clean --dry
 ```
 
 `--clean` removes matching generated files for current roots. It preserves
 modified files, unrelated files and outputs missing from tsb's metadata.
-Preview the paths first with `--dry`. Combined build and watch mode is
-still pending.
+Preview the paths first with `--dry`. Solution watch mode can skip a consumer
+when an upstream implementation changes without altering the declaration
+files the consumer reads.
 
 ## Diagnostics and inspection
 

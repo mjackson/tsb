@@ -43,7 +43,7 @@ services such as completion and rename can build on the compiler separately.
 | Checker | 641/845 | 632/836 single-file and 9/9 multi-file configurations |
 | Program | 28/28 | Additional project comparisons against one tsgo program per case |
 | Standard libraries | 116/116 | Parser and binder comparisons for every bundled declaration file |
-| Project CLI | 38/38 | Configuration, runtime behavior, diagnostics, source maps and error handling |
+| Project CLI | 39/39 | Configuration, runtime behavior, diagnostics, source maps and error handling |
 | Single-file compilation | 44/44 | Selected diagnostics and emitted JavaScript baselines |
 
 These suites overlap. Their counts cannot be added to estimate compiler
@@ -287,8 +287,10 @@ and declaration maps with tsgo across ESM, CommonJS and JSX examples.
 - [x] [Build composite projects](src/project/build.blood) in dependency
   order, detect cycles, redirect source imports to declarations, support
   dry runs and forced rebuilds, and clean verified outputs of current roots.
-- [ ] Complete incremental invalidation, reference diagnostics, watch mode
-  across a solution, build continuation after errors and stale output cleanup.
+- [x] Watch solution graphs, recover from reference cycles and skip consumers
+  when dependencies change without altering the declarations they read.
+- [ ] Complete incremental invalidation, reference diagnostics, build
+  continuation after errors and stale output cleanup.
 - [ ] Handle edits, deletions, renames, changed configuration and dependency
   updates, including previously unresolved imports that become available.
 - [x] [Package the host binary](tools/package.mjs) with version reporting,
