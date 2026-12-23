@@ -1762,3 +1762,67 @@ test('libReplacement resolves @typescript/lib-* overrides only when enabled matc
   assert.match(p.run(tsb, ['-p', '.', '--libReplacement=false'], 2).stderr, /error TS2304:.*'customDomBrand'/)
   assert.match(p.run(tsc, ['-p', '.', '--libReplacement', 'false', '--pretty', 'false'], 2).stdout, /error TS2304:.*'customDomBrand'/)
 })
+
+test('nodenext resolution follows package.json type, typesVersions, customConditions and extension rules matching tsgo', t => {
+  const p = project(t, {
+    'package.json': {type: 'module'},
+    'tsconfig.json': {compilerOptions: {module: 'nodenext', outDir: 'dist', strict: true, skipLibCheck: true, customConditions: ['mycond']},
+      files: ['a.ts', 'b.cts']},
+    'node_modules/tvpkg/package.json': {name: 'tvpkg', types: 'index.d.ts', typesVersions: {'>=4.0': {'*': ['ts4/*']}}},
+    'node_modules/tvpkg/index.d.ts': 'export declare const v: string;',
+    'node_modules/tvpkg/ts4/index.d.ts': 'export declare const v: number;',
+    'node_modules/dual/package.json': {name: 'dual', exports: {'.': {import: './esm.d.ts', require: './cjs.d.ts'}}},
+    'node_modules/dual/esm.d.ts': 'export declare const kind: "esm";',
+    'node_modules/dual/cjs.d.ts': 'export declare const kind: "cjs";',
+    'node_modules/ccpkg/package.json': {name: 'ccpkg', exports: {'.': {mycond: './custom.d.ts', default: './def.d.ts'}}},
+    'node_modules/ccpkg/custom.d.ts': 'export declare const flag: boolean;',
+    'node_modules/ccpkg/def.d.ts': 'export declare const flag: string;',
+    'dep.ts': 'export const dep = 1;',
+    'a.ts': `import {v} from 'tvpkg';
+import {kind} from 'dual';
+import {flag} from 'ccpkg';
+import {dep} from './dep.js';
+export const out: [number, 'esm', boolean, number] = [v, kind, flag, dep];`,
+    'b.cts': 'import {kind} from "dual"; export const cjsKind: "cjs" = kind;'
+  })
+  const shown = JSON.parse(p.run(tsb, ['-p', '.', '--showConfig']).stdout)
+  assert.equal(shown.compilerOptions.moduleResolution, 'nodenext')
+  p.run(tsb, ['-p', '.'])
+  p.run(tsc, ['-p', '.', '--outDir', 'ref'])
+  assert.ok(p.read('dist/a.js').includes('export const out'))
+  assert.ok(p.read('dist/b.cjs').includes('Object.defineProperty(exports, "__esModule"'))
+  assert.ok(p.read('dist/b.cjs').includes('"cjsKind"'))
+
+  // Extensionless relative import in nodenext ESM reports TS2835 matching tsgo.
+  p.write('a.ts', "import {dep} from './dep'; export const x = dep;")
+  assert.match(p.run(tsb, ['-p', '.', '--noEmit'], 2).stderr, /a\.ts\(1,19\): error TS2835:.*'\.\/dep\.js'/)
+  assert.match(p.run(tsc, ['-p', '.', '--noEmit', '--pretty', 'false'], 2).stdout, /a\.ts\(1,19\): error TS2835:.*'\.\/dep\.js'/)
+
+  // Package with type: commonjs resolves dual package via require condition and emits CJS for .ts.
+  p.write('package.json', {type: 'commonjs'})
+  p.write('a.ts', 'import {kind} from "dual"; export const k: "cjs" = kind;')
+  p.run(tsb, ['-p', '.'])
+  p.run(tsc, ['-p', '.', '--outDir', 'ref2'])
+  assert.ok(p.read('dist/a.js').includes('Object.defineProperty(exports, "__esModule"'))
+  assert.ok(p.read('dist/a.js').includes('"k"'))
+})
+
+test('allowImportingTsExtensions and module augmentation with new exports match tsgo', t => {
+  const p = project(t, {
+    'package.json': {type: 'module'},
+    'tsconfig.json': {compilerOptions: {module: 'nodenext', allowImportingTsExtensions: true, noEmit: true, strict: true, skipLibCheck: true},
+      files: ['aug.ts']},
+    'base.ts': 'export interface Widget { id: number }\n',
+    'aug.ts': `import {Widget, extra} from './base.ts';
+declare module './base.ts' {
+  export const extra: number;
+  interface Widget { tag: string }
+}
+export const w: Widget = { id: 1, tag: 'ok' };
+export const n: number = extra;`
+  })
+  for (const binary of [tsb, tsc]) p.run(binary, ['-p', '.'])
+  p.write('tsconfig.json', {compilerOptions: {module: 'esnext', allowImportingTsExtensions: true}, files: ['base.ts']})
+  assert.match(p.run(tsb, ['-p', '.'], 1).stderr, /allowImportingTsExtensions/)
+  assert.match(p.run(tsc, ['-p', '.', '--pretty', 'false'], 2).stdout, /TS5096/)
+})
