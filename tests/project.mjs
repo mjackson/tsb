@@ -1671,3 +1671,43 @@ test('incremental rebuild prunes verified stale outputs and preserves edited or 
   assert.equal(p.read('dist/edited.js'), '// user modified')
   assert.equal(p.read('dist/unrelated.js'), '// unrelated')
 })
+
+test('stripInternal removes @internal exports and members matching tsgo', t => {
+  const p = project(t, {
+    'tsconfig.json': {compilerOptions: {strict: true, declaration: true, emitDeclarationOnly: true,
+      stripInternal: true, rootDir: 'src', outDir: 'dist', lib: ['es5'], skipLibCheck: true}, files: ['src/api.ts']},
+    'src/api.ts': `interface Hidden { v: number; }
+/** @internal */
+export function secretFn(h: Hidden): number { return h.v; }
+export interface Box {
+  publicField: string;
+  /** @internal */
+  internalField: number;
+}
+export class Widget {
+  label = 'ok';
+  /** @internal */
+  debug(): number { return 1; }
+}
+export function publicFn(b: Box): string { return b.publicField; }`
+  })
+  p.run(tsb, ['-p', '.'])
+  p.run(tsc, ['-p', '.', '--outDir', 'ref'])
+  for (const dir of ['dist', 'ref']) {
+    const dts = p.read(dir + '/api.d.ts')
+    assert.ok(!dts.includes('secretFn'), dir)
+    assert.ok(!dts.includes('internalField'), dir)
+    assert.ok(!dts.includes('debug'), dir)
+    assert.ok(dts.includes('publicFn'), dir)
+    assert.ok(dts.includes('publicField'), dir)
+  }
+  const q = project(t, {
+    'tsconfig.json': {compilerOptions: {strict: true, module: 'esnext', noEmit: true}, files: ['use.ts']},
+    'api.d.ts': p.read('dist/api.d.ts'),
+    'use.ts': 'import {publicFn, Widget} from "./api.js"; const s: string = publicFn({publicField: "hi"}); const l: string = new Widget().label;'
+  })
+  for (const binary of [tsb, tsc]) q.run(binary, ['-p', '.'])
+  q.write('use.ts', 'import {secretFn} from "./api.js"; secretFn({v: 1});')
+  assert.match(q.run(tsb, ['-p', '.'], 2).stderr, /use\.ts\(1,9\): error TS2305:.*'secretFn'/)
+  assert.match(q.run(tsc, ['-p', '.', '--pretty', 'false'], 2).stdout, /use\.ts\(1,9\): error TS2305:.*'secretFn'/)
+})

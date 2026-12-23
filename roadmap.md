@@ -36,23 +36,23 @@ services such as completion and rename can build on the compiler separately.
 
 | Area | Result | What the comparison covers |
 | --- | ---: | --- |
-| Blood | 339/339 | Unit, property, formal contract, and zero-alloc `@budget` tests, plus a clean check and 0 lint findings |
+| Blood | 356/356 | Unit, property, formal contract, and zero-alloc `@budget` tests, plus a clean check and 0 lint findings |
 | Scanner | 55/55 | Token, lexical diagnostic and focused scanner checks |
 | Parser | 894/894 | 819 parser fixtures, 44 async arrow fixtures and 31 type fixtures with interpolation |
 | JSX parser | 209/209 | 3 TSX type fixtures and 206 of 206 JSX fixtures, including all virtual files |
 | Binder | 1,292/1,292 | File-local symbol tables and binding diagnostics |
-| Full corpus front end | 12,128/13,213 | 16,274 of 17,469 virtual sources matched both parser and binder |
-| Checker | 672/845 | 663/836 single-file and 9/9 multi-file configurations |
-| Additional semantic checks | 847/1,156 | Classes, interfaces, control flow, enums, internal modules, async and generators (`645/892` matching fixtures, including 195 matches with empty traces and 185/185 async) |
+| Full corpus front end | 12,133/13,213 | 16,279 of 17,469 virtual sources matched both parser and binder |
+| Checker | 677/845 | 668/836 single-file and 9/9 multi-file configurations |
+| Additional semantic checks | 887/1,156 | Classes, interfaces (64/69), control flow, enums (14/14), internal modules (77/77), async (185/185) and generators (`678/892` matching fixtures, including 209 matches with empty traces) |
 | Program | 80/80 | Additional project comparisons against one tsgo program per case |
 | Standard libraries | 116/116 | Parser and binder comparisons for every bundled declaration file, plus 13 full declaration graphs |
-| Project CLI | 64/64 | Configuration, runtime behavior, diagnostics, source maps, stale cleanup and error handling |
+| Project CLI | 65/65 | Configuration, runtime behavior, diagnostics, source maps, stale cleanup, `stripInternal` and error handling |
 | Single-file compilation | 44/44 | Selected diagnostics and emitted JavaScript baselines |
 
 These suites overlap. Their counts cannot be added to estimate compiler
 completion. The [checker comparison](tests/checker.mjs) requires matching
 diagnostic codes and byte ranges, plus displayed types and ranges of named
-variables. It leaves **173 mismatches and 0 incomplete checks** among the
+variables. It leaves **168 mismatches and 0 incomplete checks** among the
 845 configurations (and **0 incomplete checks** across all 1,156 additional
 semantic configurations — 0 of 2,001 total). All 844 fixtures run, including the three TSX cases.
 One fixture runs with both strictness settings. Diagnostic wording, every expression type,
@@ -359,7 +359,10 @@ loading, async behavior and transforms. Check stack traces against source maps.
 - [ ] Complete declaration maps for nested types and generated names.
 - [ ] Serialize inferred public types, generics, overloads, classes, namespaces,
   re-exports and imported names. Diagnose inaccessible or unnameable types.
-- [ ] Support `isolatedDeclarations`, `stripInternal` and related options.
+- [x] Support `stripInternal` in `tsconfig.json`, `--stripInternal`, incremental
+  build keys, and declaration emit (omitting JSDoc `@internal` declarations,
+  interface/class members, and their now-unreachable helper types).
+- [ ] Support `isolatedDeclarations` and related options.
 - [x] Check a mixed JavaScript and TypeScript graph with `allowJs`, `checkJs`
   and file directives. Use JSDoc parameter, return, generic typedef, cast and
   property annotations. Emit JavaScript, declarations and maps for a first
@@ -528,28 +531,30 @@ versus 34.58 ms for tsgo, a **2.59×** median speedup. Median CPU time was
 tokens and consumer checks matched. Documentation comments differed and
 tsb wrote 83.6 KiB versus 104.6 KiB. This is a subset of the TypeScript package.
 
-At `2575e9c`, clean Apple M5 runs with `BENCH_ROUNDS=20` (40 warm samples per
-row in `make bench`, 20 rounds in CLI build suites) achieved **35 of 36**
+At `c26c7a5`, clean Apple M5 runs with `BENCH_ROUNDS=20` (40 warm samples per
+row in `make bench`, 20 rounds in CLI build suites) achieved **36 of 36**
 in-memory rows faster than `tsgo` and **10 of 36** at least 10× faster
-(`chain-256 project` **80.86×**, `generic-boxes analyze` **44.90×**,
-`records analyze` **33.49×**, `1k-functions analyze` **26.17×**,
-`generic-boxes check` **25.96×**, `shared-128 project` **23.33×**,
-`chain-256 linked` **16.51×**, `shared-128 linked` **11.98×**,
-`records check` **11.91×**, `es5-128 linked` **11.10×**,
-`es5-128 project` **6.97×**, `dom-128 linked` **1.22×** at 4.832 ms,
-`dom-members linked` **1.10×** at 5.447 ms, `dom-128 project` **2.07×**,
-`dom-members project` **2.14×**). Native CLI comparisons (median wall-time
+(`chain-256 project` **82.06×**, `generic-boxes analyze` **45.27×**,
+`records analyze` **33.09×**, `1k-functions analyze` **26.02×**,
+`generic-boxes check` **24.19×**, `shared-128 project` **23.64×**,
+`chain-256 linked` **17.08×**, `shared-128 linked` **12.84×**,
+`es5-128 linked` **12.11×**, `records check` **12.02×**,
+`es5-128 project` **6.56×**, `dom-128 linked` **1.21×** at 4.929 ms,
+`dom-members linked` **1.20×** at 5.097 ms, `dom-128 project` **2.17×**,
+`dom-members project` **2.14×**, and `10k-updates scan` **1.05×** at
+0.346 ms — with `tsb.scan` formally **37 proved / 0 checked, 100% loop-proved**
+at 2,112 B and an 80 B stack frame). Native CLI comparisons (median wall-time
 speedup, CPU ratio, and peak RSS):
 
 | Build | 8 modules | 128 modules | 512 modules | 512-module RSS, tsb / tsgo |
 | --- | ---: | ---: | ---: | ---: |
-| Fresh | 3.58× (6.77× CPU) | 1.71× (4.07× CPU) | 1.48× (3.77× CPU) | 35.42 / 80.79 MiB |
-| Unchanged | 5.05× (7.29× CPU) | 4.57× (4.23× CPU) | 3.62× (3.06× CPU) | 8.98 / 70.00 MiB |
-| One changed module | 2.82× (4.47× CPU) | 2.83× (3.46× CPU) | 2.64× (3.11× CPU) | 14.54 / 72.66 MiB |
+| Fresh | 3.68× (5.57× CPU) | 1.69× (3.90× CPU) | 1.47× (3.82× CPU) | 34.11 / 85.36 MiB |
+| Unchanged | 4.94× (7.07× CPU) | 4.57× (4.11× CPU) | 3.69× (3.11× CPU) | 9.00 / 70.67 MiB |
+| One changed module | 2.78× (3.85× CPU) | 2.85× (3.34× CPU) | 2.76× (2.94× CPU) | 14.98 / 71.43 MiB |
 
-The 4-module declaration-only build measured 20.00 ms vs 25.42 ms (**1.27×**
-faster), 19.37 ms vs 53.06 ms CPU (**2.74×** less CPU), and 18.00 MiB vs
-47.11 MiB peak RSS (**2.62×** less RSS).
+The 4-module declaration-only build measured 18.61 ms vs 24.75 ms (**1.33×**
+faster), 21.38 ms vs 52.82 ms CPU (**2.47×** less CPU), and 19.31 MiB vs
+47.08 MiB peak RSS (**2.44×** less RSS).
 
 **Acceptance check.** Report speedup as tsgo time divided by tsb time.
 Demonstrate at least 10× on each agreed comparison with equivalent outputs
