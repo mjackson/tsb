@@ -36,7 +36,7 @@ services such as completion and rename can build on the compiler separately.
 
 | Area | Result | What the comparison covers |
 | --- | ---: | --- |
-| Blood | 257/257 | Unit and property tests, plus a clean check and lint run |
+| Blood | 260/260 | Unit and property tests, plus a clean check and lint run |
 | Scanner | 55/55 | Token, lexical diagnostic and focused scanner checks |
 | Parser | 894/894 | 819 parser fixtures, 44 async arrow fixtures and 31 type fixtures with interpolation |
 | JSX parser | 209/209 | 3 TSX type fixtures and 206 of 206 JSX fixtures, including all virtual files |
@@ -165,6 +165,10 @@ progress to EOF or a controlled limit without crashes or silent truncation.
 - [x] Merge reopened ambient namespaces across files. Keep inherited method
   overloads and distinct accessor read and write types. Check the ES5 and
   ES2015 library graphs with declaration diagnostics enabled.
+- [x] Defer the bodies of indirectly referenced library interfaces during
+  `skipLibCheck`. Discard the speculative result and check again with all
+  reachable interfaces if a structural query needs a deferred member table.
+  Compare the two paths across the additional semantic suite.
 - [ ] Resolve members and signatures on demand. Preserve structural checks,
   overloads, inherited members, global queries and late augmentations.
   Test lazy and eager results against each other and tsgo.
@@ -334,7 +338,7 @@ a source checkout, Go or Node.js installed.
 ## 9. Prove compatibility continuously
 
 - [x] Add `make verify` and [guarded Blood verification](tools/verify.mjs).
-  Run each of eight Tape properties for 1,024 seeds and each of the 249
+  Run each of eight Tape properties for 1,024 seeds and each of the 252
   native tests with release optimization and guarded allocations.
 - [x] [Compare the full compiler and conformance corpus](tests/corpus.mjs)
   for syntax trees and local binding. Use the pinned runner to split virtual

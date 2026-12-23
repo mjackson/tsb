@@ -119,6 +119,13 @@ try {
     const r = fetch('/api');
     const timer = setTimeout(() => {}, 100);
     const bad = document.getElementById(123);`, false)
+  compare('transitive DOM members and missing properties', 'es2015,dom', `
+    const link = document.createElement("a");
+    const address = link.href;
+    const size = link.children.length;
+    const color = link.style.color;
+    const assign: number = address;
+    const missing = link.notARealField;`)
   compare('ESNext global iterator augmentation', 'esnext', `
     const list = [1, 2, 3];
     const xs = list.values();

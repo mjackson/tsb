@@ -62,7 +62,10 @@ named variables are compared per file. The repeated `file3.ts` in
 sides. The report records this collision. No upstream code runs.
 
 Both sides use the pinned library files with `skipLibCheck` enabled unless
-explicitly overridden. The test compares application syntax and semantic
+explicitly overridden. With `skipLibCheck`, the driver also compares the optimized check with a
+second run that prepares every reachable library interface. Any difference
+in application traces or incomplete status fails, including in fixtures
+that still disagree with tsgo. The test compares application syntax and semantic
 diagnostics by code and byte range plus displayed variable types. It uses
 the ordinary checking order. It does not compare alternative checker query
 orders, configuration diagnostics, emitted files or documentation comments.
