@@ -29,6 +29,7 @@ uses explicit batches at a much larger scale. The default batches suffice here.
 | `binder/declarations.blood`, `binder/names.blood` | Choose declaration scopes and distinguish local, member and export names. |
 | `binder/symbols.blood` | Assign symbol IDs, merge declarations, track property writes and look up names. |
 | `binder/commonjs.blood`, `binder/trace.blood` | Model CommonJS assignments and print binding tables. |
+| `program/resolution.blood`, `program/modules.blood` | Locate relative modules and follow import and re-export aliases. |
 | `program.blood`, `program/symbols.blood` | Own parsed files and link their symbols in a shared checker. |
 | `checker.blood` | Check blocks, declarations and branches using binder symbol IDs. |
 | `checker/model.blood`, `library.blood` | Store program types and supply a small intrinsic library. |
@@ -57,6 +58,15 @@ across files. A dependency walk orders the declaration, signature and body
 passes, including when files form a cycle. Position-based lookups and
 diagnostics stay local to a file. Switching files exchanges this state with
 the checker without cloning trees or adding file offsets to source ranges.
+
+The CLI discovers files from static imports and re-exports. Candidate paths
+are computed in the same order for disk and in-memory sources. The linker
+indexes explicit exports first, then propagates star exports in dependency
+order until the names stabilize. Alias resolution follows symbol IDs and
+detects cycles separately from module cycles. This lets two modules refer
+to each other's interfaces while a pair of circular re-exports produces
+a diagnostic. Namespace members refer to the same program symbols as named
+imports. The resolver currently lacks package lookup and project settings.
 
 ## Scanner contract
 

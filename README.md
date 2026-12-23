@@ -7,7 +7,8 @@ recovers from syntax errors. The binder collects declarations, merges symbols
 and resolves lexical references within a file. The checker supports a subset
 of TypeScript across multiple source files. The JS emitter handles a smaller subset including
 literals, addition, unary minus and simple typed `var`, `let` and `const`
-declarations. Module resolution and full compatibility are still ahead.
+declarations. The checker resolves relative TypeScript imports. Package
+resolution and full compatibility are still ahead.
 
 ## Start here
 
@@ -39,8 +40,11 @@ can emit JS even when the checker reports errors.
 `--check` reports errors without emitting JS. `--types` prints diagnostic
 codes and types of named variables with UTF-8 byte ranges. Both accept multiple
 files, for example `tsb --check model.ts app.ts`. Scripts share global declarations.
-Modules keep their own scopes. With multiple inputs, each group of `--types`
-records starts with `file` followed by a JSON-quoted path. Strict nulls,
+Modules keep their own scopes. The CLI follows relative static imports and
+re-exports from each root. It tries TypeScript source and declaration files,
+including `.js` to `.ts` substitution and directory indexes. With multiple
+loaded files, each group of `--types` records starts with `file` followed
+by a JSON-quoted path. Strict nulls,
 implicit-any diagnostics and property initialization checks default to on.
 To disable individual checks, use `--strictNullChecks=false`,
 `--noImplicitAny=false` or `--strictPropertyInitialization=false` before

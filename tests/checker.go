@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"sort"
 
 	"github.com/microsoft/TypeScript/tsc/internal/ast"
 	"github.com/microsoft/TypeScript/tsc/internal/bundled"
@@ -64,8 +65,18 @@ func main() {
 		panic(err)
 	}
 	program.BindSourceFiles()
-	for _, name := range input.Roots {
-		if multi {
+	names := input.Roots
+	if multi {
+		names = nil
+		for name := range input.Files {
+			if program.GetSourceFile(tspath.RootedFilePathFromNormalized("/"+name)) != nil {
+				names = append(names, name)
+			}
+		}
+		sort.Strings(names)
+	}
+	for _, name := range names {
+		if multi && len(names) > 1 {
 			encoded, err := json.Marshal(name)
 			if err != nil {
 				panic(err)
