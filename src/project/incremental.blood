@@ -3,7 +3,7 @@ namespace tsb
 // A successful build is reusable only when the compiler, settings, roots,
 // positive and negative resolution probes and generated files still match.
 // This first format deliberately stores no executable data or syntax trees.
-priv const BUILD_FORMAT: str = "tsb-build-1"
+priv const BUILD_FORMAT: str = "tsb-build-2"
 
 priv fn fingerprint(bytes: [u8]) -> str {
     std.enc.hex_32(std.hash.blake3(bytes))
@@ -25,7 +25,22 @@ priv fn build_key(config: ProjectConfig, roots: Vec<str>) -> str needs { std.sys
     fingerprint(signature)
 }
 
-priv fn build_unchanged(path: str, key: str) -> bool needs { std.sys.Fs } {
+// Inputs always require content hashes. For generated files we can avoid
+// reopening an unchanged inode on filesystems with sub-millisecond change
+// times. A timestamp reset, coarse clock, symlink or replacement falls back
+// to comparing bytes. Never use mtime alone to identify an output.
+priv fn output_stamp(path: str) -> str needs { std.sys.Fs } {
+    let stat = std.sys.Fs.lstat(path) ?? { return "" }
+    if stat.kind != .File || stat.inode == 0 || stat.changed.ns % 1000000 == 0 { return "" }
+    "${stat.dev}.${stat.inode_hi}.${stat.inode}.${stat.len}.${stat.modified.ns}.${stat.changed.ns}"
+}
+
+priv fn file_digest_matches(path: str, expected: str) -> bool needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read_regular_bounded(path, 128*1024*1024) ?? { return false }
+    fingerprint(bytes.view_of()) == expected
+}
+
+priv fn build_unchanged(path: str, key: str, mut saved: Map<str,str>) -> bool needs { std.sys.Fs } {
     if key.is_empty() { return false }
     let data = std.sys.Fs.read_regular_bounded_nofollow(path, 64*1024*1024) ?? { return false }
     let text = std.text.from_utf8_slice(data.view_of()) ?? { return false }
@@ -33,25 +48,35 @@ priv fn build_unchanged(path: str, key: str) -> bool needs { std.sys.Fs } {
     let records = text[split+1..text.len()]
     if text[0..split] != "$BUILD_FORMAT ${fingerprint(records)}" { return false }
     let fields: Vec<str> = std.json.decode(records) ?? { return false }
-    if fields.len() < 3 || fields.len()%2 == 0 || fields[0] != key { return false }
+    if fields.len() < 4 || fields.len()%2 != 0 || fields[0] != key { return false }
     let i: u64 = 1
-    while i < fields.len() {
-        let file = fields[i]
-        let expected = fields[i+1]
-        if file.is_empty() || file.contains("\0") { return false }
-        if expected.is_empty() {
-            let present = std.sys.Fs.exists(file) ?? { return false }
-            if present { return false }
-        } else {
-            let bytes = std.sys.Fs.read_regular_bounded(file, 128*1024*1024) ?? { return false }
-            if fingerprint(bytes.view_of()) != expected { return false }
+    let current = true
+    while i < fields.len() && !fields[i].is_empty() {
+        if i+1 == fields.len() || fields[i].contains("\0") { return false }
+        if current {
+            let expected = fields[i+1]
+            if expected.is_empty() { current = !(std.sys.Fs.exists(fields[i]) ?? true) }
+            else { current = file_digest_matches(fields[i], expected) }
         }
         i += 2
     }
-    true
+    if i == fields.len() { return false }
+    i += 1
+    while i < fields.len() {
+        let file = fields[i]
+        let expected = fields[i+1]
+        if file.is_empty() || file.contains("\0") || expected.len() < 64 ||
+            !std.text.is_char_boundary(expected, 64) { return false }
+        let stamp = output_stamp(file)
+        if !stamp.is_empty() && stamp == expected[64..expected.len()] {
+            if !current { saved.insert(file.clone(), expected.clone()) }
+        } else if current && !file_digest_matches(file, expected[0..64]) { current = false }
+        i += 2
+    }
+    current
 }
 
-priv fn build_record(program: Program, outputs: Vec<Artifact>, key: str) -> str {
+priv fn build_record(program: Program, outputs: Vec<Artifact>, key: str) -> str needs { std.sys.Fs } {
     let records: Vec<str> = [key.clone()]
     for file in program.files {
         records.push(file.path.clone())
@@ -66,9 +91,17 @@ priv fn build_record(program: Program, outputs: Vec<Artifact>, key: str) -> str 
         records.push(path.clone())
         records.push("")
     }
+    records.push("")
     for output in outputs {
         records.push(output.path.clone())
-        records.push(fingerprint(output.text))
+        if !output.verified.is_empty() {
+            records.push(output.verified.clone())
+            continue
+        }
+        let digest = fingerprint(output.text)
+        let stamp = output_stamp(output.path)
+        if !stamp.is_empty() && file_digest_matches(output.path, digest) { digest.push(stamp) }
+        records.push(move digest)
     }
     let text = std.json.encode(records)
     "$BUILD_FORMAT ${fingerprint(text)}\n$text"

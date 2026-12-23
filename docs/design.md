@@ -278,8 +278,11 @@ with optional `typeRoots`.
 
 The CLI repeats config parsing and root discovery before consulting a
 successful build record. An unchanged build verifies content hashes for
-the native binary, effective settings, roots, dependencies, manifests and
-outputs. It also checks failed resolution probes, since a newly created
+the native binary, effective settings, roots, dependencies and manifests.
+For generated outputs it checks the device, inode, size, modification time
+and change time recorded after verifying the file contents. Changes to any
+of them trigger content checks. Filesystems without sub-millisecond change
+times always use the content check. It also checks failed resolution probes, since a newly created
 file can take priority over the previous dependency. An unreadable or
 invalid record triggers a clean check. The compiler publishes new metadata
 only after a successful build and all requested writes. It never deletes
