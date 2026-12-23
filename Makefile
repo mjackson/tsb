@@ -13,9 +13,15 @@ build:
 conformance: build
 	node tests/conformance.mjs
 
-oracle:
+.PHONY: oracle-bin project
+oracle-bin:
 	npm install --prefix .cache/oracle --ignore-scripts --no-audit --no-fund --no-save typescript@7.1.2
+
+oracle: oracle-bin
 	node tests/conformance.mjs --oracle
+
+project: build oracle-bin
+	node tests/project.mjs
 
 scanner: build
 	node tests/scanner.mjs
