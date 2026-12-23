@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict'
 import { execFileSync, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync,
+import { chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync,
   renameSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { basename, delimiter, dirname, join, resolve } from 'node:path'
 import { tmpdir } from 'node:os'
@@ -72,7 +72,14 @@ function smoke() {
 
 try {
   mkdirSync(dirname(bin),{recursive:true})
-  execFileSync(tool,['build','--release','-o',bin],{...options,stdio:'inherit'})
+  // The development store can change object ordering based on edit history.
+  // Give each release an empty store with only the package's source inputs.
+  const build = join(temp,'source')
+  mkdirSync(build)
+  copyFileSync('package.blood',join(build,'package.blood'))
+  cpSync('src',join(build,'src'),{recursive:true})
+  execFileSync(realpathSync(tool),['build','--release','--lto','off','-o',bin],
+    {...options,cwd:build,stdio:'inherit'})
   const libs = 'tsc/internal/bundled/libs'
   const paths = git('ls-tree','-r','--name-only',revision,libs).trim().split('\n')
     .filter(path => /^lib.*\.d\.ts$/.test(basename(path)))
