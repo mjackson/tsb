@@ -160,7 +160,9 @@ tree. The [runner](../tests/libraries.mjs) compares complete parser traces
 and file-local binder tables, including diagnostics, against the Go
 adapters. It writes the pinned declarations and notices to `.cache/tsb-lib`.
 Separate semantic comparisons exercise ES5, ES2015, generic array methods
-and DOM overload selection. These use `--lib` with the same libraries as the
+DOM overload selection and ESNext iterator augmentation. A separate load
+test exercises all 115 selectable library names with a small application.
+The semantic comparisons use `--lib` with the same libraries as the
 reference adapter. The ES5 example checks the declaration files as well.
 The other examples use `--skipLibCheck` and compare application diagnostics
 and variable types.

@@ -89,6 +89,25 @@ try {
     const r = fetch('/api');
     const timer = setTimeout(() => {}, 100);
     const bad = document.getElementById(123);`)
+  compare('ESNext global iterator augmentation', 'esnext', `
+    const list = [1, 2, 3];
+    const xs = list.values();
+    const doubled = xs.map(x => x * 2);
+    const first = xs.take(2);
+    const bad = xs.take("abc");`)
+
+  // A declaration fragment can depend on types supplied by other libraries.
+  // Exercise the loader for every selectable name with a self-contained
+  // application, independently of the semantic examples above.
+  const smoke = join(work, 'load.ts')
+  writeFileSync(smoke, 'const answer = 42;')
+  const selectable = paths.filter(path => basename(path) !== 'lib.d.ts')
+  for (const path of selectable) {
+    const name = basename(path).slice(4, -5)
+    const output = execFileSync('./tsb', ['--types', '--lib', name, '--skipLibCheck', smoke], options)
+    assert.equal(output, 'inferred 6 12 42\n', name)
+  }
+  console.log('Loaded', selectable.length, 'named standard libraries.')
 } finally {
   rmSync(work, { recursive: true, force: true })
 }

@@ -107,3 +107,13 @@ test('a type-only import cannot construct a class', () => compare({
   'model.ts': 'export class Model { value = 3; }',
   'entry.ts': "import {type Model} from './model'; const m: Model = new Model();",
 }, ['entry.ts']))
+
+test('global augmentation exports join the script scope without exposing private names', () => compare({
+  'extra.ts': 'export {}; declare global { interface Config { version: string } const cfg: Config; } const secret = 1;',
+  'main.ts': "import './extra'; interface Local extends globalThis.Config { size: number } const label = cfg.version; const absent = secret;",
+}, ['main.ts']))
+
+test('a late generic base augmentation retains each inherited type argument', () => compare({
+  'a.ts': 'interface Base<T> { x: T } interface Child<T> extends Base<T> {}',
+  'b.ts': 'interface Base<T> { extra: T } declare const a: Child<string>; const s = a.extra;',
+}))
