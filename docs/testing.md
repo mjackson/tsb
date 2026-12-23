@@ -148,6 +148,14 @@ inputs are reported separately. After a build, use
 to remove passing cases. Reference output is cached under `.cache` by
 upstream revision, adapter contents, filename, input and compiler options.
 
+## Program tests
+
+`make program` checks multiple files together. The [runner](../tests/program.mjs)
+passes a virtual filesystem and root list to the Go adapter, then runs tsb
+against the same sources in a temporary directory. It compares the file name
+as well as each diagnostic and type record. These cases are separate from
+the single-file checker count.
+
 ## Adding a compiler case
 
 1. Run `make conformance`. Search the pinned tree, for example

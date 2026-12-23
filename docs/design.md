@@ -29,8 +29,9 @@ uses explicit batches at a much larger scale. The default batches suffice here.
 | `binder/declarations.blood`, `binder/names.blood` | Choose declaration scopes and distinguish local, member and export names. |
 | `binder/symbols.blood` | Assign symbol IDs, merge declarations, track property writes and look up names. |
 | `binder/commonjs.blood`, `binder/trace.blood` | Model CommonJS assignments and print binding tables. |
+| `program.blood`, `program/symbols.blood` | Own parsed files and link their symbols in a shared checker. |
 | `checker.blood` | Check blocks, declarations and branches using binder symbol IDs. |
-| `checker/model.blood`, `library.blood` | Store per-file types and supply a small intrinsic library. |
+| `checker/model.blood`, `library.blood` | Store program types and supply a small intrinsic library. |
 | `checker/annotations.blood`, `declarations.blood` | Read annotations, build signatures and check bodies. |
 | `checker/expressions.blood`, `calls.blood`, `patterns.blood` | Infer expression and argument types and bind destructured values. |
 | `checker/common_type.blood` | Reduce inferred alternatives using parameter bounds and structural compatibility. |
@@ -45,11 +46,17 @@ uses explicit batches at a much larger scale. The default batches suffice here.
 
 Keep the CLI as the [effect boundary](https://github.com/anomalyco/blood/blob/v0.0.19/docs/guide/effects.md).
 The parser borrows the source during parsing. The returned tree stores byte
-ranges into the original input. For multi-file work, introduce a program that owns source
-files and indexes them by file ID. Keep per-file nodes in vectors with stable
-indices. Store symbol and type information separately so checking never needs
-to mutate syntax. Add a filesystem service for module resolution when imports
-arrive and exercise it with Blood's in-memory filesystem.
+ranges into the original input. A `Program` owns each source, tree and binding
+table. `add_source` returns a stable file ID for a normalized path. Repeated
+paths reuse the first source. `check_program` returns one result per file in
+insertion order. It creates a fresh checker on each invocation, so adding
+a file after a check cannot leave stale errors or inferred types.
+
+Each file maps binder IDs to program-wide symbol IDs. Script globals merge
+across files. A dependency walk orders the declaration, signature and body
+passes, including when files form a cycle. Position-based lookups and
+diagnostics stay local to a file. Switching files exchanges this state with
+the checker without cloning trees or adding file offsets to source ranges.
 
 ## Scanner contract
 
@@ -123,7 +130,7 @@ graph. Lookup of properties on arbitrary expressions needs the checker.
 ## Checker contract
 
 The checker indexes declaration and reference spans by binder symbol ID.
-A file owns one type arena. Type IDs are private to that arena and separate
+Each program check uses a shared type arena. Type IDs are private to that arena and separate
 from symbol IDs. The first slots hold intrinsic types. A failed lookup
 uses a separate error type to limit cascading diagnostics.
 
@@ -192,6 +199,6 @@ source has syntax outside the emitter's subset.
 1. Expand the standard library, overload selection, conditional and mapped
    types, and generics. The checker currently uses a small set of intrinsic
    signatures and does not read project declaration files.
-2. Add a shared program for cross-file linking, compiler options and module
-   resolution. Check exports and imported names in that program.
+2. Extend the shared program with module resolution, compiler options and
+   checking of exports and imported names.
 3. Extend JS and declaration emit and compare both against upstream baselines.

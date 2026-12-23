@@ -1,4 +1,4 @@
-// Test-only oracle. Each invocation checks one in-memory file with the
+// Test-only oracle. Each invocation checks in-memory inputs with the
 // TypeScript standard library bundled at the pinned revision.
 package main
 
@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 
 	"github.com/microsoft/TypeScript/tsc/internal/ast"
@@ -18,18 +19,41 @@ import (
 	"github.com/microsoft/TypeScript/tsc/internal/vfs/vfstest"
 )
 
+type project struct {
+	Files   map[string]string
+	Roots   []string
+	Options json.RawMessage
+}
+
 func main() {
-	text, err := os.ReadFile(os.Args[1])
-	if err != nil {
-		panic(err)
+	var input project
+	multi := os.Args[1] == "--program"
+	if multi {
+		raw, err := io.ReadAll(os.Stdin)
+		if err != nil {
+			panic(err)
+		}
+		if err := json.Unmarshal(raw, &input); err != nil {
+			panic(err)
+		}
+	} else {
+		text, err := os.ReadFile(os.Args[1])
+		if err != nil {
+			panic(err)
+		}
+		input = project{Files: map[string]string{os.Args[2]: string(text)}, Roots: []string{os.Args[2]}, Options: json.RawMessage(os.Args[3])}
 	}
-	name := "/" + os.Args[2]
-	config := map[string]any{"files": []string{name}, "compilerOptions": json.RawMessage(os.Args[3])}
+	files := make(map[string]string)
+	for name, text := range input.Files {
+		files["/"+name] = text
+	}
+	config := map[string]any{"files": input.Roots, "compilerOptions": input.Options}
 	encoded, err := json.Marshal(config)
 	if err != nil {
 		panic(err)
 	}
-	fs := bundled.WrapFS(vfstest.FromMap(map[string]string{name: string(text), "/tsconfig.json": string(encoded)}, tspath.CaseSensitive))
+	files["/tsconfig.json"] = string(encoded)
+	fs := bundled.WrapFS(vfstest.FromMap(files, tspath.CaseSensitive))
 	opts, errs := tsoptions.GetParsedCommandLineOfConfigFile("/tsconfig.json", &core.CompilerOptions{}, nil, tsoptions.NewDefaultParseConfigHost(fs), nil)
 	if len(errs) > 0 {
 		panic(errs[0].Code())
@@ -40,6 +64,19 @@ func main() {
 		panic(err)
 	}
 	program.BindSourceFiles()
+	for _, name := range input.Roots {
+		if multi {
+			encoded, err := json.Marshal(name)
+			if err != nil {
+				panic(err)
+			}
+			fmt.Printf("file %s\n", encoded)
+		}
+		trace(ctx, program, "/"+name)
+	}
+}
+
+func trace(ctx context.Context, program *compiler.Program, name string) {
 	file := program.GetSourceFile(tspath.RootedFilePathFromNormalized(name))
 	if file == nil {
 		panic(name)

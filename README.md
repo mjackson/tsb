@@ -5,9 +5,9 @@ The scanner, parser, binder and checker can run independently on TypeScript sour
 builds a syntax tree for declarations, types, expressions and statements, and
 recovers from syntax errors. The binder collects declarations, merges symbols
 and resolves lexical references within a file. The checker supports a subset
-of single-file TypeScript. The JS emitter handles a smaller subset including
+of TypeScript across multiple source files. The JS emitter handles a smaller subset including
 literals, addition, unary minus and simple typed `var`, `let` and `const`
-declarations. Cross-file linking and full compatibility are still ahead.
+declarations. Module resolution and full compatibility are still ahead.
 
 ## Start here
 
@@ -31,13 +31,16 @@ printf 'const answer = 42;\n' > "$example/value.ts"
 ./tsb "$example/input.ts"
 ```
 
-The CLI takes one UTF-8 file, writes JS to stdout and reports errors on stderr.
+The emitter takes one UTF-8 file, writes JS to stdout and reports errors on stderr.
 Exit 0 means success, 1 means a usage or I/O problem, 2 means diagnostics
 and 3 means an unsupported operation or incomplete check. The default mode
 can emit JS even when the checker reports errors.
 
 `--check` reports errors without emitting JS. `--types` prints diagnostic
-codes and types of named variables with UTF-8 byte ranges. Strict nulls,
+codes and types of named variables with UTF-8 byte ranges. Both accept multiple
+files, for example `tsb --check model.ts app.ts`. Scripts share global declarations.
+Modules keep their own scopes. With multiple inputs, each group of `--types`
+records starts with `file` followed by a JSON-quoted path. Strict nulls,
 implicit-any diagnostics and property initialization checks default to on.
 To disable individual checks, use `--strictNullChecks=false`,
 `--noImplicitAny=false` or `--strictPropertyInitialization=false` before
@@ -61,6 +64,7 @@ make scanner       # compare token streams with the pinned Go scanner
 make parser        # compare syntax trees and parse errors against TypeScript
 make binder        # compare symbol tables and binder errors against TypeScript
 make checker       # compare diagnostics and variable types with TypeScript
+make program       # compare multi-file checks against a single tsgo program
 make conformance   # compare compiler diagnostics and emitted JavaScript
 make oracle        # use npm to verify the same cases against tsc 7.1.2
 ```

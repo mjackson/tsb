@@ -32,3 +32,7 @@ checker: build
 .PHONY: bench
 bench:
 	BLOOD="$(BLOOD)" node bench/run.mjs
+
+.PHONY: program
+program: build
+	node tests/program.mjs
