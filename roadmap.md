@@ -35,11 +35,11 @@ services such as completion and rename can build on the compiler separately.
 
 | Area | Result | What the comparison covers |
 | --- | ---: | --- |
-| Blood | 177/177 | Unit and property tests, plus a clean check and lint run |
+| Blood | 182/182 | Unit and property tests, plus a clean check and lint run |
 | Scanner | 55/55 | Token, lexical diagnostic and focused scanner checks |
 | Parser | 894/894 | 819 parser fixtures, 44 async arrow fixtures and 31 type fixtures with interpolation |
 | Binder | 1,292/1,292 | File-local symbol tables and binding diagnostics |
-| Checker | 622/834 | 614/826 single-file and 8/8 multi-file fixtures |
+| Checker | 630/834 | 622/826 single-file and 8/8 multi-file fixtures |
 | Program | 26/26 | Additional project comparisons against one tsgo program per case |
 | Standard libraries | 116/116 | Parser and binder comparisons for every bundled declaration file |
 | Project CLI | 20/20 | Configuration, runtime behavior, diagnostics, source maps and error handling |
@@ -48,7 +48,7 @@ services such as completion and rename can build on the compiler separately.
 These suites overlap. Their counts cannot be added to estimate compiler
 completion. The [checker comparison](tests/checker.mjs) requires matching
 diagnostic codes and byte ranges, plus displayed types and ranges of named
-variables. It leaves **171 mismatches and 41 incomplete checks** among the
+variables. It leaves **163 mismatches and 41 incomplete checks** among the
 runnable fixtures. Another **10 of 844** fixtures need JavaScript, JSX or
 additional option combinations. Diagnostic wording, every expression type,
 and executable behavior need separate verification.
@@ -107,8 +107,8 @@ progress to EOF or a controlled limit without crashes or silent truncation.
   callback variance, tuples, spreads, narrowing and definite assignment.
 - [x] Implement indexed access, `keyof`, mapped and conditional types,
   `infer`, template literal types, key remapping and string intrinsics.
-- [x] Grow the protected single-file matches from 303 to 463, 572, 592, 610
-  and [614](tests/checker-passing.txt). Require all eight eligible projects.
+- [x] Grow the protected single-file matches from 303 to 463, 572, 592, 610,
+  614 and [622](tests/checker-passing.txt). Require all eight eligible projects.
 - [ ] Finish recursive assignability, subtype and identity relations,
   discriminated unions, weak types, variance and overload compatibility.
 - [ ] Complete contextual typing, inference across multiple arguments,
@@ -124,7 +124,7 @@ progress to EOF or a controlled limit without crashes or silent truncation.
 - [ ] Match diagnostic codes, spans, wording, ordering and related information
   under each compiler option. Add focused Blood tests for every fix.
 
-**Acceptance check.** Resolve all 212 outstanding runnable cases. Enable the
+**Acceptance check.** Resolve all 204 outstanding runnable cases. Enable the
 10 excluded configurations as their dependencies land, then verify all 844
 type fixtures and expand to checker cases outside `conformance/types`.
 

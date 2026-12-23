@@ -133,15 +133,15 @@ every expression type, declaration output or emitted JS. Inference statistics
 only include files containing an unannotated named variable. An incomplete
 check cannot count as a match, even if its partial output happens to agree.
 
-The current regression set contains 622 combined matches across 834 fixtures.
+The current regression set contains 630 combined matches across 834 fixtures.
 All eight multi-file comparisons are required. When a fixture specifies
 `@noImplicitReferences`, only its final file is a root. Other files remain
 available for resolution. Every compared record includes the file identity.
 
-The single-file suite has 614 matches, including 371 fixtures that require
+The single-file suite has 622 matches, including 374 fixtures that require
 diagnostics and 48 that expect neither diagnostics nor named variable
-records. Diagnostic codes and ranges match in 636 files. All inferred
-variables match in 336 of the 469 files with inference. These counts apply
+records. Diagnostic codes and ranges match in 640 files. All inferred
+variables match in 340 of the 469 files with inference. These counts apply
 to the pinned comparison only.
 
 The [regression list](../tests/checker-passing.txt) records single-file matches.
