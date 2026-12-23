@@ -36,15 +36,15 @@ services such as completion and rename can build on the compiler separately.
 
 | Area | Result | What the comparison covers |
 | --- | ---: | --- |
-| Blood | 244/244 | Unit and property tests, plus a clean check and lint run |
+| Blood | 247/247 | Unit and property tests, plus a clean check and lint run |
 | Scanner | 55/55 | Token, lexical diagnostic and focused scanner checks |
 | Parser | 894/894 | 819 parser fixtures, 44 async arrow fixtures and 31 type fixtures with interpolation |
 | JSX parser | 209/209 | 3 TSX type fixtures and 206 of 206 JSX fixtures, including all virtual files |
 | Binder | 1,292/1,292 | File-local symbol tables and binding diagnostics |
 | Full corpus front end | 11,895/13,213 | 15,999 of 17,469 virtual sources matched both parser and binder |
 | Checker | 652/845 | 643/836 single-file and 9/9 multi-file configurations |
-| Additional semantic checks | 241/790 | Class, interface and control-flow suites, including 114 matches with empty traces |
-| Program | 34/34 | Additional project comparisons against one tsgo program per case |
+| Additional semantic checks | 272/790 | Class, interface and control-flow suites, including 114 matches with empty traces |
+| Program | 35/35 | Additional project comparisons against one tsgo program per case |
 | Standard libraries | 116/116 | Parser and binder comparisons for every bundled declaration file |
 | Project CLI | 45/45 | Configuration, runtime behavior, diagnostics, source maps and error handling |
 | Single-file compilation | 44/44 | Selected diagnostics and emitted JavaScript baselines |
@@ -133,6 +133,8 @@ progress to EOF or a controlled limit without crashes or silent truncation.
   Check catch annotations and use saved `typeof` guards on stable bindings.
 - [ ] Build a control-flow graph for assignments, aliases, loops, switch
   fallthrough, exceptions, early exits, reachability and exhaustive narrowing.
+- [x] Check field, method and accessor overrides, reject construction of
+  abstract classes and diagnose missing implementations after interface merging.
 - [ ] Finish class initialization, polymorphic `this`, accessibility,
   overrides, abstract members, iteration, generators and async functions.
 - [ ] Match diagnostic codes, spans, wording, ordering and related information
@@ -326,7 +328,7 @@ a source checkout, Go or Node.js installed.
 ## 9. Prove compatibility continuously
 
 - [x] Add `make verify` and [guarded Blood verification](tools/verify.mjs).
-  Run each of eight Tape properties for 1,024 seeds and each of the 236
+  Run each of eight Tape properties for 1,024 seeds and each of the 239
   native tests with release optimization and guarded allocations.
 - [x] [Compare the full compiler and conformance corpus](tests/corpus.mjs)
   for syntax trees and local binding. Use the pinned runner to split virtual

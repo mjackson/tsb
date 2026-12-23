@@ -234,3 +234,20 @@ test('catch annotations and aliased typeof guards match tsgo through writes', ()
     try {} catch (error = 3) {}
   `
 }))
+
+test('accessor overrides and abstract class diagnostics survive imports', () => compare({
+  'base.ts': `export abstract class Base {
+      abstract run(): number;
+      get size(): number { return 42; }
+      label = "base";
+    }`,
+  'app.ts': `import {Base} from "./base.js";
+    class Missing extends Base {}
+    class Sub extends Base {
+      constructor(public size: number) { super(); }
+      run() { return 1; }
+      get label() { return "sub"; }
+    }
+    const bad = new Base();
+    const value = new Sub(2).run();`
+}))
