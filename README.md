@@ -122,8 +122,11 @@ tsb stores a `.tsbbuildinfo` file in the output directory or next to the
 project configuration. If you specify `tsBuildInfoFile`, use a separate
 file for tsb and tsc. Their cache formats differ.
 
-Changed projects get a full check. Files with identical generated contents
-keep their timestamps. Missing outputs or damaged metadata cause a rebuild.
+Changed projects get a full check. Incremental builds reuse JavaScript and
+maps when the source digest, compiler settings and output stamps still match.
+They regenerate declarations because imported types may have changed. Files
+with identical generated contents keep their timestamps. Missing outputs or
+damaged metadata cause a rebuild.
 File listings, type traces and resolution traces always run the compiler.
 
 Run `./tsb -p path/to/project --watch` to recheck after edits. The watcher

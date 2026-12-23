@@ -171,4 +171,5 @@ generated map after every build, and runs the generated program after both
 warmups and the last sample. Edits and verification occur outside the
 timer. Each measurement starts a fresh native process and includes reading
 and updating build information. tsb currently rechecks the complete project
-after an edit. It skips writes for identical outputs.
+after an edit. It reuses verified JavaScript and maps from unchanged sources
+and skips writes for identical outputs.

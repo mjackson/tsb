@@ -997,3 +997,34 @@ test('private class declarations keep identity and omit implementation types', t
   p.write('use.ts','import {Box} from "./dist/api.js"; const n: number = new Box(42).getSize();')
   for (const binary of [tsb,tsc]) p.run(binary,['-p','.'])
 })
+
+test('incremental JS reuse still regenerates type-dependent declarations and missing maps', t => {
+  const p = project(t, {
+    'tsconfig.json': {compilerOptions:{target:'es2022',module:'esnext',rootDir:'src',outDir:'dist',
+      incremental:true,lib:['es2015'],skipLibCheck:true,declaration:true,sourceMap:true,
+      inlineSources:true,noEmitOnError:true},files:['src/view.ts']},
+    'src/view.ts':'import {value} from "./data.js"; export const copy = value;',
+    'src/data.ts':'export const value: number = 42;'
+  })
+  const build = () => p.run(tsb,['-p','.'])
+  build()
+  assert.match(p.read('dist/view.d.ts'),/copy: number/)
+  const js = p.read('dist/view.js')
+  const map = p.read('dist/view.js.map')
+  const stat = name => statSync(join(p.cwd,name),{bigint:true}).mtimeNs
+  const before = [stat('dist/view.js'),stat('dist/view.js.map')]
+  p.write('src/data.ts','export const value: string = "new";')
+  build()
+  assert.match(p.read('dist/view.d.ts'),/copy: string/)
+  assert.deepEqual([stat('dist/view.js'),stat('dist/view.js.map')],before)
+  rmSync(join(p.cwd,'dist/view.js.map'))
+  p.write('src/data.ts','export const value: boolean = true;')
+  build()
+  assert.match(p.read('dist/view.d.ts'),/copy: boolean/)
+  assert.equal(p.read('dist/view.js'),js)
+  assert.equal(p.read('dist/view.js.map'),map)
+  p.write('src/view.ts','import {value} from "./data.js"; export const copy = !value;')
+  build()
+  assert.match(p.read('dist/view.js'),/!value/)
+  assert.deepEqual(JSON.parse(p.read('dist/view.js.map')).sourcesContent,[p.read('src/view.ts')])
+})

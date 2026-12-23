@@ -36,7 +36,7 @@ services such as completion and rename can build on the compiler separately.
 
 | Area | Result | What the comparison covers |
 | --- | ---: | --- |
-| Blood | 233/233 | Unit and property tests, plus a clean check and lint run |
+| Blood | 234/234 | Unit and property tests, plus a clean check and lint run |
 | Scanner | 55/55 | Token, lexical diagnostic and focused scanner checks |
 | Parser | 894/894 | 819 parser fixtures, 44 async arrow fixtures and 31 type fixtures with interpolation |
 | JSX parser | 209/209 | 3 TSX type fixtures and 206 of 206 JSX fixtures, including all virtual files |
@@ -45,7 +45,7 @@ services such as completion and rename can build on the compiler separately.
 | Checker | 649/845 | 640/836 single-file and 9/9 multi-file configurations |
 | Program | 32/32 | Additional project comparisons against one tsgo program per case |
 | Standard libraries | 116/116 | Parser and binder comparisons for every bundled declaration file |
-| Project CLI | 43/43 | Configuration, runtime behavior, diagnostics, source maps and error handling |
+| Project CLI | 44/44 | Configuration, runtime behavior, diagnostics, source maps and error handling |
 | Single-file compilation | 44/44 | Selected diagnostics and emitted JavaScript baselines |
 
 These suites overlap. Their counts cannot be added to estimate compiler
@@ -292,6 +292,9 @@ and declaration maps with tsgo across ESM, CommonJS and JSX examples.
   versioned records of inputs, outputs, settings, manifests and unsuccessful
   file probes. Recover from deleted outputs and corrupt build information.
   Avoid rewriting identical output files after edits.
+- [x] Skip JavaScript and map generation for unchanged sources with verified
+  outputs during incremental disk builds. Regenerate declarations to pick up
+  changes to imported types.
 - [x] Watch project inputs, new roots, manifest and dependency changes by
   polling. Compare results with clean checks after edits and config recovery.
 - [ ] Reuse per-file program state and public API fingerprints. Restrict
@@ -320,7 +323,7 @@ a source checkout, Go or Node.js installed.
 ## 9. Prove compatibility continuously
 
 - [x] Add `make verify` and [guarded Blood verification](tools/verify.mjs).
-  Run each of seven Tape properties for 1,024 seeds and each of the 226
+  Run each of eight Tape properties for 1,024 seeds and each of the 226
   native tests with release optimization and guarded allocations.
 - [x] [Compare the full compiler and conformance corpus](tests/corpus.mjs)
   for syntax trees and local binding. Use the pinned runner to split virtual
