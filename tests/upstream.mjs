@@ -58,12 +58,12 @@ export function buildReference(name) {
   return binary
 }
 
-export function inputs(path) {
+export function inputs(path, raw = read('tests/cases/' + path)) {
   const units = []
   let name = basename(path)
   let source = ''
   let virtual = false
-  for (const line of read('tests/cases/' + path).replace(/^\uFEFF/, '').split('\n')) {
+  for (const line of raw.replace(/^\uFEFF/, '').split('\n')) {
     const option = line.match(/^\/\/\s*@(\w+)\s*:\s*(.*)/)
     if (option) {
       if (option[1].toLowerCase() === 'filename') {
@@ -89,3 +89,8 @@ export const mergingCases = allCases.filter(path =>
 const covered = new Set([...bindingCases, ...mergingCases, ...parserCases, ...asyncArrowCases])
 export const scopeCases = allCases.filter(path =>
   !covered.has(path) && /beforeDeclaration|shadow|hoist|blockScoped|\/scope/i.test(path))
+
+export const typeCases = git('ls-tree', '-r', '--name-only', revision, 'tsc/testdata/tests/cases/conformance/types')
+  .trim().split('\n').filter(path => /\.tsx?$/.test(path))
+  .map(path => path.slice('tsc/testdata/tests/cases/'.length))
+assert.equal(typeCases.length, 844)

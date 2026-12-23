@@ -29,7 +29,11 @@ uses explicit batches at a much larger scale. The default batches suffice here.
 | `binder/declarations.blood`, `binder/names.blood` | Choose declaration scopes and distinguish local, member and export names. |
 | `binder/symbols.blood` | Assign symbol IDs, merge declarations, track property writes and look up names. |
 | `binder/commonjs.blood`, `binder/trace.blood` | Model CommonJS assignments and print binding tables. |
-| `checker.blood` | Reserved for type checking. |
+| `checker.blood` | Check blocks, declarations and branches using binder symbol IDs. |
+| `checker/model.blood`, `library.blood` | Store per-file types and supply a small intrinsic library. |
+| `checker/annotations.blood`, `declarations.blood` | Read annotations, build signatures and check bodies. |
+| `checker/expressions.blood`, `calls.blood`, `patterns.blood` | Infer expression and argument types and bind destructured values. |
+| `checker/relations.blood`, `unions.blood` | Check structural compatibility, instantiate generics and narrow unions. |
 
 Keep the CLI as the [effect boundary](https://github.com/anomalyco/blood/blob/v0.0.19/docs/guide/effects.md).
 The parser owns one source copy during parsing. The returned tree stores byte
@@ -103,12 +107,36 @@ Binding leaves unresolved names for later stages. It does not load modules,
 consult standard libraries, infer expression types or build a control-flow
 graph. Lookup of properties on arbitrary expressions needs the checker.
 
+## Checker contract
+
+The checker indexes declaration and reference spans by binder symbol ID.
+A file owns one type arena. Type IDs are private to that arena and separate
+from symbol IDs. The first slots hold intrinsic types. A failed lookup
+uses a separate error type to limit cascading diagnostics.
+
+The declaration pass creates named type identities before filling members.
+Simple forward declarations and signatures are available when checking
+calls. Signatures that depend on earlier values are evaluated in source
+order. Generic calls infer substitutions for the current call. Substitution
+memoizes recursive edges and preserves the original declaration.
+
+Assignment compares the required properties of the target with those on the
+source. A repeated pair on the active path terminates recursive comparison
+while leaving other properties to check. Branches track local narrowing
+and whether variables are definitely assigned. This covers basic guards
+and early returns. A full control-flow graph is still needed for loops and
+more complex reachability.
+
+The emitter erases supported variable annotations. For example,
+`const x: number = "";` produces TS2322 at column 7 and emits
+`const x = "";` after the strict-mode prologue. Use `--check` when the
+source has syntax outside the emitter's subset.
+
 ## Next milestones
 
-1. **A typed program.** Check primitive assignments and erase
-   annotations during emit. The upstream
-   [simpleTestSingleFile.ts](https://github.com/microsoft/TypeScript/blob/v7.1.2/tsc/testdata/tests/cases/compiler/simpleTestSingleFile.ts)
-   should produce TS2322 at line 1, column 7 and still emit JS. Pair it with a
-   valid assignment and a reference to the declared name.
-2. **Programs.** Add virtual files, compiler options and module resolution
-   together. Expand the runner to model these before counting project cases.
+1. Expand the standard library, overload selection, conditional and mapped
+   types, and generics. The checker currently uses a small set of intrinsic
+   signatures and does not read project declaration files.
+2. Add a shared program for cross-file linking, compiler options and module
+   resolution. Check exports and imported names in that program.
+3. Extend JS and declaration emit and compare both against upstream baselines.

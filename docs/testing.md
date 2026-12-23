@@ -114,6 +114,33 @@ type checking, cross-file links or JS output. The local Blood tests exercise
 reference targets and recovery. Run `blood test -k "binding recovered" --seeds 1000`
 to repeat the randomized check.
 
+## Checker tests
+
+`make checker` compares tsb with a [Go adapter](../tests/checker.go) that
+creates an isolated TypeScript 7.1.2 program with its bundled library.
+The [runner](../tests/checker.mjs) enumerates all 844 fixtures under
+`conformance/types`. It currently runs 826 individual TypeScript files.
+The other 18 need multi-file handling, JS, JSX or a different option matrix.
+For legacy ES5/ES2015 target pairs the runner selects ES2015. The reference
+receives supported fixture options and uses `skipLibCheck`. tsb receives
+the strict-null, implicit-any and property-initialization settings.
+
+A combined match requires the same diagnostic codes and byte ranges and
+the same displayed types and byte ranges for all variable declarations with
+a simple identifier name. The comparison preserves duplicate records and
+ignores order. It does not check diagnostic wording, destructuring names,
+every expression type, declaration output or emitted JS. Inference statistics
+only include files containing an unannotated named variable. An incomplete
+check cannot count as a match, even if its partial output happens to agree.
+
+The [regression list](../tests/checker-passing.txt) records combined matches.
+A regression, crash or timeout fails the run. Known mismatches and unsupported
+inputs are reported separately. After a build, use
+`node tests/checker.mjs --details` to inspect differences and
+`node tests/checker.mjs --record` to add new matches. Recording refuses
+to remove passing cases. Reference output is cached under `.cache` by
+upstream revision, adapter contents, filename, input and compiler options.
+
 ## Adding a compiler case
 
 1. Run `make conformance`. Search the pinned tree, for example
@@ -138,4 +165,4 @@ before adding virtual files or options with multiple values. Keep editor
 tests separate until there is a language service.
 
 To change versions, update the tag and SHA in `tests/upstream.mjs` and the npm version
-in the Makefile together. Move the old cached repo aside and run `make test scanner parser binder conformance oracle`.
+in the Makefile together. Move the old cached repo aside and run `make test scanner parser binder checker conformance oracle`.

@@ -1,0 +1,286 @@
+namespace tsb
+
+priv fn value_of(mut c: Checker, n: Node, read: bool) -> u64 {
+    let symbol = symbol_at(c, n)
+    let name = spelling(c.text, n)
+    if c.values.lookup(symbol) is .Some(ty) {
+        if read && c.unassigned.contains(symbol) {
+            problem(mut c, n, 2454, "Variable '$name' is used before being assigned.")
+        }
+        return ty
+    }
+    if c.forward.lookup(symbol) is .Some(future) {
+        if future.depth == c.function_depth {
+            if ((c.flags.lookup(symbol) ?? 0) & BLOCK_VAR) != 0 {
+                problem(mut c, n, 2448, "Block-scoped variable '$name' used before its declaration.")
+            }
+            if read && c.options.strict_nulls && !accepts(c, future.ty, UNDEFINED) {
+                problem(mut c, n, 2454, "Variable '$name' is used before being assigned.")
+            }
+        }
+        return future.ty
+    }
+    let builtin = builtin_value(mut c, name)
+    if builtin != BAD { return builtin }
+    if c.types.contains(symbol) || c.type_only.contains(n.start) {
+        problem(mut c, n, 2693, "'$name' only refers to a type, but is being used as a value here.")
+    } else if symbol != 0 {
+        unsupported(mut c, n)
+    } else {
+        problem(mut c, n, 2304, "Cannot find name '$name'.")
+    }
+    BAD
+}
+
+priv fn infer(mut c: Checker, n: Node, expected: u64) -> u64 {
+    if c.depth >= 128 {
+        unsupported(mut c, n)
+        return BAD
+    }
+    c.depth += 1
+    let ty = infer_node(mut c, n, expected)
+    c.depth -= 1
+    ty
+}
+
+priv fn infer_node(mut c: Checker, n: Node, expected: u64) -> u64 {
+    match n.kind {
+        .Identifier => value_of(mut c, n, true),
+        .TrueKeyword => literal_type(mut c, BOOLEAN, "true"),
+        .FalseKeyword => literal_type(mut c, BOOLEAN, "false"),
+        .NullKeyword => NULL,
+        .StringLiteral | .NoSubstitutionTemplateLiteral => {
+            let raw = spelling(c.text, n)
+            literal_type(mut c, STRING, std.json.encode(raw))
+        },
+        .NumericLiteral | .BigIntLiteral => {
+            let raw = spelling(c.text, n)
+            literal_type(mut c, if n.kind == .NumericLiteral { NUMBER } else { BIGINT }, move raw)
+        },
+        .RegularExpressionLiteral => c.intrinsic.lookup("RegExp") ?? ANY,
+        .ThisKeyword => c.this_type,
+        .SuperKeyword => ANY,
+        .ParenthesizedExpression => infer(mut c, n.children[0], expected),
+        .ConditionalExpression => {
+            let condition_ty = infer(mut c, n.children[0], BAD)
+            if c.arena[condition_ty].form == .Function && n.children[0].kind == .Identifier {
+                problem(mut c, n.children[0], 2774, "This condition will always return true since this function is always defined. Did you mean to call it instead?")
+            }
+            let yes = infer(mut c, n.children[2], expected)
+            let no = infer(mut c, n.children[4], expected)
+            union_of(mut c, [yes, no])
+        },
+        .BinaryExpression if n.children[1].kind == .PlusToken => addition_chain(mut c, n),
+        .BinaryExpression => binary_type(mut c, n, expected),
+        .TypeOfExpression | .VoidExpression | .DeleteExpression => {
+            infer(mut c, n.children[0], BAD)
+            if n.kind == .TypeOfExpression { return STRING }
+            if n.kind == .VoidExpression { VOID } else { BOOLEAN }
+        },
+        .PrefixUnaryExpression | .PostfixUnaryExpression => {
+            let t = infer(mut c, n.children[0], BAD)
+            if n.operator == "!" { return BOOLEAN }
+            if n.operator == "-" && c.arena[t].form == .Literal && c.arena[t].base == NUMBER {
+                let name = "-${c.arena[t].name}"
+                return literal_type(mut c, NUMBER, move name)
+            }
+            if widen(c, t) == BIGINT { BIGINT } else { NUMBER }
+        },
+        .NonNullExpression => {
+            let t = infer(mut c, n.children[0], BAD)
+            without_null(mut c, t)
+        },
+        .AsExpression | .TypeAssertionExpression | .SatisfiesExpression => {
+            let i: u64 = if n.kind == .TypeAssertionExpression { 0 } else { 1 }
+            let ty = n.children[i]
+            let expr = n.children[1 - i]
+            if ty.kind == .TypeReference && spelling(c.text, ty) == "const" {
+                return infer(mut c, expr, BAD)
+            }
+            let to = read_type(mut c, ty)
+            let actual = infer(mut c, expr, to)
+            if n.kind == .SatisfiesExpression {
+                assignment(mut c, to, actual, ty, 1360)
+                return actual
+            }
+            if !overlaps(c, to, actual, 0) {
+                problem(mut c, n, 2352, "Conversion of type '${type_name(c, actual)}' to type '${type_name(c, to)}' may be a mistake because neither type sufficiently overlaps with the other.")
+            }
+            to
+        },
+        .PropertyAccessExpression | .ElementAccessExpression => access_type(mut c, n, false),
+        .CallExpression | .NewExpression => call_type(mut c, n),
+        .ArrayLiteralExpression => {
+            let entries: Vec<u64> = []
+            let target = underlying(c, expected)
+            let tuple = c.arena[target].form == .Tuple
+            for i in 0..n.children.len() {
+                let context = if tuple && i < c.arena[target].parts.len() { c.arena[target].parts[i] }
+                    else if c.arena[target].form == .Array { c.arena[target].base } else { BAD }
+                let value = infer(mut c, n.children[i], context)
+                entries.push(if tuple { value } else { widen(c, value) })
+            }
+            if tuple { return add_type(mut c, Type { form: .Tuple, parts: move entries }) }
+            let item = if entries.is_empty() && !c.options.strict_nulls { ANY } else { union_of(mut c, entries) }
+            array_of(mut c, item)
+        },
+        .ObjectLiteralExpression => object_type(mut c, n, expected),
+        .ArrowFunction | .FunctionExpression => signature_type(mut c, n, expected),
+        .TemplateExpression => {
+            for child in n.children {
+                if child.kind == .TemplateSpan { infer(mut c, child.children[0], BAD) }
+            }
+            STRING
+        },
+        .OmittedExpression => UNDEFINED,
+        .AwaitExpression => {
+            let value = infer(mut c, n.children[0], BAD)
+            if c.arena[value].name.starts_with("Promise<") && !c.arena[value].parts.is_empty() { return c.arena[value].parts[0] }
+            value
+        },
+        _ => {
+            unsupported(mut c, n)
+            BAD
+        },
+    }
+}
+
+priv fn without_null(mut c: Checker, id: u64) -> u64 {
+    let t = underlying(c, id)
+    if nullable(t) { return NEVER }
+    if c.arena[t].form != .Union { return id }
+    let parts = [v for v in c.arena[t].parts if !nullable(v)]
+    union_of(mut c, parts)
+}
+
+priv fn object_type(mut c: Checker, n: Node, expected: u64) -> u64 {
+    let obj = Type { form: .Record }
+    for p in n.children {
+        if p.kind == .SpreadAssignment {
+            let spread = underlying(c, infer(mut c, p.children[0], BAD))
+            if spread == ANY { return ANY }
+            let fields: Vec<Field> = []
+            for field in c.arena[spread].fields {
+                let part = field.clone()
+                part.readonly = false
+                fields.push(move part)
+            }
+            for field in move obj.fields {
+                if field_of(c, spread, field.name).is_none() { fields.push(move field) }
+            }
+            obj.fields = move fields
+            continue
+        }
+        let i = name_index(p)
+        if i >= p.children.len() { continue }
+        let key = p.children[i]
+        for part in p.children {
+            if part.kind == .QuestionToken { problem(mut c, part, 1162, "An object member cannot be declared optional.") }
+        }
+        let .Some(name) = key_name(c.text, key) else {
+            unsupported(mut c, key)
+            continue
+        }
+        let context = field_of(c, expected, name)
+        let want = if context is .Some(f) { f.ty } else { BAD }
+        let mut_type = if function_like(p.kind) { signature_type(mut c, p, want) }
+            else if p.kind == .ShorthandPropertyAssignment { value_of(mut c, key, true) }
+            else { infer(mut c, p.children[p.children.len() - 1], want) }
+        let ty = if c.arena[want].form is .Literal | .Union || p.children[p.children.len()-1].kind is .AsExpression | .TypeAssertionExpression { mut_type }
+            else if !c.options.strict_nulls && nullable(mut_type) { ANY } else { widen(c, mut_type) }
+        obj.fields.push(Field { name: name.clone(), ty, method: p.kind == .MethodDeclaration })
+    }
+    add_type(mut c, move obj)
+}
+
+priv fn binary_type(mut c: Checker, n: Node, expected: u64) -> u64 {
+    let lhs = n.children[0]
+    let op = n.children[1].kind
+    let rhs = n.children[2]
+    if op == .EqualsToken {
+        if lhs.kind is .ArrayLiteralExpression | .ObjectLiteralExpression {
+            let value = infer(mut c, rhs, BAD)
+            pattern_write(mut c, lhs, value)
+            return value
+        }
+        let symbol = symbol_at(c, lhs)
+        let target = if lhs.kind == .Identifier { value_of(mut c, lhs, false) }
+            else if lhs.kind is .PropertyAccessExpression | .ElementAccessExpression { access_type(mut c, lhs, true) }
+            else { infer(mut c, lhs, BAD) }
+        let actual = infer(mut c, rhs, target)
+        if lhs.kind == .Identifier {
+            let flags = c.flags.lookup(symbol) ?? 0
+            let name = spelling(c.text, lhs)
+            if c.constants.contains(symbol) {
+                problem(mut c, lhs, 2588, "Cannot assign to '$name' because it is a constant.")
+                return actual
+            }
+            if (flags & (ENUM | CONST_ENUM | CLASS | FUNCTION | MODULE)) != 0 {
+                let code: u64 = if (flags & CLASS) != 0 { 2629 } else if (flags & FUNCTION) != 0 { 2630 }
+                    else if (flags & MODULE) != 0 { 2631 } else { 2628 }
+                let role = match code { 2629 => "class", 2630 => "function", 2631 => "namespace", _ => "enum" }
+                problem(mut c, lhs, code, "Cannot assign to '$name' because it is a $role.")
+                return actual
+            }
+            c.unassigned.remove(symbol)
+        }
+        if c.arena[actual].form == .Function && !c.arena[actual].generics.is_empty() && target == VOID {
+            assignment(mut c, target, actual, rhs)
+        } else { assignment(mut c, target, actual, lhs) }
+        return actual
+    }
+    let a = infer(mut c, lhs, BAD)
+    let b = infer(mut c, rhs, expected)
+    let l = widen(c, a)
+    let r = widen(c, b)
+    match op {
+        .CommaToken => b,
+        .BarBarToken | .AmpersandAmpersandToken | .QuestionQuestionToken => {
+            if c.arena[a].form == .Function && op == .AmpersandAmpersandToken {
+                problem(mut c, lhs, 2872, "This kind of expression is always truthy.")
+                return b
+            }
+            let left = if op == .QuestionQuestionToken { without_null(mut c, a) } else { a }
+            union_of(mut c, [left,b])
+        },
+        .EqualsEqualsToken | .ExclamationEqualsToken | .EqualsEqualsEqualsToken | .ExclamationEqualsEqualsToken => {
+            if !nullable(a) && !nullable(b) && !overlaps(c, a, b, 0) {
+                problem(mut c, n, 2367, "This comparison appears to be unintentional because the types have no overlap.")
+            }
+            BOOLEAN
+        },
+        .LessThanToken | .GreaterThanToken | .LessThanEqualsToken | .GreaterThanEqualsToken |
+        .InKeyword | .InstanceOfKeyword => BOOLEAN,
+        _ => if l == BIGINT && r == BIGINT { BIGINT } else { NUMBER },
+    }
+}
+
+// A long addition chain must preserve left-to-right string coercion without
+// consuming one recursive stack frame per term.
+priv fn addition_chain(mut c: Checker, n: Node) -> u64 {
+    let stack: Vec<view Node> = []
+    let current: view Node = n
+    while current.kind == .BinaryExpression && current.children[1].kind == .PlusToken {
+        stack.push(current)
+        current = current.children[0]
+    }
+    let result = infer(mut c, current, BAD)
+    let i = stack.len()
+    while i > 0 {
+        i -= 1
+        let expr = stack[i]
+        let right = infer(mut c, expr.children[2], BAD)
+        let l = underlying(c, widen(c, result))
+        let r = underlying(c, widen(c, right))
+        if l == STRING || r == STRING { result = STRING }
+        else if l == ANY || r == ANY { result = ANY }
+        else if l == BAD || r == BAD { result = BAD }
+        else if l == BIGINT && r == BIGINT { result = BIGINT }
+        else if (l == NUMBER || c.arena[l].form == .Enum) && (r == NUMBER || c.arena[r].form == .Enum) { result = NUMBER }
+        else {
+            problem(mut c, expr, 2365, "Operator '+' cannot be applied to types '${type_name(c, result)}' and '${type_name(c, right)}'.")
+            result = BAD
+        }
+    }
+    result
+}

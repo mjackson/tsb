@@ -1,0 +1,287 @@
+namespace tsb
+
+// Type IDs are local to a checker. Reserve the first slots for the intrinsic
+// types. Zero represents a failed lookup and suppresses cascading errors.
+priv const BAD: u64 = 0
+priv const ANY: u64 = 1
+priv const UNKNOWN: u64 = 2
+priv const NEVER: u64 = 3
+priv const VOID: u64 = 4
+priv const UNDEFINED: u64 = 5
+priv const NULL: u64 = 6
+priv const BOOLEAN: u64 = 7
+priv const NUMBER: u64 = 8
+priv const STRING: u64 = 9
+priv const BIGINT: u64 = 10
+priv const SYMBOL: u64 = 11
+priv const OBJECT: u64 = 12
+
+@derive(Copy, Eq)
+priv enum Form {
+    Intrinsic, Literal, Record, Union, Intersection, Tuple, Array, Function,
+    Parameter, Enum, ClassValue, Namespace, Alias,
+}
+
+priv struct Field {
+    name: str
+    ty: u64
+    optional: bool = false
+    readonly: bool = false
+    method: bool = false
+    display: str = ""
+}
+
+priv struct Type {
+    form: Form
+    name: str = ""
+    // Literal base, element type, return type or alias target.
+    base: u64 = 0
+    parts: Vec<u64> = []
+    fields: Vec<Field> = []
+    parameters: Vec<Field> = []
+    generics: Vec<u64> = []
+    array_element: u64 = 0
+    rest: bool = false
+    construct: bool = false
+    predicate: u64 = BAD
+    annotated_return: bool = false
+    contextual_return: u64 = BAD
+}
+
+@derive(Copy)
+priv struct CheckOptions {
+    strict_nulls: bool = true
+    implicit_any: bool = true
+    strict_fields: bool = true
+}
+
+@derive(Copy)
+priv struct Observation {
+    span: Span
+    inferred: bool
+    ty: u64
+}
+
+@derive(Copy)
+priv struct ForwardValue {
+    ty: u64
+    depth: u64
+}
+
+priv struct Checker {
+    text: str
+    options: CheckOptions
+    arena: Vec<Type> = []
+    intrinsic: Map<str,u64> = Map.new()
+    // The binder owns symbol identity. Names in separate scopes must not alias.
+    symbols: Map<u64,u64> = Map.new()
+    flags: Map<u64,u64> = Map.new()
+    values: Map<u64,u64> = Map.new()
+    forward: Map<u64,ForwardValue> = Map.new()
+    function_depth: u64 = 0
+    signatures: Map<u64,u64> = Map.new()
+    types: Map<u64,u64> = Map.new()
+    type_only: Set<u64> = Set.new()
+    wrappers: Map<str,u64> = Map.new()
+    constants: Set<u64> = Set.new()
+    unassigned: Set<u64> = Set.new()
+    errors: Vec<Diagnostic> = []
+    observations: Vec<Observation> = []
+    static_owner: u64 = BAD
+    this_type: u64 = ANY
+    returns: Vec<u64> = []
+    expected_return: u64 = 0
+    depth: u64 = 0
+    unsupported: Option<u64> = .None
+}
+
+priv fn add_type(mut c: Checker, move t: Type) -> u64 {
+    let id = c.arena.len()
+    c.arena.push(move t)
+    id
+}
+
+priv fn start_checker(text: str, b: Bindings, options: CheckOptions) -> Checker {
+    let c = Checker { text: text.clone(), options }
+    for name in ["<error>", "any", "unknown", "never", "void", "undefined", "null",
+        "boolean", "number", "string", "bigint", "symbol", "object"] {
+        let id = add_type(mut c, Type { form: .Intrinsic, name: name.clone() })
+        c.intrinsic.insert(name.clone(), id)
+    }
+    for i in 1..b.symbols.len() {
+        let sym = b.symbols[i]
+        let target = if sym.exported != 0 { sym.exported } else { i }
+        c.flags.insert(i, sym.flags)
+        for d in sym.declarations {
+            if d.name.end > d.name.start { c.symbols.insert(d.name.start, target) }
+        }
+    }
+    for r in b.references {
+        c.symbols.insert(r.span.start, r.symbol)
+        if r.symbol == 0 && r.meaning == VALUES && resolve(b, r.scope, r.name, TYPES) != 0 {
+            c.type_only.insert(r.span.start)
+        }
+    }
+    c
+}
+
+priv fn symbol_at(c: Checker, n: Node) -> u64 { c.symbols.lookup(n.start) ?? 0 }
+
+priv fn set_value(mut c: Checker, symbol: u64, ty: u64) {
+    if symbol != 0 { c.values.insert(symbol, ty) }
+}
+
+priv fn unsupported(mut c: Checker, n: Node) {
+    if c.unsupported.is_none() { c.unsupported = .Some(n.start) }
+}
+
+priv fn problem(mut c: Checker, n: Node, code: u64, move message: str) {
+    let span = site(n, n).name
+    c.errors.push(Diagnostic { span, code, message: move message })
+}
+
+priv fn annotation_node(k: Syntax) -> bool {
+    k is .NumberKeyword | .StringKeyword | .BooleanKeyword | .SymbolKeyword | .UndefinedKeyword |
+        .VoidKeyword | .UnknownKeyword | .NeverKeyword | .BigIntKeyword | .ThisType | .AnyKeyword |
+        .ObjectKeyword | .TypeReference | .LiteralType | .TypeLiteral | .FunctionType | .ConstructorType |
+        .ArrayType | .TupleType | .TypeQuery | .UnionType | .IntersectionType | .IndexedAccessType |
+        .ParenthesizedType | .TypeOperator | .TypePredicate | .ConditionalType | .MappedType | .InferType
+}
+
+priv fn underlying(c: Checker, id: u64) -> u64 {
+    let t = id
+    for i in 0..32 {
+        if c.arena[t].form != .Alias { return t }
+        t = c.arena[t].base
+    }
+    BAD
+}
+
+priv fn widen(c: Checker, id: u64) -> u64 {
+    let t = c.arena[id]
+    if t.form == .Literal { return t.base }
+    id
+}
+
+priv fn nullable(id: u64) -> bool { id == NULL || id == UNDEFINED }
+
+priv fn literal_type(mut c: Checker, base: u64, move name: str) -> u64 {
+    add_type(mut c, Type { form: .Literal, name: move name, base })
+}
+
+priv fn same_type(c: Checker, left: u64, right: u64) -> bool {
+    if left == right { return true }
+    let a = c.arena[left]
+    let b = c.arena[right]
+    a.form == .Literal && b.form == .Literal && a.base == b.base && a.name == b.name
+}
+
+priv fn union_of(mut c: Checker, ids: Vec<u64>) -> u64 {
+    let all: Vec<u64> = []
+    for id in ids {
+        if c.arena[id].form == .Union {
+            for part in c.arena[id].parts { all.push(part) }
+        } else { all.push(id) }
+    }
+    let parts: Vec<u64> = []
+    let yes = false
+    let no = false
+    for id in all {
+        if id == NEVER || (!c.options.strict_nulls && nullable(id) && all.len() > 1) { continue }
+        if id == ANY || id == BAD { return id }
+        if id == UNKNOWN { return UNKNOWN }
+        if c.arena[id].form == .Literal && all.contains(widen(c, id)) { continue }
+        if c.arena[id].base == BOOLEAN && c.arena[id].form == .Literal {
+            if c.arena[id].name == "true" { yes = true } else { no = true }
+        }
+        let unique = for prev in parts { if same_type(c, prev, id) { break false } } else { true }
+        if unique { parts.push(id) }
+    }
+    if yes && no && parts.len() == 2 { return BOOLEAN }
+    if parts.is_empty() { return NEVER }
+    if parts.len() == 1 { return parts[0] }
+    let labels: Map<u64,str> = Map.new()
+    for part in parts {
+        let rank = match part {
+            9 => "1", 8 => "2", 7 => "3", 6 => "8", 5 => "9", _ => "4",
+        }
+        labels.insert(part, "$rank${type_name(c, part)}")
+    }
+    parts.sort_by_key { id => labels.lookup(id) ?? "" }
+    add_type(mut c, Type { form: .Union, parts: move parts })
+}
+
+priv fn array_of(mut c: Checker, element: u64) -> u64 {
+    add_type(mut c, Type { form: .Array, base: element })
+}
+
+priv fn type_name(c: Checker, id: u64) -> str { describe_type(c, id, 0) }
+
+priv fn describe_type(c: Checker, id: u64, depth: u64) -> str {
+    let t = c.arena[id]
+    if !t.name.is_empty() { return t.name.clone() }
+    if depth > 12 { return "..." }
+    let items: Vec<str> = []
+    for part in t.parts { items.push(describe_type(c, part, depth + 1)) }
+    match t.form {
+        .Union => std.text.join(items, " | "),
+        .Intersection => std.text.join(items, " & "),
+        .Tuple => "[${std.text.join(items, ", ")}]",
+        .Array => {
+            let item = describe_type(c, t.base, depth + 1)
+            if c.arena[t.base].form is .Union | .Intersection | .Function { return "($item)[]" }
+            "$item[]"
+        },
+        .Function => {
+            let prefix = if t.construct { "new " } else { "" }
+            if !t.generics.is_empty() {
+                let names: Vec<str> = []
+                for g in t.generics {
+                    let display = describe_type(c, g, depth + 1)
+                    if c.arena[g].base != BAD {
+                        display.push(" extends ")
+                        display.push(describe_type(c, c.arena[g].base, depth + 1))
+                    }
+                    names.push(move display)
+                }
+                prefix.push("<")
+                prefix.push(std.text.join(names, ", "))
+                prefix.push(">")
+            }
+            for param in t.parameters {
+                let mark = if param.optional { "?" } else { "" }
+                items.push("${param.name}$mark: ${describe_type(c, param.ty, depth + 1)}")
+            }
+            let args = std.text.join(items, ", ")
+            "$prefix($args) => ${describe_type(c, t.base, depth + 1)}"
+        },
+        _ => {
+            if t.fields.is_empty() { return "{}" }
+            let result = "{ "
+            for f in t.fields {
+                if f.readonly { result.push("readonly ") }
+                if !f.display.is_empty() { result.push(f.display) }
+                else if f.method && f.name == "new" { result.push("\"new\"") }
+                else if f.name.contains(" ") { result.push(std.json.encode(f.name)) }
+                else { result.push(f.name) }
+                if f.optional { result.push("?") }
+                let value = describe_type(c, f.ty, depth + 1)
+                if f.method && c.arena[f.ty].form == .Function {
+                    let arrow = value.find(") => ") ?? value.len()
+                    if arrow < value.len() {
+                        result.push(value[0..arrow + 1])
+                        result.push(": ")
+                        result.push(value[arrow + 5..value.len()])
+                    } else { result.push(value) }
+                } else {
+                    result.push(": ")
+                    result.push(value)
+                    if f.optional && c.options.strict_nulls && !accepts(c, f.ty, UNDEFINED) { result.push(" | undefined") }
+                }
+                result.push("; ")
+            }
+            result.push("}")
+            result
+        },
+    }
+}

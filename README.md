@@ -1,12 +1,13 @@
 # tsb
 
 A TypeScript compiler written from scratch in [Blood](https://github.com/anomalyco/blood).
-The scanner, parser and binder can run independently on TypeScript source. The parser
+The scanner, parser, binder and checker can run independently on TypeScript source. The parser
 builds a syntax tree for declarations, types, expressions and statements, and
 recovers from syntax errors. The binder collects declarations, merges symbols
-and resolves lexical references within a file. The JS emitter accepts a smaller
-subset covering literals, addition, unary minus and simple `var` declarations.
-Cross-file linking and type checking are still ahead.
+and resolves lexical references within a file. The checker supports a subset
+of single-file TypeScript. The JS emitter handles a smaller subset including
+literals, addition, unary minus and simple typed `var`, `let` and `const`
+declarations. Cross-file linking and full compatibility are still ahead.
 
 ## Start here
 
@@ -24,12 +25,24 @@ printf '12+30\n' > "$example/input.ts"
 printf 'const id = <T>(x: T) => x;\n' > "$example/identity.ts"
 ./tsb --parse "$example/identity.ts"
 ./tsb --bind "$example/identity.ts"
+./tsb --check "$example/identity.ts"
+printf 'const answer = 42;\n' > "$example/value.ts"
+./tsb --types "$example/value.ts"
 ./tsb "$example/input.ts"
 ```
 
 The CLI takes one UTF-8 file, writes JS to stdout and reports errors on stderr.
-Exit 0 means success, 1 means a usage or I/O problem, and 3 means unsupported
-syntax. Exit 2 means the compiler emitted JS with TypeScript diagnostics.
+Exit 0 means success, 1 means a usage or I/O problem, 2 means diagnostics
+and 3 means an unsupported operation or incomplete check. The default mode
+can emit JS even when the checker reports errors.
+
+`--check` reports errors without emitting JS. `--types` prints diagnostic
+codes and types of named variables with UTF-8 byte ranges. Strict nulls,
+implicit-any diagnostics and property initialization checks default to on.
+To disable individual checks, use `--strictNullChecks=false`,
+`--noImplicitAny=false` or `--strictPropertyInitialization=false` before
+the filename. The checker can still miss errors on unsupported language
+features. Use `tsc` for authoritative results.
 
 `--scan` prints tokens and lexical errors. `--parse` prints the tree in preorder
 with depth, syntax kind, start and end byte offsets, and selected operators.
@@ -47,13 +60,14 @@ Node dependency.
 make scanner       # compare token streams with the pinned Go scanner
 make parser        # compare syntax trees and parse errors against TypeScript
 make binder        # compare symbol tables and binder errors against TypeScript
+make checker       # compare diagnostics and variable types with TypeScript
 make conformance   # compare compiler diagnostics and emitted JavaScript
 make oracle        # use npm to verify the same cases against tsc 7.1.2
 ```
 
 The first run fetches a shallow bare copy of Microsoft/TypeScript in
 `.cache/typescript.git` and checks its commit. Only `make oracle` needs npm.
-The scanner, parser and binder comparisons also need tar and Go with
+The scanner, parser, binder and checker comparisons also need tar and Go with
 toolchain 1.27 available or automatic toolchain downloads enabled. The Go reference runs only in tests. The runners
 never execute emitted JavaScript.
 
