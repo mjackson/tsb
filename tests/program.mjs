@@ -544,3 +544,25 @@ test('namespace statements retain empty list, reserved word and invalid modifier
     static var x = 2;
   }`,
 }))
+
+test('namespace aliases retain constructors and distinguish type-only origins', () => compare({
+  'names.ts': `namespace Types { export interface Point { x: number } }
+    namespace Model { export class Line { constructor(public start: Types.Point) {} } }
+    namespace API {
+      export import T = Types;
+      export import L = Model.Line;
+      export const origin: T.Point = {x: 1};
+    }
+    const point: API.T.Point = API.origin;
+    const line = new API.L(point);
+    const x: number = line.start.x;
+    const bad = Types;`
+}))
+
+test('invalid index domains are excluded while string and number unions keep both signatures', () => compare({
+  'index.ts': `let bad: { [x: any]: number };
+    let wrong: { [x: boolean]: number };
+    let key: { [x: "x"]: number };
+    let obj: { [x: {a: string}]: number };
+    let valid: { [x: string | number]: number };`
+}))
