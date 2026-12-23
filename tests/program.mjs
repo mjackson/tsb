@@ -777,3 +777,23 @@ test('call, apply and bind preserve receivers, argument lists and callback resul
       const v = other.apply(this, arguments);
     }`
 }))
+
+test('destructured parameters infer optional inputs and bind defaulted values inside the body', () => compare({
+  'pattern.ts': `const f = ({x, y: label, z = false}) => label;
+    const g = ([x, y = 1]) => y;
+    const h = async ({[missing]: x}) => x;
+    const i = ([n, ...rest]) => rest;
+    const j = ({a, nested: {b}}) => b;`
+}))
+
+test('classes extending an awaited expression retain constructor, instance and static types', () => compare({
+  'base.ts': `class Base { constructor(public n: number) {} static version = 2; read() {return this.n;} }
+    declare function load(): Promise<typeof Base>;
+    async function run() {
+      class Derived extends (await load()) {}
+      const d = new Derived(1);
+      const k = d.read();
+      const version = Derived.version;
+      const bad = new Derived("bad");
+    }`
+}))

@@ -43,8 +43,8 @@ services such as completion and rename can build on the compiler separately.
 | Binder | 1,292/1,292 | File-local symbol tables and binding diagnostics |
 | Full corpus front end | 12,001/13,213 | 16,117 of 17,469 virtual sources matched both parser and binder |
 | Checker | 665/845 | 656/836 single-file and 9/9 multi-file configurations |
-| Additional semantic checks | 792/1,156 | Classes, interfaces, control flow, enums, internal modules, async and generators, including 195 matches with empty traces |
-| Program | 78/78 | Additional project comparisons against one tsgo program per case |
+| Additional semantic checks | 803/1,156 | Classes, interfaces, control flow, enums, internal modules, async and generators, including 195 matches with empty traces |
+| Program | 80/80 | Additional project comparisons against one tsgo program per case |
 | Standard libraries | 116/116 | Parser and binder comparisons for every bundled declaration file |
 | Project CLI | 60/60 | Configuration, runtime behavior, diagnostics, source maps and error handling |
 | Single-file compilation | 44/44 | Selected diagnostics and emitted JavaScript baselines |
@@ -150,6 +150,9 @@ progress to EOF or a controlled limit without crashes or silent truncation.
   object guard and report nullable accesses without losing member types.
   Exclude disjoint primitives from intersections and check excess keys on
   intersections of object types.
+- [x] Infer destructured function parameters, preserve renamed and defaulted
+  bindings in declarations and check classes extending awaited expressions
+  after earlier function bodies have supplied their return types.
 - [ ] Complete variadic tuples, readonly and optional elements, destructuring,
   computed properties, unique symbols, `unknown`, `never` and nullability.
 - [x] Apply homomorphic mapped types to arrays and tuple positions, including
