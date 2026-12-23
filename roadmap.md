@@ -36,15 +36,15 @@ services such as completion and rename can build on the compiler separately.
 
 | Area | Result | What the comparison covers |
 | --- | ---: | --- |
-| Blood | 291/291 | Unit and property tests, plus a clean check and lint run |
+| Blood | 292/292 | Unit and property tests, plus a clean check and lint run |
 | Scanner | 55/55 | Token, lexical diagnostic and focused scanner checks |
 | Parser | 894/894 | 819 parser fixtures, 44 async arrow fixtures and 31 type fixtures with interpolation |
 | JSX parser | 209/209 | 3 TSX type fixtures and 206 of 206 JSX fixtures, including all virtual files |
 | Binder | 1,292/1,292 | File-local symbol tables and binding diagnostics |
-| Full corpus front end | 11,895/13,213 | 15,999 of 17,469 virtual sources matched both parser and binder |
+| Full corpus front end | 11,955/13,213 | 16,064 of 17,469 virtual sources matched both parser and binder |
 | Checker | 657/845 | 648/836 single-file and 9/9 multi-file configurations |
 | Additional semantic checks | 444/790 | Class, interface and control-flow suites, including 153 matches with empty traces |
-| Program | 51/51 | Additional project comparisons against one tsgo program per case |
+| Program | 52/52 | Additional project comparisons against one tsgo program per case |
 | Standard libraries | 116/116 | Parser and binder comparisons for every bundled declaration file |
 | Project CLI | 52/52 | Configuration, runtime behavior, diagnostics, source maps and error handling |
 | Single-file compilation | 44/44 | Selected diagnostics and emitted JavaScript baselines |
@@ -88,7 +88,8 @@ remain visible as separate outcomes. A passing case cannot silently disappear.
   nesting limits. Preserve source ranges and missing nodes.
 - [x] [Bind](src/binder.blood) lexical scopes, hoisting, shadowing, local,
   member and export tables, declaration merging and selected CommonJS and
-  JSDoc constructs. Resolve type, value and namespace references.
+  JSDoc constructs. Resolve type, value and namespace references. Respect
+  explicit export lists and assignments inside ambient namespace bodies.
 - [ ] Complete regular expression validation, contextual rescanning, token
   flags and error recovery across the wider compiler corpus.
 - [x] Parse JSX elements, fragments, expressions, attributes, spreads,
@@ -363,7 +364,7 @@ a source checkout, Go or Node.js installed.
 ## 9. Prove compatibility continuously
 
 - [x] Add `make verify` and [guarded Blood verification](tools/verify.mjs).
-  Run each of ten Tape properties for 1,024 seeds and each of the 281
+  Run each of ten Tape properties for 1,024 seeds and each of the 282
   native tests with release optimization and guarded allocations.
 - [x] [Compare the full compiler and conformance corpus](tests/corpus.mjs)
   for syntax trees and local binding. Use the pinned runner to split virtual

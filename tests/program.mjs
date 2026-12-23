@@ -433,3 +433,16 @@ test('namespace variable writes distinguish const declarations and imported modu
     lib.State.code = 1;
     lib.State.flag = false;`,
 }, ['use.ts']))
+
+test('an ambient export marker hides helper types without changing later reopenings', () => compare({
+  'api.d.ts': `export declare namespace API {
+    interface Hidden { value: number }
+    export function run(data: Hidden): number;
+    export {};
+  }
+  export declare namespace API { interface Visible { value: number } }`,
+  'use.ts': `import {API} from './api';
+    const ok: API.Visible = {value: 1};
+    const result = API.run(ok);
+    const hidden: API.Hidden = ok;`,
+}, ['use.ts']))
