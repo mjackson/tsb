@@ -969,3 +969,31 @@ test('runtime import attributes survive ESM emit and are rejected for CommonJS',
   assert.match(result.stderr,/TS2823/)
   assert.equal(result.stderr,p.run(tsc,[...args,'--pretty','false'],1).stdout)
 })
+
+test('private class declarations keep identity and omit implementation types', t => {
+  const p = project(t,{
+    'tsconfig.json': {compilerOptions:{module:'esnext',target:'esnext',outDir:'dist',strict:true,
+      declaration:true,emitDeclarationOnly:true,skipLibCheck:true},files:['api.ts']},
+    'api.ts':[
+      'export class Box {',
+      '    private head = 0;',
+      '    private readonly ring: number[] = [];',
+      '    private static limit = 5;',
+      '    private tag?: string;',
+      '    constructor(private readonly size: number) {}',
+      '    private read(x: number): number { return x; }',
+      '    getSize(): number { return this.size; }',
+      '}'
+    ].join('\n')
+  })
+  p.run(tsb,['-p','.'])
+  p.run(tsc,['-p','.', '--outDir','ref'])
+  const api = p.read('dist/api.d.ts')
+  assert.equal(api,p.read('ref/api.d.ts').replaceAll('\r\n','\n'))
+  assert.match(api,/private readonly size;/)
+  assert.match(api,/private read;/)
+  p.write('tsconfig.json',{compilerOptions:{module:'esnext',target:'esnext',strict:true,noEmit:true,
+    lib:['es2015']},files:['use.ts']})
+  p.write('use.ts','import {Box} from "./dist/api.js"; const n: number = new Box(42).getSize();')
+  for (const binary of [tsb,tsc]) p.run(binary,['-p','.'])
+})
