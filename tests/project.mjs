@@ -1060,3 +1060,61 @@ test('parameter property initialization follows target and useDefineForClassFiel
     if (early) assert.match(actual,/TS2729/)
   }
 })
+
+test('JSON modules copy data, preserve attribute imports and invalidate dependent types', t => {
+  for (const module of ['esnext','commonjs']) {
+    const suffix = module === 'esnext' ? ' with {type:"json"}' : ''
+    const p = project(t,{
+      'package.json':{type:module === 'esnext' ? 'module' : 'commonjs'},
+      'tsconfig.json':{compilerOptions:{module,target:'esnext',rootDir:'src',outDir:'dist',
+        resolveJsonModule:true,incremental:true,noEmitOnError:true,skipLibCheck:true,
+        declaration:true,sourceMap:true},files:['src/app.ts']},
+      'src/app.ts':`import info from "./nested/info.json"${suffix};
+        export const item = info.items[0];
+        const n: number = info.n;
+        console.log(item, n, info.meta.ok);`,
+      'src/nested/info.json':{items:['alpha','beta'],n:2,meta:{ok:true}}
+    })
+    const build = (code=0) => p.run(tsb,['-p','.'],code)
+    const ref = (code=0) => p.run(tsc,['-p','.', '--pretty','false','--outDir','ref',
+      '--tsBuildInfoFile','ref.tsbuildinfo'],code)
+    build()
+    ref()
+    const data = 'dist/nested/info.json'
+    assert.deepEqual(JSON.parse(p.read(data)),JSON.parse(p.read('ref/nested/info.json')))
+    assert.deepEqual(readdirSync(join(p.cwd,'dist/nested')),['info.json'])
+    assert.match(p.read('dist/app.d.ts'),/item: string;/)
+    assert.equal(p.run(process.execPath,['dist/app.js']).stdout,'alpha 2 true\n')
+    assert.equal(p.run(process.execPath,['ref/app.js']).stdout,'alpha 2 true\n')
+    const saved = p.read(data)
+    p.write('src/nested/info.json',{items:['beta'],n:'wrong',meta:{ok:false}})
+    const actual = build(2)
+    assert.match(actual.stderr,/TS2322/)
+    assert.equal(actual.stderr,ref(1).stdout)
+    assert.equal(p.read(data),saved)
+    p.write('src/nested/info.json',{items:[3],n:4,meta:{ok:false}})
+    build()
+    assert.match(p.read('dist/app.d.ts'),/item: number;/)
+    assert.equal(p.run(process.execPath,['dist/app.js']).stdout,'3 4 false\n')
+  }
+})
+
+test('JSON syntax diagnostics, explicit opt-out and declaration-only projects', t => {
+  const p = project(t,{
+    'tsconfig.json':{compilerOptions:{module:'esnext',moduleResolution:'bundler',target:'esnext',
+      outDir:'dist',declaration:true,emitDeclarationOnly:true,noEmitOnError:true,skipLibCheck:true},files:['index.ts']},
+    'index.ts':'import data from "./data.json"; export const n = data.n;',
+    'data.json':'{n:1}'
+  })
+  const result = p.run(tsb,['-p','.'],2)
+  assert.match(result.stderr,/TS1327/)
+  assert.equal(result.stderr,p.run(tsc,['-p','.', '--pretty','false'],1).stdout)
+  assert.ok(!existsSync(join(p.cwd,'dist')))
+  p.write('data.json','{"n":1}')
+  const disabled = p.run(tsb,['-p','.', '--resolveJsonModule=false'],2)
+  assert.match(disabled.stderr,/TS2732/)
+  assert.equal(disabled.stderr,p.run(tsc,['-p','.', '--resolveJsonModule','false','--pretty','false'],1).stdout)
+  p.run(tsb,['-p','.'])
+  assert.deepEqual(readdirSync(join(p.cwd,'dist')),['index.d.ts'])
+  assert.match(p.read('dist/index.d.ts'),/n: number;/)
+})

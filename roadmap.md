@@ -36,7 +36,7 @@ services such as completion and rename can build on the compiler separately.
 
 | Area | Result | What the comparison covers |
 | --- | ---: | --- |
-| Blood | 253/253 | Unit and property tests, plus a clean check and lint run |
+| Blood | 256/256 | Unit and property tests, plus a clean check and lint run |
 | Scanner | 55/55 | Token, lexical diagnostic and focused scanner checks |
 | Parser | 894/894 | 819 parser fixtures, 44 async arrow fixtures and 31 type fixtures with interpolation |
 | JSX parser | 209/209 | 3 TSX type fixtures and 206 of 206 JSX fixtures, including all virtual files |
@@ -46,7 +46,7 @@ services such as completion and rename can build on the compiler separately.
 | Additional semantic checks | 337/790 | Class, interface and control-flow suites, including 145 matches with empty traces |
 | Program | 36/36 | Additional project comparisons against one tsgo program per case |
 | Standard libraries | 116/116 | Parser and binder comparisons for every bundled declaration file |
-| Project CLI | 46/46 | Configuration, runtime behavior, diagnostics, source maps and error handling |
+| Project CLI | 48/48 | Configuration, runtime behavior, diagnostics, source maps and error handling |
 | Single-file compilation | 44/44 | Selected diagnostics and emitted JavaScript baselines |
 
 These suites overlap. Their counts cannot be added to estimate compiler
@@ -212,6 +212,8 @@ diagnostics, syntax errors and incomplete-check reporting.
   `types` from `typeRoots` or installed packages. Follow package config
   presets. Cache package lookup by directory, mode and specifier within
   a disk build and report selected paths with `--traceResolution`.
+- [x] Resolve relative JSON imports in project builds. Check object and array
+  values, copy runtime data for ESM and CommonJS and track changes across builds.
 - [ ] Handle `package.json` exports, imports, conditions, type declarations,
   version selection and the Node16, NodeNext and bundler resolution modes.
   Cover ESM and CommonJS boundaries, file extensions, symlinks, case
@@ -332,7 +334,7 @@ a source checkout, Go or Node.js installed.
 ## 9. Prove compatibility continuously
 
 - [x] Add `make verify` and [guarded Blood verification](tools/verify.mjs).
-  Run each of eight Tape properties for 1,024 seeds and each of the 245
+  Run each of eight Tape properties for 1,024 seeds and each of the 248
   native tests with release optimization and guarded allocations.
 - [x] [Compare the full compiler and conformance corpus](tests/corpus.mjs)
   for syntax trees and local binding. Use the pinned runner to split virtual

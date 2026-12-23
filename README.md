@@ -102,6 +102,11 @@ Project builds use the standard library graph for the configured target.
 The default target is ES2026. A source checkout needs `make libraries` once. Use `--lib` to override the graph or `--noLib` to
 supply your own global definitions. Use `--traceResolution` to inspect imports.
 
+For local JSON data, project builds support `resolveJsonModule`. It defaults
+to true under bundler resolution. A default import carries the shape of the
+JSON value. ESM output preserves `with {type: "json"}`. Builds with `outDir`
+copy the data alongside the JavaScript, and declaration-only builds omit it.
+
 Set `"module": "commonjs"` for CommonJS output. Explicit `.cts` files
 produce `.cjs` and `.mts` files produce `.mjs`. Initial support covers
 named, default and namespace imports, live exports, re-exports and
