@@ -14,7 +14,7 @@ if (!existsSync(repo)) {
 }
 
 export function git(...args) {
-  return execFileSync('git', ['--git-dir', repo, ...args], { encoding: 'utf8' })
+  return execFileSync('git', ['--git-dir', repo, ...args], { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 })
 }
 assert.equal(git('rev-parse', 'HEAD').trim(), revision, 'unexpected TypeScript checkout')
 
@@ -79,3 +79,13 @@ export function inputs(path) {
   }
   return [...units, { name, source }]
 }
+
+// TypeScript has no conformance/binder directory. Include all binding-named
+// inputs, then exercise the same pass on redeclarations and the parser corpus.
+const allCases = cases('compiler', 'conformance')
+export const bindingCases = allCases.filter(path => /bind/i.test(path))
+export const mergingCases = allCases.filter(path =>
+  !/bind|beforeDeclaration/i.test(path) && /duplicateIdentifier|duplicateVariableDeclaration|redeclar|declarationMerg/i.test(path))
+const covered = new Set([...bindingCases, ...mergingCases, ...parserCases, ...asyncArrowCases])
+export const scopeCases = allCases.filter(path =>
+  !covered.has(path) && /beforeDeclaration|shadow|hoist|blockScoped|\/scope/i.test(path))

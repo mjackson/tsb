@@ -83,6 +83,37 @@ symbol resolution, project options or emitted JS. The full compiler comparison
 is separate. Run the local randomized recovery check with
 `blood test -k "arbitrary parser" --seeds 1000`.
 
+## Binder tests
+
+`make binder` runs [the binder comparison](../tests/binder.mjs) against
+[TypeScript 7.1.2 BindSourceFile](https://github.com/microsoft/TypeScript/blob/v7.1.2/tsc/internal/binder/binder.go).
+The pinned tree has no dedicated binder conformance directory. The
+[fixture selection](../tests/upstream.mjs) covers 1,292 distinct upstream
+fixtures containing 1,625 source files.
+
+| Fixture group | Count |
+| --- | ---: |
+| Paths containing `bind`, including both binary expression stress cases | 236 |
+| Duplicate identifiers, redeclarations and declaration merging | 97 |
+| Scope, shadowing, hoisting and use before declaration | 96 |
+| Parser fixtures | 819 |
+| Async arrows | 44 |
+
+The [Go adapter](../tests/binder.go) and `./tsb --bind file.ts` produce
+one record per table entry. The owner and declarations use node kind and
+half-open UTF-8 byte ranges. The other fields are table kind, quoted name
+and numeric symbol flags. Internal names use an `@` prefix. Private names
+omit TypeScript's transient class number because the owner identifies the
+class. Diagnostic records contain code and byte range.
+
+The runner sorts records, preserving declaration order within each symbol
+and repeated diagnostics. A mismatch in any virtual file fails the fixture.
+There are no expected failures. These comparisons cover the binding pass in
+isolation. They do not compare error wording, reference targets, flow graphs,
+type checking, cross-file links or JS output. The local Blood tests exercise
+reference targets and recovery. Run `blood test -k "binding recovered" --seeds 1000`
+to repeat the randomized check.
+
 ## Adding a compiler case
 
 1. Run `make conformance`. Search the pinned tree, for example
@@ -107,4 +138,4 @@ before adding virtual files or options with multiple values. Keep editor
 tests separate until there is a language service.
 
 To change versions, update the tag and SHA in `tests/upstream.mjs` and the npm version
-in the Makefile together. Move the old cached repo aside and run `make test scanner parser conformance oracle`.
+in the Makefile together. Move the old cached repo aside and run `make test scanner parser binder conformance oracle`.

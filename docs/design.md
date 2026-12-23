@@ -25,7 +25,11 @@ uses explicit batches at a much larger scale. The default batches suffice here.
 | `syntax/types.blood` | Parse references, generics, type operators, unions, intersections and signatures. |
 | `diagnostics.blood` | Keep unsupported syntax distinct from source diagnostics. Convert byte offsets to one-based lines and UTF-16 columns. |
 | `emitter.blood` | Borrow the source and syntax tree to print JS. |
-| `binder.blood`, `checker.blood` | Reserved for symbol resolution and type checking. Both are stubs. |
+| `binder.blood` | Collect symbols and lexical references, then resolve references. |
+| `binder/declarations.blood`, `binder/names.blood` | Choose declaration scopes and distinguish local, member and export names. |
+| `binder/symbols.blood` | Assign symbol IDs, merge declarations, track property writes and look up names. |
+| `binder/commonjs.blood`, `binder/trace.blood` | Model CommonJS assignments and print binding tables. |
+| `checker.blood` | Reserved for type checking. |
 
 Keep the CLI as the [effect boundary](https://github.com/anomalyco/blood/blob/v0.0.19/docs/guide/effects.md).
 The parser owns one source copy during parsing. The returned tree stores byte
@@ -64,21 +68,47 @@ Recursive descent handles statements, declarations and types. Expression
 precedence separates comma expressions from argument and initializer lists.
 Separate lookahead scanners resolve ambiguous prefixes without adding
 speculative errors to the result. Parsing is guarded at 96 recursive production
-levels and 512 steps in left-nested chains. The parser reports a limit instead
+levels, 8,192 steps in binary expression chains and 512 in other left-nested
+chains. The parser reports a limit instead
 of returning a truncated tree.
 
-JavaScript parse inspection reads basic leading JSDoc `@type` annotations
-on variable declarations. Full JSDoc parsing and JSX are still pending.
+JavaScript inspection reads a subset of JSDoc types, including `@typedef`,
+`@property`, `@template`, `@extends`, `@import` and `@param`. Full JSDoc
+parsing and JSX are still pending.
 The compiler performs empty declaration list and trailing comma checks
 after parsing. Emit rejects syntax outside its supported subset.
 
+## Binder contract
+
+`bind(source, root)` walks the borrowed syntax tree without mutating it.
+The result owns scopes, symbols, references and diagnostics for that file.
+Scope zero is the file. Symbol zero marks unresolved references. IDs are
+indices into this result and have no meaning across files or subsequent runs.
+
+Each scope has a lexical parent and a target for function-scoped declarations.
+A nested block can shadow a name with `let` while a `var` declaration targets
+the enclosing function. A function body shares its parameter scope. Class
+instance members and statics live in separate member and export tables.
+Reopened namespaces share exports while keeping private locals separate.
+
+The binder visits function declarations first, then collects the rest of
+each statement list. Compatible declarations share a symbol with combined
+flags and ordered declaration sites. Incompatible declarations produce
+diagnostics at both sites and leave the existing binding in place. After
+collection, the binder resolves deferred function property assignments and
+lexical references with separate type, value and namespace meanings. Walking
+the left side of long binary expressions uses an explicit stack.
+
+Binding leaves unresolved names for later stages. It does not load modules,
+consult standard libraries, infer expression types or build a control-flow
+graph. Lookup of properties on arbitrary expressions needs the checker.
+
 ## Next milestones
 
-1. **Binding.** Assign local symbols and resolve names across nested scopes.
-2. **A typed program.** Bind local names, check primitive assignments and erase
+1. **A typed program.** Check primitive assignments and erase
    annotations during emit. The upstream
    [simpleTestSingleFile.ts](https://github.com/microsoft/TypeScript/blob/v7.1.2/tsc/testdata/tests/cases/compiler/simpleTestSingleFile.ts)
    should produce TS2322 at line 1, column 7 and still emit JS. Pair it with a
    valid assignment and a reference to the declared name.
-3. **Programs.** Add virtual files, compiler options and module resolution
+2. **Programs.** Add virtual files, compiler options and module resolution
    together. Expand the runner to model these before counting project cases.
