@@ -214,12 +214,13 @@ make project       # compare CLI builds, runtime results and source maps
 make program       # compare multi-file checks against a single tsgo program
 make conformance   # compare compiler diagnostics and emitted JavaScript
 make bench-build   # compare fresh native project builds with tsgo
+make bench-declarations # compare declaration builds on pinned TypeScript sources
 make bench-repeat  # compare unchanged builds and single-file edits
 make oracle        # use npm to verify the same cases against tsc 7.1.2
 ```
 
 The first run fetches a shallow bare copy of Microsoft/TypeScript in
-`.cache/typescript.git` and checks its commit. `make project`, `make bench-build`, `make bench-repeat` and `make oracle` need npm.
+`.cache/typescript.git` and checks its commit. `make project`, `make bench-build`, `make bench-repeat`, `make bench-declarations` and `make oracle` need npm.
 The scanner, parser, binder and checker comparisons also need tar and Go with
 toolchain 1.27 available or automatic toolchain downloads enabled. The Go reference runs only in tests. Only locally authored test programs are executed.
 

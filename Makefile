@@ -55,6 +55,10 @@ bench-build: oracle-bin libraries
 package:
 	BLOOD="$(BLOOD)" node tools/package.mjs
 
+.PHONY: bench-declarations
+bench-declarations: oracle-bin libraries
+	BLOOD="$(BLOOD)" BUILD_PHASE=declarations node bench/build.mjs
+
 .PHONY: bench-repeat
 bench-repeat: oracle-bin libraries
 	BLOOD="$(BLOOD)" BUILD_PHASE=unchanged node bench/build.mjs
@@ -67,7 +71,8 @@ corpus:
 verify-blood:
 	BLOOD="$(BLOOD)" node tools/verify.mjs
 
-verify-bench:
+verify-bench: oracle-bin libraries
 	BLOOD="$(BLOOD)" node bench/run.mjs --smoke
+	BLOOD="$(BLOOD)" BUILD_PHASE=declarations node bench/build.mjs --smoke
 
 verify: test verify-blood corpus scanner parser binder checker project program conformance oracle package verify-bench

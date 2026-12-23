@@ -359,7 +359,10 @@ remaining differences. Document any known gaps in interim releases.
 - [ ] Profile the remaining scanner, parser, binder, type construction,
   member lookup and library costs. Check for regressions on small files and
   large dependency graphs after each change.
-- [ ] Add declaration emit and real-project benchmarks. Isolate remaining
+- [x] Benchmark declaration-only builds of three unmodified modules from the
+  pinned TypeScript API and VS Code integration. Compare declaration tokens
+  and run a separate consumer against both sets of outputs.
+- [ ] Benchmark complete real projects with dependencies. Isolate remaining
   costs in resolution, output writing and source maps. Measure long-running
   watch workloads and memory retained after repeated edits.
 - [ ] Repeat comparisons on an idle machine with matching inputs, libraries,
@@ -404,10 +407,12 @@ Run from the repository root with the [documented prerequisites](README.md).
 make verify
 make bench-repeat SAVE=before-change BENCH_ROUNDS=20
 make bench-build SAVE=before-change BENCH_ROUNDS=20
+make bench-declarations SAVE=before-change BENCH_ROUNDS=20
 make bench SAVE=before-change BENCH_ROUNDS=20
 # Apply the change, then repeat on the same machine.
 make bench-repeat COMPARE=before-change SAVE=after-change BENCH_ROUNDS=20
 make bench-build COMPARE=before-change SAVE=after-change BENCH_ROUNDS=20
+make bench-declarations COMPARE=before-change SAVE=after-change BENCH_ROUNDS=20
 make bench COMPARE=before-change SAVE=after-change BENCH_ROUNDS=20
 ```
 

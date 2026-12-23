@@ -11,7 +11,7 @@ make bench COMPARE=before
 make bench COMPARE=before SAVE=after BENCH_ROUNDS=20
 ```
 
-`make verify-bench` builds both runners and checks a scan sample without
+`make verify-bench` checks a scan sample and a declaration build without
 updating saved measurements. It runs as part of `make verify`.
 
 Each row reports median milliseconds per pass, tsb time divided by tsgo time,
@@ -131,6 +131,25 @@ median peak RSS and output size. Ratios above one favor tsb. The latest JSON
 and named runs live in `.cache/bench/builds/`, including raw resource samples,
 input hashes and binary fingerprints. Compare on the same idle host. Block
 counts describe OS-reported operations and can be zero on cached filesystems.
+
+## Declaration builds
+
+`make bench-declarations BENCH_ROUNDS=20 SAVE=before` runs fresh declaration
+builds on three unmodified source modules from the pinned TypeScript tree.
+These are the API timing collector, the generated user preferences and the
+generated VS Code protocol. They share one strict ES2022 project with DOM,
+`skipLibCheck`, `noEmitOnError` and `emitDeclarationOnly`. This measures a
+subset of a real codebase. It does not build the whole TypeScript package.
+
+Before timing, both compilers must read the same source and library bytes and
+produce the same output paths. The driver compares the source bytes of each
+declaration token, ignoring comments and whitespace. In particular, tsb omits
+some documentation comments, so output sizes differ. Both compilers then
+check a separate consumer against each set of declarations and must agree
+on a deliberately invalid method call. Each measured build starts with no
+output and must reproduce that compiler's preflight file hashes. These checks
+run outside the timed interval. Reports live in `.cache/bench/declarations/`.
+Use `COMPARE=before` with the same benchmark revision for a paired comparison.
 
 ## Repeat builds
 
