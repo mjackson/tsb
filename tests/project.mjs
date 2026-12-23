@@ -1711,3 +1711,54 @@ export function publicFn(b: Box): string { return b.publicField; }`
   assert.match(q.run(tsb, ['-p', '.'], 2).stderr, /use\.ts\(1,9\): error TS2305:.*'secretFn'/)
   assert.match(q.run(tsc, ['-p', '.', '--pretty', 'false'], 2).stdout, /use\.ts\(1,9\): error TS2305:.*'secretFn'/)
 })
+
+test('application reference lib and types directives match tsgo and diagnose missing targets', t => {
+  const p = project(t, {
+    'tsconfig.json': {compilerOptions: {target: 'es2015', lib: ['es5'], strict: true, noEmit: true, skipLibCheck: true, types: []},
+      files: ['src/app.ts']},
+    'node_modules/@types/demo/index.d.ts': 'declare const demoValue: number;',
+    'src/app.ts': `/// <reference lib="es2015.promise" />
+/// <reference types="demo" />
+const p: Promise<number> = Promise.resolve(demoValue);`
+  })
+  assert.deepEqual(projectInputs(p, tsb), projectInputs(p, tsc))
+  p.write('src/app.ts', `/// <reference lib="es2015.promise" />
+/// <reference types="demo" />
+const p: Promise<number> = Promise.resolve(demoValue);
+const bad: string = demoValue;`)
+  const actual = p.run(tsb, ['-p', '.'], 2).stderr
+  const expected = p.run(tsc, ['-p', '.', '--pretty', 'false'], 2).stdout
+  assert.match(actual, /src\/app\.ts\(4,7\): error TS2322/)
+  assert.match(expected, /src\/app\.ts\(4,7\): error TS2322/)
+
+  const bad = project(t, {
+    'tsconfig.json': {compilerOptions: {target: 'es2015', lib: ['es5'], strict: true, noEmit: true, skipLibCheck: true},
+      files: ['a.ts']},
+    'a.ts': `/// <reference lib="not_a_lib" />
+/// <reference types="missing_pkg" />
+const n: number = 1;`
+  })
+  const bActual = bad.run(tsb, ['-p', '.'], 2).stderr
+  const bExpected = bad.run(tsc, ['-p', '.', '--pretty', 'false'], 2).stdout
+  assert.match(bActual, /a\.ts\(1,21\): error TS2726: Cannot find lib definition for 'not_a_lib'\./)
+  assert.match(bActual, /a\.ts\(2,23\): error TS2688: Cannot find type definition file for 'missing_pkg'\./)
+  assert.match(bExpected, /a\.ts\(1,21\): error TS2726: Cannot find lib definition for 'not_a_lib'\./)
+  assert.match(bExpected, /a\.ts\(2,23\): error TS2688: Cannot find type definition file for 'missing_pkg'\./)
+})
+
+test('libReplacement resolves @typescript/lib-* overrides only when enabled matching tsgo', t => {
+  const p = project(t, {
+    'tsconfig.json': {compilerOptions: {target: 'es2015', lib: ['es5', 'dom'], strict: true, noEmit: true, skipLibCheck: true, libReplacement: true},
+      files: ['app.ts']},
+    'node_modules/@typescript/lib-dom/package.json': {name: '@typescript/lib-dom', types: 'index.d.ts'},
+    'node_modules/@typescript/lib-dom/index.d.ts': 'declare const customDomBrand: number;',
+    'app.ts': 'const v: number = customDomBrand;'
+  })
+  assert.deepEqual(projectInputs(p, tsb), projectInputs(p, tsc))
+  p.write('app.ts', 'const v: number = customDomBrand; const bad: string = customDomBrand;')
+  assert.match(p.run(tsb, ['-p', '.'], 2).stderr, /app\.ts\(1,41\): error TS2322/)
+  assert.match(p.run(tsc, ['-p', '.', '--pretty', 'false'], 2).stdout, /app\.ts\(1,41\): error TS2322/)
+  // With libReplacement disabled, bundled lib.dom.d.ts is used and customDomBrand is not found.
+  assert.match(p.run(tsb, ['-p', '.', '--libReplacement=false'], 2).stderr, /error TS2304:.*'customDomBrand'/)
+  assert.match(p.run(tsc, ['-p', '.', '--libReplacement', 'false', '--pretty', 'false'], 2).stdout, /error TS2304:.*'customDomBrand'/)
+})
