@@ -2,8 +2,17 @@ namespace tsb
 
 // Delay operations on a type parameter until the parameter has a concrete
 // argument. The same reduction routines run both here and on substitution.
-priv fn deferred(c: Checker, id: u64) -> bool {
-    c.arena[underlying(c, id)].form is .Parameter | .KeySet | .Indexed | .Mapped | .Conditional | .Extract | .Exclude
+priv fn deferred(c: Checker, id: u64, depth: u64 = 0) -> bool {
+    if depth > 16 { return true }
+    let t = c.arena[underlying(c, id)]
+    if t.form is .Parameter | .KeySet | .Indexed | .Mapped | .Conditional | .Extract | .Exclude { return true }
+    if is_mapping(t.form) { return deferred(c, t.base, depth+1) }
+    if t.form is .Template | .Intersection {
+        for part in t.parts {
+            if deferred(c, part, depth+1) { return true }
+        }
+    }
+    false
 }
 
 priv fn key_set(mut c: Checker, operand: u64) -> u64 {
@@ -49,7 +58,7 @@ priv fn index_type(mut c: Checker, object: u64, index: u64, depth: u64) -> u64 {
     }
     let name = c.arena[key].name.replace("\"", "")
     if name == "length" && c.arena[base].form is .Tuple | .Array { return tuple_length(mut c, base) }
-    let numeric = widen(c, key) == NUMBER || numeric_key(name)
+    let numeric = numeric_index(c, key) || numeric_key(name)
     if numeric {
         if c.arena[base].form == .Array { return c.arena[base].base }
         if c.arena[base].form == .Tuple {
@@ -92,7 +101,7 @@ priv fn mapped_annotation(mut c: Checker, n: Node) -> u64 {
         }
         if annotation_node(part.kind) { t.parts.push(read_type(mut c, part)) }
     }
-    if t.parts.len() != 2 {
+    if t.parts.len() != 2 && t.parts.len() != 3 {
         unsupported(mut c, n)
         return BAD
     }
@@ -123,15 +132,24 @@ priv fn mapped_result(mut c: Checker, move t: Type) -> u64 {
     let by_key: Map<str,u64> = Map.new()
     for part in names {
         if part == NEVER { continue }
-        let raw = if c.arena[part].enum_value == BAD { part } else { c.arena[part].enum_value }
-        let name = if raw == STRING { "[string]" } else if raw == NUMBER { "[number]" }
-            else { c.arena[raw].name.replace("\"", "") }
-        if by_key.lookup(name) is .Some(old) {
-            let combined = union_of(mut c, [old,part])
-            by_key.insert(move name, combined)
-        } else {
-            order.push(name.clone())
-            by_key.insert(move name, part)
+        let mapped = part
+        if t.parts.len() == 3 {
+            let env: Map<u64,u64> = Map.new()
+            env.insert(t.parts[0], part)
+            mapped = underlying(c, substitute(mut c, t.parts[1], env, 0))
+        }
+        let targets: Vec<u64> = if c.arena[mapped].form == .Union { c.arena[mapped].parts.clone() } else { [mapped] }
+        for target in targets {
+            if target == NEVER { continue }
+            let name = if target == STRING { "[string]" } else if target == NUMBER { "[number]" }
+                else if c.arena[target].form == .Literal { literal_text(c, target) } else { c.arena[target].name.clone() }
+            if by_key.lookup(name) is .Some(old) {
+                let combined = union_of(mut c, [old,part])
+                by_key.insert(move name, combined)
+            } else {
+                order.push(name.clone())
+                by_key.insert(move name, part)
+            }
         }
     }
     let result = Type { form: .Record }
@@ -139,13 +157,15 @@ priv fn mapped_result(mut c: Checker, move t: Type) -> u64 {
         let part = by_key.lookup(name) ?? BAD
         let env: Map<u64,u64> = Map.new()
         env.insert(t.parts[0], part)
-        let ty = substitute(mut c, t.parts[1], env, 0)
+        let body = t.parts[t.parts.len()-1]
+        let ty = substitute(mut c, body, env, 0)
+        let original_name = if c.arena[part].form == .Literal { literal_text(c, part) } else { name.clone() }
         let optional = t.optional_mode == 1
         let readonly = t.readonly_mode == 1
-        if field_of(c, t.mapped_source, name) is .Some(original) {
+        if field_of(c, t.mapped_source, original_name) is .Some(original) {
             if t.optional_mode == 0 { optional = original.optional }
             if t.readonly_mode == 0 { readonly = original.readonly }
-            if original.optional && c.arena[t.parts[1]].form == .Indexed { ty = original.ty }
+            if original.optional && c.arena[body].form == .Indexed { ty = original.ty }
         }
         result.fields.push(Field { name: move name, ty, optional, readonly })
     }
@@ -170,6 +190,7 @@ priv fn conditional_result(mut c: Checker, move t: Type) -> u64 {
     if test_id == ANY { return union_of(mut c, [t.parts[2], t.parts[3]]) }
     if !t.generics.is_empty() {
         let env: Map<u64,u64> = Map.new()
+        infer_template(mut c, t.parts[1], test_id, t.generics, mut env)
         infer_arguments(c, t.parts[1], test_id, t.generics, mut env, false, 0)
         for g in t.generics {
             let bound = c.arena[g].base
@@ -201,9 +222,14 @@ priv fn instantiate_operator(mut c: Checker, id: u64, args: Map<u64,u64>, mut me
         }
     }
     if t.mapped_source != BAD { t.mapped_source = instantiate(mut c, t.mapped_source, args, mut memo, depth + 1) }
-    if t.base != BAD { t.base = instantiate(mut c, t.base, args, mut memo, depth + 1) }
+    if t.form != .Template && t.base != BAD { t.base = instantiate(mut c, t.base, args, mut memo, depth + 1) }
     for part in mut t.parts { part = instantiate(mut c, part, args, mut memo, depth + 1) }
     match t.form {
+        .Uppercase | .Lowercase | .Capitalize | .Uncapitalize => map_string(mut c, t.form, t.base),
+        .Template => {
+            let span = c.template_sites.lookup(id) ?? Span { start: 0, end: 0 }
+            expand_template(mut c, t.parts, span)
+        },
         .Extract | .Exclude => filter_union(mut c, t.parts[0], t.parts[1], t.form == .Extract),
         .KeySet => key_set(mut c, t.base),
         .Indexed => index_type(mut c, t.parts[0], t.parts[1], 0),

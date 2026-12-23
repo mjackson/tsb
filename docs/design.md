@@ -39,6 +39,7 @@ uses explicit batches at a much larger scale. The default batches suffice here.
 | `checker/spread.blood` | Merge object spread properties across union alternatives. |
 | `checker/heritage.blood` | Instantiate base types and check inherited members and interface implementations. |
 | `checker/overloads.blood` | Publish overload signatures, check implementations and combine callable unions. |
+| `checker/templates.blood` | Expand template literal types, match placeholders and apply string casing intrinsics. |
 | `checker/type_operators.blood` | Evaluate or defer mapped types, conditional types, indexed access and key queries. |
 | `checker/relations.blood`, `unions.blood` | Check structural compatibility, instantiate generics and narrow unions. |
 
@@ -156,8 +157,16 @@ A mapped or conditional type that depends on a parameter can be held in
 the arena and reduced when that parameter is supplied. For example,
 `T extends string ? T : never` distributes over a union supplied for `T`.
 The checker can also infer an element type from an array and a return
-type from a function. Remapped keys, variadic tuple matching and complex
-nested constraints remain incomplete.
+type from a function. Mapped types can rename or filter keys with `as`.
+Property lookup uses the original keys, including when multiple inputs
+produce a single output key.
+
+A template type alternates cooked literal text with placeholder types.
+Finite inputs expand into a union. Open patterns retain their placeholders
+for assignment checks and inference. The checker rejects a product of
+100,000 or more alternatives before materializing it. String casing currently
+uses Unicode scalar mappings. Multi-character casing, complex template
+inference, recursive key remapping and variadic tuples remain incomplete.
 
 For overloaded functions the implementation signature is checked separately
 from the signatures callers can see. Candidate selection uses arity,

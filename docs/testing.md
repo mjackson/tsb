@@ -67,7 +67,8 @@ and JS. The complete upstream diagnostic baseline remains required for tsb.
 [pinned Microsoft parser](https://github.com/microsoft/TypeScript/tree/v7.1.2/tsc/internal/parser).
 The [runner](../tests/parser.mjs) compares all 819 TypeScript fixtures under
 `conformance/parser` and 44 more async arrow fixtures from the ES5, ES6 and
-ES2017 directories. The upstream compiler runner selects TypeScript files,
+ES2017 directories. It also checks all 31 fixtures in `conformance/types`
+containing a template interpolation marker. The upstream compiler runner selects TypeScript files,
 so a standalone `.js` file in the parser directory is excluded. Virtual
 JavaScript files inside selected cases are included.
 
@@ -133,10 +134,10 @@ every expression type, declaration output or emitted JS. Inference statistics
 only include files containing an unannotated named variable. An incomplete
 check cannot count as a match, even if its partial output happens to agree.
 
-The current regression set contains 592 combined matches, including 356
-fixtures that require diagnostics and 46 that expect neither diagnostics
-nor named variable records. Diagnostic codes and ranges match in 614 files.
-All inferred variables match in 330 of the 469 files with inference.
+The current regression set contains 610 combined matches, including 367
+fixtures that require diagnostics and 48 that expect neither diagnostics
+nor named variable records. Diagnostic codes and ranges match in 632 files.
+All inferred variables match in 335 of the 469 files with inference.
 These counts apply to the pinned comparison only.
 
 The [regression list](../tests/checker-passing.txt) records combined matches.

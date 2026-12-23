@@ -3,7 +3,14 @@ import { execFileSync } from 'node:child_process'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { buildReference, inputs, parserCases, asyncArrowCases } from './upstream.mjs'
+import { buildReference, git, inputs, parserCases, asyncArrowCases, revision } from './upstream.mjs'
+
+// Include every pinned type fixture containing interpolation. This covers
+// nested templates, mapped keys, constrained infer and parser recovery.
+const root = 'tsc/testdata/tests/cases/'
+const templateCases = git('grep', '-l', '-F', '${', revision, '--', root + 'conformance/types')
+  .trim().split('\n').map(path => path.slice(revision.length + 1 + root.length))
+if (templateCases.length !== 31) throw Error('Review template type fixtures when changing TypeScript versions')
 
 const reference = buildReference('parser')
 const dir = mkdtempSync(join(tmpdir(), 'tsb-parser-'))
@@ -36,6 +43,7 @@ function compare(label, paths) {
 try {
   compare('Async arrow parser', asyncArrowCases)
   compare('Parser', parserCases)
+  compare('Type fixtures with interpolation', templateCases)
 } finally {
   rmSync(dir, { recursive: true, force: true })
 }

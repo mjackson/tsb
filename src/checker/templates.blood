@@ -1,0 +1,354 @@
+namespace tsb
+
+// Template parts alternate between cooked text (string literal IDs) and
+// substitutions. The first and last parts are always text, even when empty.
+priv fn read_template(mut c: Checker, n: Node, preserve: bool) -> u64 {
+    let parts: Vec<u64> = []
+    for child in n.children {
+        if child.kind == .TemplateHead {
+            if preserve {
+                let text = decoded_key(c.text, child)
+                parts.push(literal_type(mut c, STRING, std.json.encode(text)))
+            }
+            continue
+        }
+        if child.children.len() < 2 { return BAD }
+        let value = if n.kind == .TemplateLiteralType { read_type(mut c, child.children[0]) }
+            else { infer(mut c, child.children[0], BAD) }
+        if n.kind == .TemplateLiteralType && child.children[0].kind != .InferType && !valid_placeholder(c, value, 0) {
+            problem(mut c, child.children[0], 2322, "Type '${type_name(c, value)}' cannot be used in a template literal type.")
+        }
+        if preserve {
+            parts.push(value)
+            let text = decoded_key(c.text, child.children[1])
+            parts.push(literal_type(mut c, STRING, std.json.encode(text)))
+        }
+    }
+    if !preserve { return STRING }
+    expand_template(mut c, parts, site(n,n).name)
+}
+
+priv fn literal_text(c: Checker, id: u64) -> str {
+    let value = if c.arena[id].enum_value != BAD { c.arena[id].enum_value } else { id }
+    let t = c.arena[value]
+    if t.base == STRING {
+        let text: str = std.json.decode(t.name) ?? ""
+        return text
+    }
+    if t.base == BIGINT && t.name.ends_with("n") { return t.name[0..t.name.len()-1].clone() }
+    t.name.clone()
+}
+
+priv fn expand_template(mut c: Checker, parts: Vec<u64>, span: Span) -> u64 {
+    if parts.is_empty() { return BAD }
+    let choices: Vec<Vec<u64>> = []
+    let total: u64 = 1
+    let i: u64 = 1
+    while i < parts.len() {
+        let t = underlying(c, parts[i])
+        if t == NEVER { return NEVER }
+        if t == BAD { return BAD }
+        let values: Vec<u64> = if t == BOOLEAN {
+            [literal_type(mut c, BOOLEAN, "false"), literal_type(mut c, BOOLEAN, "true")]
+        } else if c.arena[t].form == .Union { c.arena[t].parts.clone() }
+        else if c.arena[t].form == .Enum { c.arena[t].parts.clone() }
+        else { [t] }
+        if values.is_empty() { return NEVER }
+        if total > 99999 / values.len() {
+            let anchor = Node { kind: .TemplateLiteralType, start: span.start, span }
+            problem(mut c, anchor, 2590, "Expression produces a union type that is too complex to represent.")
+            return BAD
+        }
+        total *= values.len()
+        choices.push(move values)
+        i += 2
+    }
+    // An expansion can have tens of thousands of members. Every concrete
+    // result is a string literal, so deduplicate the interned IDs once
+    // instead of comparing all pairs in the general union builder.
+    let concrete = true
+    let seen: Set<u64> = Set.new()
+    let results: Vec<u64> = []
+    for combination in 0..total {
+        let index = combination
+        let text = literal_text(c, parts[0])
+        let reduced: Vec<u64> = []
+        for j in 0..choices.len() {
+            let value = choices[j][index % choices[j].len()]
+            index /= choices[j].len()
+            if c.arena[value].form == .Literal || nullable(value) { text.push(literal_text(c, value)) }
+            else {
+                reduced.push(literal_type(mut c, STRING, std.json.encode(text)))
+                reduced.push(value)
+                text = ""
+            }
+            text.push(literal_text(c, parts[2*j+2]))
+        }
+        let last = literal_type(mut c, STRING, std.json.encode(text))
+        if reduced.is_empty() {
+            if total == 1 || seen.insert(last) { results.push(regular_literal(mut c, last)) }
+        } else {
+            concrete = false
+            reduced.push(last)
+            results.push(pattern_type(mut c, move reduced, span))
+        }
+    }
+    if results.len() == 1 { return results[0] }
+    if concrete {
+        results.sort_by_key { id => c.arena[id].name.clone() }
+        return add_type(mut c, Type { form: .Union, parts: move results })
+    }
+    union_of(mut c, results)
+}
+
+priv fn pattern_type(mut c: Checker, move parts: Vec<u64>, span: Span) -> u64 {
+    if parts.len() == 3 && c.arena[parts[0]].name == "\"\"" && c.arena[parts[2]].name == "\"\"" &&
+        (parts[1] == STRING || is_mapping(c.arena[parts[1]].form)) { return parts[1] }
+    let name = "`"
+    for i in 0..parts.len() {
+        if i % 2 == 0 {
+            let text = literal_text(c, parts[i])
+            name.push(text.replace("\\", "\\\\").replace("`", "\\`"))
+        } else {
+            std.text.push_scalar(mut name, 36)
+            name.push("{")
+            name.push(type_name(c, parts[i]))
+            name.push("}")
+        }
+    }
+    name.push("`")
+    let id = add_type(mut c, Type { form: .Template, name: move name, parts: move parts })
+    c.template_sites.insert(id, span)
+    id
+}
+
+// Resolve the prefix, suffix and separators without a regular expression.
+// Adjacent placeholders leave one scalar for the first capture.
+priv fn template_captures(c: Checker, id: u64, text: str) -> Option<Vec<str>> {
+    let parts = c.arena[id].parts
+    let prefix = literal_text(c, parts[0])
+    let suffix = literal_text(c, parts[parts.len()-1])
+    if !text.starts_with(prefix) || !text.ends_with(suffix) || text.len() < prefix.len() + suffix.len() { return .None }
+    let pos = prefix.len()
+    let limit = text.len() - suffix.len()
+    let captures: Vec<str> = []
+    let i: u64 = 2
+    while i+1 < parts.len() {
+        let delimiter = literal_text(c, parts[i])
+        let end = if delimiter.is_empty() {
+            if pos >= limit { return .None }
+            pos + std.text.decode_char(text, pos).len
+        } else { text.find_from(delimiter, pos) ?? { return .None } }
+        if end + delimiter.len() > limit { return .None }
+        captures.push(text[pos..end].clone())
+        pos = end + delimiter.len()
+        i += 2
+    }
+    captures.push(text[pos..limit].clone())
+    .Some(move captures)
+}
+
+priv fn text_matches(c: Checker, ty: u64, value: str) -> bool {
+    let id = underlying(c, ty)
+    if id == ANY || id == STRING { return true }
+    if is_mapping(c.arena[id].form) { return mapped_text_matches(c, id, value) }
+    if id == NUMBER || id == BIGINT { return numeric_text(value, id == BIGINT) }
+    if c.arena[id].form == .Literal { return literal_text(c, id) == value }
+    if c.arena[id].form == .Template { return template_matches(c, id, value) }
+    false
+}
+
+priv fn template_matches(c: Checker, id: u64, text: str) -> bool {
+    let .Some(captures) = template_captures(c, id, text) else { return false }
+    for i in 0..captures.len() {
+        if !text_matches(c, c.arena[id].parts[2*i+1], captures[i]) { return false }
+    }
+    true
+}
+
+priv fn string_mapping(name: str) -> Form {
+    match name {
+        "Uppercase" => .Uppercase, "Lowercase" => .Lowercase,
+        "Capitalize" => .Capitalize, "Uncapitalize" => .Uncapitalize,
+        _ => .Intrinsic,
+    }
+}
+
+priv fn is_mapping(form: Form) -> bool {
+    form is .Uppercase | .Lowercase | .Capitalize | .Uncapitalize
+}
+
+priv fn case_text(form: Form, text: str) -> str {
+    let result = ""
+    let first = true
+    for ch in text.chars() {
+        if form == .Uppercase || (first && form == .Capitalize) {
+            std.text.push_scalar(mut result, std.text.upper_char(ch))
+        } else if form == .Lowercase || (first && form == .Uncapitalize) {
+            std.text.push_scalar(mut result, std.text.lower_char(ch))
+        } else { std.text.push_scalar(mut result, ch) }
+        first = false
+    }
+    result
+}
+
+priv fn map_string(mut c: Checker, form: Form, operand: u64, depth: u64 = 0) -> u64 {
+    if depth >= 32 { return BAD }
+    let id = underlying(c, operand)
+    if id == NEVER || id == BAD || c.arena[id].form == form { return id }
+    if c.arena[id].form == .Literal && c.arena[id].base == STRING {
+        let mapped = case_text(form, literal_text(c, id))
+        let lit = literal_type(mut c, STRING, std.json.encode(mapped))
+        return regular_literal(mut c, lit)
+    }
+    // A single non-string placeholder represents a set of numeric
+    // spellings. Case mapping applies to those spellings as a whole.
+    if c.arena[id].form == .Template && !numeric_pattern(c, id) {
+        let parts = c.arena[id].parts.clone()
+        for i in 0..parts.len() {
+            if i > 0 && form is .Capitalize | .Uncapitalize {
+                if i > 1 || c.arena[parts[0]].name != "\"\"" { break }
+            }
+            let part = parts[i]
+            if part == NUMBER || part == BIGINT {
+                let empty = literal_type(mut c, STRING, "\"\"")
+                let span = c.template_sites.lookup(id) ?? Span { start: 0, end: 0 }
+                part = pattern_type(mut c, [empty,part,empty], span)
+            }
+            parts[i] = map_string(mut c, form, part, depth+1)
+        }
+        let span = c.template_sites.lookup(id) ?? Span { start: 0, end: 0 }
+        return expand_template(mut c, parts, span)
+    }
+    if c.arena[id].form == .Union {
+        let items = c.arena[id].parts.clone()
+        let result: Vec<u64> = []
+        for part in items { result.push(map_string(mut c, form, part, depth + 1)) }
+        return union_of(mut c, result)
+    }
+    let op = match form {
+        .Uppercase => "Uppercase", .Lowercase => "Lowercase",
+        .Capitalize => "Capitalize", _ => "Uncapitalize",
+    }
+    let name = "$op<${type_name(c, operand)}>"
+    add_type(mut c, Type { form, base: operand, name: move name })
+}
+
+priv fn mapped_text_matches(c: Checker, id: u64, value: str) -> bool {
+    // The outer casing operation determines which strings are fixed points.
+    // Nested transforms still preserve constraints such as a numeric pattern.
+    if case_text(c.arena[id].form, value) != value { return false }
+    let base = underlying(c, c.arena[id].base)
+    for i in 0..32 {
+        if !is_mapping(c.arena[base].form) { break }
+        base = underlying(c, c.arena[base].base)
+    }
+    if base == STRING || base == ANY { return true }
+    if c.arena[base].form == .Template { return template_matches(c, base, value) }
+    false
+}
+
+// Infer from the fragments between delimiters. An exact decimal spelling
+// can become a numeric literal. Other valid spellings infer the base number.
+priv fn infer_template(mut c: Checker, param: u64, actual: u64, generics: Vec<u64>, mut env: Map<u64,u64>) {
+    let pattern = underlying(c, param)
+    let source = underlying(c, actual)
+    if c.arena[pattern].form != .Template || c.arena[source].form != .Literal || c.arena[source].base != STRING { return }
+    let text = literal_text(c, source)
+    let .Some(captures) = template_captures(c, pattern, text) else { return }
+    for i in 0..captures.len() {
+        let slot = c.arena[pattern].parts[2*i+1]
+        if !generics.contains(slot) || env.contains(slot) { continue }
+        let bound = underlying(c, c.arena[slot].base)
+        let value = captures[i]
+        let lit = if bound == NUMBER && text_matches(c, NUMBER, value) {
+            if numeric_key(value) { literal_type(mut c, NUMBER, value.clone()) } else { NUMBER }
+        } else if bound == BOOLEAN && (value == "true" || value == "false") {
+            literal_type(mut c, BOOLEAN, value.clone())
+        } else if bound == BIGINT && text_matches(c, BIGINT, value) {
+            literal_type(mut c, BIGINT, "${value}n")
+        } else { literal_type(mut c, STRING, std.json.encode(value)) }
+        let inferred = regular_literal(mut c, lit)
+        env.insert(slot, inferred)
+    }
+}
+
+priv fn numeric_pattern(c: Checker, id: u64) -> bool {
+    let t = c.arena[id]
+    t.form == .Template && t.parts.len() == 3 && (t.parts[1] == NUMBER || t.parts[1] == BIGINT) &&
+        c.arena[t.parts[0]].name == "\"\"" && c.arena[t.parts[2]].name == "\"\""
+}
+
+priv fn numeric_index(c: Checker, ty: u64, depth: u64 = 0) -> bool {
+    if depth > 16 { return false }
+    let id = underlying(c, ty)
+    if widen(c, id) == NUMBER { return true }
+    let t = c.arena[id]
+    if t.form == .Union {
+        for p in t.parts { if !numeric_index(c, p, depth + 1) { return false } }
+        return true
+    }
+    numeric_pattern(c, id) && t.parts[1] == NUMBER
+}
+
+priv fn string_context(c: Checker, bound: u64) -> bool {
+    let id = underlying(c, bound)
+    let t = c.arena[id]
+    id == STRING || t.form == .Template || is_mapping(t.form) ||
+        (t.form == .Union && t.parts.contains(STRING))
+}
+
+priv fn valid_placeholder(c: Checker, ty: u64, depth: u64) -> bool {
+    if depth > 16 { return true }
+    let id = underlying(c, ty)
+    let t = c.arena[id]
+    if t.form == .Parameter { return t.base != BAD && valid_placeholder(c, t.base, depth+1) }
+    if t.form == .Union {
+        for item in t.parts { if !valid_placeholder(c, item, depth+1) { return false } }
+        return true
+    }
+    if t.form == .Intersection {
+        for item in t.parts { if valid_placeholder(c, item, depth+1) { return true } }
+        return false
+    }
+    if t.form == .Intrinsic { return id != OBJECT && id != VOID && id != UNKNOWN && id != SYMBOL }
+    t.form is .Literal | .Template | .Enum || deferred(c, id) || is_mapping(t.form)
+}
+
+priv fn numeric_text(value: str, bigint: bool) -> bool {
+    if value.is_empty() || value.contains("_") { return false }
+    let raw = if bigint { value.clone() } else { value.trim() }
+    if raw.is_empty() { return !bigint }
+    let start: u64 = if bigint && raw.starts_with("-") { 1 } else { 0 }
+    if start == raw.len() { return false }
+    if raw.byte(start) == '0' && start+1 < raw.len() {
+        let radix = prefixed_radix(raw.byte(start+1))
+        if radix != 10 {
+            if start+2 == raw.len() { return false }
+            for i in start+2..raw.len() { if digit_value(raw.byte(i)) >= radix { return false } }
+            return bigint || std.f64.is_finite(numeric_value(raw))
+        }
+        if bigint { return false }
+    }
+    if bigint {
+        for i in start..raw.len() { if !digit(raw.byte(i)) { return false } }
+        return true
+    }
+    let number = std.num.parse_f64(raw) ?? { return false }
+    std.f64.is_finite(number)
+}
+
+// A mapped type parameter may have a finite literal constraint. All of
+// its possible results must fit the destination union.
+priv fn mapped_literals_fit(c: Checker, targets: Vec<u64>, form: Form, choices: Vec<u64>) -> bool {
+    for member in choices {
+        if c.arena[member].form != .Literal || c.arena[member].base != STRING { return false }
+        let name = std.json.encode(case_text(form, literal_text(c, member)))
+        let found = for target in targets {
+            let t = c.arena[underlying(c, target)]
+            if target == STRING || (t.form == .Literal && t.name == name) { break true }
+        } else { false }
+        if !found { return false }
+    }
+    true
+}
