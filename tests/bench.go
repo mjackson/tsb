@@ -32,7 +32,7 @@ func parse(text string) *ast.SourceFile {
 }
 
 // Build a fresh program for each check so no previous result can be cached.
-func program(ctx context.Context, text string) *compiler.Program {
+func programOptions(text string) compiler.ProgramOptions {
 	fs := bundled.WrapFS(vfstest.FromMap(map[string]string{
 		"/input.ts":      text,
 		"/tsconfig.json": `{"files":["input.ts"],"compilerOptions":{"strict":true,"target":"es2015","skipLibCheck":true}}`,
@@ -41,7 +41,11 @@ func program(ctx context.Context, text string) *compiler.Program {
 	if len(errs) != 0 {
 		panic(errs[0].Code())
 	}
-	p, err := compiler.NewProgram(ctx, compiler.ProgramOptions{Config: opts, Host: compiler.NewCompilerHost(fs, bundled.LibPath(), nil, nil, nil)})
+	return compiler.ProgramOptions{Config: opts, Host: compiler.NewCompilerHost(fs, bundled.LibPath(), nil, nil, nil)}
+}
+
+func program(ctx context.Context, options compiler.ProgramOptions) *compiler.Program {
+	p, err := compiler.NewProgram(ctx, options)
 	if err != nil {
 		panic(err)
 	}
@@ -80,12 +84,17 @@ func measure(phase, text string) (result sample) {
 		result.elapsed = time.Since(start)
 		result.count = len(file.BindDiagnostics())
 		runtime.KeepAlive(file)
-	case "check":
+	case "check", "analyze":
 		ctx := context.Background()
-		p := program(ctx, text)
-		file := p.GetSourceFile("/input.ts")
+		options := programOptions(text)
 		runtime.ReadMemStats(&before)
 		start := time.Now()
+		p := program(ctx, options)
+		file := p.GetSourceFile("/input.ts")
+		if phase == "check" {
+			runtime.ReadMemStats(&before)
+			start = time.Now()
+		}
 		diagnostics := p.GetSemanticDiagnostics(ctx, file)
 		result.elapsed = time.Since(start)
 		result.count = len(diagnostics)

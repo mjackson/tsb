@@ -24,7 +24,7 @@ const front = ['scan', 'parse', 'bind']
 // A checkout before the checker lands can still benchmark the front end.
 const withChecker = existsSync('tests/checker.go')
 if (!withChecker) delete tools.check
-const all = withChecker ? [...front, 'check'] : front
+const all = withChecker ? [...front, 'check', 'analyze'] : front
 const driver = readFileSync('bench/main.blood.in', 'utf8').replace('    // CHECK_PASS',
   () => withChecker ? readFileSync('bench/check.blood.in', 'utf8').trimEnd() : '    fail Unsupported { at: 0 }')
 const functions = n => Array.from({ length: n }, (_, i) =>
@@ -32,13 +32,20 @@ const functions = n => Array.from({ length: n }, (_, i) =>
 const workloads = [
   ['real-source', inputs('conformance/parser/ecmascript5/parserRealSource11.ts')[0].source, front],
   ['1k-functions', functions(1000), all],
-  ['5k-functions', functions(5000), front],
+  ['5k-functions', functions(5000), all],
   ['10k-updates', 'function sum(a: number, b: number) {\nlet total = 0;\n' +
     'total = total + a * b;\n'.repeat(10000) + 'return total;\n}\n', front],
   ['records', Array.from({ length: 400 }, (_, i) =>
     `interface Point${i} { x: number; y: number }\n` +
     `const p${i}: Point${i} = { x: 42, y: 1 };\nconst v${i} = p${i}.x + p${i}.y;\n` +
     (i % 10 ? '' : `const bad${i}: string = v${i};\n`)).join(''), all],
+  ['generic-boxes', 'interface Box<T> { value: T }\n' +
+    'function unbox<T>(box: Box<T>): T { return box.value; }\n' +
+    Array.from({ length: 600 }, (_, i) => {
+      const type = i % 2 ? 'string' : 'number'
+      const value = i % 2 ? "'item" + i + "'" : String(i)
+      return `const box${i}: Box<${type}> = { value: ${value} };\nconst out${i} = unbox(box${i});\n`
+    }).join(''), all],
 ]
 
 function run(cmd, args, cwd, statuses = [0]) {
@@ -76,10 +83,10 @@ function build(dir) {
 }
 
 function verify({ cli, refs }, phase, file) {
-  const isCheck = phase === 'check'
+  const isCheck = phase === 'check' || phase === 'analyze'
   const args = [file, 'input.ts']
   if (isCheck) args.push(JSON.stringify({strict: true, target: 'es2015', skipLibCheck: true}))
-  const want = run(refs[phase], args)
+  const want = run(refs[isCheck ? 'check' : phase], args)
   const got = run(cli, [isCheck ? '--types' : '--' + phase, file], undefined, isCheck ? [0, 2] : [0])
   const normalize = s => phase === 'bind' || isCheck ? s.split('\n').sort().join('\n') : s
   const expected = normalize(want)
@@ -100,7 +107,7 @@ function median(values) {
 
 function measure(bins, phase, file, errors) {
   const samples = { tsb: [], tsgo: [] }
-  let count = phase === 'check' || phase === 'bind' ? errors : undefined
+  let count = phase === 'check' || phase === 'analyze' || phase === 'bind' ? errors : undefined
   // Two blocks in opposite orders, with fresh warmups per process.
   for (const engine of ['tsb', 'tsgo', 'tsgo', 'tsb']) {
     const rows = run(bins[engine], [phase, file, String(warmup + rounds)]).split('\n')
@@ -125,9 +132,10 @@ function print(row) {
   const { workload, phase, tsb, tsgo } = row
   const old = prior?.rows.find(r => r.workload === workload && r.phase === phase)
   const delta = old ? (100 * (tsb.ns / old.tsb.ns - 1)).toFixed(1) + '%' : ''
-  console.log(workload.padEnd(14), phase.padEnd(6),
+  console.log(workload.padEnd(14), phase.padEnd(7),
     ...[tsb, tsgo].map(r => column((r.ns / 1e6).toFixed(3), 9)),
     column((tsb.ns / tsgo.ns).toFixed(2) + 'x', 8),
+    column((tsgo.ns / tsb.ns).toFixed(2) + 'x', 8),
     ...[tsb, tsgo].map(r => column((r.bytes / 1024).toFixed(1), 10)),
     prior ? column(delta, 9) : '')
 }
@@ -146,20 +154,23 @@ try {
   console.log(`${report.cpu} · ${report.blood} · TypeScript ${version} · ${report.go}`)
   if (prior && ['cpu','os','arch','go','blood'].some(k => prior[k] !== report[k]))
     console.warn('Warning: baseline hardware or toolchain differs.')
-  console.log(`Median of ${2 * rounds} warm samples. Ratio = tsb / tsgo time. KiB allocated per pass.`)
+  console.log(`Median of ${2 * rounds} warm samples. Ratio = tsb / tsgo time. Speedup = tsgo / tsb. KiB allocated per pass.`)
   console.log('Parse includes scanning. Bind and check exclude earlier passes.')
-  console.log(withChecker ? 'Checker coverage differs.' : 'Checker unavailable in this checkout.')
-  console.log('Workload       Phase     tsb ms   tsgo ms    Ratio    tsb KiB   tsgo KiB' + (prior ? '  tsb delta' : ''))
+  console.log(withChecker ? 'Analyze includes parse, bind and check. tsgo loads standard libraries, tsb uses a partial intrinsic library.' : 'Checker unavailable in this checkout.')
+  console.log('Workload       Phase      tsb ms   tsgo ms    Ratio  Speedup    tsb KiB   tsgo KiB' + (prior ? '  tsb delta' : ''))
   for (const [workload, source, phases] of workloads) {
     const file = join(dir, workload + '.ts')
     writeFileSync(file, source)
     for (const phase of phases) {
       const errors = verify(bins, phase, file)
       const row = { workload, phase, inputBytes: Buffer.byteLength(source), ...measure(bins, phase, file, errors) }
+      row.speedup = row.tsgo.ns / row.tsb.ns
       print(row)
       report.rows.push(row)
     }
   }
+  const hits = report.rows.filter(r => r.speedup >= 10).length
+  console.log(`At least 10x faster in ${hits} of ${report.rows.length} comparisons.`)
   const json = JSON.stringify(report, null, 2) + '\n'
   if (save) {
     mkdirSync(join(cache, 'baselines'), {recursive: true})

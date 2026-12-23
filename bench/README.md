@@ -12,8 +12,9 @@ make bench COMPARE=before SAVE=after BENCH_ROUNDS=20
 ```
 
 Each row reports median milliseconds per pass, tsb time divided by tsgo time,
-and cumulative KiB allocated per pass. A ratio below 1 means tsb finished
-sooner. With `COMPARE`, a negative delta means tsb took less time than in
+the inverse ratio (speedup), and cumulative KiB allocated per pass.
+A speedup of 10 means tsb took one tenth of the tsgo time. The summary
+counts each workload and phase separately, including slowdowns. With `COMPARE`, a negative delta means tsb took less time than in
 the named run. Repeat on an idle machine before acting on small changes.
 
 The latest complete run is in `.cache/bench/latest.json`. Named snapshots live
@@ -39,12 +40,14 @@ formatting a trace or writing output.
 | Parse | Build a fresh syntax tree, including scanning | Source text |
 | Bind | Build file-local bindings | A new syntax tree for every iteration |
 | Check | Initialize checker state and collect semantic diagnostics | Parsed and bound inputs, including tsgo's in-memory program and library files |
+| Analyze | Create a fresh program from source and collect semantic diagnostics, including parse and bind | Source text, in-memory filesystem and compiler options |
 
 When the checker adapter is available, [the check pass](check.blood.in) is included.
-The check workloads contain 1,000 typed functions or 400 records with 40
-deliberate assignment errors. Front-end measurements also include the upstream
-`parserRealSource11.ts` recovery fixture, 5,000 functions, and a single function
-with 10,000 updates. Scan and parse overlap, so don't sum the four rows.
+The check and analyze workloads include 1,000 and 5,000 typed functions,
+400 records with 40 deliberate assignment errors, and 600 uses of a generic
+interface and function with alternating string and numeric arguments. Front-end measurements also include the upstream
+`parserRealSource11.ts` recovery fixture and a single function
+with 10,000 updates. The phases overlap. Use the analyze row for the combined measurement.
 
 Before timing each row the driver compares normal compiler traces on the same
 input. Scanner and parser traces must match in order. Binder table entries and
@@ -58,6 +61,12 @@ one pass at a time. Memory counters are sampled outside the timers. Blood counts
 current-thread heap traffic and Go counts process-wide heap traffic. These
 numbers measure allocation pressure, not retained memory or peak RSS. Go GC
 can run inside a measured pass.
+
+Analyze times a new in-memory program on every sample. It includes loading
+and binding the bundled TypeScript library in tsgo. tsb currently constructs
+a small intrinsic library in Blood. This makes the analyze ratio particularly
+sensitive to fixed setup costs on small files. Check excludes tsgo program
+construction and measures the checker separately.
 
 The two compilers do different amounts of work. tsb's binder also resolves
 lexical references. tsgo's checker implements more semantics and uses a larger
