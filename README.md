@@ -1,9 +1,11 @@
 # tsb
 
 A TypeScript compiler written from scratch in [Blood](https://github.com/anomalyco/blood).
-The scanner can run independently on TypeScript source. The starter parser and
-emitter support literal expressions, addition, unary minus and simple initialized
-`var` declarations. Type checking and general TypeScript parsing are still ahead.
+The scanner and parser can run independently on TypeScript source. The parser
+builds a syntax tree for declarations, types, expressions and statements, and
+recovers from syntax errors. The JS emitter currently accepts a much smaller
+subset covering literals, addition, unary minus and simple `var` declarations.
+Binding and type checking are still ahead.
 
 ## Start here
 
@@ -18,6 +20,8 @@ make build         # produces ./tsb
 example=$(mktemp -d)
 printf '12+30\n' > "$example/input.ts"
 ./tsb --scan "$example/input.ts"
+printf 'const id = <T>(x: T) => x;\n' > "$example/identity.ts"
+./tsb --parse "$example/identity.ts"
 ./tsb "$example/input.ts"
 ```
 
@@ -25,8 +29,11 @@ The CLI takes one UTF-8 file, writes JS to stdout and reports errors on stderr.
 Exit 0 means success, 1 means a usage or I/O problem, and 3 means unsupported
 syntax. Exit 2 means the compiler emitted JS with TypeScript diagnostics.
 
-`--scan` prints the token stream and lexical errors to stdout. A completed
-scan exits 0 even when it finds invalid source. This mode skips the parser.
+`--scan` prints tokens and lexical errors. `--parse` prints the tree in preorder
+with depth, syntax kind, start and end byte offsets, and selected operators.
+Parser errors follow the tree with a TS code and byte range. Both inspection
+modes exit 0 on a completed traversal, including for invalid source. The
+parser returns 3 if it reaches its nesting limit.
 
 ## Compatibility
 
@@ -35,13 +42,14 @@ Node dependency.
 
 ```sh
 make scanner       # compare token streams with the pinned Go scanner
+make parser        # compare syntax trees and parse errors against TypeScript
 make conformance   # compare compiler diagnostics and emitted JavaScript
 make oracle        # use npm to verify the same cases against tsc 7.1.2
 ```
 
 The first run fetches a shallow bare copy of Microsoft/TypeScript in
 `.cache/typescript.git` and checks its commit. Only `make oracle` needs npm.
-`make scanner` also needs tar and Go with toolchain 1.27 available or automatic
+`make scanner` and `make parser` also need tar and Go with toolchain 1.27 available or automatic
 toolchain downloads enabled. The Go reference runs only in tests. The runners
 never execute emitted JavaScript.
 

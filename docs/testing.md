@@ -61,6 +61,28 @@ The published CLI omits two unresolved-name diagnostics on
 `make oracle` reports that exception and checks the CLI's syntax diagnostics
 and JS. The complete upstream diagnostic baseline remains required for tsb.
 
+## Parser tests
+
+`make parser` builds a [test adapter](../tests/parser.go) for the
+[pinned Microsoft parser](https://github.com/microsoft/TypeScript/tree/v7.1.2/tsc/internal/parser).
+The [runner](../tests/parser.mjs) compares all 819 TypeScript fixtures under
+`conformance/parser` and 44 more async arrow fixtures from the ES5, ES6 and
+ES2017 directories. The upstream compiler runner selects TypeScript files,
+so a standalone `.js` file in the parser directory is excluded. Virtual
+JavaScript files inside selected cases are included.
+
+The runner splits virtual files and passes the same normalized source to both
+parsers. Every file in a fixture must match. It compares preorder node kinds,
+depths, byte spans including leading trivia, declaration kinds, initializer
+presence, unary and type operators, heritage keywords, and ordered syntax
+diagnostic codes and spans. A mismatch, timeout or crash fails the run.
+There is no skip list. Use `./tsb --parse file.ts` to inspect a tree.
+
+These tests do not compare diagnostic wording, every node flag, inferred types,
+symbol resolution, project options or emitted JS. The full compiler comparison
+is separate. Run the local randomized recovery check with
+`blood test -k "arbitrary parser" --seeds 1000`.
+
 ## Adding a compiler case
 
 1. Run `make conformance`. Search the pinned tree, for example
@@ -85,4 +107,4 @@ before adding virtual files or options with multiple values. Keep editor
 tests separate until there is a language service.
 
 To change versions, update the tag and SHA in `tests/upstream.mjs` and the npm version
-in the Makefile together. Move the old cached repo aside and run all three checks.
+in the Makefile together. Move the old cached repo aside and run `make test scanner parser conformance oracle`.

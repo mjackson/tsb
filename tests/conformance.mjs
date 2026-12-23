@@ -22,6 +22,8 @@ const isPending = path => scannerPending.has(basename(path, '.ts'))
 const declarations = 'conformance/parser/ecmascript5/VariableDeclarations/parserVariableDeclaration'
 const required = [
   'compiler/emptyFile.ts',
+  declarations + '5.ts',
+  declarations + '6.ts',
   ...singleFiles.filter(path => !isPending(path)),
   'conformance/es6/binaryAndOctalIntegerLiteral/invalidBinaryIntegerLiteralAndOctalIntegerLiteral.ts',
   ...['binary', 'octal', 'hex'].map(base =>
@@ -32,8 +34,6 @@ const required = [
 ]
 const pending = [
   ...singleFiles.filter(isPending),
-  declarations + '5.ts',
-  declarations + '6.ts',
   'compiler/simpleTestSingleFile.ts',
 ]
 

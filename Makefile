@@ -1,6 +1,6 @@
 BLOOD ?= $(if $(wildcard .cache/blood),.cache/blood,blood)
 
-.PHONY: test build scanner conformance oracle
+.PHONY: test build scanner parser conformance oracle
 
 test:
 	$(BLOOD) check
@@ -19,3 +19,6 @@ oracle:
 
 scanner: build
 	node tests/scanner.mjs
+
+parser: build
+	node tests/parser.mjs

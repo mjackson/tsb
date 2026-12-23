@@ -1,43 +1,13 @@
 // Use TypeScript's scanner in isolation so parser and checker gaps cannot hide lexical regressions.
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { join } from 'node:path'
 import test from 'node:test'
-import { git, read, revision, scannerCases, numericCases } from './upstream.mjs'
+import { buildReference, inputs, scannerCases, numericCases } from './upstream.mjs'
 
-const root = resolve('.cache', 'scanner-' + revision)
-const cwd = join(root, 'tsc')
-const binary = join(root, 'ts-scan')
-if (!existsSync(join(cwd, 'go.mod'))) {
-  mkdirSync(root, { recursive: true })
-  const archive = join(root, 'reference.tar')
-  git('archive', '--output=' + archive, revision, 'tsc/internal', 'tsc/go.mod', 'tsc/go.sum',
-    'LICENSE.txt', 'NOTICE.txt')
-  execFileSync('tar', ['-xf', archive, '-C', root])
-  rmSync(archive)
-}
-copyFileSync('tests/scanner.go', join(cwd, 'scanner.go'))
-execFileSync('go', ['build', '-o', binary, 'scanner.go'], { cwd, stdio: 'inherit' })
-
-function inputs(path) {
-  const units = []
-  let source = ''
-  for (const line of read('tests/cases/' + path).replace(/^\uFEFF/, '').split('\n')) {
-    const option = line.match(/^\/\/\s*@(\w+)\s*:/)
-    if (option) {
-      if (option[1].toLowerCase() === 'filename' && source) {
-        units.push(source)
-        source = ''
-      }
-    } else {
-      if (source) source += '\n'
-      source += line
-    }
-  }
-  return [...units, source]
-}
+const binary = buildReference('scanner')
 
 function compare(name, sources) {
   test(name, t => {
@@ -54,7 +24,7 @@ function compare(name, sources) {
   })
 }
 
-for (const path of [...scannerCases, ...numericCases]) compare(path, inputs(path))
+for (const path of [...scannerCases, ...numericCases]) compare(path, inputs(path).map(unit => unit.source))
 
 const words = execFileSync(binary, ['--keywords'], { encoding: 'utf8' }).trim().split('\n')
 assert.ok(words.includes('source'))

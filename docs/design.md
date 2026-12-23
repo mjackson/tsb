@@ -18,15 +18,18 @@ uses explicit batches at a much larger scale. The default batches suffice here.
 | `syntax/names.blood`, `unicode.blood` | Classify keywords, private names and Unicode identifiers, including escapes. |
 | `syntax/numbers.blood`, `strings.blood` | Decode literals and recover from bad digits and escapes. |
 | `syntax/rescan.blood` | Let a parser reinterpret a slash, template substitution or closing angle bracket in context. |
-| `syntax/ast.blood` | Define half-open spans and the current statement and expression subset. |
-| `syntax/parser.blood` | Consume tokens through EOF. Reject any unsupported suffix. |
+| `syntax/ast.blood` | Define syntax kinds, half-open byte spans and ordered child nodes. |
+| `syntax/parser.blood` | Drive parsing, lookahead and recovery through EOF. |
+| `syntax/expressions.blood`, `operators.blood` | Parse unary, postfix, binary, conditional and assignment expressions by precedence. |
+| `syntax/declarations.blood`, `statements.blood` | Parse declarations, members, blocks, control flow and modules. |
+| `syntax/types.blood` | Parse references, generics, type operators, unions, intersections and signatures. |
 | `diagnostics.blood` | Keep unsupported syntax distinct from source diagnostics. Convert byte offsets to one-based lines and UTF-16 columns. |
 | `emitter.blood` | Borrow the source and syntax tree to print JS. |
 | `binder.blood`, `checker.blood` | Reserved for symbol resolution and type checking. Both are stubs. |
 
 Keep the CLI as the [effect boundary](https://github.com/anomalyco/blood/blob/v0.0.19/docs/guide/effects.md).
-The core borrows source strings and stores byte ranges so it can reuse text without
-copying every token. For multi-file work, introduce a program that owns source
+The parser owns one source copy during parsing. The returned tree stores byte
+ranges into the original input. For multi-file work, introduce a program that owns source
 files and indexes them by file ID. Keep per-file nodes in vectors with stable
 indices. Store symbol and type information separately so checking never needs
 to mutate syntax. Add a filesystem service for module resolution when imports
@@ -43,17 +46,35 @@ Malformed input records diagnostics and advances the cursor. EOF is stable.
 
 The ordinary token stream leaves `>` separate and treats `/` as punctuation.
 The parser can request a rescan when it recognizes a shift, a regular expression
-or a template continuation. The current parser does not yet consume these forms.
+or a template continuation.
 Regex pattern validation, JSX modes and JSDoc-specific tokenization are pending.
 The Unicode 17.0 identifier tables can be regenerated with `node tools/unicode.mjs`
 using a Node build with Unicode 17.0 data.
 
+## Parser contract
+
+`parse(source)` returns an owned tree, comment spans and syntax diagnostics.
+Each node spans its leading trivia through the last token consumed. The
+`start` field points at the first token for source slicing. Missing nodes have
+zero-width spans. An explicit EOF node owns trailing trivia. Ordinary syntax
+errors allow the parser to continue to the next statement or list element.
+A progress check consumes an unexpected token if recovery stalls.
+
+Recursive descent handles statements, declarations and types. Expression
+precedence separates comma expressions from argument and initializer lists.
+Separate lookahead scanners resolve ambiguous prefixes without adding
+speculative errors to the result. Parsing is guarded at 96 recursive production
+levels and 512 steps in left-nested chains. The parser reports a limit instead
+of returning a truncated tree.
+
+JavaScript parse inspection reads basic leading JSDoc `@type` annotations
+on variable declarations. Full JSDoc parsing and JSX are still pending.
+The compiler performs empty declaration list and trailing comma checks
+after parsing. Emit rejects syntax outside its supported subset.
+
 ## Next milestones
 
-1. **Declarations and recovery.** Extend simple initialized `var` statements
-   with `let`, `const`, declaration lists, type annotations and expression nodes.
-   Recover at statement boundaries and guarantee progress on invalid input.
-   Test missing declarators and trailing commas.
+1. **Binding.** Assign local symbols and resolve names across nested scopes.
 2. **A typed program.** Bind local names, check primitive assignments and erase
    annotations during emit. The upstream
    [simpleTestSingleFile.ts](https://github.com/microsoft/TypeScript/blob/v7.1.2/tsc/testdata/tests/cases/compiler/simpleTestSingleFile.ts)

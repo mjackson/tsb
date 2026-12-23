@@ -1,6 +1,7 @@
+import { basename, join, resolve } from 'node:path'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, rmSync } from 'node:fs'
 
 export const version = '7.1.2'
 export const revision = '715a8bf8d11b6ffac48be74167ea8caefa09e7a7'
@@ -32,3 +33,49 @@ export const numericCases = cases('conformance/es6/binaryAndOctalIntegerLiteral'
   'conformance/parser/ecmascript2021/numericSeparators')
 assert.equal(scannerCases.length, 35, 'review scanner fixture set when changing TypeScript versions')
 assert.equal(numericCases.length, 16, 'review numeric fixture set when changing TypeScript versions')
+
+export const parserCases = cases('conformance/parser')
+assert.equal(parserCases.length, 819, 'review parser fixture set when changing TypeScript versions')
+
+export const asyncArrowCases = cases(...['es5', 'es6', 'es2017'].map(target =>
+  'conformance/async/' + target + '/asyncArrowFunction'))
+assert.equal(asyncArrowCases.length, 44)
+
+export function buildReference(name) {
+  const root = resolve('.cache', 'scanner-' + revision)
+  const cwd = join(root, 'tsc')
+  const binary = join(root, 'ts-' + name)
+  if (!existsSync(join(cwd, 'go.mod'))) {
+    mkdirSync(root, { recursive: true })
+    const archive = join(root, 'reference.tar')
+    git('archive', '--output=' + archive, revision, 'tsc/internal', 'tsc/go.mod', 'tsc/go.sum',
+      'LICENSE.txt', 'NOTICE.txt')
+    execFileSync('tar', ['-xf', archive, '-C', root])
+    rmSync(archive)
+  }
+  copyFileSync('tests/' + name + '.go', join(cwd, name + '.go'))
+  execFileSync('go', ['build', '-o', binary, name + '.go'], { cwd, stdio: 'inherit' })
+  return binary
+}
+
+export function inputs(path) {
+  const units = []
+  let name = basename(path)
+  let source = ''
+  let virtual = false
+  for (const line of read('tests/cases/' + path).replace(/^\uFEFF/, '').split('\n')) {
+    const option = line.match(/^\/\/\s*@(\w+)\s*:\s*(.*)/)
+    if (option) {
+      if (option[1].toLowerCase() === 'filename') {
+        if (virtual || source) units.push({ name, source })
+        name = basename(option[2].trim())
+        virtual = true
+        source = ''
+      }
+    } else {
+      if (source) source += '\n'
+      source += line
+    }
+  }
+  return [...units, { name, source }]
+}
