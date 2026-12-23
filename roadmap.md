@@ -36,14 +36,14 @@ services such as completion and rename can build on the compiler separately.
 
 | Area | Result | What the comparison covers |
 | --- | ---: | --- |
-| Blood | 356/356 | Unit, property, formal contract, and zero-alloc `@budget` tests, plus a clean check and 0 lint findings |
+| Blood | 364/364 | Unit, property, formal contract, and zero-alloc `@budget` tests, plus a clean check and 0 lint findings |
 | Scanner | 55/55 | Token, lexical diagnostic and focused scanner checks |
 | Parser | 894/894 | 819 parser fixtures, 44 async arrow fixtures and 31 type fixtures with interpolation |
 | JSX parser | 209/209 | 3 TSX type fixtures and 206 of 206 JSX fixtures, including all virtual files |
 | Binder | 1,292/1,292 | File-local symbol tables and binding diagnostics |
-| Full corpus front end | 12,133/13,213 | 16,279 of 17,469 virtual sources matched both parser and binder |
+| Full corpus front end | 12,139/13,213 | 16,285 of 17,469 virtual sources matched both parser and binder |
 | Checker | 677/845 | 668/836 single-file and 9/9 multi-file configurations |
-| Additional semantic checks | 887/1,156 | Classes, interfaces (64/69), control flow, enums (14/14), internal modules (77/77), async (185/185) and generators (`678/892` matching fixtures, including 209 matches with empty traces) |
+| Additional semantic checks | 892/1,156 | Classes, interfaces (69/69), control flow, enums (14/14), internal modules (77/77), async (185/185) and generators (`683/892` matching fixtures, including 209 matches with empty traces) |
 | Program | 80/80 | Additional project comparisons against one tsgo program per case |
 | Standard libraries | 116/116 | Parser and binder comparisons for every bundled declaration file, plus 13 full declaration graphs |
 | Project CLI | 65/65 | Configuration, runtime behavior, diagnostics, source maps, stale cleanup, `stripInternal` and error handling |
@@ -439,6 +439,10 @@ a source checkout, Go or Node.js installed.
   and namespace grammar. JavaScript output is tested separately.
 - [x] Match all 185 pinned `conformance/async` fixtures (with 0 incomplete
   checks across all 1,156 semantic and 845 checker configurations).
+- [x] Match all 69 pinned `conformance/interfaces` fixtures (closing
+  declaration merging across ambient modules and `declare global`, optional
+  chain heritage `TS2499`, intersection/array/tuple/`typeof` bases,
+  inherited index checks, and predefined-name / type-literal recovery).
 - [ ] Bring the full pinned corpus into CI. The [inventory](docs/testing.md)
   contains 5,948 conformance and 7,265 compiler regression input files.
   Expand each into its applicable configurations and account for upstream

@@ -27,10 +27,33 @@ priv fn constructed_instance_type(c: Checker, ty: u64) -> u64 {
 
 // Resolve a base with the type arguments in the derived declaration's scope.
 // Instantiation leaves the shared base declaration unchanged.
+priv fn has_optional_chain(n: Node) -> bool {
+    if n.kind != .PropertyAccessExpression { return false }
+    if has_child(n, .QuestionDotToken) { return true }
+    !n.children.is_empty() && has_optional_chain(n.children[0])
+}
+
+priv fn invalid_interface_base(c: Checker, ty: u64, depth: u64 = 0) -> bool {
+    if depth >= 32 { return false }
+    let u = underlying(c, ty)
+    if u == BAD || u == ANY || u == OBJECT { return false }
+    let t = c.arena[u]
+    if t.form == .Intersection {
+        return for part in t.parts {
+            if invalid_interface_base(c, part, depth + 1) { break true }
+        } else { false }
+    }
+    t.form is .Union | .Parameter | .Literal | .Template | .Intrinsic
+}
+
 priv fn base_type(mut c: Checker, n: Node, base: Node, mut constructor: u64) -> u64 {
     if base.children.is_empty() { return BAD }
     let key = base.children[0]
     if key.kind == .NullKeyword { return BAD }
+    if n.kind == .InterfaceDeclaration && has_optional_chain(key) {
+        problem(mut c, base, 2499, "An interface can only extend an identifier/qualified-name with optional type arguments.")
+        return BAD
+    }
     let name = spelling(c.text, key)
     if key.kind == .QualifiedName { return type_reference(mut c, base) }
     if name == "Array" || name == "ReadonlyArray" { return type_reference(mut c, base) }
@@ -74,13 +97,19 @@ priv fn base_type(mut c: Checker, n: Node, base: Node, mut constructor: u64) -> 
         } else { problem(mut c, key, 2304, "Cannot find name '$name'.") }
         return BAD
     }
-    if base.children.len() == 1 && c.arena[id].generics.is_empty() { return id }
-    if key.kind == .PropertyAccessExpression && !c.arena[id].generics.is_empty() {
-        let args: Vec<u64> = []
-        for i in 1..base.children.len() { args.push(read_type(mut c, base.children[i])) }
-        return apply_arguments(mut c, base, id, c.arena[id].name.clone(), move args, 1)
+    let result = if base.children.len() == 1 && c.arena[id].generics.is_empty() { id }
+        else if key.kind == .PropertyAccessExpression && !c.arena[id].generics.is_empty() {
+            let args: Vec<u64> = []
+            for i in 1..base.children.len() { args.push(read_type(mut c, base.children[i])) }
+            apply_arguments(mut c, base, id, c.arena[id].name.clone(), move args, 1)
+        } else {
+            type_reference(mut c, base)
+        }
+    if n.kind == .InterfaceDeclaration && result != BAD && invalid_interface_base(c, result) {
+        problem(mut c, key, 2312, "An interface can only extend an object type or intersection of object types with statically known members.")
+        return BAD
     }
-    type_reference(mut c, base)
+    result
 }
 
 // A derived class without an explicit constructor forwards the base
@@ -111,6 +140,53 @@ priv fn forward_constructors(mut c: Checker, id: u64, ctor: u64, parent: u64, pa
     }
 }
 
+priv fn collect_base_fields(c: Checker, base: u64, mut out: Vec<Field>, depth: u64 = 0) {
+    if depth >= 32 { return }
+    let p = underlying(c, base)
+    if p == BAD { return }
+    let t = c.arena[p]
+    match t.form {
+        .Intersection => {
+            for part in t.parts { collect_base_fields(c, part, mut out, depth + 1) }
+        },
+        .Record | .Enum => {
+            for f in t.fields { out.push(f.clone()) }
+        },
+        .ClassValue => {
+            for f in t.fields { out.push(f.clone()) }
+            let inst = c.arena[t.base]
+            if inst.form == .Record {
+                let has_proto = for f in t.fields { if f.name == "prototype" { break true } } else { false }
+                if !has_proto { out.push(Field { name: "prototype", ty: t.base }) }
+            } else if inst.form == .Enum {
+                let numeric = for m in inst.fields {
+                    if c.arena[m.ty].base == NUMBER { break true }
+                } else { false }
+                if numeric { out.push(Field { name: "[number]", ty: STRING, readonly: true }) }
+            }
+        },
+        .Namespace => {
+            if c.module_members.get_view(p) is .Some(exports) {
+                for name in exports.keys_view() {
+                    let sym = exports.lookup(name) ?? 0
+                    if c.values[sym] is .Some(v) {
+                        out.push(Field { name: name.clone(), ty: v })
+                    }
+                }
+            }
+        },
+        .Array => {
+            out.push(Field { name: "length", ty: NUMBER })
+            out.push(Field { name: "[number]", ty: t.base })
+        },
+        .Tuple => {
+            for i in 0..t.parts.len() { out.push(Field { name: "$i", ty: t.parts[i] }) }
+            out.push(Field { name: "length", ty: NUMBER })
+        },
+        _ => {},
+    }
+}
+
 priv fn inherit_members(mut c: Checker, id: u64, base: u64) {
     let parent = underlying(c, base)
     if parent == BAD || parent == id { return }
@@ -120,10 +196,21 @@ priv fn inherit_members(mut c: Checker, id: u64, base: u64) {
         return
     }
     if c.arena[parent].form == .Array {
-        c.arena[id].array_element = c.arena[parent].base
+        let elem = c.arena[parent].base
+        c.arena[id].array_element = elem
+        let extra = [Field { name: "length", ty: NUMBER }, Field { name: "[number]", ty: elem }]
+        for field in extra {
+            let exists = for f in c.arena[id].fields { if f.name == field.name { break true } } else { false }
+            if !exists { c.arena[id].fields.push(field.clone()) }
+        }
         return
     }
-    let size = c.arena[parent].fields.len()
+    let collected: Vec<Field> = []
+    if c.arena[parent].form is .Tuple | .ClassValue | .Namespace {
+        collect_base_fields(c, parent, mut collected)
+    }
+    let use_collected = !collected.is_empty()
+    let size = if use_collected { collected.len() } else { c.arena[parent].fields.len() }
     let original = c.arena[id].fields.len()
     // Long prototype chains in the DOM repeatedly grow the same table.
     // Reserve the inherited group before appending fields and overloads.
@@ -137,7 +224,7 @@ priv fn inherit_members(mut c: Checker, id: u64, base: u64) {
     let receiver = c.arena[id].self_id
     let mapping: Map<u64,u64> = Map.new()
     for i in 0..size {
-        let field = c.arena[parent].fields[i].clone()
+        let field = if use_collected { collected[i].clone() } else { c.arena[parent].fields[i].clone() }
         if !field.name.is_empty() {
             // Only an override present before this base was visited masks
             // the inherited group. Retain later signatures in the same group.
@@ -236,19 +323,22 @@ priv fn check_abstract_members(mut c: Checker, n: Node) {
 
 priv fn check_base(mut c: Checker, n: Node, id: u64, base: u64, implements_interface: bool, mut reported_2320: bool) {
     let parent = underlying(c, base)
-    if parent == BAD || parent == id || c.arena[parent].form != .Record { return }
+    if parent == BAD || parent == id { return }
+    let required_fields: Vec<Field> = []
+    collect_base_fields(c, base, mut required_fields)
+    if required_fields.is_empty() { return }
     let owner = name_index(n)
     if owner >= n.children.len() { return }
     let name = n.children[owner]
     let child_name = type_name(c, id)
     let base_name = type_name(c, base)
-    let weak = !c.arena[parent].fields.is_empty() && !c.arena[id].fields.is_empty()
+    let weak = !c.arena[id].fields.is_empty()
     let mismatch = false
     let own_mismatch = false
     let base_mismatch = false
     let member_error = false
     let concrete = n.kind == .ClassDeclaration && !has_child(n,.AbstractKeyword)
-    for required in c.arena[parent].fields.clone() {
+    for required in required_fields {
         // A derived private identifier introduces its own slot even when
         // the base class has a private identifier with the same spelling.
         if !implements_interface && required.private_owner != BAD && required.name.starts_with("@#") { continue }
