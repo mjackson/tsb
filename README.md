@@ -172,7 +172,8 @@ loaded files, each group of `--types` records starts with `file` followed
 by a JSON-quoted path. Strict nulls,
 implicit-any diagnostics and property initialization checks default to on.
 To disable individual checks, use `--strictNullChecks=false`,
-`--noImplicitAny=false` or `--strictPropertyInitialization=false` before
+`--noImplicitAny=false`, `--useUnknownInCatchVariables=false` or
+`--strictPropertyInitialization=false` before
 the filename. The checker can still miss errors on unsupported language
 features. Use `tsc` for authoritative results.
 

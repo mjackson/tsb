@@ -219,3 +219,18 @@ test('strict and loose null checks preserve residual alias names and types', () 
       if (u == null) { const i = u; } else { const j = u; }
     }`
 }))
+
+test('catch annotations and aliased typeof guards match tsgo through writes', () => compare({
+  'guards.ts':`
+    try {} catch (value) {
+      const ok = typeof value === "string";
+      if (ok) { const s = value; }
+      value = 0;
+      if (ok) { value.toUpperCase(); }
+    }
+    try {} catch (error: any) { const a = error; }
+    try {} catch (error: unknown) { const u = error; }
+    try {} catch (error: string) { const bad = error; }
+    try {} catch (error = 3) {}
+  `
+}))

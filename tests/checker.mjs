@@ -11,7 +11,7 @@ const root = join('.cache', 'checker-' + revision)
 mkdirSync(root, { recursive: true })
 const runner = readFileSync('tests/checker.go')
 const names = ['jsx', 'allowJs', 'checkJs', 'target', 'strict', 'noImplicitAny', 'strictNullChecks', 'strictPropertyInitialization',
-  'noImplicitThis', 'useDefineForClassFields', 'lib', 'module', 'allowUnreachableCode',
+  'noImplicitThis', 'useUnknownInCatchVariables', 'useDefineForClassFields', 'lib', 'module', 'allowUnreachableCode',
   'strictBindCallApply', 'exactOptionalPropertyTypes', 'experimentalDecorators', 'emitDecoratorMetadata',
   'allowUnusedLabels', 'esModuleInterop']
 function config(source) {
@@ -73,7 +73,7 @@ function addTsx(path, unit, options, flags) {
 }
 function addCase(path, raw, units, options, suffix) {
   const strict = options.strict ?? true
-  const flags = ['strictNullChecks', 'noImplicitThis', 'noImplicitAny', 'strictPropertyInitialization']
+  const flags = ['strictNullChecks', 'noImplicitThis', 'noImplicitAny', 'strictPropertyInitialization', 'useUnknownInCatchVariables']
     .filter(k => !(options[k] ?? strict)).map(k => '--' + k + '=false')
   if (options.exactOptionalPropertyTypes) flags.push('--exactOptionalPropertyTypes')
   if (units.length === 1 && units[0].name.endsWith('.tsx')) return addTsx(path,units[0],options,flags)

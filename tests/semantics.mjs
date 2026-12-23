@@ -31,9 +31,9 @@ const pending = {}
 const totals = {inputs:files.length,configurations:0,diagnostics:0,types:0,combined:0,negative:0,incomplete:0,empty:0}
 const supported = ['strict','target','module','allowJs','checkJs','jsx','lib','strictNullChecks',
   'strictPropertyInitialization','noImplicitAny','skipLibCheck','declaration','noEmitOnError','noEmit',
-  'outDir','declarationMap','sourceMap']
+  'outDir','declarationMap','sourceMap','useUnknownInCatchVariables']
 const referenceOnly = ['experimentalDecorators','noUnusedLocals','esModuleInterop','isolatedModules',
-  'allowUnreachableCode','importHelpers','useDefineForClassFields','useUnknownInCatchVariables','skipDefaultLibCheck']
+  'allowUnreachableCode','importHelpers','useDefineForClassFields','skipDefaultLibCheck']
 const names = [...supported,...referenceOnly]
 
 function variants(settings) {

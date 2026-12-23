@@ -1028,3 +1028,19 @@ test('incremental JS reuse still regenerates type-dependent declarations and mis
   assert.match(p.read('dist/view.js'),/!value/)
   assert.deepEqual(JSON.parse(p.read('dist/view.js.map')).sourcesContent,[p.read('src/view.ts')])
 })
+
+test('useUnknownInCatchVariables defaults to strict independently of noImplicitAny', t => {
+  const p = project(t, {
+    'app.ts':'try {} catch (err) { err.message; }'
+  })
+  for (const [strict, override, unknown] of [[true,undefined,true],[false,undefined,false],
+    [false,true,true],[true,false,false]]) {
+    p.write('tsconfig.json',{compilerOptions:{strict,noImplicitAny:!strict,useUnknownInCatchVariables:override,
+      skipLibCheck:true,incremental:true,noEmit:true,lib:['es5']},files:['app.ts']})
+    const code = unknown ? 2 : 0
+    const actual = p.run(tsb,['-p','.'],code).stderr
+    assert.equal(actual,p.run(tsc,['-p','.', '--pretty','false','--tsBuildInfoFile','ref.tsbuildinfo'],code).stdout)
+    if (unknown) assert.match(actual, strict ? /TS18046/ : /TS2339/)
+    assert.equal(JSON.parse(p.run(tsb,['-p','.','--showConfig']).stdout).compilerOptions.useUnknownInCatchVariables,unknown)
+  }
+})
