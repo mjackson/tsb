@@ -1,0 +1,112 @@
+// Assemble and test a relocatable native compiler for the build host.
+// Package only the pinned declarations. Never include a user's local cache.
+import assert from 'node:assert/strict'
+import { execFileSync, spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync,
+  renameSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
+import { basename, delimiter, dirname, join, resolve } from 'node:path'
+import { tmpdir } from 'node:os'
+import { gzipSync } from 'node:zlib'
+import { git, revision } from '../tests/upstream.mjs'
+
+const version = readFileSync('package.blood', 'utf8').match(/version:\s*"([^"]+)"/)[1]
+assert.match(version, /^\d+\.\d+\.\d+$/)
+const name = 'tsb-' + version + '-' + process.platform + '-' + process.arch
+const compiler = process.env.BLOOD || 'blood'
+const tool = compiler.includes('/') ? compiler :
+  process.env.PATH.split(delimiter).map(dir => join(dir,compiler)).find(file => existsSync(file))
+const home = process.env.BLOOD_HOME || dirname(realpathSync(tool))
+const dist = resolve('.cache/dist')
+mkdirSync(dist,{recursive:true})
+const temp = mkdtempSync(join(dist,'.build-'))
+const test = mkdtempSync(join(tmpdir(),'tsb-install-'))
+const root = join(temp,name)
+const bin = join(root,'bin','tsb')
+const options = {timeout:120000,maxBuffer:64*1024*1024}
+const files = ['bin/tsb']
+function put(file, bytes) {
+  const path = join(root,file)
+  mkdirSync(dirname(path),{recursive:true})
+  writeFileSync(path,bytes)
+  files.push(file)
+}
+
+function smoke() {
+  const checkout = join(test,name)
+  const executable = join(checkout,'bin','tsb')
+  const cwd = join(test,'application')
+  mkdirSync(cwd)
+  function write(file,source) {
+    const path = join(cwd,file)
+    mkdirSync(dirname(path),{recursive:true})
+    writeFileSync(path,typeof source === 'string' ? source : JSON.stringify(source))
+  }
+  function run(args, expected = 0, viaPath = false) {
+    const env = { PATH:viaPath ? dirname(executable) : '', HOME:test, TMPDIR:test }
+    const r = spawnSync(viaPath ? 'tsb' : executable, args, {...options,cwd,env,encoding:'utf8'})
+    assert.ifError(r.error)
+    assert.equal(r.status,expected,r.stderr || r.stdout)
+    return r
+  }
+  assert.equal(run(['--version']).stdout.trim(),'tsb ' + version)
+  write('package.json', {type:'module'})
+  write('tsconfig.json',{compilerOptions:{rootDir:'src',outDir:'out',strict:true,sourceMap:true,
+    declaration:true, noEmitOnError:true}, files:['src/main.ts']})
+  write('src/read.ts','export function read(n: number) { return n + 1; }')
+  write('src/main.ts', "import {read} from './read.js'; console.log(read(41));")
+  const result = run(['-p','.', '--listFiles'])
+  assert.ok(result.stdout.includes('lib/tsb/lib.es2026.full.d.ts'),result.stdout)
+  assert.equal(execFileSync(process.execPath,['out/main.js'],{...options,cwd,encoding:'utf8'}),'42\n')
+  assert.equal(readFileSync(join(cwd,'out/read.d.ts'),'utf8'),'export declare function read(n: number): number;\n')
+  assert.deepEqual(JSON.parse(readFileSync(join(cwd,'out/read.js.map'))).sources,['../src/read.ts'])
+  assert.ok(existsSync(join(checkout,'lib/tsb/lib.dom.d.ts.tsb-index')))
+  const listed = run(['--noEmit','--skipLibCheck','--listFiles'],0,true)
+  assert.ok(listed.stdout.includes('lib/tsb/lib.es2026.full.d.ts'))
+  const prior = readFileSync(join(cwd,'out/main.js'),'utf8')
+  write('src/main.ts', "import {read} from './read.js'; console.log(read('bad'));")
+  assert.match(run(['-p','.'],2).stderr,/src\/main\.ts.*TS2345/)
+  assert.equal(readFileSync(join(cwd,'out/main.js'),'utf8'),prior)
+  console.log('Relocated compiler passed version, PATH, default libraries, execution, declarations, maps and noEmitOnError.')
+}
+
+try {
+  mkdirSync(dirname(bin),{recursive:true})
+  execFileSync(tool,['build','--release','-o',bin],{...options,stdio:'inherit'})
+  const libs = 'tsc/internal/bundled/libs'
+  const paths = git('ls-tree','-r','--name-only',revision,libs).trim().split('\n')
+    .filter(path => /^lib.*\.d\.ts$/.test(basename(path)))
+  assert.equal(paths.length,116)
+  for (const path of paths) {
+    const file = 'lib/tsb/' + basename(path)
+    const text = git('show',revision + ':' + path)
+    put(file,text)
+    if (Buffer.byteLength(text) >= 65536) put(file + '.tsb-index',execFileSync(bin,['--index-lib',join(root,file)],options))
+  }
+  for (const file of ['LICENSE.txt','NOTICE.txt']) put('lib/tsb/' + file,git('show',revision + ':' + file))
+  for (const file of ['LICENSE','THIRD-PARTY-NOTICES.md']) put('share/doc/tsb/blood/' + file,readFileSync(join(home,file)))
+  put('share/doc/tsb/README.md',readFileSync('README.md'))
+  put('share/doc/tsb/roadmap.md',readFileSync('roadmap.md'))
+  for (const file of files) {
+    chmodSync(join(root,file),file === 'bin/tsb' ? 0o755 : 0o644)
+    utimesSync(join(root,file),0,0)
+  }
+  const bsd = execFileSync('tar',['--version'],{encoding:'utf8'}).includes('bsdtar')
+  const owners = bsd ? ['--uid','0','--gid','0','--uname','root','--gname','root'] :
+    ['--owner=0','--group=0','--numeric-owner']
+  const tar = execFileSync('tar',['--format','ustar',...owners,'-cf','-',...files.sort().map(f => name+'/'+f)],
+    {...options,cwd:temp,env:{...process.env,COPYFILE_DISABLE:'1'}})
+  const archive = name + '.tar.gz'
+  const bytes = gzipSync(tar,{level:9})
+  writeFileSync(join(temp,archive),bytes)
+  execFileSync('tar',['-xzf',join(temp,archive),'-C',test],options)
+  assert.deepEqual(readdirSync(test),[name])
+  smoke()
+  const digest = createHash('sha256').update(bytes).digest('hex')
+  writeFileSync(join(temp,archive+'.sha256'),digest + '  ' + archive + '\n')
+  for (const file of [archive,archive+'.sha256']) renameSync(join(temp,file),join(dist,file))
+  console.log(digest,join(dist,archive))
+} finally {
+  rmSync(temp,{recursive:true,force:true})
+  rmSync(test,{recursive:true,force:true})
+}

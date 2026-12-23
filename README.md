@@ -31,6 +31,19 @@ printf 'const answer = 42;\n' > "$example/value.ts"
 ./tsb "$example/input.ts"
 ```
 
+## Build a standalone package
+
+`make package` creates and tests a native archive for the build host and
+writes it with a SHA-256 checksum in `.cache/dist`. Packaging needs Blood,
+Git, Node.js and tar. Set `BLOOD_HOME` to the directory containing Blood's
+`LICENSE` and `THIRD-PARTY-NOTICES.md` if they are stored separately from
+the compiler. Extract the archive and keep `bin` and `lib` together. Run
+`bin/tsb --version` or add its `bin` directory to your search path.
+
+The package includes the pinned TypeScript declarations and their notices.
+The compiler runs without Blood, Go or Node.js. Running the generated
+JavaScript requires a suitable JavaScript runtime.
+
 ## Compile a project
 
 ```sh
@@ -72,8 +85,7 @@ interfaces, aliases, variables, classes and enums. It can miss dependencies
 on private or imported types. Check a separate consumer before publishing.
 
 Project builds use the standard library graph for the configured target.
-The default target is ES2026. Run `make libraries` before building a project
-from a source checkout. Use `--lib` to override the graph or `--noLib` to
+The default target is ES2026. A source checkout needs `make libraries` once. Use `--lib` to override the graph or `--noLib` to
 supply your own global definitions. Use `--traceResolution` to inspect imports.
 
 Project emit preserves modern JavaScript syntax. Target-specific lowering,

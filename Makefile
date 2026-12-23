@@ -50,3 +50,7 @@ libraries: build
 .PHONY: bench-build
 bench-build: oracle-bin libraries
 	BLOOD="$(BLOOD)" node bench/build.mjs
+
+.PHONY: package
+package:
+	BLOOD="$(BLOOD)" node tools/package.mjs

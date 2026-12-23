@@ -159,7 +159,7 @@ type fixtures and expand to checker cases outside `conformance/types`.
   libraries and `noLib`, and diagnose missing global types. Compare file lists
   against tsgo for the default target, ES2015, ES2022, ES2026 and ESNext.
 - [ ] Complete application reference directives and library overrides.
-  Ship the selected declarations and required notices with releases.
+  Verify platform-specific package installation and upgrades.
 - [ ] Make standard declarations the normal source of built-in signatures.
   Retain compiler-specific behavior only where the language requires it.
 
@@ -264,9 +264,11 @@ and declaration maps with tsgo across ESM, CommonJS and JSX examples.
   composite builds, build ordering, clean and forced rebuilds.
 - [ ] Handle edits, deletions, renames, changed configuration and dependency
   updates, including previously unresolved imports that become available.
-- [ ] Package native binaries and libraries for supported platforms. Add
-  CI, reproducible release builds, version reporting, installation tests,
-  licensing notices and migration documentation.
+- [x] [Package the host binary](tools/package.mjs) with version reporting,
+  declarations, indexes and notices. Extract the archive outside the source
+  tree and run the compiler without developer tools on the search path.
+- [ ] Verify supported platforms in CI, establish reproducible builds across
+  independent machines, review release licensing and publish migration docs.
 
 **Acceptance check.** Incremental and watch results agree with clean builds
 after each edit. A packaged compiler builds the acceptance projects without
@@ -334,7 +336,7 @@ correctness gates in force throughout optimization.
 Run from the repository root with the [documented prerequisites](README.md).
 
 ```sh
-make test build
+make test build package
 make scanner parser binder checker
 make program libraries project conformance oracle
 make bench-build SAVE=before-change BENCH_ROUNDS=20
