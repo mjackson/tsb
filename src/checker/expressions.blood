@@ -9,6 +9,10 @@ priv fn value_of(mut c: Checker, n: Node, read: bool) -> u64 {
         }
         return ty
     }
+    if c.initializing.contains(symbol) {
+        c.circular.insert(symbol)
+        return ANY
+    }
     if c.forward.lookup(symbol) is .Some(future) {
         if future.depth == c.function_depth {
             if ((c.flags.lookup(symbol) ?? 0) & BLOCK_VAR) != 0 {
@@ -63,11 +67,24 @@ priv fn infer_node(mut c: Checker, n: Node, expected: u64) -> u64 {
         .ParenthesizedExpression => infer(mut c, n.children[0], expected),
         .ConditionalExpression => {
             let condition_ty = infer(mut c, n.children[0], BAD)
+            check_truth_test(mut c, n.children[0])
             if c.arena[condition_ty].form == .Function && n.children[0].kind == .Identifier {
                 problem(mut c, n.children[0], 2774, "This condition will always return true since this function is always defined. Did you mean to call it instead?")
             }
+            let saved = c.values.clone()
+            let unassigned = c.unassigned.clone()
+            let cond = n.children[0]
+            narrow(mut c, cond, true)
+            if cond.kind == .FalseKeyword { c.unassigned = Set.new() }
             let yes = infer(mut c, n.children[2], expected)
+            c.values = saved.clone()
+            narrow(mut c, cond, false)
+            let after_yes = std.mem.replace(mut c.unassigned, move unassigned)
+            if cond.kind == .TrueKeyword { c.unassigned = Set.new() }
             let no = infer(mut c, n.children[4], expected)
+            let after_no = std.mem.take(mut c.unassigned)
+            c.unassigned = Set.union(move after_yes, move after_no)
+            c.values = move saved
             union_of(mut c, [yes, no])
         },
         .BinaryExpression if n.children[1].kind == .PlusToken => addition_chain(mut c, n),
@@ -80,6 +97,9 @@ priv fn infer_node(mut c: Checker, n: Node, expected: u64) -> u64 {
         .PrefixUnaryExpression | .PostfixUnaryExpression => {
             let t = infer(mut c, n.children[0], BAD)
             if n.operator == "!" { return BOOLEAN }
+            if (n.operator == "++" || n.operator == "--") && invalid_arithmetic(c, t) {
+                problem(mut c, n.children[0], 2356, "An arithmetic operand must be of type 'any', 'number', 'bigint' or an enum type.")
+            }
             if n.operator == "-" && c.arena[t].form == .Literal && c.arena[t].base == NUMBER {
                 let name = "-${c.arena[t].name}"
                 return literal_type(mut c, NUMBER, move name)
@@ -95,7 +115,8 @@ priv fn infer_node(mut c: Checker, n: Node, expected: u64) -> u64 {
             let ty = n.children[i]
             let expr = n.children[1 - i]
             if ty.kind == .TypeReference && spelling(c.text, ty) == "const" {
-                return infer(mut c, expr, BAD)
+                let literal = infer(mut c, expr, BAD)
+                return regular_literal(mut c, literal)
             }
             let to = read_type(mut c, ty)
             let actual = infer(mut c, expr, to)
@@ -103,7 +124,7 @@ priv fn infer_node(mut c: Checker, n: Node, expected: u64) -> u64 {
                 assignment(mut c, to, actual, ty, 1360)
                 return actual
             }
-            if !overlaps(c, to, actual, 0) {
+            if !overlaps(c, to, actual, 0) && !assertion_overlap(c, to, actual) {
                 problem(mut c, n, 2352, "Conversion of type '${type_name(c, actual)}' to type '${type_name(c, to)}' may be a mistake because neither type sufficiently overlaps with the other.")
             }
             to
@@ -113,6 +134,15 @@ priv fn infer_node(mut c: Checker, n: Node, expected: u64) -> u64 {
         .ArrayLiteralExpression => {
             let entries: Vec<u64> = []
             let target = underlying(c, expected)
+            if c.arena[target].form == .Intersection {
+                for part in c.arena[target].parts {
+                    if c.arena[underlying(c, part)].form == .Tuple {
+                        target = underlying(c, part)
+                        break
+                    }
+                }
+            }
+            if c.arena[target].form == .Parameter { target = underlying(c, c.arena[target].base) }
             let tuple = c.arena[target].form == .Tuple
             for i in 0..n.children.len() {
                 let context = if tuple && i < c.arena[target].parts.len() { c.arena[target].parts[i] }
@@ -158,28 +188,52 @@ priv fn without_null(mut c: Checker, id: u64) -> u64 {
     if nullable(t) { return NEVER }
     if c.arena[t].form != .Union { return id }
     let parts = [v for v in c.arena[t].parts if !nullable(v)]
+    if parts.len() == c.arena[t].parts.len() { return id }
     union_of(mut c, parts)
 }
 
 priv fn object_type(mut c: Checker, n: Node, expected: u64) -> u64 {
-    let obj = Type { form: .Record }
+    let objects: Vec<Type> = [Type { form: .Record }]
+    let invalid = false
     let seen: Map<str,u64> = Map.new()
     let spread_object = has_child(n, .SpreadAssignment)
     for position in 0..n.children.len() {
         let p = n.children[position]
         if p.kind == .SpreadAssignment {
-            let spread = underlying(c, infer(mut c, p.children[0], BAD))
-            if spread == ANY { return ANY }
-            let fields: Vec<Field> = []
-            for field in c.arena[spread].fields {
-                let part = field.clone()
-                part.readonly = false
-                fields.push(move part)
+            let value = infer(mut c, p.children[0], BAD)
+            let spread = underlying(c, value)
+            if spread == ANY || spread == BAD {
+                invalid = true
+                continue
             }
-            for field in move obj.fields {
-                if field_of(c, spread, field.name).is_none() { fields.push(move field) }
+            let sources = spread_sources(c, spread, 0)
+            if sources.is_empty() {
+                problem(mut c, p, 2698, "Spread types may only be created from object types.")
+                invalid = true
+                continue
             }
-            obj.fields = move fields
+            if objects.len() * sources.len() > 128 {
+                unsupported(mut c, p)
+                return BAD
+            }
+            let next: Vec<Type> = []
+            for source in sources {
+                for obj in objects { next.push(merge_spread(mut c, obj, source)) }
+            }
+            objects = move next
+            if c.options.strict_nulls {
+                let keys = [k.clone() for k in seen.keys_view()]
+                for k in keys {
+                    let definite = for source in sources {
+                        let member = for field in source.fields { if field.name == k && !field.optional { break true } } else { false }
+                        if !member { break false }
+                    } else { true }
+                    if definite && seen.lookup(k) is .Some(index) {
+                        problem(mut c, n.children[index], 2783, "'$k' is specified more than once, so this usage will be overwritten.")
+                        seen.remove(k)
+                    }
+                }
+            }
             continue
         }
         let i = name_index(p)
@@ -189,33 +243,52 @@ priv fn object_type(mut c: Checker, n: Node, expected: u64) -> u64 {
             if part.kind == .QuestionToken { problem(mut c, part, 1162, "An object member cannot be declared optional.") }
         }
         let name = property_key(mut c, key)
-        let context = field_of(c, expected, name)
+        let context = member_type(mut c, underlying(c, expected), name)
         let want = if context is .Some(f) { f.ty } else { BAD }
         let mut_type = if function_like(p.kind) { signature_type(mut c, p, want) }
             else if p.kind == .ShorthandPropertyAssignment { value_of(mut c, key, true) }
             else { infer(mut c, p.children[p.children.len() - 1], want) }
+        if p.kind == .GetAccessor { mut_type = c.arena[mut_type].base }
+        if p.kind == .SetAccessor {
+            if seen.contains(name) { continue }
+            if !c.arena[mut_type].parameters.is_empty() { mut_type = c.arena[mut_type].parameters[0].ty }
+        }
         let ty = if c.arena[want].form is .Literal | .Union || p.children[p.children.len()-1].kind is .AsExpression | .TypeAssertionExpression { mut_type }
-            else if !c.options.strict_nulls && nullable(mut_type) { ANY } else { widen(c, mut_type) }
+            else if !c.options.strict_nulls && nullable(mut_type) { ANY } else { inferred_value(mut c, mut_type) }
         let dynamic = key.kind == .ComputedPropertyName && (name == "[string]" || name == "[number]" || name == "[symbol]")
         // A spread merges named properties. A computed key without a literal
         // name contributes an index signature only to an unspread object.
         if dynamic && spread_object { continue }
-        let display = if dynamic { "[x: ${name[1..name.len()-1]}]" } else { "" }
+        let display = if dynamic { "[x: ${name[1..name.len()-1]}]" } else { property_display(key, name) }
         let replaced = seen.lookup(name)
         if replaced is .Some(index) {
             let prior = n.children[index]
             if p.kind == .MethodDeclaration && prior.kind == .MethodDeclaration {
                 problem(mut c, prior.children[name_index(prior)], 2300, "Duplicate identifier '$name'.")
                 problem(mut c, key, 2300, "Duplicate identifier '$name'.")
-            } else if !dynamic && !function_like(p.kind) && !function_like(prior.kind) {
+            } else if !c.syntax_errors && !dynamic && !function_like(p.kind) && !function_like(prior.kind) {
                 problem(mut c, key, 1117, "An object literal cannot have multiple properties with the same name.")
             }
         }
         seen.insert(name.clone(), position)
-        if spread_object || replaced.is_some() { obj.fields = [f.clone() for f in obj.fields if f.name != name] }
-        obj.fields.push(Field { name: name.clone(), ty, method: p.kind == .MethodDeclaration, display: move display })
+        for obj in mut objects {
+            if spread_object || replaced.is_some() {
+                let old = std.mem.take(mut obj.fields)
+                for f in move old { if f.name != name { obj.fields.push(move f) } }
+            }
+            obj.fields.push(Field { name: name.clone(), ty, method: p.kind == .MethodDeclaration,
+                readonly: p.kind == .GetAccessor, setter_only: p.kind == .SetAccessor, display: display.clone() })
+        }
     }
-    add_type(mut c, move obj)
+    if invalid { return ANY }
+    let alternatives: Vec<u64> = []
+    for obj in move objects {
+        let next = add_type(mut c, move obj)
+        let duplicate = for other in alternatives { if equivalent_types(c, other, next) { break true } } else { false }
+        if !duplicate { alternatives.push(next) }
+    }
+    if alternatives.len() == 1 { return alternatives[0] }
+    union_of(mut c, alternatives)
 }
 
 priv fn binary_type(mut c: Checker, n: Node, expected: u64) -> u64 {
@@ -250,7 +323,9 @@ priv fn binary_type(mut c: Checker, n: Node, expected: u64) -> u64 {
             c.unassigned.remove(symbol)
             if rhs.kind == .TrueKeyword { c.truthy.insert(symbol) } else { c.truthy.remove(symbol) }
         }
-        if c.arena[actual].form == .Function && !c.arena[actual].generics.is_empty() && target == VOID {
+        if rhs.kind == .ArrayLiteralExpression && c.arena[underlying(c, target)].form == .Tuple {
+            check_initializer(mut c, target, actual, lhs, rhs)
+        } else if c.arena[actual].form == .Function && !c.arena[actual].generics.is_empty() && target == VOID {
             assignment(mut c, target, actual, rhs)
         } else { assignment(mut c, target, actual, lhs) }
         return actual
@@ -263,6 +338,14 @@ priv fn binary_type(mut c: Checker, n: Node, expected: u64) -> u64 {
         c.values = move saved
         value
     } else { infer(mut c, rhs, expected) }
+    if op is .AmpersandAmpersandToken | .BarBarToken { check_truth_test(mut c, lhs) }
+    if op == .CommaToken && rhs.kind != .ArrowFunction && lhs.kind is .Identifier | .StringLiteral | .NumericLiteral | .BinaryExpression {
+        problem(mut c, lhs, 2695, "Left side of comma operator is unused and has no side effects.")
+    }
+    if op is .BarToken | .CaretToken | .AmpersandToken | .AsteriskToken | .MinusToken | .PercentToken | .SlashToken {
+        if invalid_arithmetic(c, a) { problem(mut c, lhs, 2362, "Invalid left-hand side of an arithmetic operation.") }
+        if invalid_arithmetic(c, b) { problem(mut c, rhs, 2363, "Invalid right-hand side of an arithmetic operation.") }
+    }
     let l = widen(c, a)
     let r = widen(c, b)
     match op {
@@ -273,11 +356,23 @@ priv fn binary_type(mut c: Checker, n: Node, expected: u64) -> u64 {
                 return b
             }
             if op == .AmpersandAmpersandToken && lhs.kind == .Identifier && c.truthy.contains(symbol_at(c, lhs)) { return b }
-            let left = if op != .AmpersandAmpersandToken { without_null(mut c, a) } else { a }
+            if op == .QuestionQuestionToken {
+                let left = without_null(mut c, a)
+                return union_of(mut c, [left,b])
+            }
+            let keep = op == .BarBarToken
+            let left = truth_filter(mut c, a, keep)
+            if c.options.strict_nulls && truth_filter(mut c, a, !keep) == NEVER { return left }
+            if c.arena[left].form == .Record && c.arena[b].form == .Record {
+                if accepts(c, b, left) && !accepts(c, left, b) { return b }
+                if accepts(c, left, b) && !accepts(c, b, left) { return left }
+            }
             union_of(mut c, [left,b])
         },
         .EqualsEqualsToken | .ExclamationEqualsToken | .EqualsEqualsEqualsToken | .ExclamationEqualsEqualsToken => {
-            if !nullable(a) && !nullable(b) && !overlaps(c, a, b, 0) {
+            if !nullable(a) && !nullable(b) && !overlaps(c, a, b, 0) &&
+                !(c.arena[underlying(c, b)].form == .Intersection && assertion_overlap(c, b, a)) &&
+                !(c.arena[underlying(c, a)].form == .Intersection && assertion_overlap(c, a, b)) {
                 problem(mut c, n, 2367, "This comparison appears to be unintentional because the types have no overlap.")
             }
             BOOLEAN
@@ -303,8 +398,8 @@ priv fn addition_chain(mut c: Checker, n: Node) -> u64 {
         i -= 1
         let expr = stack[i]
         let right = infer(mut c, expr.children[2], BAD)
-        let l = underlying(c, widen(c, result))
-        let r = underlying(c, widen(c, right))
+        let l = operand_base(c, result)
+        let r = operand_base(c, right)
         if l == STRING || r == STRING { result = STRING }
         else if l == ANY || r == ANY { result = ANY }
         else if l == BAD || r == BAD { result = BAD }
@@ -353,4 +448,22 @@ priv fn template_value(mut c: Checker, n: Node, expected: u64) -> u64 {
     }
     if fixed { return literal_type(mut c, STRING, std.json.encode(text)) }
     STRING
+}
+
+priv fn invalid_arithmetic(c: Checker, id: u64) -> bool {
+    let t = operand_base(c, id)
+    if t == STRING || t == BOOLEAN || t == SYMBOL { return true }
+    if c.arena[t].form == .Union {
+        for part in c.arena[t].parts {
+            if widen(c, part) == STRING || widen(c, part) == BOOLEAN { return true }
+        }
+    }
+    false
+}
+
+priv fn check_truth_test(mut c: Checker, n: Node) {
+    if n.kind is .StringLiteral | .NoSubstitutionTemplateLiteral {
+        if spelling(c.text, n).is_empty() { problem(mut c, n, 2873, "This kind of expression is always falsy.") }
+        else { problem(mut c, n, 2872, "This kind of expression is always truthy.") }
+    }
 }

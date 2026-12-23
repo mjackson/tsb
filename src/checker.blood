@@ -9,15 +9,26 @@ priv struct Checked {
 priv fn check_source(text: str, file: Parsed, b: Bindings, options: CheckOptions, trace_types: bool = true) -> Checked {
     let c = start_checker(text, b, options)
     library(mut c)
+    c.syntax_errors = !file.errors.is_empty()
     for d in file.errors { c.errors.push(d.clone()) }
     for d in b.errors { c.errors.push(d.clone()) }
-    if file.errors.is_empty() { check_block(mut c, file.root) }
+    // A missing separator can leave a complete list of recovered members.
+    let recovered = for d in file.errors { if d.code != 1005 { break false } } else { true }
+    if recovered { check_block(mut c, file.root) }
+    // Parser diagnostics are the initial segment before the CLI's
+    // source-order sort. Preserve their origin in the machine trace.
+    let trace = ""
+    if trace_types {
+        for i in 0..c.errors.len() {
+            let d = c.errors[i]
+            let phase = if i < file.errors.len() { "syntax" } else { "error" }
+            trace.push("$phase ${d.code} ${d.span.start} ${d.span.end}\n")
+        }
+    }
     c.errors.sort_by_key { d => d.span.start }
     if !trace_types {
         return Checked { diagnostics: c.errors, trace: "", unsupported: c.unsupported }
     }
-    let trace = ""
-    for d in c.errors { trace.push("error ${d.code} ${d.span.start} ${d.span.end}\n") }
     for v in c.observations {
         let label = if v.inferred { "inferred" } else { "declared" }
         trace.push("$label ${v.span.start} ${v.span.end} ${type_name(c, v.ty)}\n")
@@ -89,7 +100,9 @@ priv fn check_statement_type(mut c: Checker, n: Node) {
             let actual = if n.children.is_empty() { UNDEFINED } else { infer(mut c, n.children[0], contextual) }
             if expected != BAD {
                 let anchor = begin_return(n)
-                assignment(mut c, expected, actual, anchor)
+                if !n.children.is_empty() && n.children[0].kind is .ArrayLiteralExpression | .ObjectLiteralExpression {
+                    check_initializer(mut c, expected, actual, anchor, n.children[0])
+                } else { assignment(mut c, expected, actual, anchor) }
             }
             c.returns.push(actual)
         },
@@ -127,17 +140,33 @@ priv fn check_variables(mut c: Checker, list: Node, ambient: bool) {
         }
         let sym = symbol_at(c, key)
         let previous = c.values.lookup(sym) ?? BAD
-        let annotated = decl.children.len() >= 2 && annotation_node(decl.children[1].kind)
-        let ty = if annotated { read_type(mut c, decl.children[1]) } else { BAD }
+        let circular = false
+        let index: u64 = if has_child(decl, .ExclamationToken) { 2 } else { 1 }
+        let annotated = decl.children.len() > index && annotation_node(decl.children[index].kind)
+        let ty = if annotated { read_type(mut c, decl.children[index]) } else { BAD }
         if annotated { set_value(mut c, sym, ty) }
         if decl.operator == "=" {
             let rhs = decl.children[decl.children.len() - 1]
+            if !annotated && sym != 0 { c.initializing.insert(sym) }
             let actual = infer(mut c, rhs, ty)
+            c.initializing.remove(sym)
+            circular = c.circular.remove(sym)
+            if circular {
+                if c.options.implicit_any {
+                    problem(mut c, key, 7022, "Variable implicitly has type 'any' because it is referenced in its own initializer.")
+                }
+                if c.arena[actual].form != .Record { actual = ANY }
+            }
+            if !annotated && implicit_tuple(c, actual) && c.options.implicit_any {
+                problem(mut c, key, 7005, "Variable implicitly has an 'any' type in its tuple elements.")
+            }
             if rhs.kind == .TrueKeyword && sym != 0 { c.truthy.insert(sym) }
             if annotated { check_initializer(mut c, ty, actual, key, rhs) }
             else if !constant && nullable(actual) && rhs.kind is .NullKeyword | .Identifier { ty = ANY }
-            else if constant || rhs.kind is .AsExpression | .TypeAssertionExpression { ty = actual }
-            else { ty = widen(c, actual) }
+            else if rhs.kind == .ArrayLiteralExpression && rhs.children.is_empty() && c.options.implicit_any {
+                ty = array_of(mut c, ANY)
+            } else if constant || rhs.kind is .AsExpression | .TypeAssertionExpression { ty = actual }
+            else { ty = inferred_value(mut c, actual) }
             c.unassigned.remove(sym)
         } else {
             if !annotated { ty = ANY }
@@ -154,7 +183,9 @@ priv fn check_variables(mut c: Checker, list: Node, ambient: bool) {
             ty = previous
         }
         if constant { c.constants.insert(sym) }
-        set_value(mut c, sym, ty)
+        // The initializer may still have a printable shape when resolving
+        // the variable itself encountered a cycle and fell back to any.
+        set_value(mut c, sym, if circular { ANY } else { ty })
         c.observations.push(Observation { span: site(key, key).name, inferred: !annotated, ty })
     }
 }
@@ -223,25 +254,25 @@ priv fn narrow(mut c: Checker, condition_node: Node, truth: bool) {
         narrow(mut c, condition_node.children[0], !truth)
         return
     }
-    if condition_node.kind == .Identifier && truth {
+    if condition_node.kind == .ParenthesizedExpression {
+        narrow(mut c, condition_node.children[0], truth)
+        return
+    }
+    if condition_node.kind == .PropertyAccessExpression && truth {
+        narrow_property(mut c, condition_node)
+    }
+    if condition_node.kind == .Identifier && (truth || c.options.strict_nulls) {
         let id = symbol_at(c, condition_node)
         let ty = c.values.lookup(id) ?? BAD
-        let nonnull = without_null(mut c, ty)
-        set_value(mut c, id, nonnull)
+        let filtered = truth_filter(mut c, ty, truth)
+        set_value(mut c, id, filtered)
     }
-    if condition_node.kind == .CallExpression && condition_node.children.len() == 2 {
-        let sym = symbol_at(c, condition_node.children[0])
-        let fn_id = c.values.lookup(sym) ?? BAD
-        let target = c.arena[fn_id].predicate
-        if truth { refine(mut c, condition_node.children[1], target) }
-        else if target != BAD {
-            let symbol = symbol_at(c, condition_node.children[1])
-            let old = underlying(c, c.values.lookup(symbol) ?? BAD)
-            if c.arena[old].form == .Union {
-                let rest = [v for v in c.arena[old].parts if !accepts(c, target, v)]
-                let other = union_of(mut c, rest)
-                set_value(mut c, symbol, other)
-            }
+    if condition_node.kind == .CallExpression && condition_node.children.len() >= 2 {
+        let target = c.predicates.lookup(condition_node.start) ?? BAD
+        if target != BAD {
+            let key = condition_node.children[1]
+            if key.kind == .ThisKeyword && truth { refine(mut c, key, target) }
+            else { filter_value(mut c, key, target, truth) }
         }
     }
     if condition_node.kind != .BinaryExpression { return }
@@ -253,10 +284,21 @@ priv fn narrow(mut c: Checker, condition_node: Node, truth: bool) {
         refine(mut c, condition_node.children[0], ty)
     }
     let op = condition_node.children[1].kind
+    if (truth && op == .AmpersandAmpersandToken) || (!truth && op == .BarBarToken) {
+        narrow(mut c, condition_node.children[0], truth)
+        narrow(mut c, condition_node.children[2], truth)
+        return
+    }
     let eq = op is .EqualsEqualsToken | .EqualsEqualsEqualsToken
     if !eq && !(op is .ExclamationEqualsToken | .ExclamationEqualsEqualsToken) { return }
     let left = condition_node.children[0]
     let right = condition_node.children[2]
+    if left.kind == .Identifier || right.kind == .Identifier {
+        let reversed = left.kind != .Identifier
+        let tested = if reversed { right } else { left }
+        let tag = constant_tag(mut c, if reversed { left } else { right })
+        if tag != BAD && !nullable(tag) { filter_value(mut c, tested, tag, truth == eq) }
+    }
     if left.kind == .PropertyAccessExpression {
         let ty = constant_tag(mut c, right)
         if ty != BAD { narrow_tag(mut c, left, ty, truth == eq) }

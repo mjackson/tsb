@@ -8,6 +8,9 @@ priv fn field_of(c: Checker, owner: u64, key: str, depth: u64 = 0) -> Option<Fie
         id = underlying(c, c.arena[id].base)
     }
     let t = c.arena[id]
+    if t.form == .ClassValue && key == "prototype" && c.arena[t.base].form == .Record {
+        return .Some(Field { name: "prototype", ty: t.base, readonly: true })
+    }
     for f in t.fields {
         if f.name == key { return .Some(f.clone()) }
     }
@@ -54,6 +57,20 @@ priv fn compare_types(c: Checker, mut path: Vec<(u64,u64)>, target: u64, source:
     let to = underlying(c, target)
     let from = underlying(c, source)
     if same_type(c, to, from) || to == BAD || from == BAD || from == NEVER || to == ANY || to == UNKNOWN { return true }
+    if c.arena[to].form == .Parameter && c.arena[from].form == .Parameter {
+        // Nested signatures may use parameters bound by an enclosing
+        // signature. Pair those binders by position, independent of names.
+        for pair in path {
+            let left = c.arena[pair.0]
+            let right = c.arena[pair.1]
+            if left.form != .Function || right.form != .Function { continue }
+            for i in 0..std.num.min(left.generics.len(), right.generics.len()) {
+                let x = left.generics[i]
+                let y = right.generics[i]
+                if (x == to && y == from) || (x == from && y == to) { return true }
+            }
+        }
+    }
     if to == NEVER { return false }
     if from == ANY { return true }
     if !c.options.strict_nulls && nullable(from) { return true }
@@ -64,6 +81,10 @@ priv fn compare_types(c: Checker, mut path: Vec<(u64,u64)>, target: u64, source:
         return true
     }
     if a.form == .Union {
+        if b.form == .Enum && !b.fields.is_empty() {
+            for member in b.fields { if !compatible(c, mut path, to, member.ty, depth + 1) { return false } }
+            return true
+        }
         for t in a.parts { if compatible(c, mut path, t, from, depth + 1) { return true } }
         return false
     }
@@ -76,9 +97,17 @@ priv fn compare_types(c: Checker, mut path: Vec<(u64,u64)>, target: u64, source:
     if b.form == .Literal && to == b.base { return true }
     if b.form == .Parameter && b.base != 0 { return compatible(c, mut path, to, b.base, depth + 1) }
     if to == OBJECT { return b.form is .Record | .Array | .Tuple | .Function | .ClassValue | .Namespace }
-    if b.form == .Enum && (to == NUMBER || a.name == "Number") { return true }
+    if b.form == .Enum && b.base != BAD && (to == b.base || (b.base == NUMBER && a.name == "Number")) { return true }
+    if a.enum_owner != BAD {
+        if b.enum_owner != BAD { return a.enum_owner == b.enum_owner && same_type(c, a.enum_value, b.enum_value) }
+        return a.base == NUMBER && (from == NUMBER || same_type(c, a.enum_value, from))
+    }
+    if b.enum_owner != BAD {
+        if a.form == .Enum { return b.enum_owner == to }
+        if a.form == .Literal { return same_type(c, to, b.enum_value) }
+    }
     if a.form == .Enum {
-        if from == NUMBER { return true }
+        if from == NUMBER && a.base == NUMBER { return true }
         if b.form == .Literal && b.base == NUMBER {
             for v in a.parts { if v == NUMBER || same_type(c, v, from) { return true } }
         }
@@ -91,22 +120,58 @@ priv fn compare_types(c: Checker, mut path: Vec<(u64,u64)>, target: u64, source:
     }
     if a.form == .Array {
         if b.form == .Tuple {
-            for entry in b.parts { if !compatible(c, mut path, a.base, entry, depth + 1) { return false } }
+            for i in 0..b.parts.len() {
+                if !compatible(c, mut path, a.base, tuple_part(c, b, i), depth + 1) { return false }
+            }
             return true
         }
         return b.form == .Array && compatible(c, mut path, a.base, b.base, depth + 1)
     }
     if a.form == .Tuple {
-        if b.form != .Tuple || a.parts.len() != b.parts.len() { return false }
-        for i in 0..a.parts.len() {
-            if !compatible(c, mut path, a.parts[i], b.parts[i], depth + 1) { return false }
+        if a.rest && a.tuple_slots.len() > 1 {
+            for i in 0..a.tuple_slots.len() {
+                if a.tuple_slots[i].rest && c.arena[a.parts[i]].form == .Parameter && !b.rest { return false }
+            }
+        }
+        if b.form == .Array && a.rest && tuple_min(a) == 0 && a.parts.len() == 1 {
+            return compatible(c, mut path, tuple_part(c, a, 0), b.base, depth + 1)
+        }
+        if b.form != .Tuple || tuple_min(b) < tuple_min(a) || (!a.rest && (b.rest || b.parts.len() > a.parts.len())) { return false }
+        for i in 0..b.parts.len() {
+            let want = tuple_part(c, a, i)
+            let got = tuple_part(c, b, i)
+            if got == UNDEFINED && i < a.tuple_slots.len() && a.tuple_slots[i].optional { continue }
+            if !compatible(c, mut path, want, got, depth + 1) { return false }
         }
         return true
     }
     if a.form == .Function {
         if b.form == .Record && b.base != BAD { return compatible(c, mut path, to, b.base, depth + 1) }
         if b.form != .Function || a.construct != b.construct { return false }
+        for i in 0..std.num.min(a.generics.len(), b.generics.len()) {
+            let target_bound = c.arena[a.generics[i]].base
+            let source_bound = c.arena[b.generics[i]].base
+            if source_bound != BAD && target_bound == BAD {
+                // For a single signature, an unconstrained caller need not
+                // supply a value satisfying the source signature's constraint.
+                let overload = for pair in path {
+                    let left = c.arena[underlying(c, pair.0)]
+                    let right = c.arena[underlying(c, pair.1)]
+                    if (left.form == .Record && left.base != BAD && left.fields.len() > 1) ||
+                        (right.form == .Record && right.base != BAD && right.fields.len() > 1) { break true }
+                } else { false }
+                if !overload { return false }
+            }
+        }
         let positions = std.num.max(a.parameters.len(), b.parameters.len())
+        for id in [to,from] {
+            let sig = c.arena[id]
+            if sig.rest && !sig.parameters.is_empty() {
+                let prefix = sig.parameters.len() - 1
+                let rest = underlying(c, sig.parameters[prefix].ty)
+                if c.arena[rest].form == .Tuple { positions = std.num.max(positions, prefix + c.arena[rest].parts.len()) }
+            }
+        }
         for i in 0..positions {
             let input = argument_slot(c, a, i)
             let output = argument_slot(c, b, i)
@@ -117,6 +182,7 @@ priv fn compare_types(c: Checker, mut path: Vec<(u64,u64)>, target: u64, source:
             }
             if given.optional && !want.optional && c.options.strict_nulls &&
                 !compatible(c, mut path, want.ty, UNDEFINED, depth + 1) { return false }
+            if a.generics.is_empty() && b.generics.contains(want.ty) && c.arena[want.ty].base == BAD && !b.generics.contains(b.base) { continue }
             if a.generics.contains(given.ty) && b.generics.contains(want.ty) { continue }
             if !compatible(c, mut path, want.ty, given.ty, depth + 1) { return false }
         }
@@ -136,7 +202,7 @@ priv fn compare_types(c: Checker, mut path: Vec<(u64,u64)>, target: u64, source:
         if a.construct || (a.base != BAD && c.arena[a.base].construct) {
             if b.form == .ClassValue { return compatible(c, mut path, c.arena[a.base].base, b.base, depth + 1) }
         }
-        if a.name == "Object" {
+        if a.name == "Object" && !own_field(c, to, "[string]") {
             if b.form == .Parameter && b.base == BAD && c.options.strict_nulls { return false }
             if field_of(c, from, "toString") is .Some(f) {
                 let result = c.arena[f.ty].base
@@ -144,7 +210,7 @@ priv fn compare_types(c: Checker, mut path: Vec<(u64,u64)>, target: u64, source:
             }
             return true
         }
-        if a.name == "Function" { return b.form == .Function || b.base != BAD || b.form == .ClassValue || b.bases.contains(to) }
+        if a.name == "Function" { return b.form == .Function || (b.form == .Record && b.base != BAD) || b.form == .ClassValue || b.bases.contains(to) }
         let wrapper = c.wrappers.lookup(c.arena[widen(c, from)].name) ?? 0
         if wrapper == to { return true }
         for f in a.fields {
@@ -152,13 +218,17 @@ priv fn compare_types(c: Checker, mut path: Vec<(u64,u64)>, target: u64, source:
                 if b.form == .Function { return false }
                 if b.form == .Parameter && b.base == BAD && c.options.strict_nulls { return false }
                 for member in b.fields {
-                    if f.name == "[number]" && member.name != "[number]" && !digit(peek(member.name, 0)) { continue }
+                    if f.name == "[number]" && member.name != "[number]" && !numeric_key(member.name) { continue }
                     if f.name == "[number]" && member.optional && c.options.strict_nulls && !accepts(c, f.ty, UNDEFINED) { return false }
                     if !compatible(c, mut path, f.ty, member.ty, depth + 1) { return false }
                 }
                 continue
             }
-            if f.name == "length" && b.form is .Array | .Tuple && f.ty == NUMBER { continue }
+            if f.name == "length" && b.form is .Array | .Tuple {
+                if f.ty == NUMBER { continue }
+                if b.form == .Tuple && !b.rest && c.arena[f.ty].form == .Literal &&
+                    c.arena[f.ty].name == "${b.parts.len()}" && c.arena[f.ty].base == NUMBER { continue }
+            }
             if f.method {
                 let found = for candidate in b.fields {
                     if f.name == candidate.name && (!candidate.optional || f.optional) &&
@@ -187,7 +257,7 @@ priv fn assignment(mut c: Checker, target: u64, source: u64, at_node: Node, code
     let to = type_name(c, target)
     let actual = if c.arena[target].form == .Literal { source } else { widen(c, source) }
     let from = type_name(c, actual)
-    if c.arena[target].form == .Record && c.arena[source].form == .Record {
+    if c.arena[target].form == .Record && c.arena[source].form is .Record | .ClassValue {
         let missing: Vec<str> = []
         for f in c.arena[target].fields {
             if !f.optional && f.name != "" && f.name != "[string]" && field_of(c, source, f.name).is_none() { missing.push(f.name.clone()) }
@@ -225,7 +295,7 @@ priv fn instantiate(mut c: Checker, id: u64, args: Map<u64,u64>, mut memo: Map<u
     if tag is .SelfType | .Parameter | .Literal | .Enum | .ClassValue | .Namespace { return id }
     if tag == .Record && c.arena[id].generics.is_empty() &&
         c.arena[id].generic_origin == 0 && !c.arena[id].name.is_empty() { return id }
-    if tag is .Conditional | .KeySet | .Mapped | .Indexed {
+    if tag is .Conditional | .KeySet | .Mapped | .Indexed | .Extract | .Exclude {
         memo.insert(id, id)
         let reduced = instantiate_operator(mut c, id, args, mut memo, depth)
         memo.insert(id, reduced)
@@ -318,9 +388,9 @@ priv fn check_initializer(mut c: Checker, target: u64, actual: u64, key: Node, r
     if rhs.kind == .ArrayLiteralExpression && c.arena[dest].form == .Tuple && c.arena[actual].form == .Tuple &&
         c.arena[dest].parts.len() == rhs.children.len() {
         for i in 0..rhs.children.len() {
-            let want = c.arena[dest].parts[i]
+            let want = tuple_element(mut c, dest, i)
             let got = c.arena[actual].parts[i]
-            assignment(mut c, want, got, rhs.children[i])
+            check_initializer(mut c, want, got, rhs.children[i], rhs.children[i])
         }
         return
     }
@@ -333,14 +403,16 @@ priv fn check_initializer(mut c: Checker, target: u64, actual: u64, key: Node, r
             let .Some(name) = key_name(c.text, k) else { continue }
             let .Some(value) = field_of(c, actual, name) else { continue }
             let want = field_of(c, target, name)
-            if want.is_none() && digit(peek(name, 0)) { want = field_of(c, target, "[number]") }
+            if want.is_none() && numeric_key(name) { want = field_of(c, target, "[number]") }
             if want.is_none() { want = field_of(c, target, "[string]") }
             if want is .Some(field) {
                 if !accepts(c, field.ty, value.ty) {
-                    assignment(mut c, field.ty, value.ty, k)
+                    if c.arena[value.ty].form == .ClassValue && !prop.children.is_empty() {
+                        assignment(mut c, field.ty, value.ty, prop.children[prop.children.len()-1])
+                    } else { assignment(mut c, field.ty, value.ty, k) }
                     failed = true
                 }
-            } else if !c.arena[underlying(c,target)].fields.is_empty() {
+            } else if !c.arena[underlying(c,target)].fields.is_empty() && field_of(c, target, "[number]").is_none() {
                 problem(mut c, k, 2353, "Object literal may only specify known properties, and '$name' does not exist in type '${type_name(c,target)}'.")
                 failed = true
                 break
@@ -396,7 +468,7 @@ priv fn check_indexes(mut c: Checker, n: Node, id: u64) {
             if i >= part.children.len() { continue }
             let key = part.children[i]
             let .Some(name) = key_name(c.text, key) else { continue }
-            if number && !digit(peek(name, 0)) { continue }
+            if number && !numeric_key(name) { continue }
             let .Some(field) = field_of(c, id, name) else { continue }
             if !accepts(c, index.ty, field.ty) {
                 let msg = "Property '$name' of type '${type_name(c, field.ty)}' is not assignable to the index type '${type_name(c, index.ty)}'."
@@ -405,7 +477,7 @@ priv fn check_indexes(mut c: Checker, n: Node, id: u64) {
             }
         }
     }
-    c.arena[id].fields.sort_by_key { f => if f.name.is_empty() { "a" } else if !f.display.is_empty() { "b" } else { "c" } }
+    c.arena[id].fields.sort_by_key { f => if f.name.is_empty() { "a" } else if f.display.starts_with("[") { "b" } else { "c" } }
 }
 
 priv fn equivalent_types(c: Checker, a: u64, b: u64) -> bool {
@@ -418,7 +490,10 @@ priv fn equivalent_types(c: Checker, a: u64, b: u64) -> bool {
         let right = c.arena[rhs].parts
         if left.len() != right.len() { return false }
         for l in left {
-            let found = for r in right { if same_type(c, l, r) { break true } } else { false }
+            let found = for r in right {
+                if same_type(c, l, r) || (c.arena[l].form == .Record && c.arena[r].form == .Record &&
+                    accepts(c, l, r) && accepts(c, r, l)) { break true }
+            } else { false }
             if !found { return false }
         }
         return true
@@ -433,7 +508,13 @@ priv fn own_field(c: Checker, id: u64, name: str) -> bool {
 
 priv fn argument_slot(c: Checker, t: Type, i: u64) -> Option<Field> {
     if t.rest && !t.parameters.is_empty() && i + 1 >= t.parameters.len() {
-        let rest = t.parameters[t.parameters.len() - 1].ty
+        let rest = underlying(c, t.parameters[t.parameters.len() - 1].ty)
+        if c.arena[rest].form == .Tuple {
+            let index = i + 1 - t.parameters.len()
+            let ty = tuple_part(c, c.arena[rest], index)
+            if ty == BAD { return .None }
+            return .Some(Field { name: "", ty, optional: index >= tuple_min(c.arena[rest]) })
+        }
         let elem = if c.arena[rest].form == .Array { c.arena[rest].base } else { rest }
         return .Some(Field { name: "", ty: elem, optional: false })
     }

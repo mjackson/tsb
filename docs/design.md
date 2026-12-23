@@ -33,6 +33,9 @@ uses explicit batches at a much larger scale. The default batches suffice here.
 | `checker/model.blood`, `library.blood` | Store per-file types and supply a small intrinsic library. |
 | `checker/annotations.blood`, `declarations.blood` | Read annotations, build signatures and check bodies. |
 | `checker/expressions.blood`, `calls.blood`, `patterns.blood` | Infer expression and argument types and bind destructured values. |
+| `checker/narrowing.blood` | Preserve annotated literal types and refine values after truth, equality and predicate checks. |
+| `checker/tuples.blood` | Read tuple slots and determine lengths, element types and rest parameter types. |
+| `checker/spread.blood` | Merge object spread properties across union alternatives. |
 | `checker/heritage.blood` | Instantiate base types and check inherited members and interface implementations. |
 | `checker/overloads.blood` | Publish overload signatures, check implementations and combine callable unions. |
 | `checker/type_operators.blood` | Evaluate or defer mapped types, conditional types, indexed access and key queries. |
@@ -125,6 +128,18 @@ memoizes recursive edges and preserves the original declaration. A generic
 base stores its type arguments so an outer substitution can specialize
 inherited fields and method constraints. A method returning `this` uses
 the receiver at the access site, allowing a chain to retain its derived type.
+
+Literal initializers can widen when assigned to mutable variables. A literal
+from a type annotation or guard keeps its specific type. Enum members carry
+both the declaring enum and the underlying literal value. A mapped type can
+therefore group members with the same property key while retaining the
+distinct types needed to evaluate `Extract` and `Exclude`.
+
+Tuple labels, optional markers and rest positions are stored alongside the
+element types. The same slot lookup serves expressions like `pair[0]` and
+indexed access types like `Pair[0]`. Object spread copies own properties,
+merges optional overrides and distributes across alternatives. The checker
+reports an incomplete check if a spread would exceed 128 combinations.
 
 A mapped or conditional type that depends on a parameter can be held in
 the arena and reduced when that parameter is supplied. For example,

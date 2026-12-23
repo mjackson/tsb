@@ -23,17 +23,14 @@ priv fn access_type(mut c: Checker, n: Node, writing: bool) -> u64 {
         if name == "slice" || name == "map" || name == "filter" || name == "forEach" || name == "push" {
             return array_method(mut c, base, name)
         }
-        if name == "length" { return NUMBER }
-        if indexed && widen(c, idx) == NUMBER {
+        if name == "length" { return tuple_length(mut c, base) }
+        if indexed && (widen(c, idx) == NUMBER || numeric_key(name)) {
             if c.arena[base].form == .Array { return c.arena[base].base }
-            let index = std.num.parse_u64(name) ?? c.arena[base].parts.len()
-            if index < c.arena[base].parts.len() { return c.arena[base].parts[index] }
-            if c.arena[idx].form == .Literal {
-                problem(mut c, key, 2493, "Tuple type has no element at index '$name'.")
-                return UNDEFINED
-            }
-            let parts = c.arena[base].parts.clone()
-            return union_of(mut c, parts)
+            let element = tuple_index(mut c, base, idx, name)
+            if element != BAD { return element }
+            if name.starts_with("-") { problem(mut c, key, 2514, "A tuple type cannot be indexed with a negative value.") }
+            else { problem(mut c, key, 2493, "Tuple type has no element at index '$name'.") }
+            return UNDEFINED
         }
     }
     if indexed && widen(c, idx) == NUMBER && widen(c, base) == STRING { return STRING }
@@ -47,7 +44,7 @@ priv fn access_type(mut c: Checker, n: Node, writing: bool) -> u64 {
         let object_id = c.intrinsic.lookup("Object") ?? BAD
         field = field_of(c, object_id, name)
     }
-    if field.is_none() && indexed && (widen(c, idx) == NUMBER || digit(peek(name, 0))) { field = field_of(c, base, "[number]") }
+    if field.is_none() && indexed && (widen(c, idx) == NUMBER || numeric_key(name)) { field = field_of(c, base, "[number]") }
     if field.is_none() { field = field_of(c, base, "[string]") }
     if field is .Some(f) {
         if !indexed && f.private_owner != BAD && underlying(c, c.this_type) != f.private_owner {
@@ -61,6 +58,11 @@ priv fn access_type(mut c: Checker, n: Node, writing: bool) -> u64 {
             return BAD
         }
         if c.options.strict_nulls && (f.optional || (optional && base != id)) { return union_of(mut c, [f.ty, UNDEFINED]) }
+        if c.arena[f.ty].enum_owner != BAD {
+            let enum_literal = c.arena[f.ty].clone()
+            enum_literal.fresh = true
+            return add_type(mut c, move enum_literal)
+        }
         return specialize_this(mut c, f.ty, id)
     }
     if indexed {
@@ -78,7 +80,22 @@ priv fn access_type(mut c: Checker, n: Node, writing: bool) -> u64 {
 
 priv fn call_type(mut c: Checker, n: Node) -> u64 {
     let callee = n.children[0]
-    let actual = infer(mut c, callee, BAD)
+    // Immediately invoked functions can take their parameter context
+    // from a tuple spread, including its labels and optional entries.
+    let tuple = BAD
+    let context = BAD
+    if n.children.len() == 2 && n.children[1].kind == .SpreadElement &&
+        callee.kind is .ParenthesizedExpression | .FunctionExpression | .ArrowFunction {
+        let spread = n.children[1].children[0]
+        if spread.kind == .Identifier {
+            let ty = underlying(c, c.values.lookup(symbol_at(c, spread)) ?? BAD)
+            if c.arena[ty].form == .Tuple && !c.arena[ty].rest {
+                tuple = ty
+                context = add_type(mut c, Type { form: .Function, rest: true, parameters: [Field { name: "", ty }] })
+            }
+        }
+    }
+    let actual = infer(mut c, callee, context)
     let id = underlying(c, actual)
     let construct = n.kind == .NewExpression
     let first: u64 = 1
@@ -86,6 +103,20 @@ priv fn call_type(mut c: Checker, n: Node) -> u64 {
     while first < n.children.len() && (annotation_node(n.children[first].kind) || n.children[first].kind == .QuestionDotToken) {
         if n.children[first].kind != .QuestionDotToken { explicit.push(read_type(mut c, n.children[first])) }
         first += 1
+    }
+    if symbol_at(c, callee) == 0 && callee.kind == .Identifier && spelling(c.text, callee) == "Array" {
+        let elements: Vec<u64> = []
+        for i in first..n.children.len() {
+            let element = infer(mut c, n.children[i], BAD)
+            elements.push(widen(c, element))
+        }
+        let length = elements.len() == 1 && elements[0] == NUMBER
+        let item = if !explicit.is_empty() { explicit[0] } else if elements.is_empty() || length { ANY }
+            else { union_of(mut c, elements) }
+        if !explicit.is_empty() && !length {
+            for i in 0..elements.len() { assignment(mut c, item, elements[i], n.children[first+i], 2345) }
+        }
+        return array_of(mut c, item)
     }
     if c.arena[id].form == .Union { return union_call(mut c, n, id, first, explicit) }
     let result: u64 = BAD
@@ -130,6 +161,7 @@ priv fn call_type(mut c: Checker, n: Node) -> u64 {
         return if id == ANY { ANY } else { BAD }
     }
     let sig = c.arena[id].clone()
+    if sig.predicate != BAD { c.predicates.insert(n.start, sig.predicate) }
     if is_class && result != BAD { sig.generics = c.arena[result].generics.clone() }
     if !construct && sig.construct {
         problem(mut c, n, 2348, "Value is not callable. Did you mean to include 'new'?")
@@ -148,20 +180,52 @@ priv fn call_type(mut c: Checker, n: Node) -> u64 {
             assignment(mut c, bound, explicit[i], n.children[i+1], 2344)
         }
     }
+    if tuple != BAD {
+        let spread = n.children[1]
+        infer(mut c, spread.children[0], BAD)
+        let size = c.arena[tuple].parts.len()
+        if size < required_args(sig) || (!sig.rest && size > sig.parameters.len()) {
+            problem(mut c, callee, 2554, "Tuple length does not match the function's arity.")
+        }
+        for i in 0..size {
+            let .Some(slot) = argument_slot(c, sig, i) else { continue }
+            let element = tuple_element(mut c, tuple, i)
+            if !accepts(c, slot.ty, element) && !slot.optional {
+                assignment(mut c, slot.ty, element, spread, 2345)
+                break
+            }
+        }
+        return sig.base
+    }
     let count = n.children.len() - first
     let required = required_args(sig)
     if count < required { problem(mut c, n, 2554, "Expected $required arguments, but got $count.") }
     if count > sig.parameters.len() && !sig.rest {
         problem(mut c, n.children[first + sig.parameters.len()], 2554, "Expected ${sig.parameters.len()} arguments, but got $count.")
     }
+    let argument_error = false
     for i in 0..count {
         let arg = n.children[i+first]
         let want = if i < sig.parameters.len() { sig.parameters[i].ty } else { BAD }
         if sig.rest && !sig.parameters.is_empty() && i+1 >= sig.parameters.len() {
-            want = c.arena[sig.parameters[sig.parameters.len()-1].ty].base
+            let rest = sig.parameters[sig.parameters.len()-1].ty
+            let ty = underlying(c, env.lookup(rest) ?? rest)
+            if c.arena[ty].form == .Tuple {
+                want = tuple_element(mut c, ty, i + 1 - sig.parameters.len())
+            } else { want = c.arena[ty].base }
         }
-        let got = infer(mut c, arg, want)
+        let context = if arg.kind is .ArrowFunction | .FunctionExpression && !env.is_empty() {
+            substitute(mut c, want, env, 0)
+        } else { want }
+        let got = infer(mut c, arg, context)
+        if implicit_tuple(c, got) { got = inferred_value(mut c, got) }
         if explicit.is_empty() && !sig.generics.is_empty() {
+            infer_rest_tuple(mut c, want, got, sig.generics, mut env)
+            if sig.generics.contains(want) && env.lookup(want) is .Some(before) &&
+                c.arena[before].form is .Literal | .Union && c.arena[got].form == .Literal && operand_base(c, before) == widen(c, got) {
+                let combined = union_of(mut c, [before,got])
+                env.insert(want, combined)
+            }
             infer_arguments(c, want, got, sig.generics, mut env, is_class || sig.base != want, 0)
         }
         // A callback's own type parameters do not escape its invocation.
@@ -181,16 +245,38 @@ priv fn call_type(mut c: Checker, n: Node) -> u64 {
         if !(i < sig.parameters.len() && sig.parameters[i].optional && got == UNDEFINED) {
             if arg.kind == .ObjectLiteralExpression && c.arena[param].form == .Record {
                 check_initializer(mut c, param, got, arg, arg)
-            } else { assignment(mut c, param, got, arg, 2345) }
+            } else if !argument_error && !accepts(c, param, got) {
+                assignment(mut c, param, got, arg, 2345)
+                argument_error = true
+            }
         }
         if sig.generics.contains(want) && c.arena[want].base != BAD && explicit.is_empty() {
             let bound = c.arena[want].base
-            let constraint = substitute(mut c, bound, env, 0)
+            let context = env.clone()
+            for g in sig.generics {
+                if !context.contains(g) && c.arena[g].base != BAD { context.insert(g, c.arena[g].base) }
+            }
+            let constraint = substitute(mut c, bound, context, 0)
             if !accepts(c, constraint, got) {
                 // Failed inference falls back to the constraint. Keep the
                 // diagnostic on the argument and avoid cascading result errors.
                 assignment(mut c, constraint, got, arg, 2345)
                 env.insert(want, constraint)
+            }
+        }
+    }
+    if sig.rest && !sig.parameters.is_empty() {
+        let prefix = sig.parameters.len() - 1
+        let rest = sig.parameters[prefix].ty
+        let ty = underlying(c, env.lookup(rest) ?? rest)
+        if c.arena[ty].form == .Tuple && count >= required {
+            let min_args = prefix + tuple_min(c.arena[ty])
+            let max_args = prefix + c.arena[ty].parts.len()
+            if count < min_args {
+                problem(mut c, callee, 2554, "Expected $min_args arguments, but got $count.")
+            } else if !c.arena[ty].rest && count > max_args {
+                let extra = Node { kind: .Identifier, start: n.children[first+max_args].start, span: n.children[n.children.len()-1].span }
+                problem(mut c, extra, 2554, "Expected $max_args arguments, but got $count.")
             }
         }
     }
@@ -226,13 +312,15 @@ priv fn similar_member(c: Checker, base: u64, name: str) -> str {
 priv fn infer_arguments(c: Checker, param: u64, actual: u64, generics: Vec<u64>,
     mut env: Map<u64,u64>, widening: bool, depth: u64) {
     if depth > 12 || param == BAD || actual == BAD { return }
-    if generics.contains(param) {
-        if !env.contains(param) {
-            env.insert(param, if widening { widen(c, actual) } else { actual })
+    if generics.contains(param) && param != actual {
+        if !env.contains(param) || (env.lookup(param) == .Some(NEVER) && actual != NEVER) {
+            let constraint = c.arena[param].base
+            let candidate = if widening && c.arena[actual].fresh { widen(c, actual) } else { actual }
+            env.insert(param, if c.arena[constraint].form == .Literal && !accepts(c, constraint, candidate) { constraint } else { candidate })
         }
         return
     }
-    let a = c.arena[param]
+    let a = c.arena[if c.arena[underlying(c, param)].form == .Function { underlying(c, param) } else { param }]
     let b = c.arena[actual]
     if a.generic_origin != BAD && a.generic_origin == b.generic_origin {
         for i in 0..std.num.min(a.arguments.len(), b.arguments.len()) {
@@ -246,6 +334,7 @@ priv fn infer_arguments(c: Checker, param: u64, actual: u64, generics: Vec<u64>,
     } else if a.form == .Array && b.form == .Array {
         infer_arguments(c, a.base, b.base, generics, mut env, true, depth + 1)
     } else if a.form == .Function && b.form == .Function {
+        if !a.rest && !b.generics.is_empty() && required_args(b) > a.parameters.len() && !b.construct { return }
         if a.receiver != BAD && b.receiver != BAD {
             infer_arguments(c, a.receiver, b.receiver, generics, mut env, false, depth + 1)
         }
