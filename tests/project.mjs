@@ -262,3 +262,96 @@ test('failed directory creation leaves existing files alone', t => {
   assert.equal(p.read('build'), 'keep')
   assert.ok(!readdirSync(p.cwd).some(name => name.startsWith('.tsb-')))
 })
+
+test('a package consumer can type-check using only generated declarations', t => {
+  const source = [
+    'export interface Box<T> {',
+    '    value: T;',
+    '}',
+    'export type Id = number;',
+    'export function make<T>(value: T): Box<T> { return {value}; }',
+    'export function inc(n: number, by = 1) { return n + by; }',
+    'export const answer = 42;',
+    'export const box = make("example");',
+    'export const render = (n: number) => String(n);',
+    'export function label(x: string): string;',
+    'export function label(x: number): string;',
+    'export function label(x: string | number) { return String(x) }',
+    'export enum Flag { Off, On }',
+    'export class Counter {',
+    '    constructor(public total = 0) {}',
+    '    add(x: number) { return this.total += x }',
+    '}',
+    'const hidden = "private implementation";',
+    ''
+  ].join('\n')
+  const p = project(t, {
+    'tsconfig.json': {compilerOptions: {
+      declaration: true, declarationMap: true, rootDir: 'src', outDir: 'dist',
+      module: 'esnext', target: 'esnext', strict: true, skipLibCheck: true
+    }, files:['src/api.ts']},
+    'src/api.ts': source, 'package.json':{type:'module'}
+  })
+  p.run(tsb, ['-p','.'])
+  p.run(tsc, ['-p','.', '--outDir','ref'])
+  const emitted = p.read('dist/api.d.ts')
+  assert.equal(emitted, p.read('ref/api.d.ts').replaceAll('\r\n','\n'))
+  assert.doesNotMatch(emitted, /return|hidden|private implementation/)
+  const map = JSON.parse(p.read('dist/api.d.ts.map'))
+  const expected = JSON.parse(p.read('ref/api.d.ts.map'))
+  assert.equal(map.file, expected.file)
+  assert.deepEqual(map.sources, expected.sources)
+  assert.ok(map.mappings.length)
+  assert.match(p.read('dist/api.js'), /class Counter/)
+  const code = [
+    'import { inc, answer, make, box, render, Counter, Flag, label } from "demo";',
+    'const count: number = inc(answer);',
+    'const value: number = make(1).value;',
+    'const text: string = box.value;',
+    'const printed: string = render(count);',
+    'const title: string = label(3);',
+    'const total: number = new Counter().add(Flag.On);',
+    ''
+  ].join('\n')
+  const consumer = project(t, {
+    'node_modules/demo/package.json': {name:'demo',types:'./index.d.ts'},
+    'node_modules/demo/index.d.ts': emitted,
+    'main.ts':code,
+    'tsconfig.json': {files:['main.ts'], compilerOptions:{
+      noEmit:true, strict:true, module:'esnext', moduleResolution:'bundler'
+    }}
+  })
+  for (const binary of [tsb,tsc]) consumer.run(binary, ['-p','.'])
+  consumer.write('main.ts', code.replace('inc(answer)', 'inc("bad")'))
+  const failure = consumer.run(tsb, ['-p','.'], 2)
+  assert.match(failure.stderr,/TS2345/)
+  assert.equal(failure.stderr, consumer.run(tsc, ['-p','.', '--pretty','false'], 2).stdout)
+})
+
+test('declaration-only builds support alternate extensions and a separate declarationDir', t => {
+  const p = project(t, {
+    'tsconfig.json': {compilerOptions:{rootDir:'src', outDir:'js', declarationDir:'types'},
+      files:['src/a.mts','src/nested/b.cts']},
+    'src/a.mts': 'export const text: string = "yes";',
+    'src/nested/b.cts': 'export const n: number = 3;'
+  })
+  p.run(tsb, ['-p','.', '-d', '--emitDeclarationOnly', '--declarationMap'])
+  assert.ok(!existsSync(join(p.cwd, 'js')))
+  for (const file of ['a.d.mts','nested/b.d.cts']) {
+    assert.match(p.read('types/'+file), /export declare const/)
+    const map = JSON.parse(p.read('types/'+file+'.map'))
+    assert.equal(map.version, 3)
+    assert.equal(map.file, file.split('/').at(-1))
+  }
+  assert.match(p.run(tsb, ['-p','.', '--emitDeclarationOnly'], 1).stderr, /require 'declaration'/)
+})
+
+test('a declaration path collision cannot overwrite a compiler input', t => {
+  const p = project(t, {
+    'tsconfig.json': {compilerOptions:{declaration:true},files:['source.ts','source.d.ts']},
+    'source.ts':'export const n = 1;', 'source.d.ts':'export declare const k: boolean;'
+  })
+  assert.match(p.run(tsb, ['-p','.'], 3).stderr, /overwrite/)
+  assert.equal(p.read('source.d.ts'), 'export declare const k: boolean;')
+  assert.ok(!existsSync(join(p.cwd,'source.js')))
+})

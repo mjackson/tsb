@@ -246,4 +246,14 @@ directory and publishes it with one rename. For an existing tree, it replaces
 each output atomically and preserves unrelated files. An I/O failure in this
 case can leave a mix of old and new files.
 
+## Declarations
+
+`check_program` can produce a `DeclarationOutput` on each `Checked` result.
+It serializes signatures and inferred values before releasing the type
+arena. Explicit annotations come from the original syntax. The emitter
+reparses each generated file and refuses unsupported output before the
+project writes any files. The CLI applies the same collision checks to
+declarations, JavaScript and both types of maps. A declaration-only build
+can omit runtime transforms.
+
 See the [roadmap](../roadmap.md) for remaining work.

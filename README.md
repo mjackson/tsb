@@ -60,12 +60,23 @@ The [project tests](tests/project.mjs) include a working application.
 With no arguments, tsb reads `tsconfig.json` in the working directory.
 Use `inlineSourceMap` in place of `sourceMap` for embedded maps.
 
+For a package build, add `--declaration` to emit types alongside JavaScript.
+To generate only declarations and their maps in a separate directory, run
+
+```sh
+./tsb -p path/to/tsconfig.json --declaration --emitDeclarationOnly --declarationMap --declarationDir types
+```
+
+The initial declaration emitter supports named functions, overloads,
+interfaces, aliases, variables, classes and enums. It can miss dependencies
+on private or imported types. Check a separate consumer before publishing.
+
 Project emit preserves modern JavaScript syntax. Target-specific lowering,
-CommonJS, declarations, full module resolution modes and many compiler
+CommonJS, full module resolution modes and many compiler
 options are still missing. Unknown compiler options produce an error.
 Use `--transpile FILE.ts` for modern JavaScript on stdout without type checking.
 The original single-file command `tsb FILE.ts` checks and prints a narrower
-subset of expressions and variable declarations for exact baseline comparisons.
+subset of expressions, control flow, variables, classes and enums for exact baseline comparisons.
 
 ## Diagnostics and inspection
 

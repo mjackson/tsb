@@ -12,8 +12,9 @@ package, checks against ES2015 and DOM declarations, and prints `✓42` under
 Node. A bad argument produces TS2345 at the same location as the reference
 and preserves existing output with `noEmitOnError`.
 
-**Next milestone** — measure whole-project compilation against native tsgo,
-extend runtime transforms and close the remaining checker and emit gaps.
+**Next milestone** — expand compatibility beyond the first package build.
+Close the checker gaps, handle declaration dependencies and support additional
+module formats while monitoring native project performance.
 
 Checked boxes describe delivered capabilities within the stated scope. Open
 boxes describe remaining work. Each milestone has an acceptance check.
@@ -34,14 +35,14 @@ services such as completion and rename can build on the compiler separately.
 
 | Area | Result | What the comparison covers |
 | --- | ---: | --- |
-| Blood | 173/173 | Unit and property tests, plus a clean check and lint run |
+| Blood | 177/177 | Unit and property tests, plus a clean check and lint run |
 | Scanner | 55/55 | Token, lexical diagnostic and focused scanner checks |
 | Parser | 894/894 | 819 parser fixtures, 44 async arrow fixtures and 31 type fixtures with interpolation |
 | Binder | 1,292/1,292 | File-local symbol tables and binding diagnostics |
 | Checker | 622/834 | 614/826 single-file and 8/8 multi-file fixtures |
 | Program | 26/26 | Additional project comparisons against one tsgo program per case |
 | Standard libraries | 116/116 | Parser and binder comparisons for every bundled declaration file |
-| Project CLI | 17/17 | Configuration, runtime behavior, diagnostics, source maps and error handling |
+| Project CLI | 20/20 | Configuration, runtime behavior, diagnostics, source maps and error handling |
 | Single-file compilation | 44/44 | Selected diagnostics and emitted JavaScript baselines |
 
 These suites overlap. Their counts cannot be added to estimate compiler
@@ -223,11 +224,16 @@ loading, async behavior and transforms. Check stack traces against source maps.
 
 ## 7. Generate declarations and check mixed-language projects
 
-- [ ] Emit `.d.ts`, `.d.mts` and `.d.cts` files and declaration maps.
+- [x] Generate [declarations](src/emit/declarations.blood) for a first set of
+  functions, overloads, generics, classes, enums, interfaces and variables.
+  Support `declaration`, `emitDeclarationOnly`, `declarationDir` and
+  `declarationMap` with `.d.ts`, `.d.mts` and `.d.cts` paths.
+- [x] Compare a package declaration byte for byte with tsgo and check an
+  independent consumer with both compilers, including an invalid call.
+- [ ] Complete declaration maps for nested types and generated names.
 - [ ] Serialize inferred public types, generics, overloads, classes, namespaces,
   re-exports and imported names. Diagnose inaccessible or unnameable types.
-- [ ] Support `declaration`, `emitDeclarationOnly`, `isolatedDeclarations`,
-  `stripInternal` and related options.
+- [ ] Support `isolatedDeclarations`, `stripInternal` and related options.
 - [ ] Finish `allowJs`, `checkJs`, JSDoc inference, CommonJS exports,
   JavaScript declaration generation and mixed JS/TS project checking.
 - [ ] Complete JSX element and attribute checking, component resolution,
