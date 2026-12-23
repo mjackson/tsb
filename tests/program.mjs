@@ -347,3 +347,21 @@ test('conditional super calls account for paths that skip evaluation', () => com
     class Z extends Base { constructor(b:boolean){ while(b) {super(); break;} this.method(); } }
     class W extends Base { constructor(b:boolean){ if(b) super(); else super(); this.method(); } }`
 }))
+
+test('forwarding an optional argument selects the correct overload and preserves null errors', () => compare({
+  'api.ts':`export class Base { run(options?: { stream?: boolean }): void {} }
+    export function read(x?: string): string;
+    export function read(x: number): number;
+    export function read(x?: string | number) { return x; }
+    export function numeric<T extends number>(x?: T): T { return x!; }`,
+  'app.ts':`import {Base,read,numeric} from './api';
+    class Child extends Base {
+      run(options?: { stream?: boolean }) { super.run(options); }
+    }
+    declare const label: string | undefined;
+    declare const input: number | undefined;
+    declare const missing: number | null;
+    const s = read(label);
+    const n = numeric(input);
+    const bad = numeric(missing);`
+}))
