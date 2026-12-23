@@ -6,24 +6,22 @@ files entirely in Blood. The compatibility target is [Microsoft TypeScript
 Go and Node.js provide reference results and test tooling. The shipped compiler
 must run independently of both.
 
-**Current milestone at `7705090`** — tsb can type-check multiple files, follow
-relative imports and use real standard library declarations. JavaScript emission
-still accepts only a small subset of a single file.
+**Current milestone** — [the acceptance project](tests/project.mjs) builds
+with `tsb -p tsconfig.json`. It imports a local module and an installed
+package, checks against ES2015 and DOM declarations, and prints `✓42` under
+Node. A bad argument produces TS2345 at the same location as the reference
+and preserves existing output with `noEmitOnError`.
 
-**Next milestone** — build a small application with `tsb -p tsconfig.json`.
-The acceptance project should import a local module and an installed package,
-check against the selected standard libraries, write runnable JavaScript and
-source maps, and report an intentional cross-file type error in the right file.
-This requires work on configuration, resolution and emit alongside the checker.
+**Next milestone** — measure whole-project compilation against native tsgo,
+extend runtime transforms and close the remaining checker and emit gaps.
 
 Checked boxes describe delivered capabilities within the stated scope. Open
 boxes describe remaining work. Each milestone has an acceptance check.
 
 ## Suggested order
 
-1. **Make a project runnable.** Build the configuration and resolution path
-   in milestone 5 and the modern JavaScript emitter in milestone 6. Use the
-   existing multi-file checker to drive the first end-to-end project test.
+1. **Keep the first project runnable.** Run `make project` while extending
+   configuration, resolution and emission in milestones 5 and 6.
 2. **Make the results trustworthy.** Continue milestones 1–4 alongside that
    work. Expand language coverage and declaration emit in milestones 6–7.
 3. **Make repeat builds reliable.** Complete milestone 8 once clean builds
@@ -36,14 +34,15 @@ services such as completion and rename can build on the compiler separately.
 
 | Area | Result | What the comparison covers |
 | --- | ---: | --- |
-| Blood | 142/142 | Unit and property tests, plus a clean check and lint run |
+| Blood | 158/158 | Unit and property tests, plus a clean check and lint run |
 | Scanner | 55/55 | Token, lexical diagnostic and focused scanner checks |
 | Parser | 894/894 | 819 parser fixtures, 44 async arrow fixtures and 31 type fixtures with interpolation |
 | Binder | 1,292/1,292 | File-local symbol tables and binding diagnostics |
 | Checker | 622/834 | 614/826 single-file and 8/8 multi-file fixtures |
-| Program | 19/19 | Additional project comparisons against one tsgo program per case |
+| Program | 23/23 | Additional project comparisons against one tsgo program per case |
 | Standard libraries | 116/116 | Parser and binder comparisons for every bundled declaration file |
-| End-to-end compilation | 34 passed, 10 skipped | Selected diagnostics and emitted JavaScript baselines |
+| Project CLI | 13/13 | Configuration, runtime behavior, diagnostics, source maps and error handling |
+| Single-file compilation | 34 passed, 10 skipped | Selected diagnostics and emitted JavaScript baselines |
 
 These suites overlap. Their counts cannot be added to estimate compiler
 completion. The [checker comparison](tests/checker.mjs) requires matching
@@ -161,12 +160,14 @@ diagnostics, syntax errors and incomplete-check reporting.
 - [x] [Link](src/program/modules.blood) named, default, namespace and type-only
   imports, re-exports, star conflicts, aliases and cycles. Support initial
   ambient modules, `import()` types and string-literal dynamic imports.
-- [ ] Parse `tsconfig.json` with comments, trailing commas, `extends`, compiler
-  options, command-line overrides, `files`, `include`, `exclude` and references.
-- [ ] Implement project discovery, `-p`, option validation, defaults,
-  `--showConfig`, `--listFiles` and `--traceResolution`.
-- [ ] Implement package and `@types` discovery, `types`, `typeRoots`, `paths`,
-  `rootDirs`, package self-references and supported resolution modes.
+- [x] Read [JSONC projects](src/project/config.blood) with local `extends`,
+  `files`, `include`, `exclude`, selected CLI overrides, `-p`, `--showConfig`
+  and `--listFiles`.
+- [x] Resolve [installed packages](src/program/packages.blood), conditional
+  exports, wildcard subpaths, self-references, import aliases and `@types` fallback.
+- [ ] Complete project discovery, package config inheritance, validation,
+  defaults, project references and `--traceResolution`.
+- [ ] Implement `types`, `typeRoots`, `paths` and `rootDirs`.
 - [ ] Handle `package.json` exports, imports, conditions, type declarations,
   version selection and the Node16, NodeNext and bundler resolution modes.
   Cover ESM and CommonJS boundaries, file extensions, symlinks, case
@@ -183,8 +184,11 @@ and diagnostics. Test resolution both on disk and in a virtual filesystem.
 - [x] [Emit](src/emitter.blood) simple variable declarations, identifiers,
   literals, addition and unary minus. Erase supported annotations and
   preserve selected comments and directive prologues.
-- [ ] Connect emit to the shared program. Plan output paths, prevent input
-  overwrites and support `rootDir`, `outDir`, `noEmit` and `noEmitOnError`.
+- [x] [Plan project outputs](src/emit/project.blood) from the shared program.
+  Reject input collisions and support `rootDir`, `outDir`, `noEmit` and `noEmitOnError`.
+- [x] [Transpile modern ES modules](src/emit/modern.blood) with syntax-guided
+  type erasure, unused import removal, external and inline source maps.
+  Verify UTF-16 positions with Node stack traces.
 - [ ] Complete the JavaScript printer for precedence, parentheses, automatic
   semicolon insertion, comments, shebangs, directives and escaping.
 - [ ] Emit every expression and statement form, including functions, closures,
@@ -291,7 +295,7 @@ Run from the repository root with the [documented prerequisites](README.md).
 ```sh
 make test build
 make scanner parser binder checker
-make program libraries conformance oracle
+make program libraries project conformance oracle
 make bench SAVE=before-change BENCH_ROUNDS=20
 # Apply the change, then repeat on the same machine.
 make bench COMPARE=before-change SAVE=after-change BENCH_ROUNDS=20

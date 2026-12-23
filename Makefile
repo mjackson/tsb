@@ -20,7 +20,7 @@ oracle-bin:
 oracle: oracle-bin
 	node tests/conformance.mjs --oracle
 
-project: build oracle-bin
+project: build oracle-bin libraries
 	node tests/project.mjs
 
 scanner: build

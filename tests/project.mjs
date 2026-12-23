@@ -131,3 +131,93 @@ for (const [label, text] of Object.entries({
     assert.equal(p.run(process.execPath, ['actual.mjs']).stdout, expected.stdout)
   })
 }
+
+test('compile a project with local and installed imports, execute it and reject a cross-file error', t => {
+  const entry = [
+    'import { format, type Reading } from "./model.js";',
+    'import { twice } from "arithmetic";',
+    'const reading: Reading = {value: twice(21)};',
+    'console.log(format(reading));', ''
+  ].join('\n')
+  const model = [
+    'export interface Reading { value: number }',
+    'export function format(input: Reading): string {',
+    '  const tag: string = "✓";',
+    '  return tag + String(input.value);',
+    '}', ''
+  ].join('\n')
+  const p = project(t, {
+    'package.json': {type: 'module'},
+    'tsconfig.json': { compilerOptions: {
+      target: 'ES2022', module: 'ESNext', moduleResolution: 'bundler', strict: true,
+      noEmitOnError: true, rootDir: 'src', outDir: 'dist', sourceMap: true,
+      inlineSources: true, lib: ['es2015', 'dom'], skipLibCheck: true
+    }, include: ['src/**/*.ts'] },
+    'src/index.ts': entry, 'src/model.ts': model,
+    'node_modules/arithmetic/package.json': { name: 'arithmetic', type: 'module',
+      exports: {'.': {types: './index.d.ts', import: './index.js'}} },
+    'node_modules/arithmetic/index.d.ts': 'export declare function twice(n: number): number;',
+    'node_modules/arithmetic/index.js': 'export const twice = n => 2*n;'
+  })
+  p.run(tsb, ['-p', 'tsconfig.json'])
+  p.run(tsc, ['-p', '.', '--outDir', 'reference'])
+  assert.equal(p.run(process.execPath, ['dist/index.js']).stdout, '✓42\n')
+  assert.equal(p.run(process.execPath, ['reference/index.js']).stdout, '✓42\n')
+  for (const [name, source] of [['index', entry], ['model', model]]) {
+    const map = JSON.parse(p.read(`dist/${name}.js.map`))
+    const expected = JSON.parse(p.read(`reference/${name}.js.map`))
+    assert.deepEqual(map.sources, expected.sources)
+    assert.deepEqual(map.sourcesContent, [source])
+    assert.equal(map.file, expected.file)
+    assert.equal(map.version, 3)
+    assert.ok(map.mappings.length)
+    assert.doesNotMatch(p.read(`dist/${name}.js`), /Reading|: string/)
+  }
+  const before = p.read('dist/index.js')
+  const beforeMap = p.read('dist/index.js.map')
+  p.write('src/index.ts', entry.replace('twice(21)', 'twice("bad")'))
+  const bad = p.run(tsb, ['-p', '.'], 2)
+  const reference = p.run(tsc, ['--pretty', 'false', '-p', '.', '--noEmit'], 2)
+  assert.equal(bad.stderr, reference.stdout)
+  assert.match(bad.stderr, /src\/index\.ts\(3,40\): error TS2345/)
+  assert.equal(p.read('dist/index.js'), before)
+  assert.equal(p.read('dist/index.js.map'), beforeMap)
+})
+
+for (const inline of [false, true]) {
+  test('source maps preserve UTF-16 columns after erased annotations, inline=' + inline, t => {
+    const source = [
+      'export function explode(emoji: string): never {',
+      "  const label: string = '💡' + emoji; throw new Error(label);",
+      '}', "explode('bad');", ''
+    ].join('\r\n')
+    const p = project(t, { 'src/lib.mts': source, 'tsconfig.json': {
+      compilerOptions: {outDir: 'dist', rootDir: 'src', inlineSources: true, inlineSourceMap: inline, sourceMap: !inline}
+    } })
+    p.run(tsb, ['-p', '.'])
+    assert.equal(existsSync(join(p.cwd, 'dist/lib.mjs.map')), !inline)
+    const result = p.run(process.execPath, ['--enable-source-maps', 'dist/lib.mjs'], 1)
+    const column = source.split('\r\n')[1].indexOf('new Error') + 1
+    assert.ok(result.stderr.includes(`src/lib.mts:2:${column}`), result.stderr)
+    assert.match(result.stderr, /src\/lib\.mts:4:1/)
+  })
+}
+
+test('unsupported runtime transforms prevent publishing any planned file', t => {
+  const p = project(t, {
+    'tsconfig.json': { compilerOptions: {outDir: 'dist'}, files: ['a.ts', 'b.ts'] },
+    'a.ts': 'export const a = 1;', 'b.ts': 'export enum State { Active, Inactive }'
+  })
+  assert.match(p.run(tsb, ['-p', '.'], 3).stderr, /b\.ts/)
+  assert.ok(!existsSync(join(p.cwd, 'dist/a.js')))
+})
+
+test('rootDir cannot be escaped by an input outside the configured tree', t => {
+  const p = project(t, {
+    'tsconfig.json': {compilerOptions: {rootDir: 'src', outDir: 'dist'}, files: ['src/main.ts', 'outside.ts']},
+    'src/main.ts': 'export const a = 1;', 'outside.ts': 'export const b = 2;'
+  })
+  p.run(tsb, ['-p', '.'], 3)
+  assert.ok(!existsSync(join(p.cwd, 'outside.js')))
+  assert.ok(!existsSync(join(p.cwd, 'dist/main.js')))
+})

@@ -70,7 +70,11 @@ to each other's interfaces while a pair of circular re-exports produces
 a diagnostic. Namespace members refer to the same program symbols as named
 imports. String-literal `import()` types and dynamic imports also participate
 in discovery. Ambient modules can supply type exports without disk access.
-The resolver currently lacks package lookup and project settings.
+The resolver consults package manifests for exports, imports, self-references
+and type entry points, with an `@types` fallback. The in-memory host supplies
+manifests through `add_package_json`. The CLI reads manifests from disk.
+Project discovery resolves inherited paths relative to the defining JSONC
+file and applies root filters before following imports.
 
 With `--lib`, the loader walks references in leading comments, deduplicates
 library names and loads dependencies before their dependents. Applications
@@ -216,12 +220,14 @@ The emitter erases supported variable annotations. For example,
 `const x = "";` after the strict-mode prologue. Use `--check` when the
 source has syntax outside the emitter's subset.
 
-## Next milestones
+## Project emission
 
-1. Expand the standard library, overload selection, conditional and mapped
-   types, and generics. The checker defaults to a small intrinsic
-   library. Broaden coverage with the standard declarations and measure
-   their cost before switching the default.
-2. Extend the shared program with module resolution, compiler options and
-   checking of exports and imported names.
-3. Extend JS and declaration emit and compare both against upstream baselines.
+The [modern emitter](../src/emit/modern.blood) implements `transpile` and
+reuses each checked file's syntax tree and bindings in project builds.
+It records source edits for erased syntax and unused imports, then copies
+the surviving JavaScript and tracks its original positions in UTF-16 units.
+The [output planner](../src/emit/project.blood) checks every destination
+and prepares all JavaScript and source maps before writing the first file.
+Each write is atomic. An I/O failure can still leave a mix of old and new files.
+
+See the [roadmap](../roadmap.md) for remaining work.

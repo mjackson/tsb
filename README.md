@@ -5,10 +5,9 @@ The scanner, parser, binder and checker can run independently on TypeScript sour
 builds a syntax tree for declarations, types, expressions and statements, and
 recovers from syntax errors. The binder collects declarations, merges symbols
 and resolves lexical references within a file. The checker supports a subset
-of TypeScript across multiple source files. The JS emitter handles a smaller subset including
-literals, addition, unary minus and simple typed `var`, `let` and `const`
-declarations. The checker resolves relative TypeScript imports. Package
-resolution and full compatibility are still ahead.
+of TypeScript across multiple source files. Project builds can resolve installed packages,
+erase TypeScript syntax and emit modern ES modules with source maps.
+See the [roadmap](roadmap.md) for verified coverage and remaining work.
 
 ## Start here
 
@@ -32,7 +31,45 @@ printf 'const answer = 42;\n' > "$example/value.ts"
 ./tsb "$example/input.ts"
 ```
 
-The emitter takes one UTF-8 file, writes JS to stdout and reports errors on stderr.
+## Compile a project
+
+```sh
+make libraries
+./tsb -p path/to/tsconfig.json --showConfig
+./tsb -p path/to/tsconfig.json --noEmit --listFiles
+./tsb -p path/to/tsconfig.json
+```
+
+For example, use this configuration for an ES module application with
+explicit `.js` import extensions and `"type": "module"` in `package.json`.
+
+```json
+{
+  "compilerOptions": {
+    "target": "ES2022", "module": "ESNext", "moduleResolution": "bundler",
+    "rootDir": "src", "outDir": "dist", "noEmitOnError": true,
+    "lib": ["es2015", "dom"], "skipLibCheck": true,
+    "sourceMap": true, "inlineSources": true
+  },
+  "include": ["src/**/*.ts"]
+}
+```
+
+Run `node path/to/dist/index.js` for a project with a `src/index.ts` entry.
+The [project tests](tests/project.mjs) include a working application.
+With no arguments, tsb reads `tsconfig.json` in the working directory.
+Use `inlineSourceMap` in place of `sourceMap` for embedded maps.
+
+Project emit preserves modern JavaScript syntax. Target-specific lowering,
+CommonJS, declarations, full module resolution modes and many compiler
+options are still missing. Some unsupported options can be ignored.
+Use `--transpile FILE.ts` for modern JavaScript on stdout without type checking.
+The original single-file command `tsb FILE.ts` checks and prints a narrower
+subset of expressions and variable declarations for exact baseline comparisons.
+
+## Diagnostics and inspection
+
+Diagnostics go to stderr.
 Exit 0 means success, 1 means a usage or I/O problem, 2 means diagnostics
 and 3 means an unsupported operation or incomplete check. The default mode
 can emit JS even when the checker reports errors.
@@ -83,16 +120,16 @@ make parser        # compare syntax trees and parse errors against TypeScript
 make binder        # compare symbol tables and binder errors against TypeScript
 make checker       # compare diagnostics and variable types with TypeScript
 make libraries     # prepare and test the pinned standard libraries
+make project       # compare CLI builds, runtime results and source maps
 make program       # compare multi-file checks against a single tsgo program
 make conformance   # compare compiler diagnostics and emitted JavaScript
 make oracle        # use npm to verify the same cases against tsc 7.1.2
 ```
 
 The first run fetches a shallow bare copy of Microsoft/TypeScript in
-`.cache/typescript.git` and checks its commit. Only `make oracle` needs npm.
+`.cache/typescript.git` and checks its commit. `make project` and `make oracle` need npm.
 The scanner, parser, binder and checker comparisons also need tar and Go with
-toolchain 1.27 available or automatic toolchain downloads enabled. The Go reference runs only in tests. The runners
-never execute emitted JavaScript.
+toolchain 1.27 available or automatic toolchain downloads enabled. The Go reference runs only in tests. Only locally authored test programs are executed.
 
 - [Compiler design and first milestones](docs/design.md)
 - [Compiler survey, fixture selection and adding cases](docs/testing.md)

@@ -175,6 +175,16 @@ against the same sources in a temporary directory. It compares the file name
 as well as each diagnostic and type record. These cases are separate from
 the single-file checker count.
 
+## Project builds
+
+`make project` prepares the libraries and pinned npm compiler, then runs
+[CLI tests](../tests/project.mjs) in temporary directories. Compare config
+discovery, cross-file diagnostics, emitted paths and source contents.
+Execute only locally authored programs with Node. Compare their output with
+the reference build and check mapped stack traces with `--enable-source-maps`.
+Keep unsupported-transform, output containment and `noEmitOnError` checks
+alongside the successful builds.
+
 ## Adding a compiler case
 
 1. Run `make conformance`. Search the pinned tree, for example
