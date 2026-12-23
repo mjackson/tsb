@@ -35,14 +35,14 @@ services such as completion and rename can build on the compiler separately.
 
 | Area | Result | What the comparison covers |
 | --- | ---: | --- |
-| Blood | 182/182 | Unit and property tests, plus a clean check and lint run |
+| Blood | 184/184 | Unit and property tests, plus a clean check and lint run |
 | Scanner | 55/55 | Token, lexical diagnostic and focused scanner checks |
 | Parser | 894/894 | 819 parser fixtures, 44 async arrow fixtures and 31 type fixtures with interpolation |
 | Binder | 1,292/1,292 | File-local symbol tables and binding diagnostics |
 | Checker | 630/834 | 622/826 single-file and 8/8 multi-file fixtures |
 | Program | 26/26 | Additional project comparisons against one tsgo program per case |
 | Standard libraries | 116/116 | Parser and binder comparisons for every bundled declaration file |
-| Project CLI | 20/20 | Configuration, runtime behavior, diagnostics, source maps and error handling |
+| Project CLI | 23/23 | Configuration, runtime behavior, diagnostics, source maps and error handling |
 | Single-file compilation | 44/44 | Selected diagnostics and emitted JavaScript baselines |
 
 These suites overlap. Their counts cannot be added to estimate compiler
@@ -177,7 +177,10 @@ diagnostics, syntax errors and incomplete-check reporting.
   and emit runtime value aliases.
 - [ ] Complete project discovery, package config inheritance, validation,
   defaults, project references and `--traceResolution`.
-- [ ] Implement `types`, `typeRoots`, `paths` and `rootDirs`.
+- [x] Resolve exact and wildcard `paths`, virtual `rootDirs` and explicit
+  `types` from `typeRoots` or installed packages. Follow package config
+  presets. Cache package lookup by directory, mode and specifier within
+  a disk build and report selected paths with `--traceResolution`.
 - [ ] Handle `package.json` exports, imports, conditions, type declarations,
   version selection and the Node16, NodeNext and bundler resolution modes.
   Cover ESM and CommonJS boundaries, file extensions, symlinks, case

@@ -257,3 +257,19 @@ declarations, JavaScript and both types of maps. A declaration-only build
 can omit runtime transforms.
 
 See the [roadmap](../roadmap.md) for remaining work.
+
+## Project lookup
+
+A Blood host can pass `ResolutionOptions` to `new_program`. Exact `paths`
+patterns win over wildcards. For wildcard matches the longest prefix wins
+and substitutions run in configuration order. Relative lookup tries the
+physical location before equivalent locations under other `rootDirs`.
+Mappings affect resolution only. Import specifiers survive in the output
+and the runtime or bundler needs the same mapping.
+
+A CLI build caches package hits and misses by directory, import mode and
+specifier. Its `--traceResolution` output lists each request and the chosen
+path or an unresolved result. In-memory programs can still gain new sources
+or manifests between checks. The CLI can load a preset by package name,
+its `tsconfig` field or a JSON subpath and accepts an explicit `types` list
+with optional `typeRoots`.

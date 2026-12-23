@@ -1,9 +1,9 @@
 // All filesystem and runtime checks here use locally authored fixtures.
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { dirname, join, normalize, resolve } from 'node:path'
+import { dirname, join, normalize, relative, resolve } from 'node:path'
 import test from 'node:test'
 
 const tsb = resolve('tsb')
@@ -354,4 +354,78 @@ test('a declaration path collision cannot overwrite a compiler input', t => {
   assert.match(p.run(tsb, ['-p','.'], 3).stderr, /overwrite/)
   assert.equal(p.read('source.d.ts'), 'export declare const k: boolean;')
   assert.ok(!existsSync(join(p.cwd,'source.js')))
+})
+
+test('package config inheritance, path mappings, virtual roots and explicit ambient types agree with tsgo', t => {
+  const p = project(t, {
+    'node_modules/@team/options/package.json': {name:'@team/options', tsconfig:'./conf/base.json'},
+    'node_modules/@team/options/conf/base.json': {compilerOptions: {
+      module:'esnext', moduleResolution:'bundler', noEmit:true, strict:true,
+      rootDirs:['../../../../src','../../../../generated'],
+      paths:{ '@data/*':['../../../../missing/*','../../../../models/*'],
+        '@data/special':['../../../../exact/value.ts'] }
+    }},
+    'tsconfig.json': {extends:'@team/options', compilerOptions:{types:['globals'], typeRoots:['./ambient']},
+      files:['src/app/main.ts']},
+    'src/app/main.ts': [
+      "import { data } from '@data/item';",
+      "import { item } from '@data/special';",
+      "import { label } from './widget.js';",
+      'const checked: number = item + data + globalValue;',
+      'const text: string = label;',''
+    ].join('\n'),
+    'models/item.ts':'export const data: number = 1;',
+    'models/special.ts':'export const item = "wrong";',
+    'exact/value.ts':'export const item: number = 3;',
+    'generated/app/widget.ts':'export const label: string = "ready";',
+    'ambient/globals/package.json':{types:'./globals.d.ts'},
+    'ambient/globals/globals.d.ts':'declare const globalValue: number;',
+    'ambient/wrong/index.d.ts':'declare const globalValue: string;'
+  })
+  const args = ['-p','.', '--listFiles']
+  const actual = p.run(tsb,args).stdout.trim().split('\n').sort()
+  const expected = p.run(tsc,args).stdout.trim().split('\n')
+    .filter(file => !/\/lib\.[^/]*\.d\.ts$/.test(file))
+    .map(file => relative(realpathSync(p.cwd), realpathSync(file))).sort()
+  assert.deepEqual(actual, expected)
+  assert.equal(actual.length, 5)
+  const trace = p.run(tsb, ['-p', '.', '--traceResolution']).stdout
+  assert.match(trace, /'@data\/special'.*'exact\/value.ts'/)
+  assert.match(trace, /'\.\/widget.js'.*'generated\/app\/widget.ts'/)
+  p.write('models/item.ts', 'export const data: string = "bad";')
+  assert.equal(p.run(tsb,['-p','.'],2).stderr, p.run(tsc,['-p','.', '--pretty','false'],2).stdout)
+})
+
+test('types selects an installed @types package and an empty selection removes it', t => {
+  const p = project(t, {
+    'tsconfig.json':{compilerOptions:{types:['demo'],noEmit:true},files:['main.ts']},
+    'node_modules/@types/demo/index.d.ts':'declare const globalName: string;',
+    'main.ts':'const value: string = globalName;'
+  })
+  for (const binary of [tsb,tsc]) p.run(binary,['-p','.'])
+  p.write('tsconfig.json',{compilerOptions:{types:[],noEmit:true},files:['main.ts']})
+  assert.match(p.run(tsb,['-p','.'],2).stderr,/TS2304/)
+  assert.match(p.run(tsc,['-p','.', '--pretty','false'],2).stdout,/TS2304/)
+})
+
+test('the package cache distinguishes import, require and nested node_modules', t => {
+  const p = project(t, {
+    'tsconfig.json':{compilerOptions:{module:'nodenext',moduleResolution:'nodenext',noEmit:true},
+      files:['src/first.mts','src/second.mts','src/third.cts','src/nested/fourth.mts']},
+    'node_modules/dual/package.json':{name:'dual',exports:{
+      '.':{import:'./entry.mjs',require:'./entry.cjs'}}},
+    'node_modules/dual/entry.d.mts':'export declare const value: number;',
+    'node_modules/dual/entry.d.cts':'export declare const value: string;',
+    'src/nested/node_modules/dual/package.json':{name:'dual',types:'./local.d.ts'},
+    'src/nested/node_modules/dual/local.d.ts':'export declare const value: boolean;',
+    'src/first.mts':"import {value} from 'dual'; const x: number = value;",
+    'src/second.mts':"import {value} from 'dual'; const x: number = value;",
+    'src/third.cts':"import {value} from 'dual'; const x: string = value;",
+    'src/nested/fourth.mts':"import {value} from 'dual'; const x: boolean = value;"
+  })
+  for (const binary of [tsb,tsc]) p.run(binary,['-p','.'])
+  const trace = p.run(tsb,['-p','.', '--traceResolution']).stdout
+  assert.equal(trace.match(/entry\.d\.mts/g)?.length, 2)
+  assert.equal(trace.match(/entry\.d\.cts/g)?.length, 1)
+  assert.match(trace,/nested\/node_modules\/dual\/local\.d\.ts/)
 })

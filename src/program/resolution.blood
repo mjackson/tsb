@@ -10,22 +10,24 @@ priv struct ModuleRequest {
     path_reference: bool = false
 }
 
-priv fn module_candidates(path: str, specifier: str) -> Vec<str> {
+priv fn module_candidates(path: str, specifier: str, options: ResolutionOptions) -> Vec<str> {
     if !specifier.starts_with("./") && !specifier.starts_with("../") && !specifier.starts_with("/") &&
         specifier != "." && specifier != ".." { return [] }
     let dir = std.path.parent(path) ?? "."
-    let base = std.path.normalize(std.path.join(dir, specifier))
-    module_paths(base)
+    let base = project_path(dir, specifier)
+    let paths = module_paths(base)
+    if !options.root_dirs.is_empty() { alternate_roots(options.root_dirs, base, mut paths) }
+    move paths
 }
 
-priv fn module_requests(path: str, text: str, root: Node) -> Vec<ModuleRequest> {
+priv fn module_requests(path: str, text: str, root: Node, options: ResolutionOptions) -> Vec<ModuleRequest> {
     let requests: Vec<ModuleRequest> = []
     for n in root.children {
         if !(n.kind is .ImportDeclaration | .ExportDeclaration) || n.children.is_empty() { continue }
         let key = n.children[n.children.len()-1]
         if key.kind != .StringLiteral { continue }
         let name = spelling(text, key)
-        let candidates = module_candidates(path, name)
+        let candidates = module_candidates(path, name, options)
         let side_effect = n.kind == .ImportDeclaration && n.children.len() == 1
         let type_only = n.operator == .Type || n.children[0].operator == .Type
         requests.push(ModuleRequest { name: move name, span: site(key,key).name, candidates: move candidates,
@@ -44,42 +46,75 @@ priv fn read_manifest(mut program: Program, dir: str) needs { std.sys.Fs } fails
 
 // Resolve bare specifiers against the nearest containing package and
 // node_modules directories. Both hits and misses are local to this build.
-priv fn collect_manifests(mut program: Program, index: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let requests = [r.name.clone() for r in program.files[index].requests if r.candidates.is_empty()]
-    if requests.is_empty() { return }
-    let dirs = ancestor_dirs(program.files[index].path)
-    for dir in dirs {
+priv fn collect_manifests(mut program: Program, file: str, spec: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(pkg) = split_package(spec) else { return }
+    for dir in ancestor_dirs(file) {
         read_manifest(mut program, dir)?
-        for spec in requests {
-            let .Some(pkg) = split_package(spec) else { continue }
-            if spec.starts_with("#") { continue }
-            read_manifest(mut program, package_root(dir, pkg.name))?
-            read_manifest(mut program, package_root(dir, "@types/${pkg.types}"))?
-        }
+        if spec.starts_with("#") { continue }
+        read_manifest(mut program, package_root(dir, pkg.name))?
+        read_manifest(mut program, package_root(dir, "@types/${pkg.types}"))?
     }
 }
 
-priv fn package_paths(request: ModuleRequest, file: SourceFile, catalog: Map<str,str>) -> Vec<str> {
+priv fn package_paths(request: ModuleRequest, file: SourceFile, program: Program) -> Vec<str> {
     if !request.candidates.is_empty() { return [] }
-    package_candidates(file.path, request.name, catalog) ?? []
+    let packages = package_candidates(file.path, request.name, program.manifests) ?? []
+    if program.resolution.paths.is_empty() { return move packages }
+    let choices = mapped_paths(program.resolution.paths, request.name)
+    for candidate in move packages { choices.push(move candidate) }
+    move choices
 }
 
-priv fn missing_sources(mut program: Program, index: u64) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
-    collect_manifests(mut program, index)?
+priv fn disk_target(program: Program, candidates: Vec<str>) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    for candidate in candidates {
+        if program.paths.contains(candidate) { return candidate.clone() }
+        if std.sys.Fs.exists(candidate)? && std.sys.Fs.stat(candidate)?.kind != .Dir { return candidate.clone() }
+    }
+    ""
+}
+
+// Disk builds have a fixed host for one load. Retain the winning package
+// path for linking, while virtual programs can still receive new sources
+// and manifests between checks.
+priv fn missing_sources(mut program: Program, index: u64, mut cache: Map<str,str>) -> Vec<str>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
     let missing: Vec<str> = []
-    let file = program.files[index]
-    for request in file.requests {
-        let packages = package_paths(request, file, program.manifests)
-        let paths = if request.candidates.is_empty() { packages.view_of() } else { request.candidates.view_of() }
-        for candidate in paths {
-            if program.paths.contains(candidate) { break }
-            if std.sys.Fs.exists(candidate)? && std.sys.Fs.stat(candidate)?.kind != .Dir {
-                missing.push(candidate.clone())
-                break
+    if program.files[index].requests.is_empty() { return move missing }
+    let path = program.files[index].path.clone()
+    let dir = std.path.parent(path) ?? "."
+    let mode = if path.ends_with(".cts") { "require" } else { "import" }
+    for i in 0..program.files[index].requests.len() {
+        let target = ""
+        if program.files[index].requests[i].candidates.is_empty() {
+            let spec = program.files[index].requests[i].name.clone()
+            let key = "$mode\0$dir\0$spec"
+            if cache.lookup(key) is .Some(prior) { target = move prior }
+            else {
+                collect_manifests(mut program, path, spec)?
+                let file = program.files[index]
+                let packages = package_paths(file.requests[i], file, program)
+                target = disk_target(program, packages)?
+                cache.insert(move key, target.clone())
             }
-        }
+            if !target.is_empty() { program.files[index].requests[i].candidates.push(target.clone()) }
+        } else { target = disk_target(program, program.files[index].requests[i].candidates)? }
+        if !target.is_empty() && !program.paths.contains(target) { missing.push(move target) }
     }
     move missing
+}
+
+priv fn trace_resolution(program: Program) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    for file in program.files {
+        for r in file.requests {
+            let description = if r.path_reference { "reference" } else { "module" }
+            let target = for path in r.candidates {
+                if program.paths.contains(path) { break path.clone() }
+            } else { "" }
+            let prefix = "$description '${r.name}' from '${file.path}'"
+            if target.is_empty() { std.sys.Stdio.write_out("Unresolved $prefix\n")? }
+            else { std.sys.Stdio.write_out("Resolved $prefix to '$target'\n")? }
+        }
+    }
 }
 
 // Path directives are script dependencies. They carry neither aliases nor
