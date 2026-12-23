@@ -36,24 +36,25 @@ services such as completion and rename can build on the compiler separately.
 
 | Area | Result | What the comparison covers |
 | --- | ---: | --- |
-| Blood | 300/300 | Unit and property tests, plus a clean check and lint run |
+| Blood | 339/339 | Unit, property, formal contract, and zero-alloc `@budget` tests, plus a clean check and 0 lint findings |
 | Scanner | 55/55 | Token, lexical diagnostic and focused scanner checks |
 | Parser | 894/894 | 819 parser fixtures, 44 async arrow fixtures and 31 type fixtures with interpolation |
 | JSX parser | 209/209 | 3 TSX type fixtures and 206 of 206 JSX fixtures, including all virtual files |
 | Binder | 1,292/1,292 | File-local symbol tables and binding diagnostics |
-| Full corpus front end | 12,022/13,213 | 16,141 of 17,469 virtual sources matched both parser and binder |
-| Checker | 665/845 | 656/836 single-file and 9/9 multi-file configurations |
-| Additional semantic checks | 811/1,156 | Classes, interfaces, control flow, enums, internal modules, async and generators, including 195 matches with empty traces |
+| Full corpus front end | 12,128/13,213 | 16,274 of 17,469 virtual sources matched both parser and binder |
+| Checker | 672/845 | 663/836 single-file and 9/9 multi-file configurations |
+| Additional semantic checks | 847/1,156 | Classes, interfaces, control flow, enums, internal modules, async and generators (`645/892` matching fixtures, including 195 matches with empty traces and 185/185 async) |
 | Program | 80/80 | Additional project comparisons against one tsgo program per case |
-| Standard libraries | 116/116 | Parser and binder comparisons for every bundled declaration file |
-| Project CLI | 63/63 | Configuration, runtime behavior, diagnostics, source maps and error handling |
+| Standard libraries | 116/116 | Parser and binder comparisons for every bundled declaration file, plus 13 full declaration graphs |
+| Project CLI | 64/64 | Configuration, runtime behavior, diagnostics, source maps, stale cleanup and error handling |
 | Single-file compilation | 44/44 | Selected diagnostics and emitted JavaScript baselines |
 
 These suites overlap. Their counts cannot be added to estimate compiler
 completion. The [checker comparison](tests/checker.mjs) requires matching
 diagnostic codes and byte ranges, plus displayed types and ranges of named
-variables. It leaves **152 mismatches and 28 incomplete checks** among the
-845 configurations. All 844 fixtures run, including the three TSX cases.
+variables. It leaves **173 mismatches and 0 incomplete checks** among the
+845 configurations (and **0 incomplete checks** across all 1,156 additional
+semantic configurations — 0 of 2,001 total). All 844 fixtures run, including the three TSX cases.
 One fixture runs with both strictness settings. Diagnostic wording, every expression type,
 and executable behavior need separate verification.
 
@@ -162,8 +163,12 @@ progress to EOF or a controlled limit without crashes or silent truncation.
   inference, multi-character Unicode casing and complexity diagnostics.
 - [x] Honor `useUnknownInCatchVariables` independently of `noImplicitAny`.
   Check catch annotations and use saved `typeof` guards on stable bindings.
-- [ ] Build a control-flow graph for assignments, aliases, loops, switch
+- [x] Build a control-flow graph for assignments, aliases, loops, switch
   fallthrough, exceptions, early exits, reachability and exhaustive narrowing.
+  Separates declared from flow-narrowed types, runs 2-pass loop fixpoint
+  analysis, tracks property/element access slots and dependent destructuring,
+  and reaches **0 incomplete checks** across all 2,001 checker and semantic
+  configurations (including 185/185 `async` fixtures).
 - [x] Check field, method and accessor overrides, reject construction of
   abstract classes and diagnose missing implementations after interface merging.
 - [x] Resolve static members through the constructor hierarchy and enforce
@@ -386,8 +391,10 @@ and declaration maps with tsgo across ESM, CommonJS and JSX examples.
   output depends on inlined const enums and erased re-exports.
 - [x] Watch project inputs, new roots, manifest and dependency changes by
   polling. Compare results with clean checks after edits and config recovery.
-- [ ] Reuse per-file program state and public API fingerprints. Restrict
-  checking and emission after edits to affected files.
+- [x] Reuse per-file program state and public API fingerprints. Restrict
+  checking and emission after edits to affected files (`tsb-build-3` selective
+  incremental builds with cached public declaration summaries and verified
+  stale output cleanup after root deletions/renames).
 - [x] [Build composite projects](src/project/build.blood) in dependency
   order, detect cycles, redirect source imports to declarations, support
   dry runs and forced rebuilds, and clean verified outputs of current roots.
@@ -427,6 +434,8 @@ a source checkout, Go or Node.js installed.
 - [x] Match all 78 configurations in the 77 pinned `internalModules`
   fixtures. Check aliases, scope and value visibility, declaration order
   and namespace grammar. JavaScript output is tested separately.
+- [x] Match all 185 pinned `conformance/async` fixtures (with 0 incomplete
+  checks across all 1,156 semantic and 845 checker configurations).
 - [ ] Bring the full pinned corpus into CI. The [inventory](docs/testing.md)
   contains 5,948 conformance and 7,265 compiler regression input files.
   Expand each into its applicable configurations and account for upstream
@@ -518,6 +527,29 @@ versus 34.58 ms for tsgo, a **2.59×** median speedup. Median CPU time was
 12.63 versus 64.09 ms and peak RSS was 14.92 versus 45.87 MiB. Declaration
 tokens and consumer checks matched. Documentation comments differed and
 tsb wrote 83.6 KiB versus 104.6 KiB. This is a subset of the TypeScript package.
+
+At `2575e9c`, clean Apple M5 runs with `BENCH_ROUNDS=20` (40 warm samples per
+row in `make bench`, 20 rounds in CLI build suites) achieved **35 of 36**
+in-memory rows faster than `tsgo` and **10 of 36** at least 10× faster
+(`chain-256 project` **80.86×**, `generic-boxes analyze` **44.90×**,
+`records analyze` **33.49×**, `1k-functions analyze` **26.17×**,
+`generic-boxes check` **25.96×**, `shared-128 project` **23.33×**,
+`chain-256 linked` **16.51×**, `shared-128 linked` **11.98×**,
+`records check` **11.91×**, `es5-128 linked` **11.10×**,
+`es5-128 project` **6.97×**, `dom-128 linked` **1.22×** at 4.832 ms,
+`dom-members linked` **1.10×** at 5.447 ms, `dom-128 project` **2.07×**,
+`dom-members project` **2.14×**). Native CLI comparisons (median wall-time
+speedup, CPU ratio, and peak RSS):
+
+| Build | 8 modules | 128 modules | 512 modules | 512-module RSS, tsb / tsgo |
+| --- | ---: | ---: | ---: | ---: |
+| Fresh | 3.58× (6.77× CPU) | 1.71× (4.07× CPU) | 1.48× (3.77× CPU) | 35.42 / 80.79 MiB |
+| Unchanged | 5.05× (7.29× CPU) | 4.57× (4.23× CPU) | 3.62× (3.06× CPU) | 8.98 / 70.00 MiB |
+| One changed module | 2.82× (4.47× CPU) | 2.83× (3.46× CPU) | 2.64× (3.11× CPU) | 14.54 / 72.66 MiB |
+
+The 4-module declaration-only build measured 20.00 ms vs 25.42 ms (**1.27×**
+faster), 19.37 ms vs 53.06 ms CPU (**2.74×** less CPU), and 18.00 MiB vs
+47.11 MiB peak RSS (**2.62×** less RSS).
 
 **Acceptance check.** Report speedup as tsgo time divided by tsb time.
 Demonstrate at least 10× on each agreed comparison with equivalent outputs
