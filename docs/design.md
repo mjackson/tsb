@@ -42,7 +42,7 @@ uses explicit batches at a much larger scale. The default batches suffice here.
 | `checker/relations.blood`, `unions.blood` | Check structural compatibility, instantiate generics and narrow unions. |
 
 Keep the CLI as the [effect boundary](https://github.com/anomalyco/blood/blob/v0.0.19/docs/guide/effects.md).
-The parser owns one source copy during parsing. The returned tree stores byte
+The parser borrows the source during parsing. The returned tree stores byte
 ranges into the original input. For multi-file work, introduce a program that owns source
 files and indexes them by file ID. Keep per-file nodes in vectors with stable
 indices. Store symbol and type information separately so checking never needs
@@ -73,6 +73,11 @@ Each node spans its leading trivia through the last token consumed. The
 zero-width spans. An explicit EOF node owns trailing trivia. Ordinary syntax
 errors allow the parser to continue to the next statement or list element.
 A progress check consumes an unexpected token if recovery stalls.
+
+Nodes store operator tags alongside the syntax kind. The parser reserves
+child slots by node kind and estimates longer lists after the first 16
+children. A delimiter inside a string or comment can skew the estimate,
+which only affects the initial capacity of the vector.
 
 Recursive descent handles statements, declarations and types. Expression
 precedence separates comma expressions from argument and initializer lists.
