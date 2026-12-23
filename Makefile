@@ -25,3 +25,7 @@ parser: build
 
 binder: build
 	node tests/binder.mjs
+
+.PHONY: bench
+bench:
+	BLOOD="$(BLOOD)" node bench/run.mjs

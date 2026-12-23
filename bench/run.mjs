@@ -1,0 +1,174 @@
+// All timing happens inside each native runner. Node prepares and verifies
+// fixtures, alternates implementations and summarizes the returned samples.
+import { spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync,
+  rmSync, writeFileSync } from 'node:fs'
+import { arch, cpus, platform } from 'node:os'
+import { join, resolve } from 'node:path'
+import { buildReference, inputs, revision, version } from '../tests/upstream.mjs'
+
+const cache = resolve('.cache/bench')
+const rounds = Number(process.env.BENCH_ROUNDS ?? 8)
+const warmup = 3
+const save = process.env.SAVE
+const compare = process.env.COMPARE
+if (!Number.isInteger(rounds) || rounds < 1 || rounds > 100) throw Error('Set BENCH_ROUNDS between 1 and 100')
+for (const key of [save, compare]) {
+  if (key && !/^[a-zA-Z0-9_-]+$/.test(key)) throw Error('Use letters, numbers, - or _ in benchmark names')
+}
+const blood = process.env.BLOOD || 'blood'
+const compiler = blood.includes('/') ? resolve(blood) : blood
+const tools = { scan: 'scanner', parse: 'parser', bind: 'binder', check: 'checker' }
+const front = ['scan', 'parse', 'bind']
+// A checkout before the checker lands can still benchmark the front end.
+const withChecker = existsSync('tests/checker.go')
+if (!withChecker) delete tools.check
+const all = withChecker ? [...front, 'check'] : front
+const driver = readFileSync('bench/main.blood.in', 'utf8').replace('    // CHECK_PASS',
+  () => withChecker ? readFileSync('bench/check.blood.in', 'utf8').trimEnd() : '    fail Unsupported { at: 0 }')
+const functions = n => Array.from({ length: n }, (_, i) =>
+  `export function scale${i}(value: number): number { const x = value * 2; return x + 1; }\n`).join('')
+const workloads = [
+  ['real-source', inputs('conformance/parser/ecmascript5/parserRealSource11.ts')[0].source, front],
+  ['1k-functions', functions(1000), all],
+  ['5k-functions', functions(5000), front],
+  ['10k-updates', 'function sum(a: number, b: number) {\nlet total = 0;\n' +
+    'total = total + a * b;\n'.repeat(10000) + 'return total;\n}\n', front],
+  ['records', Array.from({ length: 400 }, (_, i) =>
+    `interface Point${i} { x: number; y: number }\n` +
+    `const p${i}: Point${i} = { x: 42, y: 1 };\nconst v${i} = p${i}.x + p${i}.y;\n` +
+    (i % 10 ? '' : `const bad${i}: string = v${i};\n`)).join(''), all],
+]
+
+function run(cmd, args, cwd, statuses = [0]) {
+  const r = spawnSync(cmd, args, {
+    cwd, encoding: 'utf8', env: { ...process.env, GOMAXPROCS: '1' },
+    timeout: 120_000, maxBuffer: 64 * 1024 * 1024,
+  })
+  if (r.error) throw r.error
+  if (!statuses.includes(r.status)) {
+    throw Error(`${cmd} ${args.join(' ')} exited ${r.signal ?? r.status}\n${r.stderr || r.stdout.slice(0, 1500)}`)
+  }
+  return r.stdout.trimEnd()
+}
+
+const digest = data => createHash('sha256').update(data).digest('hex')
+const baseline = name => join(cache, 'baselines', name + '.json')
+if (save && existsSync(baseline(save))) throw Error('This baseline already exists. Choose a new SAVE name.')
+const prior = compare ? JSON.parse(readFileSync(baseline(compare), 'utf8')) : null
+const protocol = digest(JSON.stringify([revision, warmup, workloads,
+  digest(driver), digest(readFileSync('tests/bench.go'))]))
+if (prior && prior.protocol !== protocol) throw Error('Baseline uses a different corpus, runner or tsgo revision')
+
+// Use an isolated Blood store and the same source snapshot for the normal CLI
+// and benchmark entry point. Neither build replaces the working ./tsb binary.
+function build(dir) {
+  cpSync('src', join(dir, 'src'), { recursive: true })
+  copyFileSync('package.blood', join(dir, 'package.blood'))
+  const cli = join(dir, 'cli')
+  const tsb = join(dir, 'timed')
+  run(compiler, ['build', '--release', '-o', cli], dir)
+  writeFileSync(join(dir, 'src/main.blood'), driver)
+  run(compiler, ['build', '--release', '-o', tsb], dir)
+  const refs = Object.fromEntries(Object.entries(tools).map(([phase, name]) => [phase, buildReference(name)]))
+  return { cli, tsb, refs, tsgo: buildReference('bench') }
+}
+
+function verify({ cli, refs }, phase, file) {
+  const isCheck = phase === 'check'
+  const args = [file, 'input.ts']
+  if (isCheck) args.push(JSON.stringify({strict: true, target: 'es2015', skipLibCheck: true}))
+  const want = run(refs[phase], args)
+  const got = run(cli, [isCheck ? '--types' : '--' + phase, file], undefined, isCheck ? [0, 2] : [0])
+  const normalize = s => phase === 'bind' || isCheck ? s.split('\n').sort().join('\n') : s
+  const expected = normalize(want)
+  const actual = normalize(got)
+  if (expected !== actual) {
+    const a = expected.split('\n'), b = actual.split('\n')
+    const i = a.findIndex((line, i) => line !== b[i])
+    throw Error(`Trace mismatch before timing ${phase}: tsgo ${a[i]} / tsb ${b[i]}`)
+  }
+  return (want.match(/^error /gm) ?? []).length
+}
+
+function median(values) {
+  const sorted = [...values].sort((a, b) => a - b)
+  const mid = Math.floor(sorted.length / 2)
+  return (sorted[mid] + sorted[sorted.length - mid - 1]) / 2
+}
+
+function measure(bins, phase, file, errors) {
+  const samples = { tsb: [], tsgo: [] }
+  let count = phase === 'check' || phase === 'bind' ? errors : undefined
+  // Two blocks in opposite orders, with fresh warmups per process.
+  for (const engine of ['tsb', 'tsgo', 'tsgo', 'tsb']) {
+    const rows = run(bins[engine], [phase, file, String(warmup + rounds)]).split('\n')
+    if (rows.length !== warmup + rounds) throw Error('Unexpected sample count')
+    for (const [i, row] of rows.entries()) {
+      const values = row.split(' ').map(Number)
+      const [ns, bytes, allocations, result] = values
+      count ??= result
+      if (values.length !== 4 || values.some(v => !Number.isSafeInteger(v) || v < 0) ||
+          !ns || result !== count) throw Error(`Invalid ${engine} ${phase} sample: ${row} (expected count ${count})`)
+      if (i >= warmup) samples[engine].push({ ns, bytes, allocations })
+    }
+  }
+  return Object.fromEntries(Object.entries(samples).map(([name, rows]) => [name, {
+    ns: median(rows.map(r => r.ns)), bytes: median(rows.map(r => r.bytes)),
+    allocations: median(rows.map(r => r.allocations)), samples: rows,
+  }]))
+}
+
+const column = (s, n) => String(s).padStart(n)
+function print(row) {
+  const { workload, phase, tsb, tsgo } = row
+  const old = prior?.rows.find(r => r.workload === workload && r.phase === phase)
+  const delta = old ? (100 * (tsb.ns / old.tsb.ns - 1)).toFixed(1) + '%' : ''
+  console.log(workload.padEnd(14), phase.padEnd(6),
+    ...[tsb, tsgo].map(r => column((r.ns / 1e6).toFixed(3), 9)),
+    column((tsb.ns / tsgo.ns).toFixed(2) + 'x', 8),
+    ...[tsb, tsgo].map(r => column((r.bytes / 1024).toFixed(1), 10)),
+    prior ? column(delta, 9) : '')
+}
+
+mkdirSync(cache, {recursive: true})
+const dir = mkdtempSync(join(cache, 'build-'))
+try {
+  const bins = build(dir)
+  const report = {
+    protocol, date: new Date().toISOString(), cpu: cpus()[0].model, os: platform(), arch: arch(),
+    head: run('git', ['rev-parse', 'HEAD']), binary: digest(readFileSync(bins.tsb)),
+    dirty: Boolean(run('git', ['--no-optional-locks', 'status', '--porcelain', '--', 'src', 'package.blood'])),
+    blood: run(compiler, ['--version']), go: run('go', ['version'], join(bins.tsgo, '..', 'tsc')),
+    version, revision, warmup, rounds, rows: [],
+  }
+  console.log(`${report.cpu} · ${report.blood} · TypeScript ${version} · ${report.go}`)
+  if (prior && ['cpu','os','arch','go','blood'].some(k => prior[k] !== report[k]))
+    console.warn('Warning: baseline hardware or toolchain differs.')
+  console.log(`Median of ${2 * rounds} warm samples. Ratio = tsb / tsgo time. KiB allocated per pass.`)
+  console.log('Parse includes scanning. Bind and check exclude earlier passes.')
+  console.log(withChecker ? 'Checker coverage differs.' : 'Checker unavailable in this checkout.')
+  console.log('Workload       Phase     tsb ms   tsgo ms    Ratio    tsb KiB   tsgo KiB' + (prior ? '  tsb delta' : ''))
+  for (const [workload, source, phases] of workloads) {
+    const file = join(dir, workload + '.ts')
+    writeFileSync(file, source)
+    for (const phase of phases) {
+      const errors = verify(bins, phase, file)
+      const row = { workload, phase, inputBytes: Buffer.byteLength(source), ...measure(bins, phase, file, errors) }
+      print(row)
+      report.rows.push(row)
+    }
+  }
+  const json = JSON.stringify(report, null, 2) + '\n'
+  if (save) {
+    mkdirSync(join(cache, 'baselines'), {recursive: true})
+    writeFileSync(baseline(save), json, {flag: 'wx'})
+    console.log('Saved', baseline(save))
+  }
+  writeFileSync(join(dir, 'results.json'), json)
+  renameSync(join(dir, 'results.json'), join(cache, 'latest.json'))
+  console.log('Raw samples: .cache/bench/latest.json')
+} finally {
+  rmSync(dir, {recursive: true, force: true})
+}
