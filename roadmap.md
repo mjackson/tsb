@@ -34,7 +34,7 @@ services such as completion and rename can build on the compiler separately.
 
 | Area | Result | What the comparison covers |
 | --- | ---: | --- |
-| Blood | 164/164 | Unit and property tests, plus a clean check and lint run |
+| Blood | 168/168 | Unit and property tests, plus a clean check and lint run |
 | Scanner | 55/55 | Token, lexical diagnostic and focused scanner checks |
 | Parser | 894/894 | 819 parser fixtures, 44 async arrow fixtures and 31 type fixtures with interpolation |
 | Binder | 1,292/1,292 | File-local symbol tables and binding diagnostics |
@@ -42,7 +42,7 @@ services such as completion and rename can build on the compiler separately.
 | Program | 23/23 | Additional project comparisons against one tsgo program per case |
 | Standard libraries | 116/116 | Parser and binder comparisons for every bundled declaration file |
 | Project CLI | 16/16 | Configuration, runtime behavior, diagnostics, source maps and error handling |
-| Single-file compilation | 35 passed, 9 skipped | Selected diagnostics and emitted JavaScript baselines |
+| Single-file compilation | 41 passed, 3 skipped | Selected diagnostics and emitted JavaScript baselines |
 
 These suites overlap. Their counts cannot be added to estimate compiler
 completion. The [checker comparison](tests/checker.mjs) requires matching
@@ -208,7 +208,7 @@ and diagnostics. Test resolution both on disk and in a virtual filesystem.
 - [ ] Produce external and inline source maps with correct source locations,
   paths and source content. Support output and comment options.
 
-**Acceptance check.** Close the 9 pending end-to-end cases. Build and run
+**Acceptance check.** Close the 3 pending end-to-end cases. Build and run
 the acceptance project and compare its output tree and diagnostics with
 the pinned compiler. Execute trusted runtime tests for side effects, module
 loading, async behavior and transforms. Check stack traces against source maps.
