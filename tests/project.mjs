@@ -1324,3 +1324,69 @@ test('computed enum values preserve imports, evaluation order, reverse maps and 
     assert.equal(declarations('dist'), declarations('ref'))
   }
 })
+
+test('const enum edits recompile unchanged importers and barrels in both module formats', t => {
+  for (const module of ['esnext', 'commonjs']) {
+    const options = {module, target: 'esnext', strict: true, rootDir: 'src', outDir: 'dist',
+      skipLibCheck: true, noEmitOnError: true, declaration: true, sourceMap: true, incremental: true}
+    const config = {compilerOptions: options, files: ['src/user.ts']}
+    const flags = (value, modifier) => `export ${modifier}enum Mode {
+      Read = ${value}, Write = 2, Both = Read | Write, Label = 'label', Neg = -2
+    }
+    export const n = Mode.Both;`
+    const p = project(t, {
+      'package.json': {type: module === 'esnext' ? 'module' : 'commonjs'},
+      'tsconfig.json': config,
+      'src/flags.ts': flags(1, 'const '),
+      'src/barrel.ts': "export { Mode as Key, n } from './flags.js';",
+      'src/user.ts': `import { Key as M, n } from './barrel.js';
+        import * as direct from './flags.js';
+        export const read = M.Read;
+        export const label = M['Label'];
+        export const a = -M.Neg;
+        export function check(n: number) { return (M.Both & n) === direct.Mode.Read; }
+        function shadow(M: {Read: number}) { return M.Read; }
+        console.log(read, n, label, a, check(1), shadow({Read: 23}));`
+    })
+    const compare = want => {
+      p.run(tsb, ['-p', '.'])
+      p.run(tsc, ['-p', '.', '--outDir', 'ref', '--tsBuildInfoFile', 'ref.tsbuildinfo'])
+      const run = dir => p.run(process.execPath, [dir + '/user.js']).stdout
+      assert.equal(run('ref'), want)
+      assert.equal(run('dist'), want)
+      assert.equal(p.read('dist/flags.d.ts'), p.read('ref/flags.d.ts'))
+    }
+    compare('1 3 label 2 true 23\n')
+    assert.doesNotMatch(p.read('dist/flags.js'), /Mode/)
+    assert.doesNotMatch(p.read('dist/barrel.js'), /Key/)
+    assert.doesNotMatch(p.read('dist/user.js'), /M\.Both|direct\.Mode/)
+    const consumer = project(t, {
+      'user.d.ts': p.read('dist/user.d.ts'), 'flags.d.ts': p.read('dist/flags.d.ts'),
+      'barrel.d.ts': p.read('dist/barrel.d.ts'),
+      'main.ts': `import {read, label, a} from './user.js';
+        const count: number = read + a;
+        const text: string = label;`,
+      'tsconfig.json': {compilerOptions: {strict: true, noEmit: true, module: 'esnext'}, files: ['main.ts']}
+    })
+    for (const binary of [tsb, tsc]) consumer.run(binary, ['-p', '.'])
+    p.write('src/flags.ts', flags(128, 'const '))
+    compare('128 130 label 2 false 23\n')
+    const map = p.read('dist/user.js.map')
+    assert.ok(JSON.parse(map).mappings.length)
+    p.run(tsb, ['-p', '.'])
+    assert.equal(map, p.read('dist/user.js.map'))
+    // Switching to a runtime enum must undo the old inlining in both files.
+    p.write('src/flags.ts', flags(4, ''))
+    compare('4 6 label 2 false 23\n')
+    assert.match(p.read('dist/barrel.js'), /Key/)
+    assert.match(p.read('dist/user.js'), /\.Both/)
+    p.write('src/flags.ts', flags(8, 'const '))
+    compare('8 10 label 2 false 23\n')
+    options.preserveConstEnums = true
+    p.write('tsconfig.json', config)
+    compare('8 10 label 2 false 23\n')
+    assert.match(p.read('dist/flags.js'), /var Mode;/)
+    assert.match(p.read('dist/barrel.js'), /Key/)
+    assert.doesNotMatch(p.read('dist/user.js'), /M\.Both/)
+  }
+})

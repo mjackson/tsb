@@ -497,3 +497,16 @@ test('runtime namespace placement and merged enum initializer diagnostics match 
     enum Mode { End }`,
   'augment.ts': 'namespace API { export namespace Item { export const initial = new Item(1); } }',
 }))
+
+test('const enum names and indexed accesses are restricted to constant member reads', () => compare({
+  'enum.ts': `const enum C { X = 2, Y = 'yes' }
+    const obj = C;
+    const key = 'X';
+    const direct = C[key];
+    const index = C[0];
+    const bad = C['Bad'];
+    const x = C.X;
+    const v = -C.X;
+    const str = C['Y'];
+    type T = typeof C;`,
+}))
