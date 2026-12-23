@@ -1429,3 +1429,31 @@ test('namespace import aliases keep constructors across reopenings and erase typ
     for (const binary of [tsb, tsc]) consumer.run(binary, ['-p', '.'])
   }
 })
+
+test('async exports expose resolved result types in declarations and run with native promises', t => {
+  const p = project(t, {
+    'package.json': {type: 'module'},
+    'tsconfig.json': {compilerOptions: {module: 'esnext', target: 'esnext', strict: true, skipLibCheck: true,
+      rootDir: 'src', outDir: 'dist', declaration: true, noEmitOnError: true}, files: ['src/main.ts']},
+    'src/api.ts': `export async function count() { return 7; }
+      export const label = async () => "done";
+      export async function ready(): Promise<number> { return count(); }
+      export async function mixed(flag: boolean) { if (flag) return label(); return await ready(); }
+      export async function idle() {}`,
+    'src/main.ts': `import {count, ready, mixed} from './api.js';
+      const value: number = await count();
+      console.log(value, await ready(), await mixed(true), await mixed(false));`
+  })
+  p.run(tsb, ['-p', '.'])
+  p.run(tsc, ['-p', '.', '--outDir', 'ref'])
+  assert.equal(p.read('dist/api.d.ts'), p.read('ref/api.d.ts'))
+  const run = dir => p.run(process.execPath, [dir + '/main.js']).stdout
+  assert.equal(run('ref'), '7 7 done 7\n')
+  assert.equal(run('dist'), run('ref'))
+  p.write('src/api.ts', 'export async function count(): Promise<number> { return "wrong"; }')
+  p.write('src/main.ts', "import {count} from './api.js'; count();")
+  const expected = p.run(tsc, ['-p', '.', '--pretty', 'false', '--noEmit'], 2).stdout
+  assert.match(expected, /TS2322/)
+  assert.equal(p.run(tsb, ['-p', '.'], 2).stderr, expected)
+  assert.equal(run('dist'), '7 7 done 7\n')
+})

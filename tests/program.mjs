@@ -591,3 +591,43 @@ test('a union in an intersection remains assignable as a whole and preserves gro
     const wrong: A = both;
     const partial: A | C = both;`,
 }))
+
+test('async bodies check resolved returns and expose promises to their callers', () => compare({
+  'async.ts': `async function num() { return 7; }
+    async function ready(x: number): Promise<number> { return x; }
+    async function wrong(): Promise<number> { return 'bad'; }
+    async function bad(): number { return 1; }
+    async function noop() {}
+    const fn = async () => 'tag';
+    const one = num();
+    const two = ready(1);
+    const three = noop();
+    const invalid: number = num();`
+}))
+
+test('await recursively unwraps PromiseLike and distributes across unions in nested scopes', () => compare({
+  'async.ts': `async function nested(n: PromiseLike<Promise<number>>) {
+      const inner = () => 2;
+      const v = await n;
+      const k = inner();
+      return v;
+    }
+    async function combine(p: Promise<string> | number | undefined) {
+      const v = await p;
+      const bad: boolean = v;
+      return v;
+    }
+    declare const source: PromiseLike<Promise<number>>;
+    const promise = nested(source);
+    const values = combine(1);`
+}))
+
+test('await diagnostics use the enclosing function or namespace and the keyword span', () => compare({
+  'await.ts': `declare function read(): Promise<number>;
+    function outer() { const x = await read(); }
+    namespace N { const x = await read(); }
+    async function valid() {
+      const x = await read();
+      const sync = () => await read();
+    }`
+}))
