@@ -120,8 +120,8 @@ to repeat the randomized check.
 `make checker` compares tsb with a [Go adapter](../tests/checker.go) that
 creates an isolated TypeScript 7.1.2 program with its bundled library.
 The [runner](../tests/checker.mjs) enumerates all 844 fixtures under
-`conformance/types`. It currently runs 826 individual TypeScript files.
-The other 18 need multi-file handling, JS, JSX or a different option matrix.
+`conformance/types`. It currently runs 826 single-file and eight multi-file
+TypeScript fixtures. Ten others need JS, JSX or a different option matrix.
 For legacy ES5/ES2015 target pairs the runner selects ES2015. The reference
 receives supported fixture options and uses `skipLibCheck`. tsb receives
 the strict-null, implicit-any and property-initialization settings.
@@ -134,13 +134,18 @@ every expression type, declaration output or emitted JS. Inference statistics
 only include files containing an unannotated named variable. An incomplete
 check cannot count as a match, even if its partial output happens to agree.
 
-The current regression set contains 610 combined matches, including 367
-fixtures that require diagnostics and 48 that expect neither diagnostics
-nor named variable records. Diagnostic codes and ranges match in 632 files.
-All inferred variables match in 335 of the 469 files with inference.
-These counts apply to the pinned comparison only.
+The current regression set contains 622 combined matches across 834 fixtures.
+All eight multi-file comparisons are required. When a fixture specifies
+`@noImplicitReferences`, only its final file is a root. Other files remain
+available for resolution. Every compared record includes the file identity.
 
-The [regression list](../tests/checker-passing.txt) records combined matches.
+The single-file suite has 614 matches, including 371 fixtures that require
+diagnostics and 48 that expect neither diagnostics nor named variable
+records. Diagnostic codes and ranges match in 636 files. All inferred
+variables match in 336 of the 469 files with inference. These counts apply
+to the pinned comparison only.
+
+The [regression list](../tests/checker-passing.txt) records single-file matches.
 A regression, crash or timeout fails the run. Known mismatches and unsupported
 inputs are reported separately. After a build, use
 `node tests/checker.mjs --details` to inspect differences and

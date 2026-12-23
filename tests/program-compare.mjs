@@ -6,7 +6,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 
-const options = { strict: true, target: 'es2015', module: 'esnext', moduleResolution: 'bundler',
+const defaults = { strict: true, target: 'es2015', module: 'esnext', moduleResolution: 'bundler',
   moduleDetection: 'legacy', skipLibCheck: true }
 
 function records(output) {
@@ -24,7 +24,7 @@ function records(output) {
   return rows.sort()
 }
 
-export function compareProgram(reference, cli, files, roots = Object.keys(files)) {
+export function compareProgram(reference, cli, files, roots = Object.keys(files), options = defaults, flags = []) {
   const cwd = mkdtempSync(join(tmpdir(), 'tsb-program-'))
   try {
     for (const [path, text] of Object.entries(files)) {
@@ -34,7 +34,7 @@ export function compareProgram(reference, cli, files, roots = Object.keys(files)
     const common = { cwd, encoding: 'utf8', timeout: 15000 }
     const want = spawnSync(reference, ['--program'], { ...common, input: JSON.stringify({ files, roots, options }) })
     assert.equal(want.status, 0, want.stderr)
-    const got = spawnSync(cli, ['--types', ...roots], common)
+    const got = spawnSync(cli, ['--types', ...flags, ...roots], common)
     assert.equal(got.status, /^(syntax|error) /m.test(want.stdout) ? 2 : 0, got.stderr || got.stdout)
     assert.deepEqual(records(got.stdout), records(want.stdout))
     return (want.stdout.match(/^(?:error|syntax) /gm) ?? []).length

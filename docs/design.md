@@ -32,6 +32,7 @@ uses explicit batches at a much larger scale. The default batches suffice here.
 | `program/resolution.blood`, `program/modules.blood` | Locate relative modules and follow import and re-export aliases. |
 | `program.blood`, `program/symbols.blood` | Own parsed files and link their symbols in a shared checker. |
 | `checker.blood` | Check blocks, declarations and branches using binder symbol IDs. |
+| `program/namespaces.blood`, `checker/imports.blood` | Index namespace exports and resolve qualified imported types and module objects. |
 | `checker/model.blood`, `library.blood` | Store program types and supply a small intrinsic library. |
 | `checker/annotations.blood`, `declarations.blood` | Read annotations, build signatures and check bodies. |
 | `checker/expressions.blood`, `calls.blood`, `patterns.blood` | Infer expression and argument types and bind destructured values. |
@@ -66,7 +67,9 @@ order until the names stabilize. Alias resolution follows symbol IDs and
 detects cycles separately from module cycles. This lets two modules refer
 to each other's interfaces while a pair of circular re-exports produces
 a diagnostic. Namespace members refer to the same program symbols as named
-imports. The resolver currently lacks package lookup and project settings.
+imports. String-literal `import()` types and dynamic imports also participate
+in discovery. Ambient modules can supply type exports without disk access.
+The resolver currently lacks package lookup and project settings.
 
 ## Scanner contract
 
