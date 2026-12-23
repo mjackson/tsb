@@ -118,7 +118,7 @@ function declarationTokens(binary, file) {
   return tokens
 }
 
-const modules = ['api/timing.ts', 'api/userPreferences.generated.ts', 'vscode/protocol.generated.ts']
+const modules = ['api/node/wtf8.ts', 'api/timing.ts', 'api/userPreferences.generated.ts', 'vscode/protocol.generated.ts']
 function buildDeclarations(cwd, bins, timer) {
   const dist = join(cwd, 'dist')
   const sources = modules.map(file => 'src/'+file)
@@ -149,6 +149,9 @@ function buildDeclarations(cwd, bins, timer) {
     'import type { Position } from "./dist/vscode/protocol.generated.js";',
     'import type { UserPreferences } from "./dist/api/userPreferences.generated.js";',
     'import { TimingCollector, type TimingInfo } from "./dist/api/timing.js";',
+    'import { encodeWtf8, Wtf8Decoder } from "./dist/api/node/wtf8.js";',
+    'const encoded = encodeWtf8("hello");',
+    'const decoded: string = new Wtf8Decoder().decode(encoded);',
     'const collector = new TimingCollector();',
     'const position: Position = {line: 1, character: 2};',
     'const preferences: UserPreferences = {autoClosingTags: true};',

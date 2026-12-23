@@ -97,6 +97,18 @@ try {
     const i = xs.indexOf(1);
     const first = xs.shift();
     const wrong = xs.push("a");`)
+  compare('typed arrays, element errors and a forward-declared type guard', 'es2022', `
+    const source = new Uint8Array([0xEF, 0xBF, 0xBD]);
+    const ready: Uint8Array<ArrayBuffer> = new Uint8Array(4);
+    const byte = source[0];
+    const bad = new Uint8Array([1, "bad", "no"]);
+    function slice(input: ArrayBuffer | ArrayBufferView) {
+      if (ArrayBuffer.isView(input)) {
+        const offset = input.byteOffset;
+        return new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+      }
+      return new Uint8Array(input);
+    }`)
   compare('DOM overloads and argument types', 'es2015,dom', `
     const title = document.title;
     const heading = document.getElementById('heading');

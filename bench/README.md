@@ -135,8 +135,8 @@ counts describe OS-reported operations and can be zero on cached filesystems.
 ## Declaration builds
 
 `make bench-declarations BENCH_ROUNDS=20 SAVE=before` runs fresh declaration
-builds on three unmodified source modules from the pinned TypeScript tree.
-These are the API timing collector, the generated user preferences and the
+builds on four unmodified source modules from the pinned TypeScript tree.
+These are the WTF-8 codec, API timing collector, generated user preferences and
 generated VS Code protocol. They share one strict ES2022 project with DOM,
 `skipLibCheck`, `noEmitOnError` and `emitDeclarationOnly`. This measures a
 subset of a real codebase. It does not build the whole TypeScript package.
