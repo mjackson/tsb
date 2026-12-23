@@ -201,3 +201,9 @@ test('resolution mode and import attribute diagnostics preserve spans', () => co
   ].join('\n'),
   'source.ts':'export const x = 1; export type T = number;'
 }, ['use.ts']))
+
+test('class bodies can read preceding values and hoisted signatures in distinct modules', () => compare({
+  'a.ts': 'export class A { value: number = make(1); read(): number { return make(this.value); } } function make(n: number): number { return n; }',
+  'b.ts': 'export class B { value: string = make(1); read(): string { return make(this.value); } } function make(n: string): string { return n; }',
+  'use.ts': 'import {A} from "./a"; import {B} from "./b"; const a = new A().read(); const b = new B().read();'
+}))
