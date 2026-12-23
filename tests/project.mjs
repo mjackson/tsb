@@ -1911,3 +1911,31 @@ export default 1 + 2;`
   assert.match(q.run(tsb, ['-p', '.'], 2).stderr, /b\.ts\(2,14\): error TS4023:.*'leaked'.*'Hidden'/)
   assert.match(q.run(tsc, ['-p', '.', '--pretty', 'false'], 1).stdout, /b\.ts\(2,14\): error TS4023:.*'leaked'.*'Hidden'/)
 })
+
+test('solution build continues independent siblings after errors, skips dependents, and supports --stopBuildOnErrors and stale clean', t => {
+  const p = project(t, {
+    'tsconfig.json': {files: [], references: [{path: './bad'}, {path: './dep'}, {path: './good'}]},
+    'bad/tsconfig.json': {compilerOptions: {composite: true, rootDir: 'src', outDir: 'dist', strict: true, skipLibCheck: true, lib: ['es5']}, include: ['src/*.ts']},
+    'bad/src/index.ts': 'export const bad: number = "oops";',
+    'dep/tsconfig.json': {compilerOptions: {composite: true, rootDir: 'src', outDir: 'dist', strict: true, skipLibCheck: true, lib: ['es5']}, include: ['src/*.ts'], references: [{path: '../bad'}]},
+    'dep/src/index.ts': 'import {bad} from "../../bad/src/index.js"; export const v = bad;',
+    'good/tsconfig.json': {compilerOptions: {composite: true, rootDir: 'src', outDir: 'dist', strict: true, skipLibCheck: true, lib: ['es5']}, include: ['src/*.ts']},
+    'good/src/index.ts': 'export const ok: number = 1;',
+    'good/src/temp.ts': 'export const temp: number = 2;'
+  })
+  // By default, bad fails, dep (which depends on bad) is skipped, and independent sibling good still builds!
+  p.run(tsb, ['-b', '.'], 2)
+  assert.ok(!existsSync(join(p.cwd, 'dep/dist/index.js')))
+  assert.ok(existsSync(join(p.cwd, 'good/dist/index.js')))
+  assert.ok(existsSync(join(p.cwd, 'good/dist/temp.js')))
+
+  // Removing good/src/temp.ts and running -b --clean removes even the deleted root's verified stale output.
+  rmSync(join(p.cwd, 'good/src/temp.ts'))
+  p.run(tsb, ['-b', '--clean', 'good'])
+  assert.ok(!existsSync(join(p.cwd, 'good/dist/index.js')))
+  assert.ok(!existsSync(join(p.cwd, 'good/dist/temp.js')))
+
+  // --stopBuildOnErrors halts at the first failing project without building good.
+  p.run(tsb, ['-b', '--stopBuildOnErrors', '.'], 2)
+  assert.ok(!existsSync(join(p.cwd, 'good/dist/index.js')))
+})
