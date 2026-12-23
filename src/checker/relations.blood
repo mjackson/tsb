@@ -11,6 +11,11 @@ priv fn field_of(c: Checker, owner: u64, key: str, depth: u64 = 0) -> Option<Fie
     for f in t.fields {
         if f.name == key { return .Some(f.clone()) }
     }
+    // Members can refer to inherited fields while their own signatures are
+    // still being checked, before the inherited table is materialized.
+    for parent in t.bases {
+        if field_of(c, parent, key, depth + 1) is .Some(f) { return .Some(f.clone()) }
+    }
     if t.form == .Intersection {
         for part in t.parts {
             if field_of(c, part, key, depth + 1) is .Some(f) { return .Some(f.clone()) }
@@ -71,13 +76,18 @@ priv fn compare_types(c: Checker, mut path: Vec<(u64,u64)>, target: u64, source:
     if b.form == .Literal && to == b.base { return true }
     if b.form == .Parameter && b.base != 0 { return compatible(c, mut path, to, b.base, depth + 1) }
     if to == OBJECT { return b.form is .Record | .Array | .Tuple | .Function | .ClassValue | .Namespace }
-    if to == NUMBER && b.form == .Enum { return true }
+    if b.form == .Enum && (to == NUMBER || a.name == "Number") { return true }
     if a.form == .Enum {
         if from == NUMBER { return true }
         if b.form == .Literal && b.base == NUMBER {
-            for v in a.parts { if same_type(c, v, from) { return true } }
+            for v in a.parts { if v == NUMBER || same_type(c, v, from) { return true } }
         }
         return false
+    }
+    if a.form == .Mapped && a.optional_mode == 1 && b.form == .Record && b.fields.is_empty() { return true }
+    if a.form == .Mapped && b.form == .Mapped && a.mapped_source != BAD &&
+        a.mapped_source == b.mapped_source {
+        return a.optional_mode == 1 || b.optional_mode != 1
     }
     if a.form == .Array {
         if b.form == .Tuple {
@@ -96,43 +106,69 @@ priv fn compare_types(c: Checker, mut path: Vec<(u64,u64)>, target: u64, source:
     if a.form == .Function {
         if b.form == .Record && b.base != BAD { return compatible(c, mut path, to, b.base, depth + 1) }
         if b.form != .Function || a.construct != b.construct { return false }
-        for i in 0..b.parameters.len() {
-            if i >= a.parameters.len() {
-                if !b.parameters[i].optional && !b.rest { return false }
-            } else {
-                let target_arg = b.parameters[i].ty
-                let source_arg = a.parameters[i].ty
-                if a.generics.contains(source_arg) && b.generics.contains(target_arg) { continue }
-                if !compatible(c, mut path, target_arg, source_arg, depth + 1) { return false }
+        let positions = std.num.max(a.parameters.len(), b.parameters.len())
+        for i in 0..positions {
+            let input = argument_slot(c, a, i)
+            let output = argument_slot(c, b, i)
+            let .Some(want) = output else { continue }
+            let .Some(given) = input else {
+                if !want.optional { return false }
+                continue
             }
+            if given.optional && !want.optional && c.options.strict_nulls &&
+                !compatible(c, mut path, want.ty, UNDEFINED, depth + 1) { return false }
+            if a.generics.contains(given.ty) && b.generics.contains(want.ty) { continue }
+            if !compatible(c, mut path, want.ty, given.ty, depth + 1) { return false }
         }
         if a.generics.contains(a.base) && b.generics.contains(b.base) { return true }
         return a.base == VOID || compatible(c, mut path, a.base, b.base, depth + 1)
     }
     if a.form == .Record {
+        if b.form == .Parameter && b.base == BAD && c.options.strict_nulls { return false }
+        if a.generic_origin != BAD && a.generic_origin == b.generic_origin && a.arguments == b.arguments { return true }
         if a.base != 0 && b.form == .Function {
-            return compatible(c, mut path, a.base, from, depth + 1)
+            for field in a.fields {
+                if field.name.is_empty() && !compatible(c, mut path, field.ty, from, depth + 1) { return false }
+                if !field.name.is_empty() && !field.optional { return false }
+            }
+            return true
+        }
+        if a.construct || (a.base != BAD && c.arena[a.base].construct) {
+            if b.form == .ClassValue { return compatible(c, mut path, c.arena[a.base].base, b.base, depth + 1) }
         }
         if a.name == "Object" {
+            if b.form == .Parameter && b.base == BAD && c.options.strict_nulls { return false }
             if field_of(c, from, "toString") is .Some(f) {
                 let result = c.arena[f.ty].base
                 if result != BAD && !compatible(c, mut path, STRING, result, depth + 1) { return false }
             }
             return true
         }
-        if a.name == "Function" { return b.form == .Function || b.base != BAD || b.form == .ClassValue }
+        if a.name == "Function" { return b.form == .Function || b.base != BAD || b.form == .ClassValue || b.bases.contains(to) }
         let wrapper = c.wrappers.lookup(c.arena[widen(c, from)].name) ?? 0
         if wrapper == to { return true }
         for f in a.fields {
             if f.name == "[string]" || f.name == "[number]" {
+                if b.form == .Function { return false }
+                if b.form == .Parameter && b.base == BAD && c.options.strict_nulls { return false }
                 for member in b.fields {
                     if f.name == "[number]" && member.name != "[number]" && !digit(peek(member.name, 0)) { continue }
+                    if f.name == "[number]" && member.optional && c.options.strict_nulls && !accepts(c, f.ty, UNDEFINED) { return false }
                     if !compatible(c, mut path, f.ty, member.ty, depth + 1) { return false }
                 }
                 continue
             }
+            if f.name == "length" && b.form is .Array | .Tuple && f.ty == NUMBER { continue }
+            if f.method {
+                let found = for candidate in b.fields {
+                    if f.name == candidate.name && (!candidate.optional || f.optional) &&
+                        compatible(c, mut path, f.ty, candidate.ty, depth + 1) { break true }
+                } else { false }
+                if found { continue }
+            }
             let field = field_of(c, from, f.name)
             if field is .Some(other) {
+                if other.private_owner != f.private_owner { return false }
                 if other.optional && !f.optional { return false }
                 if !compatible(c, mut path, f.ty, other.ty, depth + 1) { return false }
             } else if !f.optional { return false }
@@ -143,20 +179,20 @@ priv fn compare_types(c: Checker, mut path: Vec<(u64,u64)>, target: u64, source:
 }
 
 priv fn assignment(mut c: Checker, target: u64, source: u64, at_node: Node, code: u64 = 2322) {
-    if accepts(c, target, source) { return }
+    if weak_mismatch(c, target, source) {
+        problem(mut c, at_node, 2559, "Type '${type_name(c, source)}' has no properties in common with type '${type_name(c, target)}'.")
+        return
+    }
+    if signature_fits(mut c, target, source) { return }
     let to = type_name(c, target)
     let actual = if c.arena[target].form == .Literal { source } else { widen(c, source) }
     let from = type_name(c, actual)
-    if code == 2345 {
-        problem(mut c, at_node, code, "Argument of type '$from' is not assignable to parameter of type '$to'.")
-        return
-    }
     if c.arena[target].form == .Record && c.arena[source].form == .Record {
         let missing: Vec<str> = []
         for f in c.arena[target].fields {
             if !f.optional && f.name != "" && f.name != "[string]" && field_of(c, source, f.name).is_none() { missing.push(f.name.clone()) }
         }
-        let wrapper = to == "Boolean" || to == "Number" || to == "String"
+        let wrapper = to == "Object" || to == "Boolean" || to == "Number" || to == "String"
         if missing.len() == 1 && !wrapper && missing[0] != "[number]" {
             problem(mut c, at_node, 2741, "Property '${missing[0]}' is missing in type '$from' but required in type '$to'.")
             return
@@ -168,7 +204,11 @@ priv fn assignment(mut c: Checker, target: u64, source: u64, at_node: Node, code
             return
         }
     }
-    problem(mut c, at_node, code, "Type '$from' is not assignable to type '$to'.")
+    if code == 2345 {
+        problem(mut c, at_node, code, "Argument of type '$from' is not assignable to parameter of type '$to'.")
+    } else if code == 2344 {
+        problem(mut c, at_node, code, "Type '$from' does not satisfy the constraint '$to'.")
+    } else { problem(mut c, at_node, code, "Type '$from' is not assignable to type '$to'.") }
 }
 
 // Instantiate a type without modifying the declaration shared by other calls.
@@ -181,24 +221,57 @@ priv fn instantiate(mut c: Checker, id: u64, args: Map<u64,u64>, mut memo: Map<u
     if args.lookup(id) is .Some(actual) { return actual }
     if id <= OBJECT || depth > 12 || args.len() == 0 { return id }
     let tag = c.arena[id].form
-    if tag is .Parameter | .Literal | .Enum | .ClassValue | .Namespace { return id }
-    if tag == .Record && c.arena[id].generics.is_empty() && !c.arena[id].name.is_empty() { return id }
     if memo.lookup(id) is .Some(prior) { return prior }
+    if tag is .SelfType | .Parameter | .Literal | .Enum | .ClassValue | .Namespace { return id }
+    if tag == .Record && c.arena[id].generics.is_empty() &&
+        c.arena[id].generic_origin == 0 && !c.arena[id].name.is_empty() { return id }
+    if tag is .Conditional | .KeySet | .Mapped | .Indexed {
+        memo.insert(id, id)
+        let reduced = instantiate_operator(mut c, id, args, mut memo, depth)
+        memo.insert(id, reduced)
+        return reduced
+    }
     let t = c.arena[id].clone()
     let result = add_type(mut c, Type { form: tag })
     memo.insert(id, result)
+    // A method can introduce its own parameter bounded by an outer generic.
+    // Give that parameter a fresh identity when its constraint changes.
+    for g in mut t.generics {
+        if args.contains(g) || c.arena[g].base == BAD { continue }
+        let bound = c.arena[g].base
+        let new_bound = instantiate(mut c, bound, args, mut memo, depth + 1)
+        if new_bound != bound && !equivalent_types(c, new_bound, bound) {
+            let name = c.arena[g].name.clone()
+            let fresh = add_type(mut c, Type { form: .Parameter, name: move name, base: new_bound })
+            memo.insert(g, fresh)
+            g = fresh
+        }
+    }
+    if t.receiver != 0 { t.receiver = instantiate(mut c, t.receiver, args, mut memo, depth + 1) }
     if t.base != 0 { t.base = instantiate(mut c, t.base, args, mut memo, depth + 1) }
     for part in mut t.parts { part = instantiate(mut c, part, args, mut memo, depth + 1) }
     for f in mut t.fields { f.ty = instantiate(mut c, f.ty, args, mut memo, depth + 1) }
     for f in mut t.parameters { f.ty = instantiate(mut c, f.ty, args, mut memo, depth + 1) }
-    if !t.generics.is_empty() && !t.name.is_empty() {
-        let names: Vec<str> = []
-        for g in t.generics { names.push(type_name(c, args.lookup(g) ?? g)) }
+    for parent in mut t.bases { parent = instantiate(mut c, parent, args, mut memo, depth + 1) }
+    if t.generic_origin != BAD {
+        for arg in mut t.arguments { arg = instantiate(mut c, arg, args, mut memo, depth + 1) }
+    } else if !t.generics.is_empty() && !t.name.is_empty() {
+        t.generic_origin = id
+        for g in t.generics { t.arguments.push(args.lookup(g) ?? g) }
+    }
+    if tag == .Alias && (t.base <= OBJECT || c.arena[t.base].form == .Literal ||
+        c.arena[c.arena[id].base].form == .Conditional && !deferred(c, t.base)) {
+        memo.insert(id, t.base)
+        return t.base
+    }
+    if t.generic_origin != BAD {
+        let names = [type_name(c, arg) for arg in t.arguments]
+        t.name = c.arena[t.generic_origin].name.clone()
         t.name.push("<")
         t.name.push(std.text.join(names, ", "))
         t.name.push(">")
     }
-    t.generics.clear()
+    t.generics = [g for g in t.generics if !args.contains(g)]
     c.arena[result] = move t
     result
 }
@@ -208,6 +281,20 @@ priv fn overlaps(c: Checker, a: u64, b: u64, depth: u64) -> bool {
     if depth > 24 || accepts(c, a, b) || accepts(c, b, a) { return true }
     let left = c.arena[underlying(c, a)]
     let right = c.arena[underlying(c, b)]
+    if left.form == .Array && right.form == .Tuple {
+        for item in right.parts { if overlaps(c, left.base, item, depth + 1) { return true } }
+    }
+    if right.form == .Array && left.form == .Tuple {
+        for item in left.parts { if overlaps(c, item, right.base, depth + 1) { return true } }
+    }
+    if left.form == .Intersection {
+        for t in left.parts { if !overlaps(c, t, b, depth + 1) { return false } }
+        return true
+    }
+    if right.form == .Intersection {
+        for t in right.parts { if !overlaps(c, a, t, depth + 1) { return false } }
+        return true
+    }
     if left.form == .Parameter || right.form == .Parameter { return true }
     if left.form == .Union {
         for t in left.parts { if overlaps(c, t, b, depth + 1) { return true } }
@@ -218,6 +305,7 @@ priv fn overlaps(c: Checker, a: u64, b: u64, depth: u64) -> bool {
     if left.form == .Record && right.form == .Record {
         for field in left.fields {
             if field_of(c, b, field.name) is .Some(other) {
+                if field.private_owner != 0 || other.private_owner != 0 { continue }
                 if (field.optional && other.ty == UNDEFINED) || overlaps(c, field.ty, other.ty, depth + 1) { return true }
             }
         }
@@ -245,6 +333,7 @@ priv fn check_initializer(mut c: Checker, target: u64, actual: u64, key: Node, r
             let .Some(name) = key_name(c.text, k) else { continue }
             let .Some(value) = field_of(c, actual, name) else { continue }
             let want = field_of(c, target, name)
+            if want.is_none() && digit(peek(name, 0)) { want = field_of(c, target, "[number]") }
             if want.is_none() { want = field_of(c, target, "[string]") }
             if want is .Some(field) {
                 if !accepts(c, field.ty, value.ty) {
@@ -286,6 +375,16 @@ priv fn check_indexes(mut c: Checker, n: Node, id: u64) {
         }
         for part in n.children {
             if part.kind == .IndexSignature {
+                if number && !part.children.is_empty() && has_child(part.children[0], .NumberKeyword) {
+                    if field_of(c, id, "[string]") is .Some(strings) {
+                        let element = c.arena[index.ty]
+                        let unconstrained = element.form == .Parameter && element.base == BAD
+                        if (unconstrained && c.options.strict_nulls && c.arena[strings.ty].name == "Object") ||
+                            !accepts(c, strings.ty, index.ty) {
+                            problem(mut c, part, 2413, "The numeric index type is not assignable to the string index type.")
+                        }
+                    }
+                }
                 if count > 1 && !part.children.is_empty() && has_child(part.children[0], .NumberKeyword) == number {
                     problem(mut c, part, 2374, "Duplicate index signature.")
                 }
@@ -325,4 +424,55 @@ priv fn equivalent_types(c: Checker, a: u64, b: u64) -> bool {
         return true
     }
     accepts(c, a, b) && accepts(c, b, a)
+}
+
+priv fn own_field(c: Checker, id: u64, name: str) -> bool {
+    for f in c.arena[id].fields { if f.name == name { return true } }
+    false
+}
+
+priv fn argument_slot(c: Checker, t: Type, i: u64) -> Option<Field> {
+    if t.rest && !t.parameters.is_empty() && i + 1 >= t.parameters.len() {
+        let rest = t.parameters[t.parameters.len() - 1].ty
+        let elem = if c.arena[rest].form == .Array { c.arena[rest].base } else { rest }
+        return .Some(Field { name: "", ty: elem, optional: false })
+    }
+    t.parameters.get_cloned(i)
+}
+
+// When assigning a generic implementation, infer from the target signature
+// before testing its parameters and return type.
+priv fn signature_fits(mut c: Checker, target: u64, source: u64) -> bool {
+    if accepts(c, target, source) { return true }
+    let to = underlying(c, target)
+    let from = underlying(c, source)
+    if c.arena[from].form != .Function || c.arena[from].generics.is_empty() { return false }
+    if c.arena[to].form == .Record {
+        let signatures = [f.ty for f in c.arena[to].fields if f.name.is_empty()]
+        if signatures.is_empty() { return false }
+        for sig in signatures { if !signature_fits(mut c, sig, from) { return false } }
+        return true
+    }
+    if c.arena[to].form != .Function { return false }
+    let env: Map<u64,u64> = Map.new()
+    let params = c.arena[from].generics.clone()
+    infer_arguments(c, from, to, params, mut env, false, 0)
+    for param in params {
+        let bound = c.arena[param].base
+        if env.lookup(param) is .Some(value) {
+            if bound != BAD && !accepts(c, bound, value) { return false }
+        } else { env.insert(param, if bound == BAD { UNKNOWN } else { bound }) }
+    }
+    let instance = substitute(mut c, from, env, 0)
+    accepts(c, to, instance)
+}
+
+priv fn weak_mismatch(c: Checker, target: u64, source: u64) -> bool {
+    let a = c.arena[underlying(c, target)]
+    let b = c.arena[underlying(c, source)]
+    if a.form != .Record || a.fields.is_empty() || (b.fields.is_empty() && b.form != .Intersection) { return false }
+    for f in a.fields {
+        if !f.optional || field_of(c, source, f.name).is_some() { return false }
+    }
+    true
 }

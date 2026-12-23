@@ -125,12 +125,20 @@ priv fn infer_node(mut c: Checker, n: Node, expected: u64) -> u64 {
             array_of(mut c, item)
         },
         .ObjectLiteralExpression => object_type(mut c, n, expected),
+        .ClassExpression => {
+            let instance = add_type(mut c, Type { form: .Record })
+            let value = add_type(mut c, Type { form: .ClassValue, base: instance })
+            fill_members(mut c, n, instance, value)
+            value
+        },
         .ArrowFunction | .FunctionExpression => signature_type(mut c, n, expected),
-        .TemplateExpression => {
-            for child in n.children {
-                if child.kind == .TemplateSpan { infer(mut c, child.children[0], BAD) }
-            }
-            STRING
+        .TemplateExpression => template_value(mut c, n, expected),
+        .TaggedTemplateExpression => {
+            let tag = infer(mut c, n.children[0], BAD)
+            infer(mut c, n.children[1], BAD)
+            if c.arena[tag].form == .Function { return c.arena[tag].base }
+            if tag != BAD && tag != ANY { problem(mut c, n.children[0], 2349, "This expression is not callable.") }
+            ANY
         },
         .OmittedExpression => UNDEFINED,
         .AwaitExpression => {
@@ -155,7 +163,10 @@ priv fn without_null(mut c: Checker, id: u64) -> u64 {
 
 priv fn object_type(mut c: Checker, n: Node, expected: u64) -> u64 {
     let obj = Type { form: .Record }
-    for p in n.children {
+    let seen: Map<str,u64> = Map.new()
+    let spread_object = has_child(n, .SpreadAssignment)
+    for position in 0..n.children.len() {
+        let p = n.children[position]
         if p.kind == .SpreadAssignment {
             let spread = underlying(c, infer(mut c, p.children[0], BAD))
             if spread == ANY { return ANY }
@@ -177,10 +188,7 @@ priv fn object_type(mut c: Checker, n: Node, expected: u64) -> u64 {
         for part in p.children {
             if part.kind == .QuestionToken { problem(mut c, part, 1162, "An object member cannot be declared optional.") }
         }
-        let .Some(name) = key_name(c.text, key) else {
-            unsupported(mut c, key)
-            continue
-        }
+        let name = property_key(mut c, key)
         let context = field_of(c, expected, name)
         let want = if context is .Some(f) { f.ty } else { BAD }
         let mut_type = if function_like(p.kind) { signature_type(mut c, p, want) }
@@ -188,7 +196,24 @@ priv fn object_type(mut c: Checker, n: Node, expected: u64) -> u64 {
             else { infer(mut c, p.children[p.children.len() - 1], want) }
         let ty = if c.arena[want].form is .Literal | .Union || p.children[p.children.len()-1].kind is .AsExpression | .TypeAssertionExpression { mut_type }
             else if !c.options.strict_nulls && nullable(mut_type) { ANY } else { widen(c, mut_type) }
-        obj.fields.push(Field { name: name.clone(), ty, method: p.kind == .MethodDeclaration })
+        let dynamic = key.kind == .ComputedPropertyName && (name == "[string]" || name == "[number]" || name == "[symbol]")
+        // A spread merges named properties. A computed key without a literal
+        // name contributes an index signature only to an unspread object.
+        if dynamic && spread_object { continue }
+        let display = if dynamic { "[x: ${name[1..name.len()-1]}]" } else { "" }
+        let replaced = seen.lookup(name)
+        if replaced is .Some(index) {
+            let prior = n.children[index]
+            if p.kind == .MethodDeclaration && prior.kind == .MethodDeclaration {
+                problem(mut c, prior.children[name_index(prior)], 2300, "Duplicate identifier '$name'.")
+                problem(mut c, key, 2300, "Duplicate identifier '$name'.")
+            } else if !dynamic && !function_like(p.kind) && !function_like(prior.kind) {
+                problem(mut c, key, 1117, "An object literal cannot have multiple properties with the same name.")
+            }
+        }
+        seen.insert(name.clone(), position)
+        if spread_object || replaced.is_some() { obj.fields = [f.clone() for f in obj.fields if f.name != name] }
+        obj.fields.push(Field { name: name.clone(), ty, method: p.kind == .MethodDeclaration, display: move display })
     }
     add_type(mut c, move obj)
 }
@@ -223,6 +248,7 @@ priv fn binary_type(mut c: Checker, n: Node, expected: u64) -> u64 {
                 return actual
             }
             c.unassigned.remove(symbol)
+            if rhs.kind == .TrueKeyword { c.truthy.insert(symbol) } else { c.truthy.remove(symbol) }
         }
         if c.arena[actual].form == .Function && !c.arena[actual].generics.is_empty() && target == VOID {
             assignment(mut c, target, actual, rhs)
@@ -230,7 +256,13 @@ priv fn binary_type(mut c: Checker, n: Node, expected: u64) -> u64 {
         return actual
     }
     let a = infer(mut c, lhs, BAD)
-    let b = infer(mut c, rhs, expected)
+    let b = if op == .AmpersandAmpersandToken || op == .BarBarToken {
+        let saved = c.values.clone()
+        narrow(mut c, lhs, op == .AmpersandAmpersandToken)
+        let value = infer(mut c, rhs, expected)
+        c.values = move saved
+        value
+    } else { infer(mut c, rhs, expected) }
     let l = widen(c, a)
     let r = widen(c, b)
     match op {
@@ -240,7 +272,8 @@ priv fn binary_type(mut c: Checker, n: Node, expected: u64) -> u64 {
                 problem(mut c, lhs, 2872, "This kind of expression is always truthy.")
                 return b
             }
-            let left = if op == .QuestionQuestionToken { without_null(mut c, a) } else { a }
+            if op == .AmpersandAmpersandToken && lhs.kind == .Identifier && c.truthy.contains(symbol_at(c, lhs)) { return b }
+            let left = if op != .AmpersandAmpersandToken { without_null(mut c, a) } else { a }
             union_of(mut c, [left,b])
         },
         .EqualsEqualsToken | .ExclamationEqualsToken | .EqualsEqualsEqualsToken | .ExclamationEqualsEqualsToken => {
@@ -283,4 +316,41 @@ priv fn addition_chain(mut c: Checker, n: Node) -> u64 {
         }
     }
     result
+}
+
+priv fn property_key(mut c: Checker, key: Node) -> str {
+    if key_name(c.text, key) is .Some(name) { return name.clone() }
+    if key.kind == .ComputedPropertyName && !key.children.is_empty() {
+        let t = infer(mut c, key.children[0], BAD)
+        if c.arena[t].form == .Literal { return c.arena[t].name.replace("\"", "") }
+        if t == NUMBER { return "[number]" }
+        if t == STRING || t == ANY { return "[string]" }
+        if t == SYMBOL { return "[symbol]" }
+    }
+    unsupported(mut c, key)
+    ""
+}
+
+// Contextual literal types preserve an interpolated constant. Ordinary mutable
+// assignments continue to widen the result to string.
+priv fn template_value(mut c: Checker, n: Node, expected: u64) -> u64 {
+    let fixed = c.arena[expected].form is .Literal | .Union
+    let text = ""
+    for child in n.children {
+        let token = if child.kind == .TemplateHead { child.span } else { child.children[1].span }
+        let start = if child.kind == .TemplateHead { child.start } else { child.children[1].start }
+        if child.kind == .TemplateSpan {
+            let expr = child.children[0]
+            let value = infer(mut c, expr, BAD)
+            if c.arena[value].form != .Literal { fixed = false }
+            else if c.arena[value].base == STRING {
+                let cooked: str = std.json.decode(c.arena[value].name) ?? ""
+                text.push(cooked)
+            } else { text.push(c.arena[value].name) }
+        }
+        let close: u64 = if child.kind == .TemplateSpan && child.children[1].kind == .TemplateTail { 1 } else { 2 }
+        if token.end >= start + 1 + close { text.push(c.text[start + 1..token.end - close]) }
+    }
+    if fixed { return literal_type(mut c, STRING, std.json.encode(text)) }
+    STRING
 }

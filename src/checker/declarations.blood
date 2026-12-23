@@ -10,7 +10,7 @@ priv fn annotation_id(mut c: Checker, n: Node) -> u64 {
 priv fn signature_type(mut c: Checker, n: Node, expected: u64) -> u64 {
     let generics = type_parameters_of(mut c, n)
     let t = Type { form: .Function, generics: move generics }
-    t.construct = n.kind is .ConstructorType | .ConstructSignature
+    t.construct = n.kind is .ConstructorType | .ConstructSignature | .Constructor
     let contextual = underlying(c, expected)
     let body = has_child(n, .Block) || n.kind == .ArrowFunction
     let required_after_optional = false
@@ -33,7 +33,10 @@ priv fn signature_type(mut c: Checker, n: Node, expected: u64) -> u64 {
         let optional = has_child(child, .QuestionToken)
         let initialized = child.operator == "="
         let position = t.parameters.len()
+        let previous_this = c.this_type
+        if n.kind == .Constructor { c.this_type = BAD }
         let ty = annotation_id(mut c, child)
+        c.this_type = previous_this
         if ty == BAD && position < c.arena[contextual].parameters.len() {
             ty = c.arena[contextual].parameters[position].ty
         }
@@ -52,7 +55,7 @@ priv fn signature_type(mut c: Checker, n: Node, expected: u64) -> u64 {
             }
         }
         if ty == BAD {
-            if c.options.implicit_any {
+            if c.options.implicit_any && !annotated_member(child) {
                 let err: u64 = if rest { 7019 } else { 7006 }
                 problem(mut c, key, err, "Parameter '$name' implicitly has an 'any' type.")
             }
@@ -76,7 +79,10 @@ priv fn signature_type(mut c: Checker, n: Node, expected: u64) -> u64 {
         if c.options.strict_nulls && optional { local = union_of(mut c, [ty, UNDEFINED]) }
         if key.kind is .ObjectBindingPattern | .ArrayBindingPattern { bind_pattern(mut c, key, local) }
         else { set_value(mut c, symbol, local) }
-        if name == "this" { continue }
+        if name == "this" {
+            t.receiver = ty
+            continue
+        }
         let label = if rest { "...$name" } else { name.clone() }
         t.parameters.push(Field { name: move label, ty, optional: optional || initialized })
     }
@@ -96,10 +102,22 @@ priv fn signature_type(mut c: Checker, n: Node, expected: u64) -> u64 {
         if result == BAD && c.options.implicit_any && n.kind is .MethodSignature | .FunctionDeclaration {
             let idx = name_index(n)
             if idx < n.children.len() && n.children[idx].kind == .Identifier {
+                if n.kind == .MethodSignature {
+                    problem(mut c, n, 7010, "Missing return-type annotation implicitly has an 'any' return type.")
+                    return id
+                }
                 problem(mut c, n.children[idx], 7010, "Missing return-type annotation implicitly has an 'any' return type.")
             }
         }
         return id
+    }
+    if n.kind == .FunctionExpression && name_index(n) < n.children.len() {
+        let key = n.children[name_index(n)]
+        if key.kind == .Identifier {
+            let sym = symbol_at(c, key)
+            if result == BAD && c.arena[id].contextual_return != BAD { c.arena[id].base = c.arena[id].contextual_return }
+            set_value(mut c, sym, id)
+        }
     }
     if n.kind != .FunctionDeclaration { check_body(mut c, n, id) }
     id
@@ -107,18 +125,33 @@ priv fn signature_type(mut c: Checker, n: Node, expected: u64) -> u64 {
 
 priv fn check_body(mut c: Checker, n: Node, id: u64) {
     let result = if c.arena[id].annotated_return { c.arena[id].base } else { BAD }
+    let contextual = c.arena[id].contextual_return
     c.function_depth += 1
     let old_unassigned = c.unassigned.clone()
+    let old_this = c.this_type
+    if c.arena[id].receiver != BAD { c.this_type = c.arena[id].receiver }
     let old_returns = std.mem.take(mut c.returns)
     let old_expected = c.expected_return
     c.expected_return = result
+    let old_context = c.return_context
+    c.return_context = if result == BAD && contextual != VOID { contextual } else { result }
     let last = n.children[n.children.len() - 1]
     if last.kind == .Block {
         check_block(mut c, last)
     } else {
-        let ty = infer(mut c, last, result)
+        let expected = c.return_context
+        let ty = infer(mut c, last, expected)
         if result != BAD { assignment(mut c, result, ty, last) }
         c.returns.push(ty)
+    }
+    if last.kind == .Block && result == NEVER && !exits(last) && !has_child(last, .WhileStatement) && !has_child(last, .ForStatement) {
+        for child in n.children {
+            if child.kind == .NeverKeyword { problem(mut c, child, 2534, "A function returning 'never' cannot have a reachable end point.") }
+        }
+    }
+    if result == BAD && n.kind is .FunctionExpression | .ArrowFunction && last.kind == .Block &&
+        !last.children.is_empty() && last.children[last.children.len()-1].kind == .ThrowStatement && c.returns.is_empty() {
+        c.arena[id].base = NEVER
     }
     if result == BAD && !c.returns.is_empty() {
         let literal_context = expected_literal_return(c, id)
@@ -126,7 +159,9 @@ priv fn check_body(mut c: Checker, n: Node, id: u64) {
         let inferred = union_of(mut c, returns)
         c.arena[id].base = if !c.options.strict_nulls && nullable(inferred) { ANY } else { inferred }
     }
+    c.this_type = old_this
     c.expected_return = old_expected
+    c.return_context = old_context
     c.returns = move old_returns
     c.unassigned = move old_unassigned
     c.function_depth -= 1
@@ -135,22 +170,28 @@ priv fn check_body(mut c: Checker, n: Node, id: u64) {
 priv fn fill_members(mut c: Checker, n: Node, id: u64, static_id: u64) {
     let previous_static = c.static_owner
     let old = c.this_type
-    c.this_type = id
+    if n.kind is .ClassDeclaration | .ClassExpression | .InterfaceDeclaration {
+        if c.arena[id].self_id == BAD {
+            let self_id = add_type(mut c, Type { form: .SelfType, base: id, name: "this" })
+            c.arena[id].self_id = self_id
+        }
+        c.this_type = c.arena[id].self_id
+    }
     let ambient = has_child(n, .DeclareKeyword)
+    let seen: Map<str,u64> = Map.new()
+    let duplicates: Set<str> = Set.new()
+    let member_index: u64 = 0
+    let parents: Vec<(u64,bool)> = []
     for part in n.children {
+        let pos = member_index
+        member_index += 1
         if part.kind == .HeritageClause {
             for base in part.children {
-                if base.children.is_empty() { continue }
-                if spelling(c.text, base.children[0]) == "Array" {
-                    let element = if base.children.len() > 1 { read_type(mut c, base.children[1]) } else { ANY }
-                    c.arena[id].array_element = element
+                let parent = base_type(mut c, n, base)
+                if part.operator == "extends" && parent != BAD && parent != id {
+                    c.arena[id].bases.push(parent)
                 }
-                let sym = symbol_at(c, base.children[0])
-                let parent = c.types.lookup(sym) ?? BAD
-                if parent != BAD && part.operator == "extends" && parent != id {
-                    let inherited = c.arena[parent].fields.clone()
-                    for f in move inherited { c.arena[id].fields.push(move f) }
-                }
+                parents.push((parent, part.operator == "implements"))
             }
             continue
         }
@@ -161,7 +202,10 @@ priv fn fill_members(mut c: Checker, n: Node, id: u64, static_id: u64) {
                 c.arena[id].fields.push(Field { name: "", ty: sig, method: true })
             }
             if part.kind == .Constructor && static_id != BAD {
-                c.arena[static_id].parts.push(sig)
+                c.arena[sig].generics = c.arena[id].generics.clone()
+                if has_child(part, .PrivateKeyword) { c.arena[static_id].private_constructor = true }
+                if has_child(part, .ProtectedKeyword) { c.arena[static_id].protected_constructor = true }
+                if !has_child(part, .Block) || c.arena[static_id].parts.is_empty() { c.arena[static_id].parts.push(sig) }
                 let params = c.arena[sig].parameters.clone()
                 let mut_index: u64 = 0
                 for arg in part.children {
@@ -175,7 +219,7 @@ priv fn fill_members(mut c: Checker, n: Node, id: u64, static_id: u64) {
             if part.kind == .IndexSignature {
                 let result = c.arena[sig].base
                 let label = if !c.arena[sig].parameters.is_empty() && c.arena[sig].parameters[0].ty == NUMBER { "[number]" } else { "[string]" }
-                if field_of(c, id, label).is_none() {
+                if !own_field(c, id, label) {
                     let arg = if c.arena[sig].parameters.is_empty() { "x" } else { c.arena[sig].parameters[0].name.clone() }
                     let key_type = if label == "[number]" { "number" } else { "string" }
                     let display = "[$arg: $key_type]"
@@ -222,8 +266,35 @@ priv fn fill_members(mut c: Checker, n: Node, id: u64, static_id: u64) {
         let member = symbol_at(c, key)
         set_value(mut c, member, ty)
         let method = part.kind is .MethodDeclaration | .MethodSignature
-        c.arena[owner].fields.push(Field { name: name.clone(), ty, optional, readonly, method })
+        let private_owner: u64 = if has_child(part, .PrivateKeyword) || key.kind == .PrivateIdentifier { id } else { 0 }
+        let protected_owner: u64 = if has_child(part, .ProtectedKeyword) { id } else { 0 }
+        let slot = "$owner:$name"
+        if seen.lookup(slot) is .Some(prev) {
+            let prior = n.children[prev]
+            let prior_key = prior.children[name_index(prior)]
+            if prior.kind == part.kind && (!function_like(part.kind) ||
+                (method && has_child(prior, .Block) && has_child(part, .Block))) {
+                let code: u64 = if method { 2393 } else { 2300 }
+                let message = if method { "Duplicate function implementation." } else { "Duplicate identifier '$name'." }
+                if duplicates.insert(slot.clone()) { problem(mut c, prior_key, code, message.clone()) }
+                problem(mut c, key, code, move message)
+                if field_of(c, owner, name) is .Some(f) {
+                    if !equivalent_types(c, f.ty, ty) { problem(mut c, key, 2717, "Subsequent property declarations must have the same type.") }
+                }
+                continue
+            }
+            if method && optional != has_child(prior, .QuestionToken) {
+                problem(mut c, key, 2386, "Overload signatures must all be optional or required.")
+                optional = true
+                for f in mut c.arena[owner].fields { if f.name == name { f.optional = true } }
+            }
+        } else { seen.insert(slot.clone(), pos) }
+        c.arena[owner].fields.push(Field { name: name.clone(), ty, optional, readonly, method, private_owner, protected_owner })
     }
+    for parent in parents {
+        if !parent.1 { inherit_members(mut c, id, parent.0) }
+    }
+    for parent in parents { check_base(mut c, n, id, parent.0, parent.1) }
     check_indexes(mut c, n, id)
     c.static_owner = previous_static
     c.this_type = old
@@ -262,11 +333,26 @@ priv fn declare_type(mut c: Checker, n: Node) {
     if n.kind == .InterfaceDeclaration { id = c.intrinsic.lookup(name) ?? id }
     if id == BAD { id = add_type(mut c, Type { form: tag, name: name.clone() }) }
     c.types.insert(symbol, id)
+    if n.kind == .InterfaceDeclaration && name == "Array" { c.array_interface = id }
+    // Reserve parameter identities for forward references to a generic type.
+    if c.arena[id].generics.is_empty() {
+        for child in n.children {
+            if child.kind != .TypeParameter { continue }
+            let idx = name_index(child)
+            if idx >= child.children.len() { continue }
+            let key = child.children[idx]
+            let sym = symbol_at(c, key)
+            let label = spelling(c.text, key)
+            let param = add_type(mut c, Type { form: .Parameter, name: move label })
+            if sym != 0 { c.types.insert(sym, param) }
+            c.arena[id].generics.push(param)
+        }
+    }
     if n.kind is .ClassDeclaration | .EnumDeclaration {
         let value = add_type(mut c, Type { form: .ClassValue, name: "typeof $name", base: id })
         set_value(mut c, symbol, value)
     }
-    if n.kind == .ModuleDeclaration {
+    if n.kind == .ModuleDeclaration && c.arena[id].form == .Namespace {
         c.arena[id].name = "typeof $name"
         set_value(mut c, symbol, id)
     }
@@ -280,11 +366,12 @@ priv fn complete_type(mut c: Checker, n: Node) {
     if id == BAD { return }
     let value = c.values.lookup(symbol) ?? BAD
     let params = type_parameters_of(mut c, n)
-    c.arena[id].generics = move params
+    if !params.is_empty() { c.arena[id].generics = move params }
     if n.kind == .TypeAliasDeclaration {
         let target = read_type(mut c, n.children[n.children.len() - 1])
         c.arena[id].base = target
-        if target <= OBJECT || c.arena[target].form == .Literal {
+        if target <= OBJECT || c.arena[target].form == .Literal ||
+            (c.arena[target].form == .Record && !c.arena[target].name.is_empty() && c.arena[id].generics.is_empty()) {
             c.arena[id].name = type_name(c, target)
         }
         if target == id { problem(mut c, n.children[index], 2456, "Type alias circularly references itself.") }
@@ -316,4 +403,41 @@ priv fn annotated_member(n: Node) -> bool {
 priv fn expected_literal_return(c: Checker, fn_id: u64) -> bool {
     let id = c.arena[fn_id].contextual_return
     c.arena[id].form is .Literal | .Union
+}
+
+// Reopened declarations share one symbol. Check the group before resolving
+// its bodies, so errors point at all conflicting declarations.
+priv fn check_merged_declarations(mut c: Checker, block_node: Node) {
+    let first: Map<str,u64> = Map.new()
+    let reported: Set<u64> = Set.new()
+    for i in 0..block_node.children.len() {
+        let item = block_node.children[i]
+        if !(item.kind is .InterfaceDeclaration | .TypeAliasDeclaration) { continue }
+        let idx = name_index(item)
+        if idx >= item.children.len() { continue }
+        let key = item.children[idx]
+        let name = spelling(c.text, key)
+        let slot = "${std.text.show(item.kind)}:$name"
+        let .Some(j) = first.lookup(slot) else {
+            first.insert(slot.clone(), i)
+            continue
+        }
+        let prior = block_node.children[j]
+        let code: u64 = 0
+        let message = ""
+        if has_child(prior, .ExportKeyword) != has_child(item, .ExportKeyword) {
+            code = 2395
+            message = "Individual declarations in merged declaration '$name' must be all exported or all local."
+        } else if item.kind == .InterfaceDeclaration {
+            let left = [spelling(c.text, p) for p in prior.children if p.kind == .TypeParameter]
+            let right = [spelling(c.text, p) for p in item.children if p.kind == .TypeParameter]
+            if left != right {
+                code = 2428
+                message = "All declarations of '$name' must have identical type parameters."
+            }
+        }
+        if code == 0 { continue }
+        if reported.insert(j) { problem(mut c, prior.children[name_index(prior)], code, message.clone()) }
+        problem(mut c, key, code, move message)
+    }
 }

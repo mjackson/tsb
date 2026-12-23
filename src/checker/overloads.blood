@@ -1,0 +1,206 @@
+namespace tsb
+
+priv fn callable_set(mut c: Checker, signatures: Vec<u64>) -> u64 {
+    if signatures.is_empty() { return BAD }
+    if signatures.len() == 1 { return signatures[0] }
+    let group = Type { form: .Record, base: signatures[0] }
+    for sig in signatures { group.fields.push(Field { name: "", ty: sig, method: true }) }
+    add_type(mut c, move group)
+}
+
+priv fn publish_signatures(mut c: Checker, block_node: Node) {
+    let groups: Map<u64,u64> = Map.new()
+    let lists: Vec<Vec<u64>> = []
+    for n in block_node.children {
+        if n.kind != .FunctionDeclaration || signature_needs_values(c, n, n) { continue }
+        let ty = signature_type(mut c, n, BAD)
+        c.signatures.insert(n.start, ty)
+        let i = name_index(n)
+        if i >= n.children.len() || n.children[i].kind != .Identifier { continue }
+        let sym = symbol_at(c, n.children[i])
+        if sym == 0 { continue }
+        let slot = groups.lookup(sym) ?? lists.len()
+        if slot == lists.len() {
+            groups.insert(sym, slot)
+            lists.push([])
+        }
+        // The implementation is checked separately and is not a public overload.
+        if lists[slot].is_empty() || !has_child(n, .Block) { lists[slot].push(ty) }
+    }
+    for sym in groups.keys_view() {
+        let slot = groups.lookup(sym) ?? 0
+        let ty = callable_set(mut c, lists[slot])
+        set_value(mut c, sym, ty)
+    }
+    for n in block_node.children {
+        if n.kind != .FunctionDeclaration || !has_child(n, .Block) { continue }
+        let .Some(body) = c.signatures.lookup(n.start) else { continue }
+        let i = name_index(n)
+        if i >= n.children.len() { continue }
+        let sym = symbol_at(c, n.children[i])
+        let .Some(slot) = groups.lookup(sym) else { continue }
+        for sig in lists[slot] {
+            if sig == body || implementation_fits(c, sig, body) { continue }
+            for decl in block_node.children {
+                if decl.kind == .FunctionDeclaration && c.signatures.lookup(decl.start) == .Some(sig) {
+                    problem(mut c, decl.children[name_index(decl)], 2394, "This overload signature is not compatible with its implementation signature.")
+                    break
+                }
+            }
+            break
+        }
+    }
+}
+
+priv fn implementation_fits(c: Checker, sig: u64, implementation: u64) -> bool {
+    let a = c.arena[sig]
+    let b = c.arena[implementation]
+    if a.base != VOID && b.annotated_return && !accepts(c, a.base, b.base) && !accepts(c, b.base, a.base) { return false }
+    if !a.generics.is_empty() || !b.generics.is_empty() { return true }
+    for i in 0..b.parameters.len() {
+        let .Some(slot) = argument_slot(c, a, i) else {
+            if b.parameters[i].optional || b.rest { continue }
+            return false
+        }
+        if !b.rest && !accepts(c, b.parameters[i].ty, slot.ty) { return false }
+    }
+    true
+}
+
+priv fn required_args(sig: Type) -> u64 {
+    let required: u64 = 0
+    for i in 0..sig.parameters.len() {
+        if !sig.parameters[i].optional && !(sig.rest && i+1 == sig.parameters.len()) { required = i + 1 }
+    }
+    required
+}
+
+// Select the candidate before checking context-sensitive expressions. Avoid
+// evaluating an argument twice or reporting errors from rejected candidates.
+priv fn select_signature(mut c: Checker, group: u64, n: Node, first: u64, explicit: u64) -> u64 {
+    let construct = n.kind == .NewExpression
+    let choices = [f.ty for f in c.arena[group].fields if f.name.is_empty() && c.arena[f.ty].form == .Function]
+    if choices.len() <= 1 { return c.arena[group].base }
+    let count = n.children.len() - first
+    let known: Vec<u64> = []
+    for i in first..n.children.len() {
+        let arg = n.children[i]
+        if arg.kind == .Identifier {
+            known.push(c.values.lookup(symbol_at(c, arg)) ?? BAD)
+        } else if arg.kind == .PropertyAccessExpression && arg.children[0].kind == .Identifier {
+            let receiver = c.values.lookup(symbol_at(c, arg.children[0])) ?? BAD
+            let key = spelling(c.text, arg.children[arg.children.len() - 1])
+            if field_of(c, receiver, key) is .Some(f) { known.push(f.ty) } else { known.push(BAD) }
+        } else { known.push(constant_tag(mut c, arg)) }
+    }
+    let fallback = choices[0]
+    let loose: u64 = BAD
+    let viable: u64 = 0
+    let failing: u64 = 0
+    for id in choices {
+        let sig = c.arena[id].clone()
+        if sig.construct != construct || (explicit != 0 && explicit != sig.generics.len()) { continue }
+        if count < required_args(sig) || (!sig.rest && count > sig.parameters.len()) { continue }
+        fallback = id
+        viable += 1
+        let needs_any = false
+        let env: Map<u64,u64> = Map.new()
+        let valid = for i in 0..known.len() {
+            let .Some(slot) = argument_slot(c, sig, i) else { break false }
+            if known[i] == ANY && slot.ty != ANY && slot.ty != UNKNOWN { needs_any = true }
+            if known[i] == UNDEFINED && slot.optional { continue }
+            if !sig.generics.is_empty() {
+                infer_arguments(c, slot.ty, known[i], sig.generics, mut env, true, 0)
+            }
+            let want = substitute(mut c, slot.ty, env, 0)
+            if !signature_fits(mut c, want, known[i]) {
+                failing = i
+                break false
+            }
+        } else { true }
+        if valid && !needs_any { return id }
+        if valid && loose == BAD { loose = id }
+    }
+    if loose != BAD { return loose }
+    if viable > 1 && failing < count {
+        problem(mut c, n.children[first + failing], 2769, "No overload matches this call.")
+        let outputs = [c.arena[sig].base for sig in choices]
+        let result = if conflicting_returns(c, outputs) { NEVER } else { c.arena[fallback].base }
+        let recovery = c.arena[fallback].clone()
+        for param in mut recovery.parameters { param.ty = ANY }
+        recovery.base = result
+        return add_type(mut c, move recovery)
+    }
+    fallback
+}
+
+priv fn conflicting_returns(c: Checker, results: Vec<u64>) -> bool {
+    let primitive = BAD
+    for result in results {
+        let base = widen(c, underlying(c, result))
+        if base >= BOOLEAN && base <= SYMBOL {
+            if primitive != BAD && primitive != base { return true }
+            primitive = base
+        }
+    }
+    false
+}
+
+// Every alternative of a callable union must accept the arguments. Infer
+// each argument once, then combine the result types of the selected signatures.
+priv fn union_call(mut c: Checker, n: Node, id: u64, first: u64, explicit: Vec<u64>) -> u64 {
+    let count = n.children.len() - first
+    let alternatives = c.arena[id].parts.clone()
+    let choices: Vec<u64> = []
+    let required: u64 = 0
+    let maximum: u64 = 0
+    let variadic = false
+    let needs_receiver = false
+    for alt in alternatives {
+        let sig = underlying(c, alt)
+        if c.arena[sig].form == .Record && c.arena[sig].base != BAD {
+            sig = select_signature(mut c, sig, n, first, explicit.len())
+        }
+        if c.arena[sig].form != .Function {
+            problem(mut c, n.children[0], 2349, "This expression is not callable.")
+            return BAD
+        }
+        let t = c.arena[sig]
+        choices.push(sig)
+        required = std.num.max(required, required_args(t))
+        maximum = std.num.max(maximum, t.parameters.len())
+        variadic = variadic || t.rest
+        if t.receiver != BAD && !accepts(c, t.receiver, VOID) { needs_receiver = true }
+    }
+    if count < required {
+        problem(mut c, n.children[0], 2554, "Expected at least $required arguments, but got $count.")
+    } else if !variadic && count > maximum {
+        problem(mut c, n.children[first + maximum], 2554, "Expected at most $maximum arguments, but got $count.")
+    }
+    let values: Vec<u64> = []
+    for i in first..n.children.len() { values.push(infer(mut c, n.children[i], BAD)) }
+    let returns: Vec<u64> = []
+    let failed: Set<u64> = Set.new()
+    for sig in choices {
+        let t = c.arena[sig].clone()
+        let env: Map<u64,u64> = Map.new()
+        for j in 0..std.num.min(t.generics.len(), explicit.len()) { env.insert(t.generics[j], explicit[j]) }
+        for i in 0..values.len() {
+            let .Some(slot) = argument_slot(c, t, i) else { continue }
+            infer_arguments(c, slot.ty, values[i], t.generics, mut env, t.base != slot.ty, 0)
+            let param = substitute(mut c, slot.ty, env, 0)
+            if !accepts(c, param, values[i]) && !(slot.optional && values[i] == UNDEFINED) && failed.insert(i) {
+                assignment(mut c, param, values[i], n.children[first+i], 2345)
+            }
+        }
+        returns.push(substitute(mut c, t.base, env, 0))
+    }
+    if needs_receiver {
+        let callee = n.children[0]
+        let msg = "The 'this' context is not assignable to every call signature in this union."
+        if callee.kind == .PropertyAccessExpression {
+            problem(mut c, callee.children[0], 2684, msg.clone())
+        } else { problem(mut c, n, 2684, msg.clone()) }
+    }
+    union_of(mut c, returns)
+}

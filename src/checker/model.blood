@@ -18,6 +18,7 @@ priv const OBJECT: u64 = 12
 
 @derive(Copy, Eq)
 priv enum Form {
+    SelfType, KeySet, Indexed, Conditional, Mapped,
     Intrinsic, Literal, Record, Union, Intersection, Tuple, Array, Function,
     Parameter, Enum, ClassValue, Namespace, Alias,
 }
@@ -28,6 +29,8 @@ priv struct Field {
     optional: bool = false
     readonly: bool = false
     method: bool = false
+    private_owner: u64 = 0
+    protected_owner: u64 = 0
     display: str = ""
 }
 
@@ -38,12 +41,26 @@ priv struct Type {
     base: u64 = 0
     parts: Vec<u64> = []
     fields: Vec<Field> = []
+    bases: Vec<u64> = []
     parameters: Vec<Field> = []
     generics: Vec<u64> = []
+    // Keep the substitution on a reference so a nested outer instantiation
+    // can specialize its arguments again (e.g. Base<Pair<T, U>>).
+    generic_origin: u64 = 0
+    arguments: Vec<u64> = []
+    distribute: u64 = BAD
+    mapped_source: u64 = BAD
+    optional_mode: u64 = 0
+    readonly_mode: u64 = 0
     array_element: u64 = 0
     rest: bool = false
     construct: bool = false
+    private_constructor: bool = false
+    protected_constructor: bool = false
     predicate: u64 = BAD
+    receiver: u64 = BAD
+    self_id: u64 = BAD
+    constraint_array: bool = false
     annotated_return: bool = false
     contextual_return: u64 = BAD
 }
@@ -88,9 +105,13 @@ priv struct Checker {
     errors: Vec<Diagnostic> = []
     observations: Vec<Observation> = []
     static_owner: u64 = BAD
+    array_interface: u64 = BAD
     this_type: u64 = ANY
     returns: Vec<u64> = []
     expected_return: u64 = 0
+    return_context: u64 = 0
+    truthy: Set<u64> = Set.new()
+    inferred_params: Vec<u64> = []
     depth: u64 = 0
     unsupported: Option<u64> = .None
 }
@@ -151,7 +172,7 @@ priv fn annotation_node(k: Syntax) -> bool {
 priv fn underlying(c: Checker, id: u64) -> u64 {
     let t = id
     for i in 0..32 {
-        if c.arena[t].form != .Alias { return t }
+        if !(c.arena[t].form is .Alias | .SelfType) { return t }
         t = c.arena[t].base
     }
     BAD
@@ -203,11 +224,14 @@ priv fn union_of(mut c: Checker, ids: Vec<u64>) -> u64 {
     let labels: Map<u64,str> = Map.new()
     for part in parts {
         let rank = match part {
-            9 => "1", 8 => "2", 7 => "3", 6 => "8", 5 => "9", _ => "4",
+            9 => "1", 8 => "2", 7 => "3", 12 => "3", 6 => "8", 5 => "9", _ => "4",
         }
         labels.insert(part, "$rank${type_name(c, part)}")
     }
-    parts.sort_by_key { id => labels.lookup(id) ?? "" }
+    // Anonymous function constituents are ordered by creation, not the
+    // alphabetical order of their parameter names and return types.
+    let functions = for part in parts { if c.arena[part].form != .Function { break false } } else { true }
+    if !functions { parts.sort_by_key { id => labels.lookup(id) ?? "" } }
     add_type(mut c, Type { form: .Union, parts: move parts })
 }
 
@@ -218,13 +242,24 @@ priv fn array_of(mut c: Checker, element: u64) -> u64 {
 priv fn type_name(c: Checker, id: u64) -> str { describe_type(c, id, 0) }
 
 priv fn describe_type(c: Checker, id: u64, depth: u64) -> str {
+    if id == BAD { return "any" }
     let t = c.arena[id]
     if !t.name.is_empty() { return t.name.clone() }
     if depth > 12 { return "..." }
+    if t.form == .KeySet { return "keyof ${describe_type(c, t.base, depth + 1)}" }
+    if t.form == .Indexed { return "${describe_type(c, t.parts[0], depth + 1)}[${describe_type(c, t.parts[1], depth + 1)}]" }
     let items: Vec<str> = []
     for part in t.parts { items.push(describe_type(c, part, depth + 1)) }
     match t.form {
-        .Union => std.text.join(items, " | "),
+        .Union => {
+            for i in 0..t.parts.len() {
+                if c.arena[t.parts[i]].form == .Function {
+                    let wrapped = "(${items[i]})"
+                    items[i] = move wrapped
+                }
+            }
+            std.text.join(items, " | ")
+        },
         .Intersection => std.text.join(items, " & "),
         .Tuple => "[${std.text.join(items, ", ")}]",
         .Array => {
@@ -240,7 +275,10 @@ priv fn describe_type(c: Checker, id: u64, depth: u64) -> str {
                     let display = describe_type(c, g, depth + 1)
                     if c.arena[g].base != BAD {
                         display.push(" extends ")
-                        display.push(describe_type(c, c.arena[g].base, depth + 1))
+                        let constraint = c.arena[g].base
+                        if c.arena[g].constraint_array && c.arena[constraint].form == .Array {
+                            display.push("Array<${describe_type(c, c.arena[constraint].base, depth + 1)}>")
+                        } else { display.push(describe_type(c, constraint, depth + 1)) }
                     }
                     names.push(move display)
                 }
@@ -248,9 +286,12 @@ priv fn describe_type(c: Checker, id: u64, depth: u64) -> str {
                 prefix.push(std.text.join(names, ", "))
                 prefix.push(">")
             }
+            if t.receiver != BAD { items.push("this: ${describe_type(c, t.receiver, depth + 1)}") }
             for param in t.parameters {
                 let mark = if param.optional { "?" } else { "" }
-                items.push("${param.name}$mark: ${describe_type(c, param.ty, depth + 1)}")
+                let display = describe_type(c, param.ty, depth + 1)
+                if param.optional && c.options.strict_nulls && !accepts(c, param.ty, UNDEFINED) { display.push(" | undefined") }
+                items.push("${param.name}$mark: $display")
             }
             let args = std.text.join(items, ", ")
             "$prefix($args) => ${describe_type(c, t.base, depth + 1)}"

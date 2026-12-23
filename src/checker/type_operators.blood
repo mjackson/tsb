@@ -1,0 +1,239 @@
+namespace tsb
+
+// Delay operations on a type parameter until the parameter has a concrete
+// argument. The same reduction routines run both here and on substitution.
+priv fn deferred(c: Checker, id: u64) -> bool {
+    c.arena[underlying(c, id)].form is .Parameter | .KeySet | .Indexed | .Mapped | .Conditional
+}
+
+priv fn key_set(mut c: Checker, operand: u64) -> u64 {
+    let id = underlying(c, operand)
+    if deferred(c, id) { return add_type(mut c, Type { form: .KeySet, base: id }) }
+    if id == ANY || id == NEVER { return union_of(mut c, [STRING, NUMBER, SYMBOL]) }
+    let keys: Vec<u64> = []
+    let fields = c.arena[id].fields.clone()
+    for field in fields {
+        if field.name == "[string]" {
+            keys.push(STRING)
+            keys.push(NUMBER)
+        } else if field.name == "[number]" { keys.push(NUMBER) }
+        else if !field.name.is_empty() { keys.push(literal_type(mut c, STRING, std.json.encode(field.name))) }
+    }
+    if c.arena[id].form is .Array | .Tuple {
+        keys.push(NUMBER)
+        keys.push(literal_type(mut c, STRING, "\"length\""))
+    }
+    union_of(mut c, keys)
+}
+
+priv fn index_type(mut c: Checker, object: u64, index: u64, depth: u64) -> u64 {
+    let base = underlying(c, object)
+    let key = underlying(c, index)
+    if depth >= 16 || base == BAD || key == BAD { return BAD }
+    if base == ANY { return ANY }
+    if base == NEVER || key == NEVER { return NEVER }
+    if deferred(c, base) || deferred(c, key) {
+        return add_type(mut c, Type { form: .Indexed, parts: [base, key] })
+    }
+    if c.arena[key].form == .Union || c.arena[base].form == .Union {
+        let by_key = c.arena[key].form == .Union
+        let parts = if by_key { c.arena[key].parts.clone() } else { c.arena[base].parts.clone() }
+        let result: Vec<u64> = []
+        for part in parts {
+            let item = if by_key { index_type(mut c, base, part, depth + 1) }
+                else { index_type(mut c, part, key, depth + 1) }
+            if item == BAD { return BAD }
+            result.push(item)
+        }
+        return union_of(mut c, result)
+    }
+    let name = c.arena[key].name.replace("\"", "")
+    let numeric = widen(c, key) == NUMBER || digit(peek(name, 0))
+    if numeric {
+        if c.arena[base].form == .Array { return c.arena[base].base }
+        if c.arena[base].form == .Tuple {
+            let items = c.arena[base].parts.clone()
+            if key == NUMBER { return union_of(mut c, items) }
+            let i = std.num.parse_u64(name) ?? items.len()
+            return items.get_cloned(i) ?? BAD
+        }
+        if base == STRING { return STRING }
+    }
+    let field = field_of(c, base, name)
+    if field.is_none() && numeric { field = field_of(c, base, "[number]") }
+    if field.is_none() { field = field_of(c, base, "[string]") }
+    if field is .Some(f) {
+        if f.optional && c.options.strict_nulls { return union_of(mut c, [f.ty, UNDEFINED]) }
+        return f.ty
+    }
+    BAD
+}
+
+priv fn mapped_annotation(mut c: Checker, n: Node) -> u64 {
+    let params = type_parameters_of(mut c, n)
+    if params.is_empty() {
+        unsupported(mut c, n)
+        return BAD
+    }
+    let parameter = params[0]
+    let keys = c.arena[parameter].base
+    let t = Type { form: .Mapped, base: keys, parts: [parameter] }
+    let before_key = true
+    let modifier: u64 = 1
+    for part in n.children {
+        if part.kind == .TypeParameter {
+            before_key = false
+            if part.children.len() > 1 && part.children[1].kind == .TypeOperator && part.children[1].operator == "keyof" {
+                t.mapped_source = read_type(mut c, part.children[1].children[0])
+            }
+        }
+        if part.kind == .MinusToken { modifier = 2 }
+        if part.kind == .ReadonlyKeyword || part.kind == .QuestionToken || part.kind == .MinusToken || part.kind == .PlusToken {
+            if before_key { t.readonly_mode = modifier } else { t.optional_mode = modifier }
+            modifier = 1
+        }
+        if annotation_node(part.kind) { t.parts.push(read_type(mut c, part)) }
+    }
+    if t.parts.len() != 2 {
+        unsupported(mut c, n)
+        return BAD
+    }
+    mapped_result(mut c, move t)
+}
+
+priv fn mapped_result(mut c: Checker, move t: Type) -> u64 {
+    let keys = underlying(c, t.base)
+    if t.mapped_source != BAD && !deferred(c, t.mapped_source) {
+        let source = underlying(c, t.mapped_source)
+        if !t.name.is_empty() && t.parts.is_empty() {
+            let method = if t.optional_mode == 1 { "Partial" } else if t.optional_mode == 2 { "Required" } else { "Readonly" }
+            return utility_type(mut c, method, source)
+        }
+        if source <= OBJECT && source != ANY { return source }
+    }
+    if deferred(c, keys) { return add_type(mut c, move t) }
+    let names: Vec<u64> = []
+    let items: Vec<u64> = if c.arena[keys].form == .Union { c.arena[keys].parts.clone() } else { [keys] }
+    for id in items {
+        if c.arena[id].form == .Enum {
+            for value in c.arena[id].parts { names.push(value) }
+        } else { names.push(id) }
+    }
+    let result = Type { form: .Record }
+    for part in names {
+        if part == NEVER { continue }
+        let name = if part == STRING { "[string]" } else if part == NUMBER { "[number]" }
+            else { c.arena[part].name.replace("\"", "") }
+        let env: Map<u64,u64> = Map.new()
+        env.insert(t.parts[0], part)
+        let ty = substitute(mut c, t.parts[1], env, 0)
+        let optional = t.optional_mode == 1
+        let readonly = t.readonly_mode == 1
+        if field_of(c, t.mapped_source, name) is .Some(original) {
+            if t.optional_mode == 0 { optional = original.optional }
+            if t.readonly_mode == 0 { readonly = original.readonly }
+            if original.optional && c.arena[t.parts[1]].form == .Indexed { ty = original.ty }
+        }
+        result.fields.push(Field { name: move name, ty, optional, readonly })
+    }
+    add_type(mut c, move result)
+}
+
+priv fn conditional_annotation(mut c: Checker, n: Node) -> u64 {
+    let parts: Vec<u64> = []
+    let old_params = std.mem.take(mut c.inferred_params)
+    for child in n.children { parts.push(read_type(mut c, child)) }
+    let generics = std.mem.replace(mut c.inferred_params, move old_params)
+    let t = Type { form: .Conditional, parts: move parts, generics: move generics }
+    if c.arena[t.parts[0]].form == .Parameter { t.distribute = t.parts[0] }
+    conditional_result(mut c, move t)
+}
+
+priv fn conditional_result(mut c: Checker, move t: Type) -> u64 {
+    let test_id = underlying(c, t.parts[0])
+    if deferred(c, test_id) || (deferred(c, t.parts[1]) && t.generics.is_empty()) {
+        return add_type(mut c, move t)
+    }
+    if test_id == ANY { return union_of(mut c, [t.parts[2], t.parts[3]]) }
+    if !t.generics.is_empty() {
+        let env: Map<u64,u64> = Map.new()
+        infer_arguments(c, t.parts[1], test_id, t.generics, mut env, false, 0)
+        for g in t.generics {
+            let bound = c.arena[g].base
+            if env.lookup(g) is .Some(v) {
+                if bound != BAD && !accepts(c, bound, v) { return t.parts[3] }
+            } else { env.insert(g, UNKNOWN) }
+        }
+        let test_type = substitute(mut c, t.parts[1], env, 0)
+        if accepts(c, test_type, test_id) { return substitute(mut c, t.parts[2], env, 0) }
+        return t.parts[3]
+    }
+    if accepts(c, t.parts[1], test_id) { t.parts[2] } else { t.parts[3] }
+}
+
+priv fn instantiate_operator(mut c: Checker, id: u64, args: Map<u64,u64>, mut memo: Map<u64,u64>, depth: u64) -> u64 {
+    let t = c.arena[id].clone()
+    if args.lookup(t.distribute) is .Some(argument) {
+        let actual = underlying(c, argument)
+        if actual == NEVER { return NEVER }
+        if c.arena[actual].form == .Union {
+            let parts = c.arena[actual].parts.clone()
+            let results: Vec<u64> = []
+            for item in parts {
+                let env = args.clone()
+                env.insert(t.distribute, item)
+                results.push(substitute(mut c, id, env, depth + 1))
+            }
+            return union_of(mut c, results)
+        }
+    }
+    if t.mapped_source != BAD { t.mapped_source = instantiate(mut c, t.mapped_source, args, mut memo, depth + 1) }
+    if t.base != BAD { t.base = instantiate(mut c, t.base, args, mut memo, depth + 1) }
+    for part in mut t.parts { part = instantiate(mut c, part, args, mut memo, depth + 1) }
+    match t.form {
+        .KeySet => key_set(mut c, t.base),
+        .Indexed => index_type(mut c, t.parts[0], t.parts[1], 0),
+        .Conditional => conditional_result(mut c, move t),
+        .Mapped => mapped_result(mut c, move t),
+        _ => BAD,
+    }
+}
+
+priv fn utility_type(mut c: Checker, name: str, source: u64) -> u64 {
+    let ty = underlying(c, source)
+    let optional: u64 = if name == "Partial" { 1 } else if name == "Required" { 2 } else { c.arena[ty].optional_mode }
+    let readonly: u64 = if name == "Readonly" { 1 } else { c.arena[ty].readonly_mode }
+    let display = "$name<${type_name(c, source)}>"
+    if deferred(c, ty) {
+        let root = if c.arena[ty].mapped_source != BAD { c.arena[ty].mapped_source } else { ty }
+        let keys = key_set(mut c, root)
+        return add_type(mut c, Type { form: .Mapped, name: move display, mapped_source: root,
+            base: keys, optional_mode: optional, readonly_mode: readonly })
+    }
+    let result = c.arena[ty].clone()
+    result.name = move display
+    for f in mut result.fields {
+        if readonly != 0 { f.readonly = readonly == 1 }
+        if optional != 0 { f.optional = optional == 1 }
+    }
+    add_type(mut c, move result)
+}
+
+priv fn select_keys(mut c: Checker, name: str, source: u64, keys: u64) -> u64 {
+    let id = underlying(c, source)
+    let display = "$name<${type_name(c, source)}, ${type_name(c, keys)}>"
+    let result = Type { form: .Record, name: move display }
+    let fields = c.arena[id].fields.clone()
+    for field in move fields {
+        let key = literal_type(mut c, STRING, std.json.encode(field.name))
+        if accepts(c, keys, key) == (name == "Pick") { result.fields.push(move field) }
+    }
+    add_type(mut c, move result)
+}
+
+priv fn filter_union(mut c: Checker, source: u64, filter: u64, extract: bool) -> u64 {
+    let id = underlying(c, source)
+    let parts: Vec<u64> = if c.arena[id].form == .Union { c.arena[id].parts.clone() } else { [id] }
+    let keep = [part for part in parts if accepts(c, filter, part) == extract]
+    union_of(mut c, keep)
+}

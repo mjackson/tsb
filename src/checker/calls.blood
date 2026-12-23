@@ -20,6 +20,9 @@ priv fn access_type(mut c: Checker, n: Node, writing: bool) -> u64 {
         return BAD
     }
     if c.arena[base].form is .Array | .Tuple {
+        if name == "slice" || name == "map" || name == "filter" || name == "forEach" || name == "push" {
+            return array_method(mut c, base, name)
+        }
         if name == "length" { return NUMBER }
         if indexed && widen(c, idx) == NUMBER {
             if c.arena[base].form == .Array { return c.arena[base].base }
@@ -46,17 +49,19 @@ priv fn access_type(mut c: Checker, n: Node, writing: bool) -> u64 {
     }
     if field.is_none() && indexed && (widen(c, idx) == NUMBER || digit(peek(name, 0))) { field = field_of(c, base, "[number]") }
     if field.is_none() { field = field_of(c, base, "[string]") }
-    if field.is_none() {
-        let object_id = c.intrinsic.lookup("Object") ?? BAD
-        field = field_of(c, object_id, "[string]")
-    }
     if field is .Some(f) {
+        if !indexed && f.private_owner != BAD && underlying(c, c.this_type) != f.private_owner {
+            problem(mut c, key, 2341, "Property '$name' is private and only accessible within class '${type_name(c, f.private_owner)}'.")
+        }
+        if !indexed && f.protected_owner != BAD && !derived_from(c, underlying(c, c.this_type), f.protected_owner, 0) {
+            problem(mut c, key, 2445, "Property '$name' is protected and only accessible within its class and subclasses.")
+        }
         if writing && f.readonly {
             problem(mut c, key, 2540, "Cannot assign to '$name' because it is a read-only property.")
             return BAD
         }
         if c.options.strict_nulls && (f.optional || (optional && base != id)) { return union_of(mut c, [f.ty, UNDEFINED]) }
-        return f.ty
+        return specialize_this(mut c, f.ty, id)
     }
     if indexed {
         if c.options.implicit_any { problem(mut c, n, 7053, "Element implicitly has an 'any' type.") }
@@ -82,10 +87,19 @@ priv fn call_type(mut c: Checker, n: Node) -> u64 {
         if n.children[first].kind != .QuestionDotToken { explicit.push(read_type(mut c, n.children[first])) }
         first += 1
     }
+    if c.arena[id].form == .Union { return union_call(mut c, n, id, first, explicit) }
     let result: u64 = BAD
     let is_class = c.arena[id].form == .ClassValue
     if is_class {
         result = c.arena[id].base
+        if construct && ((c.arena[id].private_constructor && underlying(c, c.this_type) != result) ||
+            (c.arena[id].protected_constructor && !derived_from(c, underlying(c, c.this_type), result, 0))) {
+            let private_ctor = c.arena[id].private_constructor
+            let code: u64 = if private_ctor { 2673 } else { 2674 }
+            let access = if private_ctor { "private" } else { "protected" }
+            problem(mut c, n, code, "Constructor of class '${type_name(c, result)}' is $access.")
+            return result
+        }
         if !construct {
             let name = spelling(c.text, callee)
             let primitive: u64 = match name {
@@ -94,11 +108,16 @@ priv fn call_type(mut c: Checker, n: Node) -> u64 {
             }
             if primitive != 0 { result = primitive }
         }
-        if !c.arena[id].parts.is_empty() { id = c.arena[id].parts[0] }
+        if !c.arena[id].parts.is_empty() {
+            let constructors = c.arena[id].parts.clone()
+            id = callable_set(mut c, constructors)
+        }
         else if symbol_at(c, callee) == 0 { id = ANY }
         else { id = add_type(mut c, Type { form: .Function, construct: true }) }
     }
-    if c.arena[id].form == .Record && c.arena[id].base != 0 { id = c.arena[id].base }
+    if c.arena[id].form == .Record && c.arena[id].base != 0 {
+        id = select_signature(mut c, id, n, first, explicit.len())
+    }
     if c.arena[id].form != .Function {
         for i in first..n.children.len() { infer(mut c, n.children[i], BAD) }
         if result != BAD { return result }
@@ -122,11 +141,15 @@ priv fn call_type(mut c: Checker, n: Node) -> u64 {
         let anchor = Node { kind: .TypeReference, start: n.children[1].start, span: n.children[first - 1].span }
         problem(mut c, anchor, 2558, "Expected ${sig.generics.len()} type arguments, but got ${explicit.len()}.")
     }
-    let count = n.children.len() - first
-    let required: u64 = 0
-    for i in 0..sig.parameters.len() {
-        if !sig.parameters[i].optional && !(sig.rest && i+1 == sig.parameters.len()) { required = i + 1 }
+    for i in 0..std.num.min(explicit.len(), sig.generics.len()) {
+        let constraint = c.arena[sig.generics[i]].base
+        if constraint != BAD {
+            let bound = substitute(mut c, constraint, env, 0)
+            assignment(mut c, bound, explicit[i], n.children[i+1], 2344)
+        }
     }
+    let count = n.children.len() - first
+    let required = required_args(sig)
     if count < required { problem(mut c, n, 2554, "Expected $required arguments, but got $count.") }
     if count > sig.parameters.len() && !sig.rest {
         problem(mut c, n.children[first + sig.parameters.len()], 2554, "Expected ${sig.parameters.len()} arguments, but got $count.")
@@ -141,6 +164,19 @@ priv fn call_type(mut c: Checker, n: Node) -> u64 {
         if explicit.is_empty() && !sig.generics.is_empty() {
             infer_arguments(c, want, got, sig.generics, mut env, is_class || sig.base != want, 0)
         }
+        // A callback's own type parameters do not escape its invocation.
+        // Infer from their constraints when the inferred result refers to one.
+        if c.arena[want].form == .Function && !c.arena[want].generics.is_empty() {
+            for g in sig.generics {
+                let .Some(v) = env.lookup(g) else { continue }
+                if !c.arena[want].generics.contains(v) { continue }
+                let constraint = c.arena[v].base
+                let erase: Map<u64,u64> = Map.new()
+                erase.insert(v, ANY)
+                let bound = if constraint == BAD { UNKNOWN } else { substitute(mut c, constraint, erase, 0) }
+                env.insert(g, bound)
+            }
+        }
         let param = substitute(mut c, want, env, 0)
         if !(i < sig.parameters.len() && sig.parameters[i].optional && got == UNDEFINED) {
             if arg.kind == .ObjectLiteralExpression && c.arena[param].form == .Record {
@@ -150,7 +186,12 @@ priv fn call_type(mut c: Checker, n: Node) -> u64 {
         if sig.generics.contains(want) && c.arena[want].base != BAD && explicit.is_empty() {
             let bound = c.arena[want].base
             let constraint = substitute(mut c, bound, env, 0)
-            assignment(mut c, constraint, got, arg, 2345)
+            if !accepts(c, constraint, got) {
+                // Failed inference falls back to the constraint. Keep the
+                // diagnostic on the argument and avoid cascading result errors.
+                assignment(mut c, constraint, got, arg, 2345)
+                env.insert(want, constraint)
+            }
         }
     }
     for g in sig.generics {
@@ -193,15 +234,47 @@ priv fn infer_arguments(c: Checker, param: u64, actual: u64, generics: Vec<u64>,
     }
     let a = c.arena[param]
     let b = c.arena[actual]
-    if a.form == .Array && b.form == .Array {
+    if a.generic_origin != BAD && a.generic_origin == b.generic_origin {
+        for i in 0..std.num.min(a.arguments.len(), b.arguments.len()) {
+            infer_arguments(c, a.arguments[i], b.arguments[i], generics, mut env, widening, depth + 1)
+        }
+    } else if a.form == .Tuple && b.form == .Tuple {
+        for i in 0..std.num.min(a.parts.len(), b.parts.len()) {
+            if a.rest && i+1 == a.parts.len() { break }
+            infer_arguments(c, a.parts[i], b.parts[i], generics, mut env, false, depth + 1)
+        }
+    } else if a.form == .Array && b.form == .Array {
         infer_arguments(c, a.base, b.base, generics, mut env, true, depth + 1)
     } else if a.form == .Function && b.form == .Function {
+        if a.receiver != BAD && b.receiver != BAD {
+            infer_arguments(c, a.receiver, b.receiver, generics, mut env, false, depth + 1)
+        }
+        for i in 0..std.num.min(a.parameters.len(), b.parameters.len()) {
+            infer_arguments(c, a.parameters[i].ty, b.parameters[i].ty, generics, mut env, false, depth + 1)
+        }
         infer_arguments(c, a.base, b.base, generics, mut env, true, depth + 1)
     } else if a.form == .Record && b.form == .Record {
         for f in a.fields {
-            if field_of(c, actual, f.name) is .Some(other) {
+            let field = field_of(c, actual, f.name)
+            if field.is_none() && f.name == "[number]" { field = field_of(c, actual, "[string]") }
+            if field is .Some(other) {
                 infer_arguments(c, f.ty, other.ty, generics, mut env, true, depth + 1)
             }
         }
     }
+}
+
+// A polymorphic 'this' is specialized at the access site, including when
+// the receiver is a type parameter constrained by the declaring class.
+priv fn specialize_this(mut c: Checker, ty: u64, receiver: u64) -> u64 {
+    let owner = underlying(c, receiver)
+    for i in 0..24 {
+        if c.arena[owner].form != .Parameter { break }
+        owner = underlying(c, c.arena[owner].base)
+    }
+    let self_id = c.arena[owner].self_id
+    if self_id == BAD || self_id == receiver { return ty }
+    let env: Map<u64,u64> = Map.new()
+    env.insert(self_id, receiver)
+    substitute(mut c, ty, env, 0)
 }

@@ -33,6 +33,9 @@ uses explicit batches at a much larger scale. The default batches suffice here.
 | `checker/model.blood`, `library.blood` | Store per-file types and supply a small intrinsic library. |
 | `checker/annotations.blood`, `declarations.blood` | Read annotations, build signatures and check bodies. |
 | `checker/expressions.blood`, `calls.blood`, `patterns.blood` | Infer expression and argument types and bind destructured values. |
+| `checker/heritage.blood` | Instantiate base types and check inherited members and interface implementations. |
+| `checker/overloads.blood` | Publish overload signatures, check implementations and combine callable unions. |
+| `checker/type_operators.blood` | Evaluate or defer mapped types, conditional types, indexed access and key queries. |
 | `checker/relations.blood`, `unions.blood` | Check structural compatibility, instantiate generics and narrow unions. |
 
 Keep the CLI as the [effect boundary](https://github.com/anomalyco/blood/blob/v0.0.19/docs/guide/effects.md).
@@ -118,7 +121,24 @@ The declaration pass creates named type identities before filling members.
 Simple forward declarations and signatures are available when checking
 calls. Signatures that depend on earlier values are evaluated in source
 order. Generic calls infer substitutions for the current call. Substitution
-memoizes recursive edges and preserves the original declaration.
+memoizes recursive edges and preserves the original declaration. A generic
+base stores its type arguments so an outer substitution can specialize
+inherited fields and method constraints. A method returning `this` uses
+the receiver at the access site, allowing a chain to retain its derived type.
+
+A mapped or conditional type that depends on a parameter can be held in
+the arena and reduced when that parameter is supplied. For example,
+`T extends string ? T : never` distributes over a union supplied for `T`.
+The checker can also infer an element type from an array and a return
+type from a function. Remapped keys, variadic tuple matching and complex
+nested constraints remain incomplete.
+
+For overloaded functions the implementation signature is checked separately
+from the signatures callers can see. Candidate selection uses arity,
+explicit type arguments and known argument types before checking contextually
+typed expressions. For a union of functions, the checker checks the arguments
+against each alternative and combines result types. This is a partial model
+of TypeScript's overload and inference rules.
 
 Assignment compares the required properties of the target with those on the
 source. A repeated pair on the active path terminates recursive comparison

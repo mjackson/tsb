@@ -35,8 +35,9 @@ priv fn check_block(mut c: Checker, block_node: Node) {
     for n in block_node.children {
         if is_named_type(n.kind) { declare_type(mut c, n) }
     }
+    check_merged_declarations(mut c, block_node)
     for n in block_node.children {
-        if is_named_type(n.kind) { complete_type(mut c, n) }
+        if is_named_type(n.kind) && n.kind != .ModuleDeclaration { complete_type(mut c, n) }
     }
     for n in block_node.children {
         if n.kind == .FunctionDeclaration {
@@ -54,20 +55,12 @@ priv fn check_block(mut c: Checker, block_node: Node) {
     }
     // Publish signatures before checking calls or function bodies. The body
     // pass fills in return types for declarations without an annotation.
-    for n in block_node.children {
-        if n.kind != .FunctionDeclaration || signature_needs_values(n) { continue }
-        let ty = signature_type(mut c, n, BAD)
-        c.signatures.insert(n.start, ty)
-        let i = name_index(n)
-        if i < n.children.len() && n.children[i].kind == .Identifier {
-            let sym = symbol_at(c, n.children[i])
-            set_value(mut c, sym, ty)
-        }
-    }
+    publish_signatures(mut c, block_node)
     for n in block_node.children { check_statement_type(mut c, n) }
 }
 
 priv fn check_statement_type(mut c: Checker, n: Node) {
+    if n.kind == .ModuleDeclaration { complete_type(mut c, n) }
     if is_named_type(n.kind) { return }
     match n.kind {
         .EmptyStatement | .EndOfFile | .BreakStatement | .ContinueStatement | .DebuggerStatement => {},
@@ -80,7 +73,7 @@ priv fn check_statement_type(mut c: Checker, n: Node) {
         .FunctionDeclaration => {
             let ty = c.signatures.lookup(n.start) ?? signature_type(mut c, n, BAD)
             let i = name_index(n)
-            if i < n.children.len() {
+            if i < n.children.len() && !c.signatures.contains(n.start) {
                 let sym = symbol_at(c, n.children[i])
                 set_value(mut c, sym, ty)
             }
@@ -92,7 +85,8 @@ priv fn check_statement_type(mut c: Checker, n: Node) {
         },
         .ReturnStatement => {
             let expected = c.expected_return
-            let actual = if n.children.is_empty() { UNDEFINED } else { infer(mut c, n.children[0], expected) }
+            let contextual = c.return_context
+            let actual = if n.children.is_empty() { UNDEFINED } else { infer(mut c, n.children[0], contextual) }
             if expected != BAD {
                 let anchor = begin_return(n)
                 assignment(mut c, expected, actual, anchor)
@@ -102,6 +96,13 @@ priv fn check_statement_type(mut c: Checker, n: Node) {
         .TryStatement => check_try(mut c, n),
         .SwitchStatement => check_switch(mut c, n),
         .IfStatement => check_if(mut c, n),
+        .ForInStatement | .ForOfStatement => check_iteration(mut c, n),
+        .ForStatement => {
+            for part in n.children {
+                if part.kind == .VariableDeclarationList || part.kind == .Block { check_statement_type(mut c, part) }
+                else { infer(mut c, part, BAD) }
+            }
+        },
         .WhileStatement | .DoStatement => {
             let i: u64 = if n.kind == .WhileStatement { 0 } else { 1 }
             infer(mut c, n.children[i], BAD)
@@ -132,6 +133,7 @@ priv fn check_variables(mut c: Checker, list: Node, ambient: bool) {
         if decl.operator == "=" {
             let rhs = decl.children[decl.children.len() - 1]
             let actual = infer(mut c, rhs, ty)
+            if rhs.kind == .TrueKeyword && sym != 0 { c.truthy.insert(sym) }
             if annotated { check_initializer(mut c, ty, actual, key, rhs) }
             else if !constant && nullable(actual) && rhs.kind is .NullKeyword | .Identifier { ty = ANY }
             else if constant || rhs.kind is .AsExpression | .TypeAssertionExpression { ty = actual }
@@ -186,27 +188,41 @@ priv fn exits(n: Node) -> bool {
 priv fn check_if(mut c: Checker, n: Node) {
     let cond = n.children[0]
     infer(mut c, cond, BAD)
+    let old_this = c.this_type
+    let prior_truth = c.truthy.clone()
     let old = c.values.clone()
     let unassigned = c.unassigned.clone()
     narrow(mut c, cond, true)
     check_statement_type(mut c, n.children[1])
+    let yes_this = c.this_type
+    let yes_truth = std.mem.replace(mut c.truthy, move prior_truth)
+    c.this_type = old_this
     let yes = std.mem.replace(mut c.values, old.clone())
     let missing = std.mem.replace(mut c.unassigned, move unassigned)
     narrow(mut c, cond, false)
     if n.children.len() > 2 { check_statement_type(mut c, n.children[2]) }
     if exits(n.children[1]) { return }
     if n.children.len() > 2 && exits(n.children[2]) {
+        c.this_type = yes_this
+        c.truthy = move yes_truth
         c.values = move yes
         c.unassigned = move missing
         return
     }
     // On fallthrough either branch can still leave a variable unassigned.
+    c.this_type = old_this
+    let no_truth = std.mem.take(mut c.truthy)
+    c.truthy = Set.intersection(move yes_truth, move no_truth)
     c.values = move old
     let rest = std.mem.take(mut c.unassigned)
     c.unassigned = Set.union(move missing, move rest)
 }
 
 priv fn narrow(mut c: Checker, condition_node: Node, truth: bool) {
+    if condition_node.kind == .PrefixUnaryExpression && condition_node.operator == "!" {
+        narrow(mut c, condition_node.children[0], !truth)
+        return
+    }
     if condition_node.kind == .Identifier && truth {
         let id = symbol_at(c, condition_node)
         let ty = c.values.lookup(id) ?? BAD
@@ -267,6 +283,10 @@ priv fn narrow(mut c: Checker, condition_node: Node, truth: bool) {
 }
 
 priv fn refine(mut c: Checker, key: Node, ty: u64) {
+    if key.kind == .ThisKeyword && ty != BAD {
+        c.this_type = ty
+        return
+    }
     if key.kind != .Identifier || ty == BAD { return }
     let id = symbol_at(c, key)
     let old = c.values.lookup(id) ?? BAD
@@ -300,7 +320,7 @@ priv fn check_switch(mut c: Checker, n: Node) {
         let start: u64 = 0
         if clause.kind == .CaseClause {
             let other = infer(mut c, clause.children[0], value)
-            if !overlaps(c, value, other, 0) {
+            if !nullable(other) && !overlaps(c, value, other, 0) {
                 problem(mut c, clause.children[0], 2678, "Type '${type_name(c, other)}' is not comparable to type '${type_name(c, value)}'.")
             }
             narrow_tag(mut c, n.children[0], other, true)
@@ -324,9 +344,17 @@ priv fn begin_return(n: Node) -> Node {
 
 // A type query or parameter initializer can read an earlier local declaration.
 // Check these signatures in source order to keep that binding available.
-priv fn signature_needs_values(n: Node) -> bool {
-    if n.kind == .TypeQuery || (n.kind == .Parameter && n.operator == "=") { return true }
+priv fn signature_needs_values(c: Checker, n: Node, owner: Node) -> bool {
+    if n.kind == .TypeQuery && !n.children.is_empty() {
+        let symbol = symbol_at(c, n.children[0])
+        for param in owner.children {
+            if param.kind == .Parameter && !param.children.is_empty() &&
+                symbol != 0 && symbol_at(c, param.children[0]) == symbol { return false }
+        }
+        return true
+    }
+    if n.kind == .Parameter && n.operator == "=" { return true }
     if n.kind == .Block { return false }
-    for child in n.children { if signature_needs_values(child) { return true } }
+    for child in n.children { if signature_needs_values(c, child, owner) { return true } }
     false
 }
