@@ -32,6 +32,23 @@ cover additional material. We keep the checkout and its notices in an ignored
 cache. The project records paths and reads blobs directly from Git. Review
 applicable notices before redistributing fixtures.
 
+## Local verification
+
+Run `make verify` for the enabled compatibility suites, the hosted CLI
+and package tests, and both development and guarded release checks.
+Run `make verify-blood` for just the additional Blood checks. The
+[driver](../tools/verify.mjs) asks Blood for its test inventory, runs
+each Tape property with 1,024 seeds and runs native tests with
+`--release --guard`. It disables verdict caching and checks the number
+of executed cases. It fails on an unclassified, refused, skipped or
+partial result. Override the seed count with `VERIFY_SEEDS`.
+
+The compatibility runners enforce their reviewed regression lists.
+A successful run can still contain mismatches outside those lists.
+Read the counts printed by each phase and see the [roadmap](../roadmap.md)
+for the outstanding cases. Performance runs are separate so test activity
+does not compete with benchmark processes.
+
 ## Scanner tests
 
 `make scanner` runs [a differential test](../tests/scanner.mjs) against the

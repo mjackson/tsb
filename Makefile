@@ -59,3 +59,9 @@ package:
 bench-repeat: oracle-bin libraries
 	BLOOD="$(BLOOD)" BUILD_PHASE=unchanged node bench/build.mjs
 	BLOOD="$(BLOOD)" BUILD_PHASE=edit node bench/build.mjs
+
+.PHONY: verify-blood verify
+verify-blood:
+	BLOOD="$(BLOOD)" node tools/verify.mjs
+
+verify: test verify-blood scanner parser binder checker project program conformance oracle package

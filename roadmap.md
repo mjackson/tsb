@@ -6,15 +6,16 @@ files entirely in Blood. The compatibility target is [Microsoft TypeScript
 Go and Node.js provide reference results and test tooling. The shipped compiler
 must run independently of both.
 
-**Current milestone** — [the acceptance project](tests/project.mjs) builds
-with `tsb -p tsconfig.json`. It imports a local module and an installed
-package, checks against ES2015 and DOM declarations, and prints `✓42` under
-Node. A bad argument produces TS2345 at the same location as the reference
-and preserves existing output with `noEmitOnError`.
+**Current milestone** — a packaged native compiler builds and watches
+small TypeScript and JavaScript projects. The [acceptance tests](tests/project.mjs)
+cover ESM, CommonJS, JSX, packages, declaration consumers, source maps,
+incremental builds and project references. They also check that a type
+error preserves previous output with `noEmitOnError`.
 
-**Next milestone** — expand compatibility beyond the first package build.
-Close the checker gaps, handle declaration dependencies and support additional
-module formats while monitoring native project performance.
+**Next milestone** — close the remaining discrepancies in the selected
+type and JSX fixtures, expand the upstream project corpus, and measure
+larger real projects. Full TypeScript compatibility and the 10× performance
+target remain open.
 
 Checked boxes describe delivered capabilities within the stated scope. Open
 boxes describe remaining work. Each milestone has an acceptance check.
@@ -307,6 +308,9 @@ a source checkout, Go or Node.js installed.
 
 ## 9. Prove compatibility continuously
 
+- [x] Add `make verify` and [guarded Blood verification](tools/verify.mjs).
+  Run each of seven Tape properties for 1,024 seeds and each of the 202
+  native tests with release optimization and guarded allocations.
 - [ ] Bring the full pinned corpus into CI. The [inventory](docs/testing.md)
   contains 5,948 conformance and 7,265 compiler regression input files.
   Expand each into its applicable configurations and account for upstream
@@ -340,9 +344,9 @@ remaining differences. Document any known gaps in interim releases.
 - [ ] Profile the remaining scanner, parser, binder, type construction,
   member lookup and library costs. Check for regressions on small files and
   large dependency graphs after each change.
-- [ ] Add benchmarks for resolution, full emit, declaration emit, source maps,
-  startup, filesystem I/O, incremental builds and real projects. Track peak
-  memory, allocation pressure, median latency and tail latency.
+- [ ] Add declaration emit and real-project benchmarks. Isolate remaining
+  costs in resolution, output writing and source maps. Measure long-running
+  watch workloads and memory retained after repeated edits.
 - [ ] Repeat comparisons on an idle machine with matching inputs, libraries,
   options, concurrency and compiler work. Keep slow cases visible.
 
@@ -359,6 +363,19 @@ same Apple M5. Fresh builds of 8, 128 and 512 modules measured **4.49×**,
 These synthetic projects exercise a subset of the language. Machine load
 varied substantially between runs. Repeat before drawing broader conclusions.
 
+At `41b2f06` the same host ran [native CLI comparisons](bench/README.md)
+with 20 samples per compiler, default parallelism and identical library
+inputs. The following are median wall-time speedups and median peak RSS
+for the largest project. System load was high. An earlier 512-module edit
+run at `a1e7ea6` measured a speedup ratio of **0.80×** and another at `903fa44`
+measured **1.03×**. Stable 10× performance has yet to be demonstrated.
+
+| Build | 8 modules | 128 modules | 512 modules | 512-module RSS, tsb / tsgo |
+| --- | ---: | ---: | ---: | ---: |
+| Fresh | 4.35× | 1.96× | 1.48× | 34.5 / 85.1 MiB |
+| Unchanged | 7.35× | 6.79× | 4.62× | 6.9 / 69.4 MiB |
+| One changed module | 2.89× | 2.68× | 1.79× | 35.9 / 71.6 MiB |
+
 **Acceptance check.** Report speedup as tsgo time divided by tsb time.
 Demonstrate at least 10× on each agreed comparison with equivalent outputs
 and reproducible measurements, including complete project builds. Keep
@@ -369,9 +386,7 @@ correctness gates in force throughout optimization.
 Run from the repository root with the [documented prerequisites](README.md).
 
 ```sh
-make test build package
-make scanner parser binder checker
-make program libraries project conformance oracle
+make verify
 make bench-repeat SAVE=before-change BENCH_ROUNDS=20
 make bench-build SAVE=before-change BENCH_ROUNDS=20
 make bench SAVE=before-change BENCH_ROUNDS=20

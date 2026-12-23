@@ -202,6 +202,8 @@ The test tools use Git and Node.js (tested with Node 24). The compiler has no
 Node dependency.
 
 ```sh
+make verify        # run the full local compatibility and package checks
+make verify-blood  # run seeded properties and guarded native release tests
 make scanner       # compare token streams with the pinned Go scanner
 make parser        # compare syntax trees and parse errors against TypeScript
 make binder        # compare symbol tables and binder errors against TypeScript
