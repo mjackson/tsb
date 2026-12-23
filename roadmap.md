@@ -43,8 +43,8 @@ services such as completion and rename can build on the compiler separately.
 | Binder | 1,292/1,292 | File-local symbol tables and binding diagnostics |
 | Full corpus front end | 11,955/13,213 | 16,064 of 17,469 virtual sources matched both parser and binder |
 | Checker | 657/845 | 648/836 single-file and 9/9 multi-file configurations |
-| Additional semantic checks | 500/882 | Classes, interfaces, control flow, enums and internal modules, including 162 matches with empty traces |
-| Program | 54/54 | Additional project comparisons against one tsgo program per case |
+| Additional semantic checks | 514/882 | Classes, interfaces, control flow, enums and internal modules, including 162 matches with empty traces |
+| Program | 56/56 | Additional project comparisons against one tsgo program per case |
 | Standard libraries | 116/116 | Parser and binder comparisons for every bundled declaration file |
 | Project CLI | 54/54 | Configuration, runtime behavior, diagnostics, source maps and error handling |
 | Single-file compilation | 44/44 | Selected diagnostics and emitted JavaScript baselines |
@@ -175,6 +175,9 @@ progress to EOF or a controlled limit without crashes or silent truncation.
 - [x] Generate [indexes](src/program/library_index.blood) for large installed
   libraries and parse reachable declarations under `skipLibCheck`. Verify
   stale-index recovery and compare selected checks against unindexed builds.
+- [x] Resolve namespace members alongside class, function and enum values.
+  Preserve private static access checks and diagnose misplaced namespace
+  declarations and repeated implicit initializers in merged enums.
 - [x] Merge reopened ambient namespaces across files. Keep inherited method
   overloads and distinct accessor read and write types. Check the ES5 and
   ES2015 library graphs with declaration diagnostics enabled.

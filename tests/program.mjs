@@ -468,3 +468,32 @@ test('invalid computed members report initializer and reference spans', () => co
     enum S { A = 'a' }
     const label = S[1];`
 }))
+
+test('merged classes, functions and enums retain their value and namespace members', () => compare({
+  'api.ts': `export class Box {
+      private static hidden() { return 1; }
+      constructor(public n: number) {}
+    }
+    export namespace Box {
+      export const origin = new Box(0);
+      export function read() { return Box.hidden(); }
+    }
+    export function make(n: number) { return new Box(n); }
+    export namespace make { export const version = 1; }
+    export enum Mode { First = 1, Last }
+    export namespace Mode { export const label = "mode"; }`,
+  'use.ts': `import {Box, make, Mode} from './api.js';
+    const b = make(Box.origin.n + make.version);
+    const values = [Mode.First, Mode.Last];
+    const tag = Mode.label;
+    const invalid: string = b.n;`,
+}, ['use.ts']))
+
+test('runtime namespace placement and merged enum initializer diagnostics match tsgo', () => compare({
+  'base.ts': `namespace API { export class Item { constructor(public value: number) {} } }
+    namespace Local { export const entry = new Local(); }
+    class Local {}
+    enum Mode { Start }
+    enum Mode { End }`,
+  'augment.ts': 'namespace API { export namespace Item { export const initial = new Item(1); } }',
+}))
