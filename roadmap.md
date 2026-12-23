@@ -427,6 +427,11 @@ remaining differences. Document any known gaps in interim releases.
 - [x] Reduce repeated allocation during library checking by sizing signature
   and member tables before filling them. Verify stable overload ordering
   for all 729 six-member combinations of call, index and named signatures.
+- [x] Size file states, module tables, visit marks and result buffers from
+  the program graph. On the 256-link import chain, allocated bytes per
+  linked check fell from 2,959 to 1,372 KiB relative to `31c1459`. Median
+  time was effectively unchanged. The two DOM project medians rose 1–2%
+  in the same local comparison.
 - [ ] Profile the remaining scanner, parser, binder, type construction,
   member lookup and library costs. Check for regressions on small files and
   large dependency graphs after each change.
