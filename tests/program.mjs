@@ -720,3 +720,17 @@ test('Promise.all keeps positions, empty tuples and contextual async mapper resu
     const fastest = Promise.race([Promise.resolve("a"), 1]);
     const never = Promise.race([]);`
 }))
+
+test('async modifier placement and defaults retain distinct diagnostics', () => compare({
+  'modifiers.ts': `async type Wrong = number;
+    async class C { async constructor() {} async get value() {} }
+    async interface I {}
+    declare async function f(): Promise<void>;
+    async function bad(x = await 1) { delete await 1; }
+    function selfDefault(n = n) {}
+    function typed(n: number = n) {}`
+}))
+
+test('a missing await operand keeps the parameter error and inferred arrow signature', () => compare({
+  'missing.ts': 'const f = async (a = await): Promise<void> => {};',
+}))

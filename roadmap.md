@@ -41,10 +41,10 @@ services such as completion and rename can build on the compiler separately.
 | Parser | 894/894 | 819 parser fixtures, 44 async arrow fixtures and 31 type fixtures with interpolation |
 | JSX parser | 209/209 | 3 TSX type fixtures and 206 of 206 JSX fixtures, including all virtual files |
 | Binder | 1,292/1,292 | File-local symbol tables and binding diagnostics |
-| Full corpus front end | 11,988/13,213 | 16,104 of 17,469 virtual sources matched both parser and binder |
+| Full corpus front end | 12,001/13,213 | 16,117 of 17,469 virtual sources matched both parser and binder |
 | Checker | 664/845 | 655/836 single-file and 9/9 multi-file configurations |
-| Additional semantic checks | 679/1,156 | Classes, interfaces, control flow, enums, internal modules, async and generators, including 190 matches with empty traces |
-| Program | 73/73 | Additional project comparisons against one tsgo program per case |
+| Additional semantic checks | 765/1,156 | Classes, interfaces, control flow, enums, internal modules, async and generators, including 190 matches with empty traces |
+| Program | 75/75 | Additional project comparisons against one tsgo program per case |
 | Standard libraries | 116/116 | Parser and binder comparisons for every bundled declaration file |
 | Project CLI | 58/58 | Configuration, runtime behavior, diagnostics, source maps and error handling |
 | Single-file compilation | 44/44 | Selected diagnostics and emitted JavaScript baselines |
@@ -52,7 +52,7 @@ services such as completion and rename can build on the compiler separately.
 These suites overlap. Their counts cannot be added to estimate compiler
 completion. The [checker comparison](tests/checker.mjs) requires matching
 diagnostic codes and byte ranges, plus displayed types and ranges of named
-variables. It leaves **147 mismatches and 34 incomplete checks** among the
+variables. It leaves **148 mismatches and 33 incomplete checks** among the
 845 configurations. All 844 fixtures run, including the three TSX cases.
 One fixture runs with both strictness settings. Diagnostic wording, every expression type,
 and executable behavior need separate verification.
@@ -97,6 +97,8 @@ remain visible as separate outcomes. A passing case cannot silently disappear.
   recovery tests on malformed TSX.
 - [x] Match the full selected JSX parser suite, including malformed input
   and diagnostic ordering. Require all 209 cases in the parser runner.
+- [x] Recover async parameter initializers and prefix updates, check
+  modifier placement, and retain the types of annotated recursive arrows.
 - [ ] Complete JSX and TSX syntax, JavaScript and JSDoc parsing, decorators,
   import attributes and remaining version-specific grammar.
 - [ ] Close gaps in binding computed and private names, CommonJS patterns,
