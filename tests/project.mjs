@@ -81,3 +81,53 @@ test('invalid or cyclic project files fail with a nonzero exit', t => {
   p.write('tsconfig.json', {compilerOptions: {noEmit: true}, include: ['missing/**/*.ts']})
   assert.match(p.run(tsb, ['-p', '.'], 1).stderr, /no TypeScript inputs/)
 })
+
+for (const [label, text] of Object.entries({
+  'overloads, generic calls, and assertions': `
+    interface Box<T> { value: T }
+    type Name = string;
+    function get<T>(x: Box<T>): T { return x.value! }
+    function repeat(value: string, n: number): string;
+    function repeat(value: Name, n = 2): Name { return value.repeat(n) }
+    const box = { value: 'hi' } satisfies Box<Name>
+    console.log(repeat(get<Name>(box), <number>3));`,
+  'class heritage, field modifiers and closures': `
+    interface Shape { area(): number }
+    abstract class Base<T> { abstract area(): number; protected readonly unit = 2; }
+    class Square extends Base<number> implements Shape {
+      private size: number;
+      constructor(size: number) { super(); this.size = size }
+      public override area() { return this.size ** 2 * this.unit }
+    }
+    const read = (x: Shape) => x.area();
+    console.log(read(new Square(3)));`,
+  'binding patterns and default arguments': `
+    const fn = ({ a, b = 3 }: {a:number; b?:number}, ...rest: number[]) => [a, b, ...rest];
+    let [first, ...others]: number[] = fn({a: 2}, 4, 6);
+    console.log(first, others.join(','));`,
+  'template expressions and async functions': `
+    const id = async <T>(x: T): Promise<T> => x;
+    async function print(this: void) {
+      let v = await id<number>(4);
+      console.log(\`value=\${v as number}\`);
+    }
+    print();`,
+  'type-only references and side-effect imports': `
+    import type {Missing} from './does-not-exist.js';
+    import './side.mjs';
+    import {type A, twice, unused} from './dep.mjs';
+    type Name = typeof unused;
+    export const r: A = twice(5);
+    console.log(r);`
+})) {
+  test('transpiled JavaScript agrees with tsc for ' + label, t => {
+    const p = project(t, { 'case.ts': text, 'package.json': {type: 'module'},
+      'side.mjs': 'console.log("effect");', 'dep.mjs': 'export function twice(x) { return x*2 }' })
+    const result = p.run(tsb, ['--transpile', 'case.ts'])
+    p.write('actual.mjs', result.stdout)
+    p.run(tsc, ['--ignoreConfig', '--noCheck', '--target', 'esnext', '--module', 'esnext', 'case.ts'])
+    const expected = p.run(process.execPath, ['case.js'])
+    assert.ok(expected.stdout.trim())
+    assert.equal(p.run(process.execPath, ['actual.mjs']).stdout, expected.stdout)
+  })
+}
