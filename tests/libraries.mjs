@@ -147,6 +147,16 @@ try {
     const first = xs.take(2);
     const bad = xs.take("abc");`, false)
 
+  compare('iterable abbreviations and explicit iterator defaults', 'esnext', `
+    declare const it: IterableIterator<number>;
+    declare const full: IterableIterator<number, any, any>;
+    declare const gen: Generator<number>;
+    declare const explicit: Generator<number, any, any>;
+    declare const obj: IteratorObject<string>;
+    declare const asyncIt: AsyncIterableIterator<string>;
+    interface Item<T, U = string> { t: T, u: U }
+    declare const custom: Item<1>;`, false)
+
   // Reuse an old index with changed contents and inject a syntax error
   // into an otherwise unused declaration. skipLibCheck must still report it.
   const changed = join(eager, 'lib.es5.d.ts')
