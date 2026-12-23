@@ -1,0 +1,304 @@
+# tsb compiler roadmap
+
+tsb aims to compile TypeScript projects from source to JavaScript and declaration
+files entirely in Blood. The compatibility target is [Microsoft TypeScript
+7.1.2](https://github.com/microsoft/TypeScript/tree/715a8bf8d11b6ffac48be74167ea8caefa09e7a7).
+Go and Node.js provide reference results and test tooling. The shipped compiler
+must run independently of both.
+
+**Current milestone at `7705090`** — tsb can type-check multiple files, follow
+relative imports and use real standard library declarations. JavaScript emission
+still accepts only a small subset of a single file.
+
+**Next milestone** — build a small application with `tsb -p tsconfig.json`.
+The acceptance project should import a local module and an installed package,
+check against the selected standard libraries, write runnable JavaScript and
+source maps, and report an intentional cross-file type error in the right file.
+This requires work on configuration, resolution and emit alongside the checker.
+
+Checked boxes describe delivered capabilities within the stated scope. Open
+boxes describe remaining work. Each milestone has an acceptance check.
+
+## Suggested order
+
+1. **Make a project runnable.** Build the configuration and resolution path
+   in milestone 5 and the modern JavaScript emitter in milestone 6. Use the
+   existing multi-file checker to drive the first end-to-end project test.
+2. **Make the results trustworthy.** Continue milestones 1–4 alongside that
+   work. Expand language coverage and declaration emit in milestones 6–7.
+3. **Make repeat builds reliable.** Complete milestone 8 once clean builds
+   produce stable outputs. Run milestones 9–10 throughout development.
+
+The release target is the command-line compiler and its Blood API. Editor
+services such as completion and rename can build on the compiler separately.
+
+## Current evidence
+
+| Area | Result | What the comparison covers |
+| --- | ---: | --- |
+| Blood | 142/142 | Unit and property tests, plus a clean check and lint run |
+| Scanner | 55/55 | Token, lexical diagnostic and focused scanner checks |
+| Parser | 894/894 | 819 parser fixtures, 44 async arrow fixtures and 31 type fixtures with interpolation |
+| Binder | 1,292/1,292 | File-local symbol tables and binding diagnostics |
+| Checker | 622/834 | 614/826 single-file and 8/8 multi-file fixtures |
+| Program | 19/19 | Additional project comparisons against one tsgo program per case |
+| Standard libraries | 116/116 | Parser and binder comparisons for every bundled declaration file |
+| End-to-end compilation | 34 passed, 10 skipped | Selected diagnostics and emitted JavaScript baselines |
+
+These suites overlap. Their counts cannot be added to estimate compiler
+completion. The [checker comparison](tests/checker.mjs) requires matching
+diagnostic codes and byte ranges, plus displayed types and ranges of named
+variables. It leaves **171 mismatches and 41 incomplete checks** among the
+runnable fixtures. Another **10 of 844** fixtures need JavaScript, JSX or
+additional option combinations. Diagnostic wording, every expression type,
+and executable behavior need separate verification.
+
+## 1. Establish the compiler and reference suite
+
+- [x] [Survey existing compilers](docs/testing.md), select Microsoft's corpus
+  and pin its source, adapters and published compiler version.
+- [x] Create the [Blood package](package.blood), native CLI, pure
+  [single-file compiler API](src/compiler.blood) and phase-specific tests.
+- [x] Preserve UTF-8 byte spans internally, render UTF-16 source columns and
+  distinguish source errors, I/O failures and incomplete work.
+- [x] Build differential runners for tokens, syntax trees, symbols, types,
+  diagnostics and a first set of emitted JavaScript files.
+- [ ] Extend the harness to run upstream virtual directory trees, configuration
+  files, compiler directives and option combinations without losing paths.
+- [ ] Compare diagnostic text, related locations, suggestions, expression
+  types, resolved symbols, output files, declarations and maps independently.
+
+**Acceptance check.** Every supported fixture runs against a pinned reference.
+Crashes, timeouts, skipped configurations, incomplete checks and mismatches
+remain visible as separate outcomes. A passing case cannot silently disappear.
+
+## 2. Complete scanning, parsing and binding
+
+- [x] [Scan](src/syntax/scanner.blood) Unicode identifiers, escapes, literals,
+  punctuation, trivia and comments. Support parser-directed rescans for
+  regular expressions, template continuations and closing angle brackets.
+- [x] [Parse](src/syntax/parser.blood) expressions, statements, declarations,
+  classes, modules and type syntax with precedence, lookahead, recovery and
+  nesting limits. Preserve source ranges and missing nodes.
+- [x] [Bind](src/binder.blood) lexical scopes, hoisting, shadowing, local,
+  member and export tables, declaration merging and selected CommonJS and
+  JSDoc constructs. Resolve type, value and namespace references.
+- [ ] Complete regular expression validation, contextual rescanning, token
+  flags and error recovery across the wider compiler corpus.
+- [ ] Complete JSX and TSX syntax, JavaScript and JSDoc parsing, decorators,
+  import attributes and remaining version-specific grammar.
+- [ ] Close gaps in binding computed and private names, CommonJS patterns,
+  module augmentations and invalid declaration combinations.
+- [ ] Test reference targets, malformed inputs, deeply nested syntax, Unicode
+  edge cases and recovery beyond the currently selected fixtures.
+
+**Acceptance check.** Compare complete trees, diagnostics, symbol tables and
+reference targets for every applicable virtual file. Fuzzing must demonstrate
+progress to EOF or a controlled limit without crashes or silent truncation.
+
+## 3. Finish type checking
+
+- [x] Build a [type arena](src/checker/model.blood), declaration and signature
+  passes, expression inference and structural assignment checks.
+- [x] Implement initial support for literal widening, enums, unions,
+  intersections, generic inference, overload selection, inheritance,
+  callback variance, tuples, spreads, narrowing and definite assignment.
+- [x] Implement indexed access, `keyof`, mapped and conditional types,
+  `infer`, template literal types, key remapping and string intrinsics.
+- [x] Grow the protected single-file matches from 303 to 463, 572, 592, 610
+  and [614](tests/checker-passing.txt). Require all eight eligible projects.
+- [ ] Finish recursive assignability, subtype and identity relations,
+  discriminated unions, weak types, variance and overload compatibility.
+- [ ] Complete contextual typing, inference across multiple arguments,
+  constraints and defaults, instantiation expressions and type predicates.
+- [ ] Complete variadic tuples, readonly and optional elements, destructuring,
+  computed properties, unique symbols, `unknown`, `never` and nullability.
+- [ ] Finish recursive mapped and conditional types, distributivity, template
+  inference, multi-character Unicode casing and complexity diagnostics.
+- [ ] Build a control-flow graph for assignments, aliases, loops, switch
+  fallthrough, exceptions, early exits, reachability and exhaustive narrowing.
+- [ ] Finish class initialization, polymorphic `this`, accessibility,
+  overrides, abstract members, iteration, generators and async functions.
+- [ ] Match diagnostic codes, spans, wording, ordering and related information
+  under each compiler option. Add focused Blood tests for every fix.
+
+**Acceptance check.** Resolve all 212 outstanding runnable cases. Enable the
+10 excluded configurations as their dependencies land, then verify all 844
+type fixtures and expand to checker cases outside `conformance/types`.
+
+## 4. Finish the program and standard library
+
+- [x] Introduce a shared [Program](src/program.blood) with stable file IDs,
+  per-file syntax and diagnostics, program-wide symbols, script globals,
+  module isolation and dependency-ordered checking.
+- [x] Load selected libraries through `--lib`, `--libDir`, `TSB_LIB_DIR` or
+  the in-memory API. Follow references and merge declarations, including
+  global augmentations and reopened generic interfaces.
+- [x] Exercise all 115 selectable library names. Compare selected ES5,
+  ES2015, array, DOM and ESNext iterator programs with tsgo.
+- [x] Under `--skipLibCheck`, [follow declaration dependencies](src/program/demand.blood)
+  so unused standard library declarations can remain unprepared.
+- [ ] Resolve members and signatures on demand. Preserve structural checks,
+  overloads, inherited members, global queries and late augmentations.
+  Test lazy and eager results against each other and tsgo.
+- [ ] Eliminate spurious errors in valid libraries with full checking
+  enabled. Complete iterator, promise, collection, DOM and utility types.
+- [ ] Select default libraries from the target and project settings. Support
+  `noLib`, reference directives, library overrides and missing-library errors.
+  Ship the selected declarations and required notices with releases.
+- [ ] Make standard declarations the normal source of built-in signatures.
+  Retain compiler-specific behavior only where the language requires it.
+
+**Acceptance check.** A fresh installation checks ordinary projects with the
+same default libraries as the reference. Explicit library selections change
+available APIs correctly. Skipping declaration checks preserves application
+diagnostics, syntax errors and incomplete-check reporting.
+
+## 5. Resolve packages and project configuration
+
+- [x] [Resolve relative imports](src/program/resolution.blood), directory
+  indexes, declaration files and JavaScript extension substitutions.
+- [x] [Link](src/program/modules.blood) named, default, namespace and type-only
+  imports, re-exports, star conflicts, aliases and cycles. Support initial
+  ambient modules, `import()` types and string-literal dynamic imports.
+- [ ] Parse `tsconfig.json` with comments, trailing commas, `extends`, compiler
+  options, command-line overrides, `files`, `include`, `exclude` and references.
+- [ ] Implement project discovery, `-p`, option validation, defaults,
+  `--showConfig`, `--listFiles` and `--traceResolution`.
+- [ ] Implement package and `@types` discovery, `types`, `typeRoots`, `paths`,
+  `rootDirs`, package self-references and supported resolution modes.
+- [ ] Handle `package.json` exports, imports, conditions, type declarations,
+  version selection and the Node16, NodeNext and bundler resolution modes.
+  Cover ESM and CommonJS boundaries, file extensions, symlinks, case
+  sensitivity, JSON modules and resolution caching.
+- [ ] Complete cross-file merging, module augmentation, import elision
+  decisions, missing-export diagnostics and circular initialization checks.
+
+**Acceptance check.** Given the same project and dependency tree, tsb and
+tsgo select the same roots, libraries, package entry points, module formats
+and diagnostics. Test resolution both on disk and in a virtual filesystem.
+
+## 6. Emit runnable JavaScript
+
+- [x] [Emit](src/emitter.blood) simple variable declarations, identifiers,
+  literals, addition and unary minus. Erase supported annotations and
+  preserve selected comments and directive prologues.
+- [ ] Connect emit to the shared program. Plan output paths, prevent input
+  overwrites and support `rootDir`, `outDir`, `noEmit` and `noEmitOnError`.
+- [ ] Complete the JavaScript printer for precedence, parentheses, automatic
+  semicolon insertion, comments, shebangs, directives and escaping.
+- [ ] Emit every expression and statement form, including functions, closures,
+  classes, control flow, destructuring, generators and async functions.
+- [ ] Erase type-only syntax, including assertions, generics, interfaces,
+  aliases, overload declarations and type-only imports and exports.
+- [ ] Transform runtime TypeScript features such as enums, namespaces,
+  parameter properties, class fields, decorators and metadata.
+- [ ] Implement module emit and interop, JSX runtimes, target-specific
+  downlevel transforms and helper management. Preserve evaluation order,
+  receiver binding and side effects.
+- [ ] Produce external and inline source maps with correct source locations,
+  paths and source content. Support output and comment options.
+
+**Acceptance check.** Close the 10 pending end-to-end cases. Build and run
+the acceptance project and compare its output tree and diagnostics with
+the pinned compiler. Execute trusted runtime tests for side effects, module
+loading, async behavior and transforms. Check stack traces against source maps.
+
+## 7. Generate declarations and check mixed-language projects
+
+- [ ] Emit `.d.ts`, `.d.mts` and `.d.cts` files and declaration maps.
+- [ ] Serialize inferred public types, generics, overloads, classes, namespaces,
+  re-exports and imported names. Diagnose inaccessible or unnameable types.
+- [ ] Support `declaration`, `emitDeclarationOnly`, `isolatedDeclarations`,
+  `stripInternal` and related options.
+- [ ] Finish `allowJs`, `checkJs`, JSDoc inference, CommonJS exports,
+  JavaScript declaration generation and mixed JS/TS project checking.
+- [ ] Complete JSX element and attribute checking, component resolution,
+  fragments, children and JSX namespace lookup.
+
+**Acceptance check.** Build a package, then check an independent consumer
+using only its generated declarations. Compare the public API, diagnostics
+and declaration maps with tsgo across ESM, CommonJS and JSX examples.
+
+## 8. Support repeat builds and production use
+
+- [ ] Add reusable program state, dependency invalidation and public API
+  fingerprints. Persist versioned build information and recover safely
+  from missing, stale or corrupt caches.
+- [ ] Implement incremental compilation, watch mode, project references,
+  composite builds, build ordering, clean and forced rebuilds.
+- [ ] Handle edits, deletions, renames, changed configuration and dependency
+  updates, including previously unresolved imports that become available.
+- [ ] Package native binaries and libraries for supported platforms. Add
+  CI, reproducible release builds, version reporting, installation tests,
+  licensing notices and migration documentation.
+
+**Acceptance check.** Incremental and watch results agree with clean builds
+after each edit. A packaged compiler builds the acceptance projects without
+a source checkout, Go or Node.js installed.
+
+## 9. Prove compatibility continuously
+
+- [ ] Bring the full pinned corpus into CI. The [inventory](docs/testing.md)
+  contains 5,948 conformance and 7,265 compiler regression input files.
+  Expand each into its applicable configurations and account for upstream
+  exclusions explicitly.
+- [ ] Protect newly passing cases, investigate every regression and compare
+  outputs with independently generated or committed upstream expectations.
+- [ ] Add randomized, stress and real-world project tests. Include negative
+  cases, diagnostic recovery, pathological types and memory limits.
+- [ ] Verify each implementation commit from a clean checkout. Run the
+  affected suites before committing and the complete matrix before release.
+
+**Acceptance check.** Publish a reproducible result for every applicable
+configuration and output category. Full compatibility requires closing the
+remaining differences. Document any known gaps in interim releases.
+
+## 10. Reach and sustain the 10× performance target
+
+- [x] Add [native benchmarks](bench/README.md) for scanning, parsing, binding,
+  checking, combined analysis, bound projects and fresh projects. Check output
+  parity before timing and save raw samples and allocation counts.
+- [x] Profile and optimize ASCII scanning, keyword lookup, syntax storage,
+  scope tables, flow tracking, literal interning, generic specialization,
+  contextual record checking, receiver substitution and library reachability.
+- [x] Add equal-library ES5 and DOM controls alongside the smaller built-in
+  library workloads.
+- [ ] Profile the remaining scanner, parser, binder, type construction,
+  member lookup and library costs. Check for regressions on small files and
+  large dependency graphs after each change.
+- [ ] Add benchmarks for resolution, full emit, declaration emit, source maps,
+  startup, filesystem I/O, incremental builds and real projects. Track peak
+  memory, allocation pressure, median latency and tail latency.
+- [ ] Repeat comparisons on an idle machine with matching inputs, libraries,
+  options, concurrency and compiler work. Keep slow cases visible.
+
+At `7705090`, the recorded Apple M5 run reached 10× in **10 of 34** comparisons.
+It used 20 measured samples per engine per row. The equal-library project
+speedups were **6.78× for ES5** and **1.45× for DOM**. Bound DOM checking was
+**0.78×**. Timings vary with machine load. The smaller built-in library can
+make other rows look much faster.
+
+**Acceptance check.** Report speedup as tsgo time divided by tsb time.
+Demonstrate at least 10× on each agreed comparison with equivalent outputs
+and reproducible measurements, including complete project builds. Keep
+correctness gates in force throughout optimization.
+
+## Verification commands
+
+Run from the repository root with the [documented prerequisites](README.md).
+
+```sh
+make test build
+make scanner parser binder checker
+make program libraries conformance oracle
+make bench SAVE=before-change BENCH_ROUNDS=20
+# Apply the change, then repeat on the same machine.
+make bench COMPARE=before-change SAVE=after-change BENCH_ROUNDS=20
+```
+
+Use fresh snapshot names for each comparison. After building, inspect
+mismatches with `node tests/checker.mjs --details`. Record reviewed matches
+with `node tests/checker.mjs --record`. The [design notes](docs/design.md) describe the
+implementation boundaries. The [testing guide](docs/testing.md) explains
+the upstream pin, comparison rules and regression lists.
