@@ -35,7 +35,7 @@ services such as completion and rename can build on the compiler separately.
 
 | Area | Result | What the comparison covers |
 | --- | ---: | --- |
-| Blood | 204/204 | Unit and property tests, plus a clean check and lint run |
+| Blood | 205/205 | Unit and property tests, plus a clean check and lint run |
 | Scanner | 55/55 | Token, lexical diagnostic and focused scanner checks |
 | Parser | 894/894 | 819 parser fixtures, 44 async arrow fixtures and 31 type fixtures with interpolation |
 | JSX parser | 197/209 | 3 TSX type fixtures and 194 of 206 JSX fixtures, including all virtual files |
@@ -43,7 +43,7 @@ services such as completion and rename can build on the compiler separately.
 | Checker | 641/845 | 632/836 single-file and 9/9 multi-file configurations |
 | Program | 28/28 | Additional project comparisons against one tsgo program per case |
 | Standard libraries | 116/116 | Parser and binder comparisons for every bundled declaration file |
-| Project CLI | 31/31 | Configuration, runtime behavior, diagnostics, source maps and error handling |
+| Project CLI | 32/32 | Configuration, runtime behavior, diagnostics, source maps and error handling |
 | Single-file compilation | 44/44 | Selected diagnostics and emitted JavaScript baselines |
 
 These suites overlap. Their counts cannot be added to estimate compiler
@@ -229,7 +229,10 @@ and diagnostics. Test resolution both on disk and in a virtual filesystem.
 - [x] Lower JSX to classic factory calls, including custom factories,
   fragments, imported components, spreads and embedded expressions.
   Compare evaluation order and generated program output with tsgo.
-- [ ] Implement module emit and interop, automatic JSX runtimes, target-specific
+- [x] Emit automatic JSX runtime imports for single and multiple children,
+  fragments, literal keys and a custom `jsxImportSource`. Verify name collisions
+  and explicit keys following spread attributes.
+- [ ] Implement module emit and interop, remaining JSX modes, target-specific
   downlevel transforms and helper management. Preserve evaluation order,
   receiver binding and side effects.
 - [ ] Produce external and inline source maps with correct source locations,

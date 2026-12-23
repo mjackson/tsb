@@ -647,3 +647,43 @@ test('a classic JSX factory preserves imported components, spreads and child eva
   assert.match(result,/hello world 💡/)
   assert.match(result,/Leaf/)
 })
+
+test('automatic JSX chooses helpers, preserves keys and avoids collisions with user bindings', t => {
+  const tscOptions = {jsx:'react-jsx', jsxImportSource:'view',module:'esnext',target:'esnext',moduleResolution:'bundler',
+      strict:true,skipLibCheck:true,sourceMap:true,rootDir:'src',outDir:'dist',noEmitOnError:true}
+  const p = project(t, {
+    'package.json':{type:'module'},
+    'node_modules/view/package.json':{type:'module', exports:{
+      '.':{types:'./index.d.ts',default:'./index.js'},
+      './jsx-runtime':{types:'./jsx-runtime.d.ts',default:'./jsx-runtime.js'}
+    }},
+    'node_modules/view/jsx-runtime.d.ts':'export declare const Fragment: any; export declare function jsx(type:any,props:any,key?:any):any; export {jsx as jsxs};',
+    'node_modules/view/jsx-runtime.js':[
+      'export const Fragment = "#fragment";',
+      'export const jsx = (type,props,key) => ["one", type, props, key];',
+      'export const jsxs = (type,props,key) => ["many", type, props, key];'
+    ].join('\n'),
+    'node_modules/view/index.js':'export const createElement = (type,props,...kids) => ["classic", type, props, kids];',
+    'node_modules/view/index.d.ts':'export declare function createElement(type:any,props:any,...args:any[]):any;',
+    'tsconfig.json': {compilerOptions:tscOptions,include:['src/**/*']},
+    'src/jsx.d.ts':'declare namespace JSX { interface Element {} interface IntrinsicElements { x: any; y: any; } }',
+    'src/app.tsx':[
+      'const _jsx = "ok"; const _Fragment = "a"; const _jsxs = "b";',
+      'const data = { mode: 3 };',
+      'const a = <>',
+      '  <x key="first" id={_jsx}>one</x>',
+      '  <y hidden key={2}><x/>{_Fragment}<x>{_jsxs}</x></y>',
+      '  <x {...data} key="last">end</x>',
+      '</>;',
+      'console.log(JSON.stringify(a));'
+    ].join('\n')
+  })
+  p.run(tsb,['-p','.'])
+  p.run(tsc,['-p','.', '--outDir','ref'])
+  const result = p.run(process.execPath,['dist/app.js']).stdout
+  assert.equal(result,p.run(process.execPath,['ref/app.js']).stdout)
+  assert.match(result,/first/)
+  assert.match(result,/classic/)
+  assert.match(result,/many/)
+  assert.match(result,/ok/)
+})

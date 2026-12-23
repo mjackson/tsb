@@ -82,6 +82,10 @@ For TSX, set `"jsx": "preserve"` to emit `.jsx` for a separate transform.
 Use `"jsx": "react"` for JavaScript factory calls. The defaults are
 `React.createElement` and `React.Fragment`. Override them with `jsxFactory`
 and `jsxFragmentFactory`. `--transpile FILE.tsx` uses the classic defaults.
+For automatic runtime imports use `"jsx": "react-jsx"` and optionally
+`jsxImportSource`. The runtime package must be available when the emitted
+code runs. Complex key expressions and the development runtime remain
+unsupported.
 
 For a package build, add `--declaration` to emit types alongside JavaScript.
 To generate only declarations and their maps in a separate directory, run
