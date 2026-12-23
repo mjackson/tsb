@@ -35,9 +35,10 @@ services such as completion and rename can build on the compiler separately.
 
 | Area | Result | What the comparison covers |
 | --- | ---: | --- |
-| Blood | 196/196 | Unit and property tests, plus a clean check and lint run |
+| Blood | 199/199 | Unit and property tests, plus a clean check and lint run |
 | Scanner | 55/55 | Token, lexical diagnostic and focused scanner checks |
 | Parser | 894/894 | 819 parser fixtures, 44 async arrow fixtures and 31 type fixtures with interpolation |
+| JSX parser | 197/209 | 3 TSX type fixtures and 194 of 206 JSX fixtures, including all virtual files |
 | Binder | 1,292/1,292 | File-local symbol tables and binding diagnostics |
 | Checker | 638/842 | 629/833 single-file and 9/9 multi-file configurations |
 | Program | 28/28 | Additional project comparisons against one tsgo program per case |
@@ -87,6 +88,9 @@ remain visible as separate outcomes. A passing case cannot silently disappear.
   JSDoc constructs. Resolve type, value and namespace references.
 - [ ] Complete regular expression validation, contextual rescanning, token
   flags and error recovery across the wider compiler corpus.
+- [x] Parse JSX elements, fragments, expressions, attributes, spreads,
+  member names and raw children. Compare JSX syntax trees and run seeded
+  recovery tests on malformed TSX.
 - [ ] Complete JSX and TSX syntax, JavaScript and JSDoc parsing, decorators,
   import attributes and remaining version-specific grammar.
 - [ ] Close gaps in binding computed and private names, CommonJS patterns,
