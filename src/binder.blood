@@ -1,8 +1,9 @@
 namespace tsb
 
+// Source spans keep repeated uses of a name from allocating separate strings.
+@derive(Copy)
 priv struct Reference {
     span: Span
-    name: str
     scope: u64
     meaning: u64
     symbol: u64 = 0
@@ -11,14 +12,14 @@ priv struct Reference {
 priv fn bind(text: str, root: Node, javascript: bool = false, ambient: bool = false) -> Bindings {
     let b = Bindings { javascript, module_file: module_source(root) }
     b.scopes.push(Scope { owner: site(root, root), parent: 0, tables: 0, function_scope: 0, ambient })
-    b.symbols.push(Symbol { name: "", flags: 0 })
+    b.symbols.push(Symbol { name: "", flags: 0, first: [site(root, root)] })
     bind_node(mut b, text, root, Context {})
     bind_writes(mut b)
     promote_exports(mut b)
     // Resolution follows collection so it can see declarations later in the file.
     for i in 0..b.references.len() {
         let r = b.references[i]
-        let target = resolve(b, r.scope, r.name, r.meaning)
+        let target = resolve_reference(b, text, r, r.meaning)
         b.references[i].symbol = target
     }
     b
@@ -28,6 +29,15 @@ priv fn function_like(kind: Syntax) -> bool {
     kind is .FunctionDeclaration | .FunctionExpression | .ArrowFunction | .MethodDeclaration |
         .MethodSignature | .Constructor | .GetAccessor | .SetAccessor | .CallSignature |
         .ConstructSignature | .IndexSignature | .FunctionType | .ConstructorType
+}
+
+@inline(always)
+priv fn is_assignment(k: Syntax) -> bool {
+    k is .EqualsToken | .PlusEqualsToken | .MinusEqualsToken | .AsteriskEqualsToken |
+        .SlashEqualsToken | .PercentEqualsToken | .AsteriskAsteriskEqualsToken | .AmpersandEqualsToken |
+        .BarEqualsToken | .CaretEqualsToken | .LessThanLessThanEqualsToken | .GreaterThanGreaterThanEqualsToken |
+        .GreaterThanGreaterThanGreaterThanEqualsToken | .AmpersandAmpersandEqualsToken |
+        .BarBarEqualsToken | .QuestionQuestionEqualsToken
 }
 
 priv fn check_statement(mut b: Bindings, text: str, n: Node, ctx: Context) {
@@ -46,13 +56,14 @@ priv fn check_statement(mut b: Bindings, text: str, n: Node, ctx: Context) {
         let operand = n.children[0]
         if operand.kind == .Identifier { check_binding(mut b, ctx, spelling(text, operand), site(operand, operand).name) }
     }
-    if n.kind == .BinaryExpression && precedence(spelling(text, n.children[1])) == 2 {
-        let lhs = n.children[0]
-        if lhs.kind == .Identifier { check_binding(mut b, ctx, spelling(text, lhs), site(lhs, lhs).name) }
-        if n.children[1].kind == .EqualsToken {
-            if b.javascript { commonjs_assignment(mut b, text, n) }
-            property_write(mut b, text, n, ctx.scope)
-        }
+}
+
+priv fn check_assignment(mut b: Bindings, text: str, n: Node, ctx: Context) {
+    let lhs = n.children[0]
+    if lhs.kind == .Identifier { validate_name(mut b, text, site(lhs, lhs).name, ctx, true) }
+    if n.children[1].kind == .EqualsToken {
+        if b.javascript { commonjs_assignment(mut b, text, n) }
+        property_write(mut b, text, n, ctx.scope)
     }
 }
 
@@ -60,14 +71,20 @@ priv fn bind_node(mut b: Bindings, text: str, n: Node, context: Context) {
     let ctx = context
     if n.kind == .Identifier {
         if n.start < n.span.end && ctx.meaning != 0 {
-            let name = spelling(text, n)
-            let span = site(n, n).name
-            check_reserved(mut b, ctx, name, span)
-            b.references.push(Reference { span, name: move name, scope: ctx.scope, meaning: ctx.meaning })
+            let span = Span { start: n.start, end: n.span.end }
+            validate_name(mut b, text, span, ctx, false)
+            b.references.push(Reference { span, scope: ctx.scope, meaning: ctx.meaning })
         }
         return
     }
     if n.kind == .BinaryExpression {
+        // Keep simple binary expressions off the heap.
+        if n.children[0].kind != .BinaryExpression {
+            bind_node(mut b, text, n.children[0], ctx)
+            if is_assignment(n.children[1].kind) { check_assignment(mut b, text, n, ctx) }
+            bind_node(mut b, text, n.children[2], ctx)
+            return
+        }
         // Walk the left spine iteratively. A flat concatenation may contain
         // thousands of terms without any nested source-level scopes.
         let stack: Vec<view Node> = []
@@ -81,13 +98,44 @@ priv fn bind_node(mut b: Bindings, text: str, n: Node, context: Context) {
         while i > 0 {
             i -= 1
             let binary = stack[i]
-            check_statement(mut b, text, binary, ctx)
+            if is_assignment(binary.children[1].kind) { check_assignment(mut b, text, binary, ctx) }
             bind_node(mut b, text, binary.children[2], ctx)
         }
         return
     }
-    check_statement(mut b, text, n, ctx)
-    let symbol = declare_node(mut b, text, n, ctx)
+    if n.children.is_empty() && n.kind is .NumericLiteral | .StringLiteral | .BigIntLiteral |
+        .TrueKeyword | .FalseKeyword | .NumberKeyword | .StringKeyword | .BooleanKeyword |
+        .NullKeyword | .ThisKeyword | .ExportKeyword | .EndOfFile { return }
+    if n.kind is .ExpressionStatement | .ParenthesizedExpression | .ReturnStatement | .ThrowStatement |
+        .NonNullExpression | .ConditionalExpression | .ArrayLiteralExpression | .SpreadElement {
+        for expr in n.children { bind_node(mut b, text, expr, ctx) }
+        return
+    }
+    if n.kind == .VariableStatement {
+        ctx.exported = has_child(n, .ExportKeyword)
+        for child in n.children { bind_node(mut b, text, child, ctx) }
+        return
+    }
+    if n.kind == .VariableDeclarationList {
+        ctx.variable = if n.operator == "var" { VAR } else { BLOCK_VAR }
+        for decl in n.children { bind_node(mut b, text, decl, ctx) }
+        return
+    }
+    if n.kind == .TypeReference {
+        ctx.meaning = TYPES
+        for t in n.children { bind_node(mut b, text, t, ctx) }
+        return
+    }
+    bind_container(mut b, text, n, ctx)
+}
+
+@inline(never)
+priv fn bind_container(mut b: Bindings, text: str, n: Node, context: Context) {
+    let ctx = context
+    if n.kind is .WithStatement | .DeleteExpression | .LabeledStatement |
+        .PrefixUnaryExpression | .PostfixUnaryExpression { check_statement(mut b, text, n, ctx) }
+    let binding_node = n.kind is .VariableDeclaration | .BindingElement | .Parameter
+    let symbol = if binding_node { 0 } else { declare_node(mut b, text, n, ctx) }
     let fn_like = function_like(n.kind) || n.kind == .ClassStaticBlockDeclaration
     let container = n.kind is .ClassDeclaration | .ClassExpression | .InterfaceDeclaration |
         .ModuleDeclaration | .EnumDeclaration | .ObjectLiteralExpression | .TypeLiteral | .TypeAliasDeclaration | .JSTypeAliasDeclaration | .MappedType | .ConditionalType
@@ -107,7 +155,7 @@ priv fn bind_node(mut b: Bindings, text: str, n: Node, context: Context) {
             check_binding(mut b, name_context, name, site(id, id).name)
             let flags = if n.kind == .ClassExpression { CLASS } else { FUNCTION }
             b.scopes[ctx.scope].self_symbol = b.symbols.len()
-            b.symbols.push(Symbol { name: move name, flags, declarations: [site(n, id)], contents: ctx.scope })
+            b.symbols.push(Symbol { name: move name, flags, first: [site(n, id)], contents: ctx.scope })
         }
     }
     if fn_like {
@@ -115,7 +163,7 @@ priv fn bind_node(mut b: Bindings, text: str, n: Node, context: Context) {
         ctx.async_fn = has_child(n, .AsyncKeyword)
         if n.kind is .FunctionType | .ConstructorType {
             let key = if n.kind == .FunctionType { "@call" } else { "@new" }
-            declare_symbol(mut b, ctx.scope, .Member, key, SIGNATURE, site(n, n))
+            declare_symbol(mut b, ctx.scope, .Member, move key, SIGNATURE, site(n, n))
             ctx.meaning = TYPES
         }
     }
@@ -130,7 +178,7 @@ priv fn bind_node(mut b: Bindings, text: str, n: Node, context: Context) {
         let table = b.scopes[ctx.scope].tables
         let expr = n.children[0]
         let decl = if expr.kind == .Identifier { site(n, expr) } else { site(n, n) }
-        declare_symbol(mut b, table, .Export, n.operator, flags, decl)
+        declare_symbol(mut b, table, .Export, n.operator.clone(), flags, decl)
         ctx.meaning = VALUES
     }
     if n.kind == .ExportDeclaration && !has_child(n, .NamedExports) {
@@ -143,8 +191,6 @@ priv fn bind_node(mut b: Bindings, text: str, n: Node, context: Context) {
         ctx.require_flags = ctx.variable
         ctx.variable = ALIAS
     }
-    if n.kind == .VariableStatement { ctx.exported = has_child(n, .ExportKeyword) }
-    if n.kind == .VariableDeclarationList { ctx.variable = if n.operator == "var" { VAR } else { BLOCK_VAR } }
     if n.kind == .BindingElement && ctx.require_flags != 0 {
         let i = name_index(n)
         if i < n.children.len() && n.children[i].kind is .ArrayBindingPattern | .ObjectBindingPattern {
@@ -162,10 +208,9 @@ priv fn bind_node(mut b: Bindings, text: str, n: Node, context: Context) {
         ctx.parameter = true
     }
     if n.kind == .CatchClause { ctx.variable = BLOCK_VAR }
-    let binding_node = n.kind is .VariableDeclaration | .BindingElement | .Parameter
     let binding_id = if binding_node { declare_binding(mut b, text, n, ctx) } else { 0 }
     let named = binding_node || symbol != 0 || n.kind is .FunctionExpression | .ClassExpression
-    let idx = name_index(n)
+    let idx = if named { name_index(n) } else { 0 }
     if n.kind is .SourceFile | .Block | .ModuleBlock {
         bind_statements(mut b, text, n, ctx)
         return
@@ -179,7 +224,7 @@ priv fn bind_node(mut b: Bindings, text: str, n: Node, context: Context) {
         if n.kind == .LabeledStatement && i == 0 { continue }
         if n.kind is .BreakStatement | .ContinueStatement | .ImportSpecifier | .ExportSpecifier { continue }
         let next = ctx
-        if n.kind is .TypeReference | .TypePredicate { next.meaning = TYPES }
+        if n.kind == .TypePredicate { next.meaning = TYPES }
         if n.kind == .TypeQuery { next.meaning = VALUES }
         if n.kind == .QualifiedName { next.meaning = NAMESPACE | MODULE | ENUM | CONST_ENUM }
         if n.kind == .ComputedPropertyName { next.meaning = VALUES }
@@ -202,10 +247,78 @@ priv fn bind_node(mut b: Bindings, text: str, n: Node, context: Context) {
 // Register function declarations first. This determines the surviving symbol
 // and overload order when a later function conflicts with an earlier variable.
 priv fn bind_statements(mut b: Bindings, text: str, n: Node, ctx: Context) {
+    let functions: u64 = 0
     for stmt in n.children {
-        if stmt.kind == .FunctionDeclaration { bind_node(mut b, text, stmt, ctx) }
+        if stmt.kind == .FunctionDeclaration { functions += 1 }
     }
+    if functions > 0 { bind_sequence(mut b, text, n, ctx, true, functions) }
+    if functions < n.children.len() {
+        bind_sequence(mut b, text, n, ctx, false, n.children.len() - functions)
+    }
+}
+
+// Measure the first few statements of large lists to avoid repeated growth
+// and copying. A poor estimate only affects capacity, never binding order.
+priv const SAMPLE_SIZE: u64 = 16
+
+priv fn bind_sequence(mut b: Bindings, text: str, n: Node, ctx: Context, hoisted: bool, count: u64) {
+    let scopes = b.scopes.len()
+    let symbols = b.symbols.len()
+    let refs = b.references.len()
+    let locals = b.scopes[ctx.scope].locals.count
+    let table = b.scopes[ctx.scope].tables
+    let exports = b.scopes[table].exports.count
+    let seen: u64 = 0
     for stmt in n.children {
-        if stmt.kind != .FunctionDeclaration { bind_node(mut b, text, stmt, ctx) }
+        if (stmt.kind == .FunctionDeclaration) != hoisted { continue }
+        bind_node(mut b, text, stmt, ctx)
+        seen += 1
+        if seen == SAMPLE_SIZE && count > 2 * SAMPLE_SIZE {
+            let rest = count - seen
+            reserve_estimate(mut b.scopes, scopes, rest)
+            reserve_estimate(mut b.symbols, symbols, rest)
+            reserve_estimate(mut b.references, refs, rest)
+            reserve_names(b.scopes[ctx.scope].locals, mut b.indexes, locals, rest)
+            reserve_names(b.scopes[table].exports, mut b.indexes, exports, rest)
+        }
     }
+}
+
+priv fn reserve_estimate<T>(mut list: Vec<T>, old: u64, remaining: u64) {
+    let growth = list.len() - old
+    if growth <= 1 { return }
+    // Cap speculation when an unusually dense prefix precedes a sparse tail.
+    // Allow a little headroom for variation across the rest of the list.
+    let per_sample = std.num.min(growth + (growth + 7) / 8, SAMPLE_SIZE * 8)
+    let estimate = per_sample * remaining / SAMPLE_SIZE
+    list.reserve(estimate)
+}
+
+priv fn reserve_names(names: Names, mut indexes: Vec<Map<str, u64>>, old: u64, remaining: u64) {
+    if names.index == 0 { return }
+    let size = names.count - old
+    let estimate = std.num.min(size, SAMPLE_SIZE * 4) * remaining / SAMPLE_SIZE
+    indexes[names.index - 1].reserve(estimate)
+}
+
+@inline(always)
+priv fn validate_name(mut b: Bindings, text: str, span: Span, ctx: Context, assignment: bool) {
+    if span.end - span.start < 3 { return }
+    let raw = text[span.start..span.end]
+    if raw.len() >= 6 && raw.contains("\\") {
+        let cooked = identifier(text, span.start)
+        if assignment { check_binding(mut b, ctx, cooked.0, span) }
+        else { check_reserved(mut b, ctx, cooked.0, span) }
+    } else if assignment { check_binding(mut b, ctx, raw, span) }
+    else { check_reserved(mut b, ctx, raw, span) }
+}
+
+@inline(always)
+priv fn resolve_reference(b: Bindings, text: str, r: Reference, meaning: u64) -> u64 {
+    let raw = text[r.span.start..r.span.end]
+    if raw.len() >= 6 && raw.contains("\\") {
+        let cooked = identifier(text, r.span.start)
+        return resolve(b, r.scope, cooked.0, meaning)
+    }
+    resolve(b, r.scope, raw, meaning)
 }

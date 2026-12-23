@@ -64,3 +64,9 @@ lexical references. tsgo's checker implements more semantics and uses a larger
 standard library. Matching traces on these inputs makes a useful regression
 test, but does not establish complete equivalence or predict whole-project
 build times.
+
+The binder and checker drivers keep their inputs live through the stop
+timestamp. Earlier runs could include destruction of the syntax tree or
+bindings. The protocol hash intentionally prevents comparing those runs
+with the corrected timers. For an optimization comparison, run both
+compiler versions with the same drivers.

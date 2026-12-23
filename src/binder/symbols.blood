@@ -50,10 +50,34 @@ priv fn site(n: Node, name: Node) -> Site {
 priv struct Symbol {
     name: str
     flags: u64
-    declarations: Vec<Site> = []
+    first: [Site; 1]
+    merged: Vec<Site> = []
     // A merged class/namespace or interface can share a member table.
     contents: u64 = 0
     exported: u64 = 0
+}
+
+// Most symbols have exactly one declaration. Store it inline and allocate
+// an ordered vector only when a second declaration actually merges.
+priv fn declarations(sym: Symbol) -> [Site] from { sym } {
+    if !sym.merged.is_empty() { return sym.merged.view_of() }
+    if (sym.flags & PROTOTYPE) != 0 { return sym.first[0..0] }
+    sym.first
+}
+
+// The common case is a handful of locals. Keep IDs in insertion order,
+// using a separate hash index only after a scope outgrows a short linear search.
+@derive(Copy)
+priv struct Names {
+    small: [u64; 4] = [0; 4]
+    count: u64 = 0
+    // One-based offset into Bindings.indexes. Zero selects the inline IDs.
+    index: u64 = 0
+}
+
+priv fn symbol_ids(b: Bindings, names: Names) -> [u64] from { b, names } {
+    if names.index != 0 { return b.indexes[names.index - 1].values_view() }
+    names.small[0..names.count]
 }
 
 priv struct Scope {
@@ -63,15 +87,16 @@ priv struct Scope {
     parent: u64
     function_scope: u64
     tables: u64
-    locals: Map<str, u64> = Map.new()
-    members: Map<str, u64> = Map.new()
-    exports: Map<str, u64> = Map.new()
+    locals: Names = Names {}
+    members: Names = Names {}
+    exports: Names = Names {}
     ambient: bool = false
     implicit_exports: bool = false
 }
 
 priv struct Bindings {
     scopes: Vec<Scope> = []
+    indexes: Vec<Map<str, u64>> = []
     // Symbol ID zero denotes an unresolved name.
     symbols: Vec<Symbol> = []
     errors: Vec<Diagnostic> = []
@@ -81,19 +106,36 @@ priv struct Bindings {
     module_file: bool = false
 }
 
-priv fn lookup(scope: Scope, table: Table, name: str) -> u64 {
-    match table {
-        .Local => scope.locals.lookup(name) ?? 0,
-        .Member => scope.members.lookup(name) ?? 0,
-        .Export => scope.exports.lookup(name) ?? 0,
+@inline(always)
+priv fn find_name(b: Bindings, names: Names, name: str) -> u64 {
+    if names.index != 0 { return b.indexes[names.index - 1].lookup_str(name) ?? 0 }
+    for i in 0..names.count {
+        let id = names.small[i]
+        if b.symbols[id].name == name { return id }
     }
+    0
 }
 
-priv fn insert_symbol(mut scope: Scope, table: Table, name: str, id: u64) {
+priv fn add_name(mut names: Names, symbols: Vec<Symbol>, mut indexes: Vec<Map<str, u64>>, id: u64) {
+    if names.count < names.small.len() {
+        names.small[names.count] = id
+    } else {
+        if names.index == 0 {
+            let index: Map<str, u64> = Map.with_capacity(names.small.len() * 2)
+            for item in names.small { index.insert(symbols[item].name.clone(), item) }
+            indexes.push(move index)
+            names.index = indexes.len()
+        }
+        indexes[names.index - 1].insert(symbols[id].name.clone(), id)
+    }
+    names.count += 1
+}
+
+priv fn insert_symbol(mut b: Bindings, scope: u64, table: Table, id: u64) {
     match table {
-        .Local => scope.locals.insert(name.clone(), id),
-        .Member => scope.members.insert(name.clone(), id),
-        .Export => scope.exports.insert(name.clone(), id),
+        .Local => add_name(mut b.scopes[scope].locals, b.symbols, mut b.indexes, id),
+        .Member => add_name(mut b.scopes[scope].members, b.symbols, mut b.indexes, id),
+        .Export => add_name(mut b.scopes[scope].exports, b.symbols, mut b.indexes, id),
     }
 }
 
@@ -138,14 +180,18 @@ priv fn duplicate(mut b: Bindings, id: u64, name: str, decl: Site, flags: u64) {
         code = 2567
         message = "Enum declarations can only merge with namespace or other enum declarations."
     }
-    for old in b.symbols[id].declarations {
+    for old in declarations(b.symbols[id]) {
         b.errors.push(Diagnostic { span: old.name, code, message: message.clone() })
     }
     bind_error(mut b, decl.name, code, move message)
 }
 
-priv fn declare_symbol(mut b: Bindings, scope: u64, table: Table, name: str, flags: u64, decl: Site, parameter: bool = false) -> u64 {
-    let id = lookup(b.scopes[scope], table, name)
+priv fn declare_symbol(mut b: Bindings, scope: u64, table: Table, move name: str, flags: u64, decl: Site, parameter: bool = false) -> u64 {
+    let id = match table {
+        .Local => find_name(b, b.scopes[scope].locals, name),
+        .Member => find_name(b, b.scopes[scope].members, name),
+        .Export => find_name(b, b.scopes[scope].exports, name),
+    }
     let excluded = exclusions(flags, parameter || decl.kind == .Parameter)
     let duplicate_default = table == .Export && name == "default" && decl.kind == .ExportAssignment
     let conflict = id != 0 && ((b.symbols[id].flags & excluded) != 0 || duplicate_default)
@@ -160,23 +206,33 @@ priv fn declare_symbol(mut b: Bindings, scope: u64, table: Table, name: str, fla
     }
     if id == 0 || conflict {
         id = b.symbols.len()
-        b.symbols.push(Symbol { name: name.clone(), flags })
-        if !conflict { insert_symbol(mut b.scopes[scope], table, name, id) }
+        b.symbols.push(Symbol { name: move name, flags, first: [decl] })
+        if !conflict { insert_symbol(mut b, scope, table, id) }
+        return id
+    }
+    if b.symbols[id].merged.is_empty() && (b.symbols[id].flags & PROTOTYPE) == 0 {
+        let first = b.symbols[id].first[0]
+        b.symbols[id].merged.push(first)
     }
     b.symbols[id].flags = b.symbols[id].flags | flags
-    if (flags & PROTOTYPE) == 0 {
-        b.symbols[id].declarations.push(decl)
-    }
+    if (flags & PROTOTYPE) == 0 { b.symbols[id].merged.push(decl) }
     id
 }
 
 // Resolve after the declaration walk so forward references see hoisted names.
 // Value and type lookups can pass through different shadowing declarations.
+@inline(always)
 priv fn resolve(b: Bindings, scope: u64, name: str, meaning: u64) -> u64 {
+    let id = find_name(b, b.scopes[scope].locals, name)
+    if id != 0 && b.symbols[id].exported == 0 && (b.symbols[id].flags & (meaning | ALIAS)) != 0 { return id }
+    resolve_outer(b, scope, id, name, meaning)
+}
+
+priv fn resolve_outer(b: Bindings, scope: u64, local: u64, name: str, meaning: u64) -> u64 {
     let current = scope
+    let id = local
     loop {
         let env = b.scopes[current]
-        let id = lookup(env, .Local, name)
         if id != 0 {
             let target = b.symbols[id].exported
             if target != 0 && (b.symbols[target].flags & meaning) != 0 { return target }
@@ -188,15 +244,16 @@ priv fn resolve(b: Bindings, scope: u64, name: str, meaning: u64) -> u64 {
         }
         let inner = b.scopes[env.tables]
         if env.owner.kind is .ClassDeclaration | .ClassExpression | .InterfaceDeclaration {
-            let member = lookup(inner, .Member, name)
+            let member = find_name(b, inner.members, name)
             if member != 0 && (b.symbols[member].flags & TYPE_PARAM & meaning) != 0 { return member }
         }
         if env.owner.kind is .ModuleDeclaration | .EnumDeclaration {
-            let item = lookup(inner, .Export, name)
+            let item = find_name(b, inner.exports, name)
             if item != 0 && (b.symbols[item].flags & (meaning | ALIAS)) != 0 { return item }
         }
         if current == 0 { return 0 }
         current = env.parent
+        id = find_name(b, b.scopes[current].locals, name)
     }
 }
 
@@ -220,7 +277,7 @@ priv fn bind_writes(mut b: Bindings) {
         if !(kind is .FunctionDeclaration | .FunctionExpression | .ArrowFunction) { continue }
         let name = write.property.clone()
         let decl = write.decl
-        declare_symbol(mut b, table, .Export, name, PROPERTY | ASSIGNMENT, decl)
+        declare_symbol(mut b, table, .Export, move name, PROPERTY | ASSIGNMENT, decl)
         continue
     }
 }
