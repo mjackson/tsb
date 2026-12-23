@@ -36,12 +36,12 @@ services such as completion and rename can build on the compiler separately.
 
 | Area | Result | What the comparison covers |
 | --- | ---: | --- |
-| Blood | 227/227 | Unit and property tests, plus a clean check and lint run |
+| Blood | 230/230 | Unit and property tests, plus a clean check and lint run |
 | Scanner | 55/55 | Token, lexical diagnostic and focused scanner checks |
 | Parser | 894/894 | 819 parser fixtures, 44 async arrow fixtures and 31 type fixtures with interpolation |
 | JSX parser | 209/209 | 3 TSX type fixtures and 206 of 206 JSX fixtures, including all virtual files |
 | Binder | 1,292/1,292 | File-local symbol tables and binding diagnostics |
-| Full corpus front end | 11,731/13,213 | 15,812 of 17,469 virtual sources matched both parser and binder |
+| Full corpus front end | 11,894/13,213 | 15,998 of 17,469 virtual sources matched both parser and binder |
 | Checker | 649/845 | 640/836 single-file and 9/9 multi-file configurations |
 | Program | 31/31 | Additional project comparisons against one tsgo program per case |
 | Standard libraries | 116/116 | Parser and binder comparisons for every bundled declaration file |
@@ -318,7 +318,7 @@ a source checkout, Go or Node.js installed.
 ## 9. Prove compatibility continuously
 
 - [x] Add `make verify` and [guarded Blood verification](tools/verify.mjs).
-  Run each of seven Tape properties for 1,024 seeds and each of the 220
+  Run each of seven Tape properties for 1,024 seeds and each of the 223
   native tests with release optimization and guarded allocations.
 - [x] [Compare the full compiler and conformance corpus](tests/corpus.mjs)
   for syntax trees and local binding. Use the pinned runner to split virtual

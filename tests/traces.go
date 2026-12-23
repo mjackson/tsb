@@ -28,6 +28,13 @@ func operator(n *ast.Node) string {
 	case ast.KindTypeOperator:
 		return scanner.TokenToString(n.AsTypeOperatorNode().Operator)
 	case ast.KindVariableDeclarationList:
+		// AwaitUsing combines the Using and Const bits.
+		switch n.Flags & ast.NodeFlagsBlockScoped {
+		case ast.NodeFlagsAwaitUsing:
+			return "await using"
+		case ast.NodeFlagsUsing:
+			return "using"
+		}
 		if n.Flags&ast.NodeFlagsConst != 0 {
 			return "const"
 		}

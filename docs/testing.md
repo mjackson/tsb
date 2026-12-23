@@ -55,7 +55,10 @@ does not compete with benchmark processes.
 [Microsoft's fixture splitter](../tests/corpus.go). The Go oracle and the
 [Blood test entry point](../tests/corpus.blood.in) exchange batches to
 avoid launching two processes per virtual file. The adapters use the same
-syntax and binder traces as the focused suites. Paths, options, directory
+syntax and binder traces as the focused suites. Variable declaration lists
+distinguish `var`, `let`, `const`, `using` and `await using`. The original
+comparison grouped the last two with `var` and `const` respectively.
+Paths, options, directory
 and link metadata stay in memory. No fixture paths are written to the host
 and no test program or content mapper is executed.
 
