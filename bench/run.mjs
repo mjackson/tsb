@@ -6,7 +6,7 @@ import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync,
   rmSync, writeFileSync } from 'node:fs'
 import { arch, cpus, platform } from 'node:os'
 import { join, resolve } from 'node:path'
-import { buildReference, inputs, revision, version } from '../tests/upstream.mjs'
+import { buildReference, git, inputs, revision, version } from '../tests/upstream.mjs'
 import { compareProgram } from '../tests/program-compare.mjs'
 
 const cache = resolve('.cache/bench')
@@ -73,9 +73,34 @@ function importChain(n) {
   return files
 }
 
+// Resolve once from the pinned tree, before any timers. Each timed
+// compiler receives byte-identical declaration files and application files.
+function declarations(libs) {
+  const seen = new Set()
+  const files = {}
+  function visit(name) {
+    if (seen.has(name)) return
+    seen.add(name)
+    const file = 'lib.' + name + '.d.ts'
+    const text = git('show', revision + ':tsc/internal/bundled/libs/' + file)
+    for (const match of text.matchAll(/^\s*\/\/\/\s*<reference lib="([^"]+)"/gm)) visit(match[1])
+    files[file] = text
+  }
+  libs.forEach(visit)
+  return files
+}
+
 if (withProgram) {
   workloads.push(['shared-128', sharedImports(128), ['linked', 'project']],
     ['chain-256', importChain(256), ['linked', 'project']])
+  if (existsSync('src/program/libraries.blood')) {
+    for (const [name, libs] of [['es5-128', ['es5']], ['dom-128', ['es2015', 'dom']]]) {
+      const files = sharedImports(128)
+      files['main.ts'] += 'export const rounded = Math.floor(sum);\n'
+      if (libs.includes('dom')) files['main.ts'] += 'export const node = document.createElement("a");\n'
+      workloads.push([name, files, ['linked', 'project'], libs, declarations(libs)])
+    }
+  }
 }
 
 function run(cmd, args, cwd, statuses = [0]) {
@@ -186,19 +211,34 @@ try {
     console.warn('Warning: baseline hardware or toolchain differs.')
   console.log(`Median of ${2 * rounds} warm samples. Ratio = tsb / tsgo time. Speedup = tsgo / tsb. KiB allocated per pass.`)
   console.log('Parse includes scanning. Bind and check exclude earlier passes.')
-  console.log(withChecker ? 'Analyze includes parse, bind and check. tsgo loads standard libraries, tsb uses a partial intrinsic library.' : 'Checker unavailable in this checkout.')
+  console.log(withChecker ? 'Analyze includes parse, bind and check. Only ES5 and DOM controls use full library sources in both engines.' : 'Checker unavailable in this checkout.')
   if (withProgram) console.log('Linked checks bound modules. Project includes parsing, binding and resolution in memory.')
   console.log('Workload       Phase      tsb ms   tsgo ms    Ratio  Speedup    tsb KiB   tsgo KiB' + (prior ? '  tsb delta' : ''))
-  for (const [workload, source, phases] of workloads) {
+  if (withProgram) console.log('ES5 and DOM project rows include identical declaration sources in both engines.')
+  for (const [workload, source, phases, libs, std = {}] of workloads) {
     const multi = typeof source !== 'string'
     const file = join(dir, workload + (multi ? '.json' : '.ts'))
-    const inputBytes = multi ? Object.values(source).reduce((size, text) => size + Buffer.byteLength(text), 0)
+    const entries = multi ? [...Object.entries(std), ...Object.entries(source)] : []
+    const inputBytes = multi ? entries.reduce((size, [, text]) => size + Buffer.byteLength(text), 0)
       : Buffer.byteLength(source)
-    writeFileSync(file, multi ? JSON.stringify(Object.entries(source)) : source)
-    const projectErrors = multi ? compareProgram(bins.refs.check, bins.cli, source, ['main.ts']) : undefined
+    writeFileSync(file, multi ? JSON.stringify(entries) : source)
+    let projectErrors
+    if (multi) {
+      const settings = { strict: true, target: 'es2015', module: 'esnext', moduleResolution: 'bundler',
+        moduleDetection: 'legacy', skipLibCheck: true, lib: libs }
+      const flags = []
+      if (libs) {
+        const libDir = join(dir, workload + '-lib')
+        mkdirSync(libDir)
+        for (const [name, text] of Object.entries(std)) writeFileSync(join(libDir, name), text)
+        flags.push('--libDir', libDir, '--lib', libs.join(','), '--skipLibCheck')
+      }
+      projectErrors = compareProgram(bins.refs.check, bins.cli, source, ['main.ts'], settings, flags)
+    }
     for (const phase of phases) {
       const errors = projectErrors ?? verify(bins, phase, file)
       const row = { workload, phase, inputBytes, ...measure(bins, phase, file, errors) }
+      if (libs) row.libraryFiles = Object.keys(std)
       row.speedup = row.tsgo.ns / row.tsb.ns
       print(row)
       report.rows.push(row)

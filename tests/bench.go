@@ -8,6 +8,7 @@ import (
 	"os"
 	"runtime"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/microsoft/TypeScript/tsc/internal/ast"
@@ -33,20 +34,43 @@ func parse(text string) *ast.SourceFile {
 }
 
 // Build a fresh program for each check so no previous result can be cached.
-func programOptions(text string, multi bool) (compiler.ProgramOptions, []string) {
+func programOptions(text string, multi bool) (compiler.ProgramOptions, []string, int) {
 	files := map[string]string{}
 	var paths []string
+	var expected int
 	if multi {
 		var inputs [][2]string
 		if err := json.Unmarshal([]byte(text), &inputs); err != nil {
 			panic(err)
 		}
+		roots := []string{"main.ts"}
 		for _, pair := range inputs {
 			name := "/" + pair[0]
 			files[name] = pair[1]
-			paths = append(paths, name)
+			if strings.HasPrefix(pair[0], "lib.") && strings.HasSuffix(pair[0], ".d.ts") {
+				roots = append(roots, pair[0])
+			} else {
+				paths = append(paths, name)
+			}
 		}
-		files["/tsconfig.json"] = `{"files":["main.ts"],"compilerOptions":{"strict":true,"target":"es2015","module":"esnext","moduleResolution":"bundler","moduleDetection":"legacy","skipLibCheck":true}}`
+		if len(roots) > 1 {
+			expected = len(inputs)
+		}
+		// When explicit standard sources are supplied, use those exact
+		// files as roots and disable automatic default library selection.
+		config := map[string]any{
+			"files": roots,
+			"compilerOptions": map[string]any{
+				"strict": true, "target": "es2015", "module": "esnext",
+				"moduleResolution": "bundler", "moduleDetection": "legacy",
+				"skipLibCheck": true, "noLib": len(roots) > 1,
+			},
+		}
+		data, err := json.Marshal(config)
+		if err != nil {
+			panic(err)
+		}
+		files["/tsconfig.json"] = string(data)
 	} else {
 		paths = []string{"/input.ts"}
 		files["/input.ts"] = text
@@ -57,7 +81,7 @@ func programOptions(text string, multi bool) (compiler.ProgramOptions, []string)
 	if len(errs) != 0 {
 		panic(errs[0].Code())
 	}
-	return compiler.ProgramOptions{Config: opts, Host: compiler.NewCompilerHost(fs, bundled.LibPath(), nil, nil, nil)}, paths
+	return compiler.ProgramOptions{Config: opts, Host: compiler.NewCompilerHost(fs, bundled.LibPath(), nil, nil, nil)}, paths, expected
 }
 
 func program(ctx context.Context, options compiler.ProgramOptions) *compiler.Program {
@@ -102,7 +126,7 @@ func measure(phase, text string) (result sample) {
 		runtime.KeepAlive(file)
 	case "check", "analyze", "linked", "project":
 		ctx := context.Background()
-		options, paths := programOptions(text, phase == "linked" || phase == "project")
+		options, paths, expected := programOptions(text, phase == "linked" || phase == "project")
 		runtime.ReadMemStats(&before)
 		start := time.Now()
 		p := program(ctx, options)
@@ -121,6 +145,9 @@ func measure(phase, text string) (result sample) {
 			result.count += len(p.GetSemanticDiagnostics(ctx, file))
 		}
 		result.elapsed = time.Since(start)
+		if expected != 0 && len(p.SourceFiles()) != expected {
+			panic(fmt.Sprintf("unexpected source count: %d, expected %d", len(p.SourceFiles()), expected))
+		}
 		runtime.KeepAlive(p)
 	default:
 		panic("unknown phase")

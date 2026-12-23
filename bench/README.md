@@ -51,7 +51,7 @@ interface and function with alternating string and numeric arguments. Front-end 
 `parserRealSource11.ts` recovery fixture and a single function
 with 10,000 updates. The phases overlap. Use the analyze row for the combined measurement.
 
-The two project workloads use one entry file. `shared-128` imports 128 modules
+All project workloads use one application entry file. `shared-128` imports 128 modules
 using the same generic library, with 16 deliberate type errors across 130
 files. `chain-256` traverses 256 successive imports across 257 files. Every
 iteration starts with fresh compiler state. The [program comparison](../tests/program-compare.mjs)
@@ -59,6 +59,16 @@ checks file discovery from the entry, diagnostic spans, and variable types
 before timing. The timed runners receive all inputs in memory and exclude
 JSON decoding and disk access. The tsb program API releases checker storage
 before returning results. The Go program stays live through the timer.
+
+The `es5-128` and `dom-128` controls use the shared project with real
+standard library calls. The former includes the ES5 declaration tree and
+the latter includes the ES2015 and DOM trees. Both timers receive the same
+declaration bytes from the pinned revision, including reference dependencies.
+The Go timing host lists these libraries explicitly as roots and disables
+automatic default libraries. Before timing, the oracle checks the application
+with standard `lib` selections and tsb resolves the references independently.
+Both engines use `skipLibCheck`. The report records the library file names
+and includes their source bytes in the workload size.
 
 Before timing each row the driver compares normal compiler traces on the same
 input. Scanner and parser traces must match in order. Binder table entries and
@@ -73,17 +83,13 @@ current-thread heap traffic and Go counts process-wide heap traffic. These
 numbers measure allocation pressure, not retained memory or peak RSS. Go GC
 can run inside a measured pass.
 
-Analyze and Project time a new in-memory program on every sample. Both include loading
-and binding the bundled TypeScript library in tsgo. tsb currently constructs
-a small intrinsic library in Blood. This makes the analyze ratio particularly
-sensitive to fixed setup costs on small files. Check excludes tsgo program
-construction and measures the checker separately.
-
-The two compilers do different amounts of work. tsb's binder also resolves
-lexical references. tsgo's checker implements more semantics and uses a larger
-standard library. Matching traces on these inputs makes a useful regression
-test, but does not establish complete equivalence or predict whole-project
-build times.
+Analyze and Project time a new in-memory program on every sample. The
+`es5-128` and `dom-128` controls are the most useful comparisons for project
+work. For every other workload, tsgo uses its bundled library and tsb uses
+a smaller intrinsic environment. This difference can dominate times on
+small projects. Matching the measured traces does not establish general
+semantic equivalence. tsb's binder also resolves lexical references and
+its checker implements a subset of tsgo's semantics.
 
 The binder and checker drivers keep their inputs live through the stop
 timestamp. Earlier runs could include destruction of the syntax tree or
