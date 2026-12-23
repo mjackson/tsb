@@ -210,10 +210,11 @@ priv fn check_body(mut c: Checker, n: Node, id: u64) {
         c.super_context.before_call = false
     }
     if n.kind != .ArrowFunction {
-        let field_function = n.kind == .FunctionExpression && c.initializing_field.owner != BAD &&
-            underlying(c,c.this_type) == c.initializing_field.owner
-        c.implicit_receiver = (n.kind == .FunctionDeclaration || field_function) && c.arena[id].receiver == BAD
-        if field_function && c.implicit_receiver { c.this_type = ANY }
+        let class_function = n.kind == .FunctionExpression &&
+            ((c.initializing_field.owner != BAD && underlying(c, c.this_type) == c.initializing_field.owner) ||
+             c.arena[c.this_type].form is .SelfType | .ClassValue)
+        c.implicit_receiver = (n.kind == .FunctionDeclaration || class_function) && c.arena[id].receiver == BAD
+        if class_function && c.implicit_receiver { c.this_type = ANY }
     }
     if c.arena[id].receiver != BAD { c.this_type = c.arena[id].receiver }
     let old_returns = std.mem.take(mut c.returns)
@@ -354,6 +355,22 @@ priv fn check_type_modifiers(mut c: Checker, part: Node) {
     }
 }
 
+priv fn references_later_method(text: str, n: Node, pos: u64, init: Node) -> bool {
+    let body = text[init.start..init.span.end]
+    for j in (pos + 1)..n.children.len() {
+        let later = n.children[j]
+        if later.kind is .MethodDeclaration | .GetAccessor {
+            let idx = name_index(later)
+            if idx < later.children.len() {
+                let k = later.children[idx]
+                let raw = text[k.start..k.span.end]
+                if !raw.is_empty() && body.contains(raw) { return true }
+            }
+        }
+    }
+    false
+}
+
 priv fn fill_members(mut c: Checker, n: Node, id: u64, static_id: u64, static_context: u64 = BAD) {
     let prior_fields = if n.kind == .InterfaceDeclaration { c.arena[id].fields.len() } else { 0 }
     let previous_static = c.static_owner
@@ -386,6 +403,8 @@ priv fn fill_members(mut c: Checker, n: Node, id: u64, static_id: u64, static_co
     let properties: Map<str,u64> = Map.new()
     let member_index: u64 = 0
     let parents: Vec<(u64,bool)> = []
+    let static_parents: Vec<u64> = []
+    let deferred_inits: Vec<u64> = []
     let constructors: Vec<(u64,u64)> = []
     for part in n.children {
         let pos = member_index
@@ -400,8 +419,8 @@ priv fn fill_members(mut c: Checker, n: Node, id: u64, static_id: u64, static_co
         if part.kind == .HeritageClause {
             if n.kind == .InterfaceDeclaration && part.operator == .Implements {
                 if !c.skip_declaration_checks {
-                    let end = std.num.min(part.span.start + 10, part.span.end)
-                    c.errors.push(Diagnostic { span: Span { start: part.span.start, end }, code: 1176,
+                    let end = std.num.min(part.start + 10, part.span.end)
+                    c.errors.push(Diagnostic { span: Span { start: part.start, end }, code: 1176,
                         message: "Interface declaration cannot have 'implements' clause." })
                 }
                 continue
@@ -421,6 +440,7 @@ priv fn fill_members(mut c: Checker, n: Node, id: u64, static_id: u64, static_co
                     if class_member && static_id != BAD && !base.children.is_empty() {
                         if ctor != static_id && c.arena[ctor].form == .ClassValue {
                             c.arena[static_id].bases.push(ctor)
+                            static_parents.push(ctor)
                             if c.arena[ctor].private_constructor && !c.skip_declaration_checks &&
                                 !class_access(c,c.constructor_owners.lookup(c.arena[ctor].base) ?? c.arena[ctor].base,false) {
                                 let name = type_name(c,parent)
@@ -535,6 +555,11 @@ priv fn fill_members(mut c: Checker, n: Node, id: u64, static_id: u64, static_co
             if part.kind == .GetAccessor { ty = c.arena[ty].base }
             if part.kind == .SetAccessor && !c.arena[ty].parameters.is_empty() { ty = c.arena[ty].parameters[0].ty }
         } else {
+            if class_member && !ambient && part.kind == .PropertyDeclaration && part.operator == .Equals &&
+                !annotated_member(part) && references_later_method(c.text, n, pos, part.children[part.children.len() - 1]) {
+                deferred_inits.push(pos)
+                continue
+            }
             ty = annotation_id(mut c, part)
             if part.operator == .Equals && later && ty != BAD {
                 c.deferred_members.insert(part.start, ty)
@@ -665,6 +690,31 @@ priv fn fill_members(mut c: Checker, n: Node, id: u64, static_id: u64, static_co
             c.arena[id].fields = move reordered
         }
     }
+    for pos in deferred_inits {
+        let part = n.children[pos]
+        let index = name_index(part)
+        if index >= part.children.len() { continue }
+        let key = part.children[index]
+        let name = key_name(c.text, key) ?? {
+            if key.kind != .ComputedPropertyName || key.children.is_empty() { continue }
+            property_key(mut c, key)
+        }
+        let optional = has_child(part, .QuestionToken)
+        let readonly = has_child(part, .ReadonlyKeyword)
+        let owner = if has_child(part, .StaticKeyword) && static_id != 0 { static_id } else { id }
+        c.static_owner = if owner != id { id } else { previous_static }
+        c.this_type = if owner != id { static_id } else { c.arena[id].self_id }
+        let expected = if owner != id && static_context != BAD &&
+            member_type(mut c, static_context, name) is .Some(f) { f.ty } else { BAD }
+        let init = field_initializer(mut c, part, owner, expected)
+        let ty = if readonly { init } else { widen(c, init) }
+        set_value(mut c, symbol_at(c, key), ty)
+        let private_owner: u64 = if has_child(part, .PrivateKeyword) || key.kind == .PrivateIdentifier { id } else { 0 }
+        let protected_owner: u64 = if has_child(part, .ProtectedKeyword) { id } else { 0 }
+        let display = property_display(c.text, key, name)
+        c.arena[owner].fields.push(Field { name: move name, ty, optional, readonly, method: false, prototype: false,
+            class_member, abstract_member: false, private_owner, protected_owner, setter_only: false, display: move display })
+    }
     for parent in parents {
         if !parent.1 { inherit_members(mut c, id, parent.0) }
     }
@@ -695,6 +745,7 @@ priv fn fill_members(mut c: Checker, n: Node, id: u64, static_id: u64, static_co
         } else {
             let reported_2320 = false
             for parent in parents { check_base(mut c, n, id, parent.0, parent.1, mut reported_2320) }
+            for base_ctor in static_parents { check_static_base(mut c, n, id, static_id, base_ctor) }
             check_indexes(mut c, n, id)
         }
     } else { order_fields(mut c.arena[id].fields) }
