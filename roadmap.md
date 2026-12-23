@@ -44,7 +44,7 @@ services such as completion and rename can build on the compiler separately.
 | Full corpus front end | 11,895/13,213 | 15,999 of 17,469 virtual sources matched both parser and binder |
 | Checker | 657/845 | 648/836 single-file and 9/9 multi-file configurations |
 | Additional semantic checks | 444/790 | Class, interface and control-flow suites, including 153 matches with empty traces |
-| Program | 48/48 | Additional project comparisons against one tsgo program per case |
+| Program | 50/50 | Additional project comparisons against one tsgo program per case |
 | Standard libraries | 116/116 | Parser and binder comparisons for every bundled declaration file |
 | Project CLI | 51/51 | Configuration, runtime behavior, diagnostics, source maps and error handling |
 | Single-file compilation | 44/44 | Selected diagnostics and emitted JavaScript baselines |
@@ -52,7 +52,7 @@ services such as completion and rename can build on the compiler separately.
 These suites overlap. Their counts cannot be added to estimate compiler
 completion. The [checker comparison](tests/checker.mjs) requires matching
 diagnostic codes and byte ranges, plus displayed types and ranges of named
-variables. It leaves **152 mismatches and 36 incomplete checks** among the
+variables. It leaves **153 mismatches and 35 incomplete checks** among the
 845 configurations. All 844 fixtures run, including the three TSX cases.
 One fixture runs with both strictness settings. Diagnostic wording, every expression type,
 and executable behavior need separate verification.
@@ -227,7 +227,8 @@ diagnostics, syntax errors and incomplete-check reporting.
 - [x] Follow leading triple-slash path references through the program graph,
   including relative declaration files and missing-file diagnostics.
 - [x] Resolve qualified import aliases against nested namespace exports
-  and emit runtime value aliases.
+  and emit runtime value aliases. Check dotted namespace bodies and
+  follow qualified type paths through reopened modules.
 - [ ] Complete project discovery, package config inheritance, validation,
   defaults, project references and `--traceResolution`.
 - [x] Resolve exact and wildcard `paths`, virtual `rootDirs` and explicit

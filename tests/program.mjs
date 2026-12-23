@@ -398,3 +398,24 @@ test('invalid predicate targets report the relevant parameter or type span', () 
     declare function bad(...rest: unknown[]): rest is string[];
     declare function pattern({a}: {a:unknown}): a is number;`
 }))
+
+test('dotted namespaces reopen an existing export and check each nested body', () => compare({
+  'api.ts': `export namespace App.Data { export const offset = 3; }
+    export namespace App.Data.Inner {
+      export interface Row { value: number }
+      export const row: Row = { value: offset + 1 };
+      const bad: string = row.value;
+    }`,
+  'use.ts': `import { App } from './api';
+    const entry: App.Data.Inner.Row = App.Data.Inner.row;
+    const wrong: string = entry.value;`,
+}, ['use.ts']))
+
+test('inferred class methods read primitive values in the enclosing namespace', () => compare({
+  'state.ts': `namespace State {
+    export let count = 1;
+    export class Box { read() { return count; } }
+    export const result = new Box().read();
+  }
+  const bad: string = State.result;`,
+}))
