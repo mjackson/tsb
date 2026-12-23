@@ -10,7 +10,7 @@ const reference = buildReference('checker')
 const root = join('.cache', 'checker-' + revision)
 mkdirSync(root, { recursive: true })
 const runner = readFileSync('tests/checker.go')
-const names = ['target', 'strict', 'noImplicitAny', 'strictNullChecks', 'strictPropertyInitialization',
+const names = ['allowJs', 'checkJs', 'target', 'strict', 'noImplicitAny', 'strictNullChecks', 'strictPropertyInitialization',
   'noImplicitThis', 'useDefineForClassFields', 'lib', 'module', 'allowUnreachableCode',
   'strictBindCallApply', 'exactOptionalPropertyTypes', 'experimentalDecorators', 'emitDecoratorMetadata',
   'allowUnusedLabels', 'esModuleInterop']
@@ -31,11 +31,8 @@ function config(source) {
 
 const cases = []
 const projects = []
-for (const path of typeCases) {
-  const raw = read('tests/cases/' + path)
-  const units = inputs(path, raw)
-  const options = config(raw.replace(/^\uFEFF/, ''))
-  if (!options || units.some(unit => !unit.name.endsWith('.ts'))) continue
+const excluded = []
+function addCase(path, raw, units, options, suffix) {
   const strict = options.strict ?? true
   const flags = ['strictNullChecks', 'noImplicitAny', 'strictPropertyInitialization']
     .filter(k => !(options[k] ?? strict)).map(k => '--' + k + '=false')
@@ -44,21 +41,39 @@ for (const path of typeCases) {
     assert.equal(Object.keys(files).length, units.length, path + ' contains colliding file names')
     const roots = /^\/\/\s*@noImplicitReferences:\s*true/im.test(raw) ? [units.at(-1).name] : Object.keys(files)
     projects.push({ path, files, roots, options, flags })
-    continue
+    return
   }
   const { name, source } = units[0]
   const settings = JSON.stringify(options)
   const key = createHash('sha256').update(runner).update(JSON.stringify([name, source, settings])).digest('hex')
-  const file = join(root, key + '.ts')
+  const file = join(root, key + (name.endsWith('.js') ? '.js' : '.ts'))
   const baseline = join(root, key + '.ref')
   if (!existsSync(file) || readFileSync(file, 'utf8') !== source) writeFileSync(file, source)
   if (!existsSync(baseline)) {
     const output = execFileSync(reference, [file, name, settings], { encoding: 'utf8', timeout: 30000 })
     writeFileSync(baseline, output)
   }
-  cases.push({ path: path.slice('conformance/types/'.length), file, baseline, flags })
+  cases.push({ path: path.slice('conformance/types/'.length) + suffix, file, baseline, flags })
 }
-assert.equal(cases.length, 826, 'Review checker fixture selection when updating the pin')
+for (const path of typeCases) {
+  const raw = read('tests/cases/' + path).replace(/^\uFEFF/, '')
+  const units = inputs(path, raw)
+  if (units.some(unit => unit.name.endsWith('.tsx'))) {
+    excluded.push(path)
+    continue
+  }
+  assert.ok(units.every(unit => /\.[jt]s$/.test(unit.name)), path)
+  const matrix = /^(\/\/\s*@strict\s*:\s*)(true\s*,\s*false|false\s*,\s*true)\s*$/im
+  const variants = raw.match(matrix)?.[2].split(/,\s*/).map(x => x.trim().toLowerCase()) ?? [null]
+  for (const value of variants) {
+    const options = config(value ? raw.replace(matrix,(_,prefix) => prefix + value) : raw)
+    assert.ok(options, 'Unsupported option in ' + path)
+    if (options.checkJs && options.allowJs === undefined) options.allowJs = true
+    addCase(path, raw, units, options, value ? ' [strict=' + value + ']' : '')
+  }
+}
+assert.equal(cases.length, 833, 'Review checker fixture selection when updating the pin')
+assert.equal(excluded.length, 3, 'Review excluded JSX cases')
 
 // Compare multisets. A match requires the same number of records, including
 // repeated diagnostics and all named variable declarations at their byte spans.
@@ -97,7 +112,7 @@ for (const item of cases) {
 }
 // Every supported project is required. A failed comparison stops recording
 // before the single-file regression list can change.
-assert.equal(projects.length, 8, 'Review multi-file fixture selection when updating the pin')
+assert.equal(projects.length, 9, 'Review multi-file fixture selection when updating the pin')
 for (const item of projects) {
   try {
     compareProgram(reference, resolve('tsb'), item.files, item.roots, item.options, item.flags)
@@ -106,11 +121,11 @@ for (const item of projects) {
   }
 }
 console.log('Checker corpus', typeCases.length, 'fixtures,', cases.length, 'single-file and',
-  projects.length, 'multi-file run,', typeCases.length - cases.length - projects.length, 'unsupported configurations')
+  projects.length, 'multi-file configurations,', excluded.length, 'excluded TSX fixtures')
 console.log('Multi-file matches', projects.length, 'of', projects.length)
 console.log('Single-file diagnostics matched in', diagnostics, 'fixtures. All inferred variables matched in',
   inferred, 'of', withInference, 'files with inference.')
-console.log('Combined matches across both suites', passing.length + projects.length, 'of', cases.length + projects.length)
+console.log('Combined matches across both suites', passing.length + projects.length, 'of', cases.length + projects.length, 'configurations')
 console.log('Single-file matches', passing.length, 'including', negative, 'negative cases and',
   empty, 'with no diagnostics or named variables.')
 console.log('Incomplete checks', unsupported, 'and mismatches', cases.length - passing.length - unsupported)

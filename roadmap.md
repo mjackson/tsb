@@ -35,22 +35,22 @@ services such as completion and rename can build on the compiler separately.
 
 | Area | Result | What the comparison covers |
 | --- | ---: | --- |
-| Blood | 193/193 | Unit and property tests, plus a clean check and lint run |
+| Blood | 196/196 | Unit and property tests, plus a clean check and lint run |
 | Scanner | 55/55 | Token, lexical diagnostic and focused scanner checks |
 | Parser | 894/894 | 819 parser fixtures, 44 async arrow fixtures and 31 type fixtures with interpolation |
 | Binder | 1,292/1,292 | File-local symbol tables and binding diagnostics |
-| Checker | 630/834 | 622/826 single-file and 8/8 multi-file fixtures |
+| Checker | 638/842 | 629/833 single-file and 9/9 multi-file configurations |
 | Program | 28/28 | Additional project comparisons against one tsgo program per case |
 | Standard libraries | 116/116 | Parser and binder comparisons for every bundled declaration file |
-| Project CLI | 27/27 | Configuration, runtime behavior, diagnostics, source maps and error handling |
+| Project CLI | 29/29 | Configuration, runtime behavior, diagnostics, source maps and error handling |
 | Single-file compilation | 44/44 | Selected diagnostics and emitted JavaScript baselines |
 
 These suites overlap. Their counts cannot be added to estimate compiler
 completion. The [checker comparison](tests/checker.mjs) requires matching
 diagnostic codes and byte ranges, plus displayed types and ranges of named
 variables. It leaves **163 mismatches and 41 incomplete checks** among the
-runnable fixtures. Another **10 of 844** fixtures need JavaScript, JSX or
-additional option combinations. Diagnostic wording, every expression type,
+runnable configurations. Three of the 844 fixtures need TSX support.
+One fixture runs with both strictness settings. Diagnostic wording, every expression type,
 and executable behavior need separate verification.
 
 ## 1. Establish the compiler and reference suite
@@ -108,7 +108,7 @@ progress to EOF or a controlled limit without crashes or silent truncation.
 - [x] Implement indexed access, `keyof`, mapped and conditional types,
   `infer`, template literal types, key remapping and string intrinsics.
 - [x] Grow the protected single-file matches from 303 to 463, 572, 592, 610,
-  614 and [622](tests/checker-passing.txt). Require all eight eligible projects.
+  614, 622 and [629](tests/checker-passing.txt). Require all nine eligible projects.
 - [ ] Finish recursive assignability, subtype and identity relations,
   discriminated unions, weak types, variance and overload compatibility.
 - [ ] Complete contextual typing, inference across multiple arguments,
@@ -125,7 +125,7 @@ progress to EOF or a controlled limit without crashes or silent truncation.
   under each compiler option. Add focused Blood tests for every fix.
 
 **Acceptance check.** Resolve all 204 outstanding runnable cases. Enable the
-10 excluded configurations as their dependencies land, then verify all 844
+three excluded TSX fixtures as their dependencies land, then verify all 844
 type fixtures and expand to checker cases outside `conformance/types`.
 
 ## 4. Finish the program and standard library
@@ -246,6 +246,10 @@ loading, async behavior and transforms. Check stack traces against source maps.
 - [ ] Serialize inferred public types, generics, overloads, classes, namespaces,
   re-exports and imported names. Diagnose inaccessible or unnameable types.
 - [ ] Support `isolatedDeclarations`, `stripInternal` and related options.
+- [x] Check a mixed JavaScript and TypeScript graph with `allowJs`, `checkJs`
+  and file directives. Use JSDoc parameter, return, generic typedef, cast and
+  property annotations. Emit JavaScript, declarations and maps for a first
+  mixed package. Run all six JavaScript fixtures in the type suite.
 - [ ] Finish `allowJs`, `checkJs`, JSDoc inference, CommonJS exports,
   JavaScript declaration generation and mixed JS/TS project checking.
 - [ ] Complete JSX element and attribute checking, component resolution,

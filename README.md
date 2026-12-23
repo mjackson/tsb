@@ -73,6 +73,11 @@ The [project tests](tests/project.mjs) include a working application.
 With no arguments, tsb reads `tsconfig.json` in the working directory.
 Use `inlineSourceMap` in place of `sourceMap` for embedded maps.
 
+Use `allowJs` to include JavaScript in a project and `checkJs` for JS
+diagnostics. Set `outDir` to keep generated files separate from the inputs.
+A leading `// @ts-check` or `// @ts-nocheck` overrides the file's JS checking
+setting. Support for JSDoc and CommonJS conventions is partial.
+
 For a package build, add `--declaration` to emit types alongside JavaScript.
 To generate only declarations and their maps in a separate directory, run
 

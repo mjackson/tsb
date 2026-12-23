@@ -537,3 +537,44 @@ test('incremental noEmit rechecks new higher priority files, package manifests a
   assert.match(build(2).stderr,/TS2322/)
   assert.ok(!existsSync(join(p.cwd,'app.js')))
 })
+
+test('mixed JavaScript and TypeScript builds check JSDoc imports, generate declarations and execute', t => {
+  const api = [
+    '/** @param {number} n @returns {number} */',
+    'export function double(n) { return n * 2; }', ''
+  ].join('\n')
+  const main = "import {double} from './numbers.js'; const answer: number = double(21); console.log(answer);"
+  const p = project(t, {
+    'tsconfig.json': {compilerOptions:{
+      checkJs:true, strict:true, noEmitOnError:true, declaration:true, sourceMap:true,
+      rootDir:'src', outDir:'dist', module:'esnext', target:'esnext', skipLibCheck:true
+    }, files:['src/index.ts']},
+    'package.json':{type:'module'}, 'src/numbers.js':api, 'src/index.ts':main
+  })
+  p.run(tsb,['-p','.'])
+  p.run(tsc,['-p','.', '--outDir','reference'])
+  assert.equal(p.run(process.execPath,['dist/index.js']).stdout,'42\n')
+  assert.equal(p.run(process.execPath,['reference/index.js']).stdout,'42\n')
+  assert.match(p.read('dist/numbers.d.ts'),/function double\(n: number\): number;/)
+  assert.equal(p.read('src/numbers.js'),api)
+  assert.deepEqual(JSON.parse(p.read('dist/numbers.js.map')).sources,['../src/numbers.js'])
+  p.write('src/index.ts',main.replace('double(21)', 'double("no")'))
+  assert.equal(p.run(tsb,['-p','.'],2).stderr,p.run(tsc,['-p','.', '--pretty','false','--noEmit'],2).stdout)
+})
+
+test('JavaScript checking respects project options and file directives', t => {
+  const source = '/** @type {string} */\nconst message = 42;'
+  const p = project(t, {
+    'tsconfig.json':{compilerOptions:{allowJs:true,noEmit:true,lib:['es5']},include:['src/**/*']},
+    'src/util.js':source
+  })
+  p.run(tsb,['-p','.'])
+  assert.match(p.run(tsb,['-p','.', '--checkJs'],2).stderr,/util\.js.*TS2322/)
+  p.write('src/util.js','// @ts-check\n'+source)
+  assert.match(p.run(tsb,['-p','.'],2).stderr,/util\.js.*TS2322/)
+  p.write('src/util.js','// @ts-nocheck\n'+source)
+  p.run(tsb,['-p','.', '--checkJs'])
+  p.write('tsconfig.json',{compilerOptions:{allowJs:true,lib:['es5']},files:['src/util.js']})
+  assert.match(p.run(tsb,['-p','.'],3).stderr,/overwrite an input/)
+  assert.equal(p.read('src/util.js'),'// @ts-nocheck\n'+source)
+})

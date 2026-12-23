@@ -119,8 +119,9 @@ to repeat the randomized check.
 `make checker` compares tsb with a [Go adapter](../tests/checker.go) that
 creates an isolated TypeScript 7.1.2 program with its bundled library.
 The [runner](../tests/checker.mjs) enumerates all 844 fixtures under
-`conformance/types`. It currently runs 826 single-file and eight multi-file
-TypeScript fixtures. Ten others need JS, JSX or a different option matrix.
+`conformance/types`. It runs 833 single-file and nine multi-file
+configurations, including six JavaScript fixtures. The strict-mode matrix
+runs one fixture twice. Three TSX fixtures remain excluded.
 For legacy ES5/ES2015 target pairs the runner selects ES2015. The reference
 receives supported fixture options and uses `skipLibCheck`. tsb receives
 the strict-null, implicit-any and property-initialization settings.
@@ -133,15 +134,15 @@ every expression type, declaration output or emitted JS. Inference statistics
 only include files containing an unannotated named variable. An incomplete
 check cannot count as a match, even if its partial output happens to agree.
 
-The current regression set contains 630 combined matches across 834 fixtures.
-All eight multi-file comparisons are required. When a fixture specifies
+The current regression set contains 638 combined matches across 842 configurations.
+All nine multi-file comparisons are required. When a fixture specifies
 `@noImplicitReferences`, only its final file is a root. Other files remain
 available for resolution. Every compared record includes the file identity.
 
-The single-file suite has 622 matches, including 374 fixtures that require
+The single-file suite has 629 matches, including 376 fixtures that require
 diagnostics and 48 that expect neither diagnostics nor named variable
-records. Diagnostic codes and ranges match in 640 files. All inferred
-variables match in 340 of the 469 files with inference. These counts apply
+records. Diagnostic codes and ranges match in 647 configurations. All inferred
+variables match in 342 of the 470 configurations with inference. These counts apply
 to the pinned comparison only.
 
 The [regression list](../tests/checker-passing.txt) records single-file matches.
