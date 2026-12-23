@@ -2,8 +2,19 @@ namespace tsb
 
 // A successful build is reusable only when the compiler, settings, roots,
 // positive and negative resolution probes and generated files still match.
-// This first format deliberately stores no executable data or syntax trees.
-priv const BUILD_FORMAT: str = "tsb-build-2"
+// Line 2 stores the input/output digest pairs (for fast unchanged checks and
+// clean). Optional line 3 stores per-module public API summaries for selective
+// checking of isolated module edits.
+priv const BUILD_FORMAT: str = "tsb-build-3"
+
+@derive(std.Json)
+priv struct ModuleSummary {
+    path: str
+    reusable: bool
+    api_hash: str
+    api_decl: str
+    deps: Vec<str>
+}
 
 priv fn fingerprint(bytes: [u8]) -> str {
     std.enc.hex_32(std.hash.blake3(bytes))
@@ -56,6 +67,13 @@ priv fn file_digest_matches(path: str, expected: str) -> bool needs { std.sys.Fs
 priv struct SavedBuild {
     sources: Map<str,str> = Map.new()
     outputs: Map<str,str> = Map.new()
+    modules: Map<str,ModuleSummary> = Map.new()
+    changed_inputs: Vec<str> = []
+    all_inputs: Vec<(str,str)> = []
+    all_outputs: Vec<(str,str)> = []
+    all_outputs_valid: bool = false
+    manifests_unchanged: bool = false
+    absent_unchanged: bool = false
 }
 
 priv struct InputCheck {
@@ -86,7 +104,7 @@ priv fn check_one_output(item: InputCheck, need_digest: bool) -> OutputCheck nee
 priv fn build_unchanged(path: str, key: str, mut saved: SavedBuild) -> bool needs { std.sys.Fs, std.tasks.Tasks } {
     saved = SavedBuild {}
     if key.is_empty() { return false }
-    let fields = read_build_fields(path) ?? { return false }
+    let (fields, extra) = read_build_sections(path) ?? { return false }
     if fields[0] != key { return false }
     let i: u64 = 1
     let inputs: Vec<InputCheck> = []
@@ -107,28 +125,43 @@ priv fn build_unchanged(path: str, key: str, mut saved: SavedBuild) -> bool need
         outputs.push(InputCheck { path: file.clone(), expected: expected.clone() })
         i += 2
     }
-    let current = true
-    if inputs.len() < 8 {
-        for item in inputs {
-            if !check_one_input(item) { current = false; break }
-        }
+    let input_results = if inputs.len() < 8 {
+        [check_one_input(item) for item in inputs]
     } else {
-        let input_results = std.tasks.par_map(inputs.view_of()) { item => check_one_input(item) }
-        for ok in input_results {
-            if !ok { current = false; break }
+        std.tasks.par_map(inputs.view_of()) { item => check_one_input(item) }
+    }
+    let current = true
+    let manifests_unchanged = true
+    let absent_unchanged = true
+    let changed: Vec<str> = []
+    for idx in 0..inputs.len() {
+        if !input_results[idx] {
+            current = false
+            let p = inputs[idx].path
+            if inputs[idx].expected.is_empty() { absent_unchanged = false }
+            else if p.ends_with("/package.json") || p == "package.json" { manifests_unchanged = false }
+            changed.push(p.clone())
         }
     }
     let output_results = if outputs.len() < 8 {
-        [check_one_output(item, current) for item in outputs]
+        [check_one_output(item, true) for item in outputs]
     } else {
-        std.tasks.par_map(outputs.view_of()) { item => check_one_output(item, current) }
+        std.tasks.par_map(outputs.view_of()) { item => check_one_output(item, true) }
     }
+    let all_outputs_valid = true
     for idx in 0..outputs.len() {
         let res = output_results[idx]
         if res.matched_stamp {
             if !current { saved.outputs.insert(outputs[idx].path.clone(), outputs[idx].expected.clone()) }
-        } else if current && !res.matched_digest { current = false }
+        } else if !res.matched_digest {
+            current = false
+            all_outputs_valid = false
+        }
     }
+    if current { return true }
+    saved.manifests_unchanged = manifests_unchanged
+    saved.absent_unchanged = absent_unchanged
+    saved.all_outputs_valid = all_outputs_valid
     // Most unchanged builds need no lookup tables. Populate them only after
     // validating the complete record and finding reusable output files.
     if !saved.outputs.is_empty() {
@@ -142,7 +175,78 @@ priv fn build_unchanged(path: str, key: str, mut saved: SavedBuild) -> bool need
             j += 2
         }
     }
-    current
+    if manifests_unchanged && absent_unchanged && all_outputs_valid &&
+        !changed.is_empty() && changed.len() <= 16 && !extra.is_empty() {
+        if (try std.json.decode<Vec<ModuleSummary>>(extra)) is .Ok(list) {
+            saved.changed_inputs = move changed
+            for item in move list { saved.modules.insert(item.path.clone(), move item) }
+            for item in move inputs { saved.all_inputs.push((item.path, item.expected)) }
+            for item in move outputs { saved.all_outputs.push((item.path, item.expected)) }
+        }
+    }
+    false
+}
+
+priv fn file_resolved_deps(file: SourceFile, program: Program) -> Vec<str> {
+    let deps: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for request in file.requests {
+        let packages = package_paths(request, file, program)
+        let paths = if request.candidates.is_empty() { packages.view_of() } else { request.candidates.view_of() }
+        for path in paths {
+            if program.paths.contains(path) {
+                if seen.insert(path.clone()) { deps.push(path.clone()) }
+                break
+            }
+        }
+    }
+    deps.sort()
+    deps
+}
+
+priv fn has_non_reusable_top_level(file: SourceFile) -> bool {
+    let b = file.bindings
+    if find_name(b, b.scopes[0].locals, "@global") != 0 { return true }
+    for stmt in file.tree.root.children {
+        if stmt.kind is .ModuleDeclaration | .ExportAssignment | .ImportEqualsDeclaration | .NamespaceExportDeclaration {
+            return true
+        }
+        if stmt.kind == .ExportDeclaration && has_child(stmt, .NamespaceExport) { return true }
+        if stmt.kind == .EnumDeclaration && has_child(stmt, .ConstKeyword) { return true }
+    }
+    for request in file.requests {
+        if request.path_reference { return true }
+    }
+    false
+}
+
+priv fn module_reusable(file: SourceFile, facts: EmitFacts, decl: Option<DeclarationOutput>) -> bool {
+    if !file.bindings.module_file || file.bindings.javascript || skip_output(file) || file.path.ends_with(".json") {
+        return false
+    }
+    if !facts.values.is_empty() || !facts.erased_exports.is_empty() || !facts.erased_aliases.is_empty() {
+        return false
+    }
+    if decl.is_none() || has_non_reusable_top_level(file) { return false }
+    true
+}
+
+priv fn build_summaries(program: Program, results: Vec<Checked>) -> Vec<ModuleSummary> {
+    let summaries: Vec<ModuleSummary> = []
+    for i in 0..program.files.len() {
+        let file = program.files[i]
+        if skip_output(file) { continue }
+        let reusable = module_reusable(file, results[i].facts, results[i].declaration)
+        let api_decl = ""
+        let api_hash = ""
+        if reusable && results[i].declaration is .Some(decl) {
+            api_hash = fingerprint(decl.text)
+            api_decl = decl.text.clone()
+        }
+        let deps = if reusable { file_resolved_deps(file, program) } else { Vec.new() }
+        summaries.push(ModuleSummary { path: file.path.clone(), reusable, api_hash, api_decl, deps })
+    }
+    summaries
 }
 
 priv fn stamp_one_output(output: Artifact) -> str needs { std.sys.Fs } {
@@ -156,7 +260,16 @@ priv fn stamp_one_output(output: Artifact) -> str needs { std.sys.Fs } {
     move digest
 }
 
-priv fn build_record(program: Program, outputs: Vec<Artifact>, key: str, source_digests: [str]) -> str
+priv fn encode_build_payload(records: Vec<str>, summaries: Vec<ModuleSummary>) -> str {
+    let body = std.json.encode(records)
+    if !summaries.is_empty() {
+        body.push("\n")
+        body.push(std.json.encode(summaries))
+    }
+    "$BUILD_FORMAT ${fingerprint(body)}\n$body"
+}
+
+priv fn build_record(program: Program, outputs: Vec<Artifact>, key: str, source_digests: [str], summaries: Vec<ModuleSummary>) -> str
     needs { std.sys.Fs, std.tasks.Tasks } {
     let records: Vec<str> = [key.clone()]
     let digests = if source_digests.len() == program.files.len() {
@@ -188,25 +301,66 @@ priv fn build_record(program: Program, outputs: Vec<Artifact>, key: str, source_
         records.push(outputs[i].path.clone())
         records.push(output_digests[i].clone())
     }
-    let text = std.json.encode(records)
-    "$BUILD_FORMAT ${fingerprint(text)}\n$text"
+    encode_build_payload(records, summaries)
 }
 
-priv fn save_build_record(path: str, program: Program, outputs: Vec<Artifact>, key: str, source_digests: [str])
+priv fn save_build_record(path: str, program: Program, outputs: Vec<Artifact>, key: str, source_digests: [str], summaries: Vec<ModuleSummary>)
     needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
     let dir = std.path.parent(path) ?? "."
     if !dir.is_empty() { std.sys.Fs.make_dir_all(dir)? }
-    let record = build_record(program, outputs, key, source_digests)
+    let record = build_record(program, outputs, key, source_digests, summaries)
     std.sys.Fs.write_atomic(path, record)?
 }
 
-priv fn read_build_fields(path: str) -> Option<Vec<str>> needs { std.sys.Fs } {
+priv fn save_selective_build_record(
+    path: str,
+    saved: SavedBuild,
+    key: str,
+    updated_inputs: Map<str,str>,
+    updated_outputs: Vec<Artifact>,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let output_map: Map<str,str> = Map.new()
+    for output in updated_outputs {
+        output_map.insert(output.path.clone(), stamp_one_output(output))
+    }
+    let records: Vec<str> = [key.clone()]
+    for entry in saved.all_inputs {
+        records.push(entry.0.clone())
+        if updated_inputs.get_view(entry.0) is .Some(digest) { records.push(digest.to_owned()) }
+        else { records.push(entry.1.clone()) }
+    }
+    records.push("")
+    for entry in saved.all_outputs {
+        records.push(entry.0.clone())
+        if output_map.get_view(entry.0) is .Some(stamp) { records.push(stamp.to_owned()) }
+        else { records.push(entry.1.clone()) }
+    }
+    let summaries: Vec<ModuleSummary> = []
+    for key_path in saved.modules.keys_view() {
+        if saved.modules.get_view(key_path) is .Some(summary) {
+            summaries.push(summary.to_owned())
+        }
+    }
+    let dir = std.path.parent(path) ?? "."
+    if !dir.is_empty() { std.sys.Fs.make_dir_all(dir)? }
+    std.sys.Fs.write_atomic(path, encode_build_payload(records, summaries))?
+}
+
+priv fn read_build_sections(path: str) -> Option<(Vec<str>, str)> needs { std.sys.Fs } {
     let data = std.sys.Fs.read_regular_bounded_nofollow(path, 64*1024*1024) ?? { return .None }
     let text = std.text.from_utf8_slice(data.view_of()) ?? { return .None }
     let split = text.find("\n") ?? { return .None }
-    let records = text[split+1..text.len()]
-    if text[0..split] != "$BUILD_FORMAT ${fingerprint(records)}" { return .None }
+    let body = text[split+1..text.len()]
+    if text[0..split] != "$BUILD_FORMAT ${fingerprint(body)}" { return .None }
+    let second = body.find("\n") ?? body.len()
+    let records = body[0..second]
+    let extra = if second < body.len() { body[second+1..body.len()].clone() } else { "" }
     let fields: Vec<str> = std.json.decode(records) ?? { return .None }
     if fields.len() < 4 || fields.len()%2 != 0 { return .None }
+    .Some((move fields, move extra))
+}
+
+priv fn read_build_fields(path: str) -> Option<Vec<str>> needs { std.sys.Fs } {
+    let (fields, _) = read_build_sections(path)?
     .Some(move fields)
 }

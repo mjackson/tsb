@@ -192,6 +192,118 @@ priv fn report_checks(program: Program, results: Vec<Checked>, trace_types: bool
     status
 }
 
+priv fn try_selective_build(config: ProjectConfig, info: str, key: str, saved: SavedBuild) -> Option<u8>
+    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    if config.list_files || config.trace_types || config.trace_resolution || config.no_lib || config.no_emit || config.declaration_map {
+        return .None
+    }
+    if !saved.manifests_unchanged || !saved.absent_unchanged || !saved.all_outputs_valid {
+        return .None
+    }
+    if saved.changed_inputs.is_empty() || saved.changed_inputs.len() > 16 || saved.modules.is_empty() {
+        return .None
+    }
+    let changed_set: Set<str> = Set.new()
+    for path in saved.changed_inputs {
+        let .Some(summary) = saved.modules.get_view(path) else { return .None }
+        if !summary.reusable { return .None }
+        if !(std.sys.Fs.exists(path) ?? false) { return .None }
+        changed_set.insert(path.clone())
+    }
+    let small = new_program(config.lookup.clone())
+    let indexes: Vec<IndexedLibrary> = []
+    if !config.libs.is_empty() {
+        let lib_status = load_libraries(mut small, config.library_dir, config.libs, config.skip_lib_check, mut indexes)
+        if lib_status != 0 { return .None }
+    }
+    let status = load_source_wave(mut small, saved.changed_inputs.view_of())
+    if status != 0 { return .None }
+    // Load dependencies of changed files: unchanged reusable modules come from
+    // cached public declarations, while .d.ts / package files load from disk.
+    let cache: Map<str,str> = Map.new()
+    let index: u64 = 0
+    while index < small.files.len() {
+        if !small.files[index].library && !changed_set.contains(small.files[index].path) &&
+            saved.modules.get_view(small.files[index].path) is .Some(cached) && cached.reusable {
+            index += 1
+            continue
+        }
+        let missing = missing_sources(mut small, index, mut cache)?
+        let disk_wave: Vec<str> = []
+        for path in move missing {
+            let norm = std.path.normalize(path)
+            if small.paths.contains(norm) { continue }
+            if !changed_set.contains(norm) {
+                if saved.modules.get_view(norm) is .Some(dep) && dep.reusable && !dep.api_decl.is_empty() {
+                    let file = try { parse_and_bind_source(norm, dep.api_decl.clone(), small.resolution)? } catch {
+                        Unsupported { .. } => { return .None },
+                    }
+                    let id = small.files.len()
+                    small.paths.insert(move norm, id)
+                    small.files.push(move file)
+                    continue
+                }
+            }
+            disk_wave.push(move norm)
+        }
+        if !disk_wave.is_empty() {
+            if load_source_wave(mut small, disk_wave.view_of()) != 0 { return .None }
+        }
+        index += 1
+    }
+    finish_libraries(mut small, indexes) ?? { return .None }
+    let options = config_options(config)
+    options.declaration = true
+    let results = check_program(mut small, options, false)
+    let has_error = false
+    let updated_inputs: Map<str,str> = Map.new()
+    for i in 0..small.files.len() {
+        let file = small.files[i]
+        if !changed_set.contains(file.path) { continue }
+        if results[i].unsupported.is_some() { return .None }
+        if !results[i].diagnostics.is_empty() {
+            print_errors(file.text, file.path, results[i].diagnostics)
+            has_error = true
+            continue
+        }
+        if !module_reusable(file, results[i].facts, results[i].declaration) { return .None }
+        let .Some(prev) = saved.modules.get_view(file.path) else { return .None }
+        let new_deps = file_resolved_deps(file, small)
+        if new_deps != prev.deps { return .None }
+        let .Some(decl) = results[i].declaration else { return .None }
+        if fingerprint(decl.text) != prev.api_hash { return .None }
+        updated_inputs.insert(file.path.clone(), fingerprint(file.text))
+    }
+    if has_error {
+        if config.no_emit || config.no_emit_on_error { return .Some(2) }
+        return .None
+    }
+    let maps = config.source_map || config.inline_map
+    let jsx = JsxEmit { mode: config.jsx.clone(), import_source: config.jsx_import_source.clone(), factory: config.jsx_factory.clone(), fragment: config.jsx_fragment.clone() }
+    let outputs: Vec<Artifact> = []
+    for i in 0..small.files.len() {
+        let file = small.files[i]
+        if !changed_set.contains(file.path) { continue }
+        let commonjs = file.path.ends_with(".cts") || file.path.ends_with(".cjs") ||
+            (config.module_kind == "commonjs" && !file.path.ends_with(".mts") && !file.path.ends_with(".mjs"))
+        let path = output_path(config, file.path) ?? { return .None }
+        let job = EmitJob { file_index: i, path: path.clone(), commonjs, linked: false, has_map: config.source_map && !config.inline_map, slot_js: 0, slot_map: 0 }
+        let pair = emit_one_artifact(file, results[i].facts, job, config, maps, jsx)
+        if pair.unsupported_at.is_some() { return .None }
+        if job.has_map { outputs.push(Artifact { path: "$path.map", text: pair.map_json }) }
+        outputs.push(Artifact { path: move path, text: pair.js })
+    }
+    let destination = if config.declaration_dir.is_empty() { config.out_dir.clone() }
+        else if config.declaration_only { config.declaration_dir.clone() } else { "" }
+    try {
+        write_artifacts(outputs, destination, true)?
+        save_selective_build_record(info, saved, key, updated_inputs, outputs)?
+    } catch {
+        std.sys.IoError { .. } => { return .None },
+    }
+    .Some(0)
+}
+
 priv fn run_project(args: Vec<str>, mut watch: WatchState, force: bool = false) -> u8
     needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError } {
     let config = parse_project_args(args)?
@@ -237,6 +349,9 @@ priv fn run_project(args: Vec<str>, mut watch: WatchState, force: bool = false) 
     let info = if key.is_empty() { "" } else { build_info_path(config) }
     let saved = SavedBuild {}
     if !force && !watch.enabled && build_unchanged(info, key, mut saved) { return 0 }
+    if !force && !watch.enabled && !saved.changed_inputs.is_empty() {
+        if try_selective_build(config, info, key, saved)? is .Some(status) { return status }
+    }
     let program = new_program(config.lookup.clone())
     program.track_probes = watch.enabled || !key.is_empty()
     let error = explicit_type_packages(mut program, config)?
@@ -250,6 +365,8 @@ priv fn run_project(args: Vec<str>, mut watch: WatchState, force: bool = false) 
     if status != 0 { return status }
     if config.trace_resolution { trace_resolution(program)? }
     let options = config_options(config)
+    let want_summaries = !key.is_empty() && !config.no_lib
+    if want_summaries { options.declaration = true }
     let missing = if options.no_lib { missing_global_types(program, config.strict) } else { Vec.new() }
     for name in missing { std.sys.Stdio.eprintln("error TS2318: Cannot find global type '$name'.") }
     let results = check_program(mut program, options, config.trace_types)
@@ -266,6 +383,9 @@ priv fn run_project(args: Vec<str>, mut watch: WatchState, force: bool = false) 
     let outputs: Vec<Artifact> = []
     let source_digests: Vec<str> = if !config.no_emit && (!saved.outputs.is_empty() || (checked == 0 && !key.is_empty())) {
         compute_source_digests(program)
+    } else { [] }
+    let summaries: Vec<ModuleSummary> = if checked == 0 && want_summaries {
+        build_summaries(program, results)
     } else { [] }
     let error = if config.no_emit { "" } else { project_artifacts(program, config, saved, source_digests.view_of(), mut results, mut outputs) }
     if !error.is_empty() {
@@ -284,7 +404,7 @@ priv fn run_project(args: Vec<str>, mut watch: WatchState, force: bool = false) 
         else if config.declaration_only { config.declaration_dir.clone() } else { "" }
     try {
         write_artifacts(outputs, destination, config.incremental || watch.enabled)?
-        if checked == 0 && !key.is_empty() { save_build_record(info, program, outputs, key, source_digests.view_of())? }
+        if checked == 0 && !key.is_empty() { save_build_record(info, program, outputs, key, source_digests.view_of(), summaries)? }
     } catch {
         std.sys.IoError { .. } => {
             std.sys.Stdio.eprintln("tsb: could not write project output")
