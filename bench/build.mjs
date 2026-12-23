@@ -19,7 +19,9 @@ const env = { ...process.env, TSB_LIB_DIR: resolve('.cache/tsb-lib') }
 delete env.GOMAXPROCS
 const blood = process.env.BLOOD || 'blood'
 const compiler = blood.includes('/') ? resolve(blood) : blood
-const cache = resolve('.cache/bench/builds')
+const phase = process.env.BUILD_PHASE || 'fresh'
+assert.ok(['fresh','unchanged','edit'].includes(phase),'BUILD_PHASE must be fresh, unchanged or edit')
+const cache = resolve('.cache/bench',phase === 'fresh' ? 'builds' : phase)
 mkdirSync(cache, { recursive: true })
 const hash = file => createHash('sha256').update(readFileSync(file)).digest('hex')
 const protocol = hash('bench/build.mjs') + hash('bench/process.c')
@@ -119,13 +121,49 @@ function buildProject(cwd, n, bins, timer) {
   assert.match(diagnostic, /TS2345/)
   assert.equal(run(bins.tsb, [...args, '--noEmit'], cwd, 2), diagnostic)
   write('src/main.ts', sources.main)
+  // Keep two independent incrementally built trees. An engine must never
+  // consume build records or generated JavaScript from the other one.
+  const work = {tsb:cwd,tsgo:cwd}
+  if (phase !== 'fresh') {
+    args.push('--incremental','--tsBuildInfoFile','state.tsbuildinfo')
+    for (const [key,binary] of Object.entries(bins)) {
+      const dir = work[key] = cwd+'-'+key
+      const copy = fixture(dir,n)
+      assert.deepEqual(copy.sources,sources)
+      assert.equal(run(binary,args,dir),'')
+      assert.equal(run(process.execPath,['dist/main.js'],dir),sum+'\n')
+      assert.ok(fs.statSync(join(dir,'state.tsbuildinfo')).size > 0)
+      copy.write('src/main.ts',sources.main.replace('f0(0)', 'f0("bad")'))
+      const flags = key === 'tsgo' ? [...args, '--pretty', 'false'] : args
+      const priorOutput = hash(join(dir,'dist/main.js'))
+      // tsgo distinguishes skipped emit (1) from diagnostics with output
+      // (2). The tsb CLI currently uses 2 for either diagnostic outcome.
+      assert.equal(run(binary,flags,dir,key === 'tsgo' ? 1 : 2),diagnostic)
+      assert.equal(hash(join(dir,'dist/main.js')),priorOutput)
+      copy.write('src/main.ts',sources.main)
+      assert.equal(run(binary,args,dir),'')
+    }
+  }
+  const change = sources.m0.replace('return x + 0;', 'return x + 1;')
+  assert.notEqual(change,sources.m0)
   const samples = {tsb: [], tsgo: []}
   for (let i = -2; i < rounds; i++) {
     for (const key of i % 2 ? ['tsgo','tsb'] : ['tsb','tsgo']) {
-      clean()
-      const result = JSON.parse(run(timer, [bins[key], ...args], cwd))
+      const dir = work[key]
+      if (phase === 'fresh') clean()
+      const edited = phase === 'edit' && i % 2 === 0
+      const source = edited ? change : sources.m0
+      if (phase === 'edit') writeFileSync(join(dir,'src/m0.ts'),source)
+      const result = JSON.parse(run(timer, [bins[key], ...args], dir))
       assert.ok(result.ns > 0 && result.rssBytes > 0)
-      assert.deepEqual(readdirSync(dist).sort(), files)
+      assert.deepEqual(readdirSync(join(dir,'dist')).sort(), files)
+      if (phase !== 'fresh') {
+        const map = JSON.parse(readFileSync(join(dir, 'dist/m0.js.map')))
+        assert.deepEqual(map.sourcesContent,[source])
+        if (i < 0 || i === rounds-1) {
+          assert.equal(run(process.execPath,['dist/main.js'],dir),(sum+(edited ? 2 : 0))+'\n')
+        }
+      }
       if (i >= 0) samples[key].push(result)
     }
   }
@@ -149,10 +187,11 @@ try {
   const tsb = join(dir, 'tsb')
   run('cc', ['-O2', '-Wall', '-Werror', 'bench/process.c', '-o', timer])
   run(compiler, ['build', '--release', '-o', tsb])
-  const report = {revision, version, protocol, tsgoHash:hash(tsgo), tsbHash:hash(tsb),
+  const report = {revision, version, protocol, phase, tsgoHash:hash(tsgo), tsbHash:hash(tsb),
     commit:run('git',['rev-parse','HEAD']).trim(), dirty:!!run('git',['status','--porcelain']),
     blood:run(compiler,['--version']).trim(), cpu:cpus()[0].model, cores:cpus().length,
     platform:process.platform, date:new Date().toISOString(), rounds, results:[]}
+  console.log('Build phase', phase)
   console.log('modules engine    p50 ms    p95 ms    CPU ms   RSS MiB    output KiB')
   for (const n of [8, 128, 512]) {
     const row = buildProject(join(dir, String(n)), n, {tsb, tsgo}, timer)

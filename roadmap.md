@@ -307,6 +307,8 @@ remaining differences. Document any known gaps in interim releases.
 - [x] Measure native CLI startup through project exit with package lookup,
   library loading, JavaScript, source maps and disk writes. Record elapsed
   time, user and system CPU time, peak RSS and output bytes.
+- [x] Benchmark unchanged builds and leaf edits in separate project trees,
+  verifying diagnostics, execution and source-map freshness.
 - [ ] Profile the remaining scanner, parser, binder, type construction,
   member lookup and library costs. Check for regressions on small files and
   large dependency graphs after each change.
@@ -342,9 +344,11 @@ Run from the repository root with the [documented prerequisites](README.md).
 make test build package
 make scanner parser binder checker
 make program libraries project conformance oracle
+make bench-repeat SAVE=before-change BENCH_ROUNDS=20
 make bench-build SAVE=before-change BENCH_ROUNDS=20
 make bench SAVE=before-change BENCH_ROUNDS=20
 # Apply the change, then repeat on the same machine.
+make bench-repeat COMPARE=before-change SAVE=after-change BENCH_ROUNDS=20
 make bench-build COMPARE=before-change SAVE=after-change BENCH_ROUNDS=20
 make bench COMPARE=before-change SAVE=after-change BENCH_ROUNDS=20
 ```

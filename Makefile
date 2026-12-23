@@ -54,3 +54,8 @@ bench-build: oracle-bin libraries
 .PHONY: package
 package:
 	BLOOD="$(BLOOD)" node tools/package.mjs
+
+.PHONY: bench-repeat
+bench-repeat: oracle-bin libraries
+	BLOOD="$(BLOOD)" BUILD_PHASE=unchanged node bench/build.mjs
+	BLOOD="$(BLOOD)" BUILD_PHASE=edit node bench/build.mjs

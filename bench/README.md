@@ -128,3 +128,25 @@ median peak RSS and output size. Ratios above one favor tsb. The latest JSON
 and named runs live in `.cache/bench/builds/`, including raw resource samples,
 input hashes and binary fingerprints. Compare on the same idle host. Block
 counts describe OS-reported operations and can be zero on cached filesystems.
+
+## Repeat builds
+
+`make bench-repeat BENCH_ROUNDS=20 SAVE=before` measures unchanged incremental
+builds and builds after editing a dependency. It accepts the same sampling
+and comparison flags as `bench-build`. Reports and snapshots for the two
+phases live separately under `.cache/bench/unchanged` and `.cache/bench/edit`.
+
+Each compiler has its own copy of the project and its own build record.
+Before timing, both must catch a changed argument, preserve the prior entry
+point under `noEmitOnError` and recover after the fix. The runner requires
+identical diagnostic text and checks each compiler's exit code. tsgo uses
+1 for skipped emission in this case. tsb reports code 2 for type errors.
+
+The unchanged phase keeps all inputs and outputs intact between launches.
+The edit phase alternates a numeric expression in one leaf module without
+changing its exported type. It checks the edited source embedded in the
+generated map after every build, and runs the generated program after both
+warmups and the last sample. Edits and verification occur outside the
+timer. Each measurement starts a fresh native process and includes reading
+and updating build information. tsb currently rechecks the complete project
+after an edit. It skips writes for identical outputs.
