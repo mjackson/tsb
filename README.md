@@ -71,6 +71,11 @@ The initial declaration emitter supports named functions, overloads,
 interfaces, aliases, variables, classes and enums. It can miss dependencies
 on private or imported types. Check a separate consumer before publishing.
 
+Project builds use the standard library graph for the configured target.
+The default target is ES2026. Run `make libraries` before building a project
+from a source checkout. Use `--lib` to override the graph or `--noLib` to
+supply your own global definitions. Use `--traceResolution` to inspect imports.
+
 Project emit preserves modern JavaScript syntax. Target-specific lowering,
 CommonJS, full module resolution modes and many compiler
 options are still missing. Unknown compiler options produce an error.
@@ -108,9 +113,10 @@ indexes that speed up `--skipLibCheck` for large libraries.
 ```
 
 `--lib` follows library references in the selected files. Use `--libDir DIR`
-or `TSB_LIB_DIR` to override the default `.cache/tsb-lib` directory. Without
-`--lib`, tsb uses its small built-in library. The full declaration checker
-can still report errors inside valid upstream libraries. `--skipLibCheck`
+or `TSB_LIB_DIR` to override library lookup. The compiler looks for packaged
+libraries in `../lib/tsb` relative to its executable or `.cache/tsb-lib` in
+a source checkout. The file-only `--check` and `--types` modes use a small
+intrinsic library when `--lib` is omitted. `--skipLibCheck`
 omits semantic diagnostics in declaration files while preserving errors in
 application source, parser errors and incomplete-check status.
 

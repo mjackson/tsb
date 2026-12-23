@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { dirname, join, normalize, relative, resolve } from 'node:path'
+import { basename, dirname, join, normalize, relative, resolve } from 'node:path'
 import test from 'node:test'
 
 const tsb = resolve('tsb')
@@ -30,6 +30,14 @@ function project(t, files) {
   return { cwd, write, run, read: path => readFileSync(join(cwd, path), 'utf8') }
 }
 
+function projectInputs(p, binary, flags = []) {
+  const names = p.run(binary, ['-p','.', '--listFiles',...flags]).stdout.trim().split('\n')
+  return names.map(file => {
+    if (/^lib(?:\..+)?\.d\.ts$/.test(basename(file))) return basename(file)
+    return relative(realpathSync(p.cwd), realpathSync(resolve(p.cwd, file)))
+  }).sort()
+}
+
 test('project discovery matches tsc through comments, inheritance and wildcards', t => {
   const p = project(t, {
     'config/base.json': `{
@@ -52,7 +60,8 @@ test('project discovery matches tsc through comments, inheritance and wildcards'
     const ref = expected.compilerOptions[key]
     assert.equal(actual.compilerOptions[key], key.endsWith('Dir') ? normalize(ref) : ref)
   }
-  assert.equal(p.run(tsb, ['--project', 'tsconfig.json', '--listFiles']).stdout, 'src/main.ts\nsrc/nested/dep.ts\n')
+  assert.deepEqual(projectInputs(p,tsb), projectInputs(p,tsc))
+  assert.deepEqual(projectInputs(p,tsb).filter(path => path.startsWith('src/')), ['src/main.ts','src/nested/dep.ts'])
   assert.equal(p.run(tsb, []).stdout, '')
   assert.ok(!existsSync(join(p.cwd, 'dist/main.js')))
   p.write('src/nested/dep.ts', "export const v = 'bad';")
@@ -382,13 +391,9 @@ test('package config inheritance, path mappings, virtual roots and explicit ambi
     'ambient/globals/globals.d.ts':'declare const globalValue: number;',
     'ambient/wrong/index.d.ts':'declare const globalValue: string;'
   })
-  const args = ['-p','.', '--listFiles']
-  const actual = p.run(tsb,args).stdout.trim().split('\n').sort()
-  const expected = p.run(tsc,args).stdout.trim().split('\n')
-    .filter(file => !/\/lib\.[^/]*\.d\.ts$/.test(file))
-    .map(file => relative(realpathSync(p.cwd), realpathSync(file))).sort()
-  assert.deepEqual(actual, expected)
-  assert.equal(actual.length, 5)
+  const actual = projectInputs(p,tsb)
+  assert.deepEqual(actual, projectInputs(p,tsc))
+  assert.equal(actual.filter(file => !file.startsWith('lib.')).length, 5)
   const trace = p.run(tsb, ['-p', '.', '--traceResolution']).stdout
   assert.match(trace, /'@data\/special'.*'exact\/value.ts'/)
   assert.match(trace, /'\.\/widget.js'.*'generated\/app\/widget.ts'/)
@@ -428,4 +433,28 @@ test('the package cache distinguishes import, require and nested node_modules', 
   assert.equal(trace.match(/entry\.d\.mts/g)?.length, 2)
   assert.equal(trace.match(/entry\.d\.cts/g)?.length, 1)
   assert.match(trace,/nested\/node_modules\/dual\/local\.d\.ts/)
+})
+
+test('target defaults resolve the same standard library graphs and values as tsgo', t => {
+  const p = project(t, {
+    'tsconfig.json':{compilerOptions:{noEmit:true, skipLibCheck:true}, files:['app.ts']},
+    'app.ts':'class App { log(x: string) { console.log(x); } } const el = document.createElement("a");'
+  })
+  for (const target of [null,'es2015','es2022','es2026','esnext']) {
+    const args = target ? ['--target',target] : []
+    assert.deepEqual(projectInputs(p,tsb,args),projectInputs(p,tsc,args))
+  }
+  p.write('tsconfig.json',{compilerOptions:{lib:['es2015'],noEmit:true},files:['app.ts']})
+  assert.match(p.run(tsb, ['-p','.'],2).stderr,/Cannot find name 'document'/)
+})
+
+test('noLib omits builtins and reports missing global types', t => {
+  const p = project(t, {
+    'tsconfig.json':{compilerOptions:{noEmit:true, noLib:true, strict:true}, files:['app.ts']},
+    'app.ts':'const answer = 42;'
+  })
+  const actual = p.run(tsb, ['-p','.'],2).stderr
+  assert.equal(actual, p.run(tsc, ['-p','.', '--pretty','false'],2).stdout)
+  assert.match(actual, /TS2318/)
+  assert.match(p.run(tsb, ['-p','.', '--lib','es5'],1).stderr,/both 'lib' and 'noLib'/)
 })

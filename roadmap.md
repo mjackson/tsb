@@ -35,14 +35,14 @@ services such as completion and rename can build on the compiler separately.
 
 | Area | Result | What the comparison covers |
 | --- | ---: | --- |
-| Blood | 189/189 | Unit and property tests, plus a clean check and lint run |
+| Blood | 192/192 | Unit and property tests, plus a clean check and lint run |
 | Scanner | 55/55 | Token, lexical diagnostic and focused scanner checks |
 | Parser | 894/894 | 819 parser fixtures, 44 async arrow fixtures and 31 type fixtures with interpolation |
 | Binder | 1,292/1,292 | File-local symbol tables and binding diagnostics |
 | Checker | 630/834 | 622/826 single-file and 8/8 multi-file fixtures |
 | Program | 28/28 | Additional project comparisons against one tsgo program per case |
 | Standard libraries | 116/116 | Parser and binder comparisons for every bundled declaration file |
-| Project CLI | 23/23 | Configuration, runtime behavior, diagnostics, source maps and error handling |
+| Project CLI | 25/25 | Configuration, runtime behavior, diagnostics, source maps and error handling |
 | Single-file compilation | 44/44 | Selected diagnostics and emitted JavaScript baselines |
 
 These suites overlap. Their counts cannot be added to estimate compiler
@@ -155,8 +155,10 @@ type fixtures and expand to checker cases outside `conformance/types`.
   Verify that invalid inheritance and constraints still report errors.
 - [ ] Eliminate spurious errors in valid libraries with full checking
   enabled. Complete iterator, promise, collection, DOM and utility types.
-- [ ] Select default libraries from the target and project settings. Support
-  `noLib`, reference directives, library overrides and missing-library errors.
+- [x] Select target-specific libraries for project builds, support explicit
+  libraries and `noLib`, and diagnose missing global types. Compare file lists
+  against tsgo for the default target, ES2015, ES2022, ES2026 and ESNext.
+- [ ] Complete application reference directives and library overrides.
   Ship the selected declarations and required notices with releases.
 - [ ] Make standard declarations the normal source of built-in signatures.
   Retain compiler-specific behavior only where the language requires it.
