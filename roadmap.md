@@ -35,7 +35,7 @@ services such as completion and rename can build on the compiler separately.
 
 | Area | Result | What the comparison covers |
 | --- | ---: | --- |
-| Blood | 186/186 | Unit and property tests, plus a clean check and lint run |
+| Blood | 189/189 | Unit and property tests, plus a clean check and lint run |
 | Scanner | 55/55 | Token, lexical diagnostic and focused scanner checks |
 | Parser | 894/894 | 819 parser fixtures, 44 async arrow fixtures and 31 type fixtures with interpolation |
 | Binder | 1,292/1,292 | File-local symbol tables and binding diagnostics |
@@ -149,6 +149,10 @@ type fixtures and expand to checker cases outside `conformance/types`.
 - [ ] Resolve members and signatures on demand. Preserve structural checks,
   overloads, inherited members, global queries and late augmentations.
   Test lazy and eager results against each other and tsgo.
+- [x] Defer declaration constraints until referenced members are available
+  and specialize polymorphic receivers. Check all twelve bundled `.full`
+  targets and ESNext with Web Worker declarations without `skipLibCheck`.
+  Verify that invalid inheritance and constraints still report errors.
 - [ ] Eliminate spurious errors in valid libraries with full checking
   enabled. Complete iterator, promise, collection, DOM and utility types.
 - [ ] Select default libraries from the target and project settings. Support

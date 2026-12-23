@@ -162,9 +162,11 @@ Separate semantic comparisons exercise ES5, ES2015, generic array methods
 DOM overload selection and ESNext iterator augmentation. A separate load
 test exercises all 115 selectable library names with a small application.
 The semantic comparisons use `--lib` with the same libraries as the
-reference adapter. The ES5 and ES2015 examples also check the declaration files.
-The other examples use `--skipLibCheck` and compare application diagnostics
-and variable types.
+reference adapter. The ES5, ES2015, DOM and ESNext examples check declaration
+files too. Indexed and unindexed builds are compared with `--skipLibCheck`.
+All twelve `.full` targets and ESNext with Web Worker declarations also run
+with library checking enabled. A negative control verifies that invalid
+interface inheritance still produces a diagnostic.
 
 ## Program tests
 

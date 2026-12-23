@@ -106,13 +106,13 @@ try {
     const store = window.localStorage;
     const r = fetch('/api');
     const timer = setTimeout(() => {}, 100);
-    const bad = document.getElementById(123);`)
+    const bad = document.getElementById(123);`, false)
   compare('ESNext global iterator augmentation', 'esnext', `
     const list = [1, 2, 3];
     const xs = list.values();
     const doubled = xs.map(x => x * 2);
     const first = xs.take(2);
-    const bad = xs.take("abc");`)
+    const bad = xs.take("abc");`, false)
 
   // Reuse an old index with changed contents and inject a syntax error
   // into an otherwise unused declaration. skipLibCheck must still report it.
@@ -138,6 +138,21 @@ try {
     assert.equal(output, 'inferred 6 12 42\n', name)
   }
   console.log('Loaded', selectable.length, 'named standard libraries.')
+
+  // Every aggregate target is a complete declaration graph. Verify that
+  // library diagnostics remain enabled, including a negative control.
+  const graphs = paths.filter(path => path.endsWith('.full.d.ts')).map(path => basename(path).slice(4,-5))
+  graphs.push('esnext,webworker')
+  for (const name of graphs) {
+    const output = execFileSync('./tsb', ['--types','--lib',name,smoke],options)
+    assert.equal(output, 'inferred 6 12 42\n', name)
+  }
+  const invalid = join(work, 'invalid.d.ts')
+  writeFileSync(invalid, 'interface Parent { name: string }\ninterface Child extends Parent { name: number }')
+  const negative = spawnSync('./tsb', ['--check','--lib','esnext.full', invalid],options)
+  assert.equal(negative.status,2,negative.stderr)
+  assert.match(negative.stderr, /invalid\.d\.ts\(2,11\): error TS2430/)
+  console.log('Full declaration checks passed on', graphs.length, 'graphs and rejected an invalid extension.')
 } finally {
   rmSync(work, { recursive: true, force: true })
 }
