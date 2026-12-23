@@ -9,6 +9,15 @@ priv fn fingerprint(bytes: [u8]) -> str {
     std.enc.hex_32(std.hash.blake3(bytes))
 }
 
+priv fn compute_source_digests(program: Program) -> Vec<str> needs { std.tasks.Tasks } {
+    if program.files.len() < 8 {
+        return [fingerprint(file.text) for file in program.files]
+    }
+    let indices: Vec<u64> = []
+    for i in 0..program.files.len() { indices.push(i) }
+    std.tasks.par_map(indices.view_of()) { i => fingerprint(program.files[i].text) }
+}
+
 priv fn build_info_path(config: ProjectConfig) -> str {
     if !config.build_info.is_empty() { return config.build_info.clone() }
     let base = std.path.file_name(config.file) ?? "tsconfig.json"
@@ -49,35 +58,76 @@ priv struct SavedBuild {
     outputs: Map<str,str> = Map.new()
 }
 
-priv fn build_unchanged(path: str, key: str, mut saved: SavedBuild) -> bool needs { std.sys.Fs } {
+priv struct InputCheck {
+    path: str
+    expected: str
+}
+
+priv fn check_one_input(item: InputCheck) -> bool needs { std.sys.Fs } {
+    if item.expected.is_empty() { !(std.sys.Fs.exists(item.path) ?? true) }
+    else { file_digest_matches(item.path, item.expected) }
+}
+
+@derive(Copy)
+priv struct OutputCheck {
+    matched_stamp: bool = false
+    matched_digest: bool = false
+}
+
+priv fn check_one_output(item: InputCheck, need_digest: bool) -> OutputCheck needs { std.sys.Fs } {
+    let stamp = output_stamp(item.path)
+    if !stamp.is_empty() && stamp == item.expected[64..item.expected.len()] {
+        return OutputCheck { matched_stamp: true, matched_digest: true }
+    }
+    let matched_digest = if need_digest { file_digest_matches(item.path, item.expected[0..64]) } else { false }
+    OutputCheck { matched_stamp: false, matched_digest }
+}
+
+priv fn build_unchanged(path: str, key: str, mut saved: SavedBuild) -> bool needs { std.sys.Fs, std.tasks.Tasks } {
     saved = SavedBuild {}
     if key.is_empty() { return false }
     let fields = read_build_fields(path) ?? { return false }
     if fields[0] != key { return false }
     let i: u64 = 1
-    let current = true
+    let inputs: Vec<InputCheck> = []
     while i < fields.len() && !fields[i].is_empty() {
         if i+1 == fields.len() || fields[i].contains("\0") { return false }
-        if current {
-            let expected = fields[i+1]
-            if expected.is_empty() { current = !(std.sys.Fs.exists(fields[i]) ?? true) }
-            else { current = file_digest_matches(fields[i], expected) }
-        }
+        inputs.push(InputCheck { path: fields[i].clone(), expected: fields[i+1].clone() })
         i += 2
     }
     if i == fields.len() { return false }
     let inputs_end = i
     i += 1
+    let outputs: Vec<InputCheck> = []
     while i < fields.len() {
         let file = fields[i]
         let expected = fields[i+1]
         if file.is_empty() || file.contains("\0") || expected.len() < 64 ||
             !std.text.is_char_boundary(expected, 64) { return false }
-        let stamp = output_stamp(file)
-        if !stamp.is_empty() && stamp == expected[64..expected.len()] {
-            if !current { saved.outputs.insert(file.clone(), expected.clone()) }
-        } else if current && !file_digest_matches(file, expected[0..64]) { current = false }
+        outputs.push(InputCheck { path: file.clone(), expected: expected.clone() })
         i += 2
+    }
+    let current = true
+    if inputs.len() < 8 {
+        for item in inputs {
+            if !check_one_input(item) { current = false; break }
+        }
+    } else {
+        let input_results = std.tasks.par_map(inputs.view_of()) { item => check_one_input(item) }
+        for ok in input_results {
+            if !ok { current = false; break }
+        }
+    }
+    let output_results = if outputs.len() < 8 {
+        [check_one_output(item, current) for item in outputs]
+    } else {
+        std.tasks.par_map(outputs.view_of()) { item => check_one_output(item, current) }
+    }
+    for idx in 0..outputs.len() {
+        let res = output_results[idx]
+        if res.matched_stamp {
+            if !current { saved.outputs.insert(outputs[idx].path.clone(), outputs[idx].expected.clone()) }
+        } else if current && !res.matched_digest { current = false }
     }
     // Most unchanged builds need no lookup tables. Populate them only after
     // validating the complete record and finding reusable output files.
@@ -95,11 +145,29 @@ priv fn build_unchanged(path: str, key: str, mut saved: SavedBuild) -> bool need
     current
 }
 
-priv fn build_record(program: Program, outputs: Vec<Artifact>, key: str) -> str needs { std.sys.Fs } {
+priv fn stamp_one_output(output: Artifact) -> str needs { std.sys.Fs } {
+    if !output.verified.is_empty() { return output.verified.clone() }
+    let digest = fingerprint(output.text)
+    // A changed dependency can change an inlined value or revive a
+    // previously erased export. An unstamped digest still validates a
+    // fully unchanged build but disallows file-local reuse after edits.
+    let stamp = if output.linked { "" } else { output_stamp(output.path) }
+    if !stamp.is_empty() && file_digest_matches(output.path, digest) { digest.push(stamp) }
+    move digest
+}
+
+priv fn build_record(program: Program, outputs: Vec<Artifact>, key: str, source_digests: [str]) -> str
+    needs { std.sys.Fs, std.tasks.Tasks } {
     let records: Vec<str> = [key.clone()]
-    for file in program.files {
-        records.push(file.path.clone())
-        records.push(fingerprint(file.text))
+    let digests = if source_digests.len() == program.files.len() {
+        Vec.new()
+    } else {
+        compute_source_digests(program)
+    }
+    for i in 0..program.files.len() {
+        records.push(program.files[i].path.clone())
+        if source_digests.len() == program.files.len() { records.push(source_digests[i].clone()) }
+        else { records.push(digests[i].clone()) }
     }
     for dir in program.searched.items_view() {
         records.push(std.path.join(dir, "package.json"))
@@ -111,29 +179,24 @@ priv fn build_record(program: Program, outputs: Vec<Artifact>, key: str) -> str 
         records.push("")
     }
     records.push("")
-    for output in outputs {
-        records.push(output.path.clone())
-        if !output.verified.is_empty() {
-            records.push(output.verified.clone())
-            continue
-        }
-        let digest = fingerprint(output.text)
-        // A changed dependency can change an inlined value or revive a
-        // previously erased export. An unstamped digest still validates a
-        // fully unchanged build but disallows file-local reuse after edits.
-        let stamp = if output.linked { "" } else { output_stamp(output.path) }
-        if !stamp.is_empty() && file_digest_matches(output.path, digest) { digest.push(stamp) }
-        records.push(move digest)
+    let output_digests = if outputs.len() < 8 {
+        [stamp_one_output(output) for output in outputs]
+    } else {
+        std.tasks.par_map(outputs.view_of()) { output => stamp_one_output(output) }
+    }
+    for i in 0..outputs.len() {
+        records.push(outputs[i].path.clone())
+        records.push(output_digests[i].clone())
     }
     let text = std.json.encode(records)
     "$BUILD_FORMAT ${fingerprint(text)}\n$text"
 }
 
-priv fn save_build_record(path: str, program: Program, outputs: Vec<Artifact>, key: str)
-    needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn save_build_record(path: str, program: Program, outputs: Vec<Artifact>, key: str, source_digests: [str])
+    needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
     let dir = std.path.parent(path) ?? "."
     if !dir.is_empty() { std.sys.Fs.make_dir_all(dir)? }
-    let record = build_record(program, outputs, key)
+    let record = build_record(program, outputs, key, source_digests)
     std.sys.Fs.write_atomic(path, record)?
 }
 

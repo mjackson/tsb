@@ -71,8 +71,69 @@ priv fn load_source(mut program: Program, path: str) -> u8 needs { std.sys.Fs, s
     0
 }
 
+priv struct LoadedSource {
+    path: str
+    file: Option<SourceFile> = .None
+    error: u8 = 0
+}
+
+priv fn load_one_source(move path: str, resolution: ResolutionOptions) -> LoadedSource needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => { return LoadedSource { path, error: 1 } },
+        std.Malformed { .. } => { return LoadedSource { path, error: 2 } },
+    }
+    let file = try { parse_and_bind_source(path, move text, resolution)? } catch {
+        Unsupported { .. } => { return LoadedSource { path, error: 3 } },
+    }
+    LoadedSource { path, file: .Some(move file) }
+}
+
+priv fn load_source_wave(mut program: Program, paths: [str]) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let batch: Vec<str> = []
+    let queued: Set<str> = Set.new()
+    for path in paths {
+        let name = std.path.normalize(path)
+        if program.paths.contains(name) || !queued.insert(name.clone()) { continue }
+        batch.push(move name)
+    }
+    if batch.is_empty() { return 0 }
+    if batch.len() < 8 {
+        for name in batch {
+            let status = load_source(mut program, name)
+            if status != 0 { return status }
+        }
+        return 0
+    }
+    let resolution = program.resolution.clone()
+    let loaded = std.tasks.par_map(batch.view_of()) { name => load_one_source(name.clone(), resolution) }
+    program.files.reserve(loaded.len())
+    for item in move loaded {
+        if item.error == 1 {
+            std.sys.Stdio.eprintln("tsb: cannot read ${item.path}")
+            return 1
+        }
+        if item.error == 2 {
+            std.sys.Stdio.eprintln("tsb: expected UTF-8 in ${item.path}")
+            return 1
+        }
+        if item.error == 3 {
+            std.sys.Stdio.eprintln("tsb: parser nesting limit exceeded in ${item.path}")
+            return 3
+        }
+        if item.file is .Some(file) {
+            if !program.paths.contains(item.path) {
+                let id = program.files.len()
+                program.paths.insert(item.path, id)
+                program.files.push(move file)
+            }
+        }
+    }
+    0
+}
+
 priv fn check_paths(paths: [str], options: CheckOptions, trace_types: bool, library_dir: str, libs: Vec<str>) -> u8
-    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
     let program = new_program()
     program.resolution.allow_js = true
     program.resolution.jsx = true
@@ -83,27 +144,31 @@ priv fn check_paths(paths: [str], options: CheckOptions, trace_types: bool, libr
 }
 
 priv fn load_program(mut program: Program, paths: [str], library_dir: str, libs: Vec<str>, use_indexes: bool) -> u8
-    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
     let indexes: Vec<IndexedLibrary> = []
     if !libs.is_empty() {
         let status = load_libraries(mut program, library_dir, libs, use_indexes, mut indexes)
         if status != 0 { return status }
     }
-    program.files.reserve(paths.len())
     for path in paths {
         if path.starts_with("--") { return usage() }
-        let status = load_source(mut program, path)
-        if status != 0 { return status }
     }
+    let status = load_source_wave(mut program, paths)
+    if status != 0 { return status }
     let cache: Map<str,str> = Map.new()
     let index: u64 = 0
     while index < program.files.len() {
-        let missing = missing_sources(mut program, index, mut cache)?
-        for path in missing {
-            let status = load_source(mut program, path)
-            if status != 0 { return status }
+        let frontier_end = program.files.len()
+        let wave: Vec<str> = []
+        while index < frontier_end {
+            let missing = missing_sources(mut program, index, mut cache)?
+            for path in move missing { wave.push(move path) }
+            index += 1
         }
-        index += 1
+        if !wave.is_empty() {
+            let wave_status = load_source_wave(mut program, wave.view_of())
+            if wave_status != 0 { return wave_status }
+        }
     }
     finish_libraries(mut program, indexes) ?? { return 3 }
     0
@@ -127,7 +192,8 @@ priv fn report_checks(program: Program, results: Vec<Checked>, trace_types: bool
     status
 }
 
-priv fn run_project(args: Vec<str>, mut watch: WatchState, force: bool = false) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+priv fn run_project(args: Vec<str>, mut watch: WatchState, force: bool = false) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError } {
     let config = parse_project_args(args)?
     if config.error.is_empty() && !config.show_config { reference_redirects(mut config)? }
     if !config.error.is_empty() {
@@ -198,7 +264,10 @@ priv fn run_project(args: Vec<str>, mut watch: WatchState, force: bool = false) 
         return 1
     }
     let outputs: Vec<Artifact> = []
-    let error = if config.no_emit { "" } else { project_artifacts(program, config, saved, mut results, mut outputs) }
+    let source_digests: Vec<str> = if !config.no_emit && (!saved.outputs.is_empty() || (checked == 0 && !key.is_empty())) {
+        compute_source_digests(program)
+    } else { [] }
+    let error = if config.no_emit { "" } else { project_artifacts(program, config, saved, source_digests.view_of(), mut results, mut outputs) }
     if !error.is_empty() {
         std.sys.Stdio.eprintln("tsb: $error")
         return 3
@@ -215,7 +284,7 @@ priv fn run_project(args: Vec<str>, mut watch: WatchState, force: bool = false) 
         else if config.declaration_only { config.declaration_dir.clone() } else { "" }
     try {
         write_artifacts(outputs, destination, config.incremental || watch.enabled)?
-        if checked == 0 && !key.is_empty() { save_build_record(info, program, outputs, key)? }
+        if checked == 0 && !key.is_empty() { save_build_record(info, program, outputs, key, source_digests.view_of())? }
     } catch {
         std.sys.IoError { .. } => {
             std.sys.Stdio.eprintln("tsb: could not write project output")

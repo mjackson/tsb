@@ -77,12 +77,51 @@ priv fn reuse_javascript(saved: SavedBuild, source: str, digest: str, path: str,
     true
 }
 
+priv struct EmitJob {
+    file_index: u64
+    path: str
+    commonjs: bool
+    linked: bool
+    has_map: bool
+    slot_js: u64
+    slot_map: u64
+}
+
+priv struct EmittedPair {
+    js: str = ""
+    map_json: str = ""
+    unsupported_at: Option<u64> = .None
+}
+
+priv fn emit_one_artifact(file: SourceFile, facts: EmitFacts, job: EmitJob, config: ProjectConfig, maps: bool, jsx: JsxEmit) -> EmittedPair {
+    let result = try { emit_modern(file.text, file.tree, file.bindings, config.strict, maps, jsx, job.commonjs, facts)? } catch {
+        Unsupported { at } => { return EmittedPair { unsupported_at: .Some(at) } },
+    }
+    let map_json = ""
+    if maps {
+        let json = map_document(file, job.path, result.mappings, config.inline_sources)
+        result.js.push("//# sourceMappingURL=")
+        if config.inline_map {
+            result.js.push("data:application/json;base64,")
+            result.js.push(std.enc.base64_str(json, .Standard))
+        } else {
+            let map_path = "${job.path}.map"
+            result.js.push(map_url(map_path))
+            map_json = move json
+        }
+        result.js.push("\n")
+    }
+    EmittedPair { js: result.js, map_json: move map_json }
+}
+
 // Compute all outputs before creating directories or writing files. A later
 // unsupported transform cannot leave a partially emitted project behind.
-priv fn project_artifacts(program: Program, config: ProjectConfig, saved: SavedBuild, mut results: Vec<Checked>, mut outputs: Vec<Artifact>) -> str {
+priv fn project_artifacts(program: Program, config: ProjectConfig, saved: SavedBuild, source_digests: [str], mut results: Vec<Checked>, mut outputs: Vec<Artifact>) -> str
+    needs { std.tasks.Tasks } {
     let seen: Set<str> = Set.new()
     let maps = config.source_map || config.inline_map
     let jsx = JsxEmit { mode: config.jsx.clone(), import_source: config.jsx_import_source.clone(), factory: config.jsx_factory.clone(), fragment: config.jsx_fragment.clone() }
+    let jobs: Vec<EmitJob> = []
     for i in 0..program.files.len() {
         let file = program.files[i]
         if skip_output(file) { continue }
@@ -136,27 +175,70 @@ priv fn project_artifacts(program: Program, config: ProjectConfig, saved: SavedB
         results[i].facts.preserve_enums = config.preserve_const_enums
         let linked = !results[i].facts.values.is_empty() || !results[i].facts.erased_exports.is_empty() ||
             !results[i].facts.erased_aliases.is_empty()
-        if !linked && !saved.outputs.is_empty() &&
-            reuse_javascript(saved, file.path, fingerprint(file.text), path, config.source_map, mut outputs) { continue }
-        let result = try { emit_modern(file.text, file.tree, file.bindings, config.strict, maps, jsx, commonjs, results[i].facts)? } catch {
-            Unsupported { at } => { return "Unsupported syntax in ${file.path} at byte $at." },
+        if !linked && !saved.outputs.is_empty() {
+            let digest = if i < source_digests.len() { source_digests[i].clone() } else { fingerprint(file.text) }
+            if reuse_javascript(saved, file.path, digest, path, config.source_map, mut outputs) { continue }
         }
-        if maps {
-            let json = map_document(file, path, result.mappings, config.inline_sources)
-            result.js.push("//# sourceMappingURL=")
-            if config.inline_map {
-                result.js.push("data:application/json;base64,")
-                result.js.push(std.enc.base64_str(json, .Standard))
-            } else {
-                let map_path = "$path.map"
-                result.js.push(map_url(map_path))
-                outputs.push(Artifact { path: move map_path, text: move json })
-            }
-            result.js.push("\n")
+        let slot_map: u64 = 0
+        let has_map = config.source_map && !config.inline_map
+        if has_map {
+            slot_map = outputs.len()
+            outputs.push(Artifact { path: "$path.map", text: "" })
         }
-        outputs.push(Artifact { path: move path, text: result.js, linked })
+        let slot_js = outputs.len()
+        outputs.push(Artifact { path: path.clone(), text: "", linked })
+        jobs.push(EmitJob { file_index: i, path: move path, commonjs, linked, has_map, slot_js, slot_map })
+    }
+    if jobs.is_empty() { return "" }
+    let emitted = if jobs.len() >= 8 {
+        std.tasks.par_map(jobs.view_of()) { job =>
+            emit_one_artifact(program.files[job.file_index], results[job.file_index].facts, job, config, maps, jsx)
+        }
+    } else {
+        let out: Vec<EmittedPair> = []
+        for job in jobs {
+            out.push(emit_one_artifact(program.files[job.file_index], results[job.file_index].facts, job, config, maps, jsx))
+        }
+        move out
+    }
+    for j in 0..jobs.len() {
+        if emitted[j].unsupported_at is .Some(at) {
+            return "Unsupported syntax in ${program.files[jobs[j].file_index].path} at byte $at."
+        }
+    }
+    for j in 0..jobs.len() {
+        let job = jobs[j]
+        if job.has_map { outputs[job.slot_map].text = emitted[j].map_json.clone() }
+        outputs[job.slot_js].text = emitted[j].js.clone()
     }
     ""
+}
+
+priv struct WriteJob {
+    output_index: u64
+    path: str
+}
+
+priv fn write_one_artifact(path: str, bytes: [u8], staged: bool, incremental: bool) -> Option<std.sys.IoError>
+    needs { std.sys.Fs } {
+    try {
+        if !staged {
+            if incremental && output_matches(path, bytes) { return .None }
+            std.sys.Fs.write_atomic(path, bytes)?
+        } else {
+            let fd = std.sys.Fs.open(path, .CreateNew)?
+            try { std.sys.Fs.write_all(fd, bytes)? } catch {
+                std.sys.IoError { kind, path: failed } => {
+                    std.sys.Fs.close_quiet(move fd)
+                    fail std.sys.IoError { kind, path: move failed }
+                },
+            }
+            std.sys.Fs.close(move fd)?
+        }
+        .None
+    } catch {
+        std.sys.IoError { kind, path: failed } => .Some(std.sys.IoError { kind, path: move failed }),
+    }
 }
 
 // With a new output directory the whole tree can become visible in one
@@ -166,25 +248,20 @@ priv fn write_tree(outputs: Vec<Artifact>, destination: str, stage: str, increme
     needs { std.sys.Fs } fails { std.sys.IoError } {
     let dirs: Set<str> = Set.new()
     if !stage.is_empty() { dirs.insert(stage.clone()) }
-    for output in outputs {
-        if !output.verified.is_empty() { continue }
-        let path = if stage.is_empty() { output.path.clone() }
-            else { std.path.join(stage, std.path.relative(destination, output.path)) }
+    let jobs: Vec<WriteJob> = []
+    for i in 0..outputs.len() {
+        if !outputs[i].verified.is_empty() { continue }
+        let path = if stage.is_empty() { outputs[i].path.clone() }
+            else { std.path.join(stage, std.path.relative(destination, outputs[i].path)) }
         let dir = std.path.parent(path) ?? "."
         if !dir.is_empty() && dirs.insert(dir.clone()) { std.sys.Fs.make_dir_all(dir)? }
-        if stage.is_empty() {
-            if incremental && output_matches(path, output.text) { continue }
-            std.sys.Fs.write_atomic(path, output.text)?
-        }
-        else {
-            let fd = std.sys.Fs.open(path, .CreateNew)?
-            try { std.sys.Fs.write_all(fd, output.text)? } catch {
-                std.sys.IoError { kind, path: failed } => {
-                    std.sys.Fs.close_quiet(move fd)
-                    fail std.sys.IoError { kind, path: move failed }
-                },
-            }
-            std.sys.Fs.close(move fd)?
+        jobs.push(WriteJob { output_index: i, path: move path })
+    }
+    if jobs.is_empty() { return }
+    let staged = !stage.is_empty()
+    for job in jobs {
+        if write_one_artifact(job.path, outputs[job.output_index].text, staged, incremental) is .Some(err) {
+            fail move err
         }
     }
 }
