@@ -274,7 +274,7 @@ try {
   const timer = join(dir, 'timer')
   const tsb = join(dir, 'tsb')
   run('cc', ['-O2', '-Wall', '-Werror', 'bench/process.c', '-o', timer])
-  run(compiler, ['build', '--release', '-o', tsb])
+  run(compiler, ['build', '--release', '--lto', 'thin', '--opt', '3', '-o', tsb])
   const report = {revision, version, protocol, phase, tsgoHash:hash(tsgo), tsbHash:hash(tsb),
     commit:run('git',['rev-parse','HEAD']).trim(), dirty:!!run('git',['status','--porcelain']),
     blood:run(compiler,['--version']).trim(), cpu:cpus()[0].model, cores:cpus().length,

@@ -78,7 +78,7 @@ try {
   mkdirSync(build)
   copyFileSync('package.blood',join(build,'package.blood'))
   cpSync('src',join(build,'src'),{recursive:true})
-  execFileSync(realpathSync(tool),['build','--release','--lto','off','-o',bin],
+  execFileSync(realpathSync(tool),['build','--release','--lto','thin','--opt','3','-o',bin],
     {...options,cwd:build,stdio:'inherit'})
   const libs = 'tsc/internal/bundled/libs'
   const paths = git('ls-tree','-r','--name-only',revision,libs).trim().split('\n')

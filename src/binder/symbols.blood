@@ -51,16 +51,19 @@ priv struct Symbol {
     name: str
     flags: u64
     first: [Site; 1]
-    merged: Vec<Site> = []
+    merged_slot: u64 = 0
     // A merged class/namespace or interface can share a member table.
     contents: u64 = 0
     exported: u64 = 0
 }
 
+@inline(always)
+priv fn is_merged(sym: Symbol) -> bool { sym.merged_slot != 0 }
+
 // Most symbols have exactly one declaration. Store it inline and allocate
 // an ordered vector only when a second declaration actually merges.
-priv fn declarations(sym: Symbol) -> [Site] from { sym } {
-    if !sym.merged.is_empty() { return sym.merged.view_of() }
+priv fn declarations(b: Bindings, sym: Symbol) -> [Site] from { b, sym } {
+    if sym.merged_slot != 0 { return b.merged_sites[sym.merged_slot - 1].view_of() }
     if (sym.flags & PROTOTYPE) != 0 { return sym.first[0..0] }
     sym.first
 }
@@ -96,10 +99,20 @@ priv struct Scope {
     function_scope: u64
     tables: u64
     locals: Names = Names {}
-    members: Names = Names {}
-    exports: Names = Names {}
+    members_slot: u64 = 0
+    exports_slot: u64 = 0
     ambient: bool = false
     implicit_exports: bool = false
+}
+
+@inline(always)
+priv fn scope_members(b: Bindings, scope: Scope) -> Names {
+    if scope.members_slot == 0 { Names {} } else { b.tables[scope.members_slot - 1] }
+}
+
+@inline(always)
+priv fn scope_exports(b: Bindings, scope: Scope) -> Names {
+    if scope.exports_slot == 0 { Names {} } else { b.tables[scope.exports_slot - 1] }
 }
 
 // References are contiguous within a statement, even though binding
@@ -116,6 +129,8 @@ priv struct Bindings {
     indexes: Vec<Map<str, u64>> = []
     // Symbol ID zero denotes an unresolved name and holds the root site.
     symbols: Vec<Symbol> = []
+    merged_sites: Vec<Vec<Site>> = []
+    tables: Vec<Names> = []
     errors: Vec<Diagnostic> = []
     references: Vec<Reference> = []
     ranges: Vec<DeclarationRange> = []
@@ -155,8 +170,22 @@ priv fn add_name(mut names: Names, symbols: Vec<Symbol>, mut indexes: Vec<Map<st
 priv fn insert_symbol(mut b: Bindings, scope: u64, table: Table, id: u64) {
     match table {
         .Local => add_name(mut b.scopes[scope].locals, b.symbols, mut b.indexes, id),
-        .Member => add_name(mut b.scopes[scope].members, b.symbols, mut b.indexes, id),
-        .Export => add_name(mut b.scopes[scope].exports, b.symbols, mut b.indexes, id),
+        .Member => {
+            if b.scopes[scope].members_slot == 0 {
+                b.tables.push(Names {})
+                b.scopes[scope].members_slot = b.tables.len()
+            }
+            let slot = b.scopes[scope].members_slot - 1
+            add_name(mut b.tables[slot], b.symbols, mut b.indexes, id)
+        },
+        .Export => {
+            if b.scopes[scope].exports_slot == 0 {
+                b.tables.push(Names {})
+                b.scopes[scope].exports_slot = b.tables.len()
+            }
+            let slot = b.scopes[scope].exports_slot - 1
+            add_name(mut b.tables[slot], b.symbols, mut b.indexes, id)
+        },
     }
 }
 
@@ -201,8 +230,9 @@ priv fn duplicate(mut b: Bindings, id: u64, name: str, decl: Site, flags: u64) {
         code = 2567
         message = "Enum declarations can only merge with namespace or other enum declarations."
     }
-    for old in declarations(b.symbols[id]) {
-        b.errors.push(Diagnostic { span: old.name, code, message: message.clone() })
+    let old_spans: Vec<Span> = [old.name for old in declarations(b, b.symbols[id])]
+    for span in old_spans {
+        b.errors.push(Diagnostic { span, code, message: message.clone() })
     }
     bind_error(mut b, decl.name, code, move message)
 }
@@ -210,8 +240,8 @@ priv fn duplicate(mut b: Bindings, id: u64, name: str, decl: Site, flags: u64) {
 priv fn declare_symbol(mut b: Bindings, scope: u64, table: Table, move name: str, flags: u64, decl: Site, parameter: bool = false) -> u64 {
     let id = match table {
         .Local => find_name(b, b.scopes[scope].locals, name),
-        .Member => find_name(b, b.scopes[scope].members, name),
-        .Export => find_name(b, b.scopes[scope].exports, name),
+        .Member => find_name(b, scope_members(b, b.scopes[scope]), name),
+        .Export => find_name(b, scope_exports(b, b.scopes[scope]), name),
     }
     let excluded = exclusions(flags, parameter || decl.kind == .Parameter)
     let duplicate_default = table == .Export && name == "default" && decl.kind == .ExportAssignment
@@ -231,12 +261,20 @@ priv fn declare_symbol(mut b: Bindings, scope: u64, table: Table, move name: str
         if !conflict { insert_symbol(mut b, scope, table, id) }
         return id
     }
-    if b.symbols[id].merged.is_empty() && (b.symbols[id].flags & PROTOTYPE) == 0 {
+    if b.symbols[id].merged_slot == 0 && (b.symbols[id].flags & PROTOTYPE) == 0 {
         let first = b.symbols[id].first[0]
-        b.symbols[id].merged.push(first)
+        b.merged_sites.push([first])
+        b.symbols[id].merged_slot = b.merged_sites.len()
     }
     b.symbols[id].flags = b.symbols[id].flags | flags
-    if (flags & PROTOTYPE) == 0 { b.symbols[id].merged.push(decl) }
+    if (flags & PROTOTYPE) == 0 {
+        if b.symbols[id].merged_slot == 0 {
+            b.merged_sites.push([])
+            b.symbols[id].merged_slot = b.merged_sites.len()
+        }
+        let slot = b.symbols[id].merged_slot - 1
+        b.merged_sites[slot].push(decl)
+    }
     id
 }
 
@@ -265,11 +303,11 @@ priv fn resolve_outer(b: Bindings, scope: u64, local: u64, name: str, meaning: u
         }
         let inner = b.scopes[env.tables]
         if env.owner.kind is .ClassDeclaration | .ClassExpression | .InterfaceDeclaration {
-            let member = find_name(b, inner.members, name)
+            let member = find_name(b, scope_members(b, inner), name)
             if member != 0 && (b.symbols[member].flags & TYPE_PARAM & meaning) != 0 { return member }
         }
         if env.owner.kind is .ModuleDeclaration | .EnumDeclaration {
-            let item = find_name(b, inner.exports, name)
+            let item = find_name(b, scope_exports(b, inner), name)
             if item != 0 && (b.symbols[item].flags & (meaning | ALIAS)) != 0 { return item }
         }
         if current == 0 { return 0 }

@@ -142,9 +142,9 @@ function build(dir) {
   copyFileSync('package.blood', join(dir, 'package.blood'))
   const cli = join(dir, 'cli')
   const tsb = join(dir, 'timed')
-  run(compiler, ['build', '--release', '-o', cli], dir)
+  run(compiler, ['build', '--release', '--lto', 'thin', '--opt', '3', '-o', cli], dir)
   writeFileSync(join(dir, 'src/main.blood'), driver)
-  run(compiler, ['build', '--release', '-o', tsb], dir)
+  run(compiler, ['build', '--release', '--lto', 'thin', '--opt', '3', '-o', tsb], dir)
   const refs = Object.fromEntries(Object.entries(tools).map(([phase, name]) => [phase, buildReference(name)]))
   return { cli, tsb, refs, tsgo: buildReference('bench') }
 }
