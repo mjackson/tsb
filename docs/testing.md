@@ -149,7 +149,8 @@ source offsets, checks that both loaded every requested library and compares
 the application records. Declaration files must have no diagnostics.
 For legacy ES5/ES2015 target pairs the runner selects ES2015. The reference
 receives supported fixture options and uses `skipLibCheck`. tsb receives
-the strict-null, implicit-any, implicit-this and property-initialization settings.
+the strict-null, implicit-any, implicit-this, exact optional property and
+property-initialization settings.
 
 A combined match requires the same diagnostic codes and byte ranges and
 the same displayed types and byte ranges for all variable declarations with
@@ -159,15 +160,15 @@ every expression type, declaration output or emitted JS. Inference statistics
 only include files containing an unannotated named variable. An incomplete
 check cannot count as a match, even if its partial output happens to agree.
 
-The current regression set contains 647 combined matches across 845 configurations.
+The current regression set contains 649 combined matches across 845 configurations.
 All nine multi-file comparisons are required. When a fixture specifies
 `@noImplicitReferences`, only its final file is a root. Other files remain
 available for resolution. Every compared record includes the file identity.
 
-The single-file suite has 638 matches, including 380 fixtures that require
+The single-file suite has 640 matches, including 381 fixtures that require
 diagnostics and 48 that expect neither diagnostics nor named variable
-records. Diagnostic codes and ranges match in 651 configurations. All inferred
-variables match in 351 of the 473 configurations with inference. These counts apply
+records. Diagnostic codes and ranges match in 652 configurations. All inferred
+variables match in 352 of the 473 configurations with inference. These counts apply
 to the pinned comparison only.
 
 The [regression list](../tests/checker-passing.txt) records single-file matches.

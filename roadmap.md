@@ -36,21 +36,21 @@ services such as completion and rename can build on the compiler separately.
 
 | Area | Result | What the comparison covers |
 | --- | ---: | --- |
-| Blood | 219/219 | Unit and property tests, plus a clean check and lint run |
+| Blood | 221/221 | Unit and property tests, plus a clean check and lint run |
 | Scanner | 55/55 | Token, lexical diagnostic and focused scanner checks |
 | Parser | 894/894 | 819 parser fixtures, 44 async arrow fixtures and 31 type fixtures with interpolation |
 | JSX parser | 209/209 | 3 TSX type fixtures and 206 of 206 JSX fixtures, including all virtual files |
 | Binder | 1,292/1,292 | File-local symbol tables and binding diagnostics |
-| Checker | 647/845 | 638/836 single-file and 9/9 multi-file configurations |
+| Checker | 649/845 | 640/836 single-file and 9/9 multi-file configurations |
 | Program | 28/28 | Additional project comparisons against one tsgo program per case |
 | Standard libraries | 116/116 | Parser and binder comparisons for every bundled declaration file |
-| Project CLI | 39/39 | Configuration, runtime behavior, diagnostics, source maps and error handling |
+| Project CLI | 40/40 | Configuration, runtime behavior, diagnostics, source maps and error handling |
 | Single-file compilation | 44/44 | Selected diagnostics and emitted JavaScript baselines |
 
 These suites overlap. Their counts cannot be added to estimate compiler
 completion. The [checker comparison](tests/checker.mjs) requires matching
 diagnostic codes and byte ranges, plus displayed types and ranges of named
-variables. It leaves **162 mismatches and 36 incomplete checks** among the
+variables. It leaves **160 mismatches and 36 incomplete checks** among the
 845 configurations. All 844 fixtures run, including the three TSX cases.
 One fixture runs with both strictness settings. Diagnostic wording, every expression type,
 and executable behavior need separate verification.
@@ -115,11 +115,14 @@ progress to EOF or a controlled limit without crashes or silent truncation.
 - [x] Implement indexed access, `keyof`, mapped and conditional types,
   `infer`, template literal types, key remapping and string intrinsics.
 - [x] Grow the protected single-file matches from 303 to 463, 572, 592, 610,
-  614, 622, 629 and [638](tests/checker-passing.txt). Require all nine eligible projects.
+  614, 622, 629 and [640](tests/checker-passing.txt). Require all nine eligible projects.
 - [ ] Finish recursive assignability, subtype and identity relations,
   discriminated unions, weak types, variance and overload compatibility.
 - [ ] Complete contextual typing, inference across multiple arguments,
   constraints and defaults, instantiation expressions and type predicates.
+- [x] Honor `exactOptionalPropertyTypes` in project settings and the checker
+  runner. Track optional writes and deletes across branches, and preserve
+  explicitly declared `undefined` when spreading objects.
 - [ ] Complete variadic tuples, readonly and optional elements, destructuring,
   computed properties, unique symbols, `unknown`, `never` and nullability.
 - [ ] Finish recursive mapped and conditional types, distributivity, template
@@ -131,7 +134,7 @@ progress to EOF or a controlled limit without crashes or silent truncation.
 - [ ] Match diagnostic codes, spans, wording, ordering and related information
   under each compiler option. Add focused Blood tests for every fix.
 
-**Acceptance check.** Resolve the 198 outstanding configurations, verify all
+**Acceptance check.** Resolve the 196 outstanding configurations, verify all
 844 type fixtures and expand to checker cases outside `conformance/types`.
 
 ## 4. Finish the program and standard library
@@ -311,7 +314,7 @@ a source checkout, Go or Node.js installed.
 ## 9. Prove compatibility continuously
 
 - [x] Add `make verify` and [guarded Blood verification](tools/verify.mjs).
-  Run each of seven Tape properties for 1,024 seeds and each of the 212
+  Run each of seven Tape properties for 1,024 seeds and each of the 214
   native tests with release optimization and guarded allocations.
 - [ ] Bring the full pinned corpus into CI. The [inventory](docs/testing.md)
   contains 5,948 conformance and 7,265 compiler regression input files.

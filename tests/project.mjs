@@ -913,3 +913,25 @@ test('solution watch rechecks consumers on public changes and recovers from cycl
     await read(0)
   })
 })
+
+test('exactOptionalPropertyTypes distinguishes omission from explicit undefined', t => {
+  const compilerOptions = { strict:true, noEmit:true, lib:['es5'], exactOptionalPropertyTypes:true }
+  const p = project(t, {
+    'tsconfig.json':{compilerOptions,files:['app.ts']},
+    'app.ts':[
+      'type Flags = { on?: boolean; text?: string | undefined };',
+      'const omitted: Flags = {};',
+      'const explicit: Flags = { text: undefined };',
+      'const wrong: Flags = { on: undefined };',
+      'declare const flags: Flags; flags.on = undefined;',
+      'declare function accept(f: Flags): void; accept({ on: undefined });'
+    ].join('\n')
+  })
+  const positions = text => text.split('\n').filter(line => line.startsWith('app.ts('))
+  const expected = positions(p.run(tsc,['-p','.', '--pretty','false'],2).stdout)
+  assert.equal(expected.length,3)
+  assert.deepEqual(positions(p.run(tsb,['-p','.'],2).stderr), expected)
+  p.write('tsconfig.json',{compilerOptions:{...compilerOptions,exactOptionalPropertyTypes:false},files:['app.ts']})
+  for (const binary of [tsb,tsc]) p.run(binary,['-p','.'])
+  assert.match(p.run(tsb,['-p','.', '--exactOptionalPropertyTypes','--strictNullChecks=false'],1).stderr,/strictNullChecks/)
+})
