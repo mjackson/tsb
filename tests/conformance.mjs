@@ -10,20 +10,16 @@ import { git, read, revision, scannerCases, version } from './upstream.mjs'
 const oracle = process.argv[2] === '--oracle'
 const binary = resolve(oracle ? '.cache/oracle/node_modules/.bin/tsc' : 'tsb')
 
-const scannerPending = new Set([
-  'scannerImportDeclaration1',
-])
 // The token tests cover these too. End-to-end they need virtual files and project options.
 const projects = ['scannerUnicodeEscapeInKeyword2.ts', 'jsdocInvalidTokens.ts']
 const singleFiles = scannerCases.filter(path => !projects.includes(basename(path)))
-const isPending = path => scannerPending.has(basename(path, '.ts'))
 const declarations = 'conformance/parser/ecmascript5/VariableDeclarations/parserVariableDeclaration'
 const required = [
   'compiler/emptyFile.ts',
   'compiler/simpleTestSingleFile.ts',
   declarations + '5.ts',
   declarations + '6.ts',
-  ...singleFiles.filter(path => !isPending(path)),
+  ...singleFiles,
   'conformance/es6/binaryAndOctalIntegerLiteral/invalidBinaryIntegerLiteralAndOctalIntegerLiteral.ts',
   ...['binary', 'octal', 'hex'].map(base =>
     'conformance/parser/ecmascript2021/numericSeparators/parser.numericSeparators.' + base + '.ts'),
@@ -31,9 +27,7 @@ const required = [
   'compiler/unterminatedStringLiteralWithBackslash1.ts',
   'conformance/simpleTest.ts',
 ]
-const pending = [
-  ...singleFiles.filter(isPending),
-]
+const pending = []
 
 if (oracle) {
   const actual = execFileSync(binary, ['--version'], { encoding: 'utf8' })

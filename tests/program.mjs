@@ -157,3 +157,8 @@ test('path references bring global declarations into the program', () => compare
 test('a missing path reference reports the quoted file location', () => compare({
   'src/app.ts': '/// <reference path="../types/missing.d.ts" />\nconst value = 0;'
 }, ['src/app.ts']))
+
+test('an internal alias follows a nested namespace in another declaration file', () => compare({
+  'api.d.ts': 'declare namespace Outer { export namespace Inner { export const n: number; } }',
+  'app.ts': 'import Tools = Outer.Inner; const v = Tools.n; const bad: string = v;'
+}, ['api.d.ts', 'app.ts']))

@@ -51,8 +51,7 @@ rescans, all token flags or full compiler behavior. Run
 `./tsb --scan file.ts` to inspect one trace.
 
 `make conformance` checks the full compiler on 33 of the scanner files.
-23 match the committed JS and diagnostics. Ten need more parsing, binding,
-type checking or emit support. Two project cases require additional options
+All 33 match the committed JS and diagnostics. Two project cases require additional options
 or virtual files and run only in the scanner comparison. The full runner also
 includes four numeric fixtures and seven earlier regression cases.
 
