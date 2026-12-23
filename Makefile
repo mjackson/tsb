@@ -47,6 +47,10 @@ program: build
 libraries: build
 	node tests/libraries.mjs
 
+.PHONY: semantics
+semantics: libraries
+	BLOOD="$(BLOOD)" node tests/semantics.mjs
+
 .PHONY: bench-build
 bench-build: oracle-bin libraries
 	BLOOD="$(BLOOD)" node bench/build.mjs
@@ -75,4 +79,4 @@ verify-bench: oracle-bin libraries
 	BLOOD="$(BLOOD)" node bench/run.mjs --smoke
 	BLOOD="$(BLOOD)" BUILD_PHASE=declarations node bench/build.mjs --smoke
 
-verify: test verify-blood corpus scanner parser binder checker project program conformance oracle package verify-bench
+verify: test verify-blood corpus scanner parser binder checker semantics project program conformance oracle package verify-bench

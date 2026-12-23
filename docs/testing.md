@@ -49,6 +49,39 @@ Read the counts printed by each phase and see the [roadmap](../roadmap.md)
 for the outstanding cases. Performance runs are separate so test activity
 does not compete with benchmark processes.
 
+## Additional semantic checks
+
+`make semantics` checks the complete pinned `conformance/classes` (468),
+`controlFlow` (61) and `interfaces` (69) directories. The
+[driver](../tests/semantics.mjs) reads Git blobs with the front-end corpus
+loader and calls the pinned compiler's splitter. It expands the option lists
+in these directories, including boolean wildcards and target aliases, into
+790 configurations. Each program runs in memory. Paths, source bytes and
+named variables are compared per file. The repeated `file3.ts` in
+`autoAccessorNoUseDefineForClassFields.ts` uses its last definition on both
+sides. The report records this collision. No upstream code runs.
+
+Both sides use the pinned library files with `skipLibCheck` enabled unless
+explicitly overridden. The test compares application syntax and semantic
+diagnostics by code and byte range plus displayed variable types. It uses
+the ordinary checking order. It does not compare alternative checker query
+orders, configuration diagnostics, emitted files or documentation comments.
+The reference receives all classified compiler options. Options that tsb
+does not implement are listed under `referenceOnly` for each configuration.
+A matching trace establishes agreement on the observed records only.
+
+At introduction, 239 configurations matched both traces, including 87 with
+diagnostics and 114 with neither diagnostics nor named variables. All
+configurations matched in 174 fixtures. Another 130 configurations were
+incomplete. The [manifest](../tests/semantics-pending.json) records one
+character per configuration of each outstanding fixture. A dot matches
+both traces. `D` and `T` denote diagnostic and type differences, `X` both
+and `I` an incomplete check. A crash, timeout, changed inventory, lost
+matching trace or newly incomplete case fails the run. Inspect
+`.cache/semantics/latest.json` and run
+`BLOOD=.cache/blood node tests/semantics.mjs --record` to protect improvements.
+Reference results are cached by revision, adapter and project content.
+
 ## Full front-end corpus
 
 `make corpus` runs the pinned compiler and conformance suites through

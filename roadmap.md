@@ -43,6 +43,7 @@ services such as completion and rename can build on the compiler separately.
 | Binder | 1,292/1,292 | File-local symbol tables and binding diagnostics |
 | Full corpus front end | 11,895/13,213 | 15,999 of 17,469 virtual sources matched both parser and binder |
 | Checker | 652/845 | 643/836 single-file and 9/9 multi-file configurations |
+| Additional semantic checks | 239/790 | Class, interface and control-flow suites, including 114 matches with empty traces |
 | Program | 33/33 | Additional project comparisons against one tsgo program per case |
 | Standard libraries | 116/116 | Parser and binder comparisons for every bundled declaration file |
 | Project CLI | 44/44 | Configuration, runtime behavior, diagnostics, source maps and error handling |
@@ -329,6 +330,9 @@ a source checkout, Go or Node.js installed.
   for syntax trees and local binding. Use the pinned runner to split virtual
   files and preserve names, symlinks, directives and working directories
   in the report. Protect each matching phase for each virtual source.
+- [x] Compare [598 more fixtures](tests/semantics.mjs) across 790 compiler
+  option combinations. Run complete virtual projects against the standard
+  libraries and track diagnostic and type differences separately.
 - [ ] Bring the full pinned corpus into CI. The [inventory](docs/testing.md)
   contains 5,948 conformance and 7,265 compiler regression input files.
   Expand each into its applicable configurations and account for upstream

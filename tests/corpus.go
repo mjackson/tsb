@@ -31,7 +31,7 @@ type testCase struct {
 	Error     string            `json:"error,omitempty"`
 }
 
-func inspect(input [2]string) (result testCase) {
+func inspect(input [2]string, splitOnly bool) (result testCase) {
 	result.Path = input[0]
 	defer func() {
 		if caught := recover(); caught != nil {
@@ -61,6 +61,9 @@ func inspect(input [2]string) (result testCase) {
 			unit.Excluded = true
 			continue
 		}
+		if splitOnly {
+			continue
+		}
 		tree := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: path, PathKey: tspath.PathKey(path)}, unit.Source, kind)
 		var syntax, bindings strings.Builder
 		writeSyntax(tree, &syntax)
@@ -78,7 +81,7 @@ func main() {
 	output := json.NewEncoder(os.Stdout)
 	output.SetEscapeHTML(false)
 	for _, item := range input {
-		if err := output.Encode(inspect(item)); err != nil {
+		if err := output.Encode(inspect(item, len(os.Args) == 2 && os.Args[1] == "--split")); err != nil {
 			panic(err)
 		}
 	}

@@ -1,12 +1,12 @@
 // Compare complete parser and file-local binder traces across both pinned
 // compiler suites. Splitting fixtures belongs to the upstream test harness.
 import assert from 'node:assert/strict'
-import {isUtf8} from 'node:buffer'
+import {bounds, buildDriver, sources} from './virtual.mjs'
 import {spawnSync, execFileSync} from 'node:child_process'
 import {createHash} from 'node:crypto'
-import {copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs'
+import {existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs'
 import {join, resolve} from 'node:path'
-import {buildReference, git, repo, revision} from './upstream.mjs'
+import {buildReference, git, revision} from './upstream.mjs'
 
 const root = 'tsc/testdata/tests/cases/'
 const listing = git('ls-tree','-rz',revision,root+'compiler',root+'conformance')
@@ -23,54 +23,11 @@ const input = join(work,'units.json')
 const manifest = 'tests/corpus-pending.json'
 const record = process.argv.includes('--record')
 const prior = existsSync(manifest) ? JSON.parse(readFileSync(manifest,'utf8')) : null
-const bounds = {maxBuffer:128*1024*1024,timeout:30000}
 const report = {revision,head:execFileSync('git',['rev-parse','HEAD'],{encoding:'utf8'}).trim(),cases:[],failures:[]}
 const pending = {}
 const invalid = new Set()
 const inventory = createHash('sha256')
 const totals = {inputs:0,files:0,syntax:0,bindings:0,both:0,excluded:0,invalidEncoding:0,empty:0,limits:0,failures:0}
-const blood = process.env.BLOOD || 'blood'
-
-function build() {
-  cpSync('src',join(work,'src'),{recursive:true})
-  copyFileSync('package.blood',join(work,'package.blood'))
-  copyFileSync('tests/corpus.blood.in',join(work,'src/main.blood'))
-  const binary = join(work,'corpus')
-  execFileSync(blood.includes('/') ? resolve(blood) : blood,['build','--release','-o',binary],
-    {cwd:work,stdio:'inherit',timeout:180000})
-  return binary
-}
-
-// Read blob sizes rather than using any delimiter that might occur in an
-// invalid input. Keep literal carriage returns and nulls in the source.
-function sources(batch) {
-  const data = execFileSync('git',['--git-dir',repo,'cat-file','--batch'],{
-    ...bounds,input:batch.map(c => c.id+'\n').join('')
-  })
-  let at = 0
-  const pairs = batch.map(({id,path}) => {
-    const end = data.indexOf(10,at)
-    const [hash,type,size] = data.toString('ascii',at,end).split(' ')
-    assert.equal(hash,id)
-    assert.equal(type,'blob')
-    const bytes = data.subarray(end+1,end+1+Number(size))
-    at = end+1+bytes.length
-    assert.equal(data[at++],10)
-    let encoding = 'utf-8'
-    if (bytes[0] === 255 && bytes[1] === 254) encoding = 'utf-16le'
-    else if (bytes[0] === 254 && bytes[1] === 255) encoding = 'utf-16be'
-    else if (!isUtf8(bytes)) {
-      // A Blood string cannot hold malformed UTF-8. Do not test a lossy
-      // replacement character in place of the actual bytes.
-      invalid.add(path)
-      return [path,'']
-    }
-    return [path,new TextDecoder(encoding).decode(bytes)]
-  })
-  assert.equal(at,data.length)
-  return pairs
-}
-
 function run(cmd,args,payload,count) {
   const r = spawnSync(cmd,args,{...bounds,input:payload,encoding:'utf8'})
   if (r.error || r.status !== 0 || r.signal) {
@@ -105,7 +62,7 @@ function mismatch(expected, actual, sort) {
 }
 
 function compare(batch, oracle, binary) {
-  const expected = run(oracle,[],JSON.stringify(sources(batch)),batch.length)
+  const expected = run(oracle,[],JSON.stringify(sources(batch,invalid)),batch.length)
   const units = []
   for (let i=0;i<expected.length;i++) {
     const test = expected[i]
@@ -160,7 +117,7 @@ function compare(batch, oracle, binary) {
 }
 
 try {
-  const oracle=buildReference('corpus'), binary=build()
+  const oracle=buildReference('corpus'), binary=buildDriver(work,'corpus')
   for (let i=0;i<cases.length;i+=128) compare(cases.slice(i,i+128),oracle,binary)
   const digest=inventory.digest('hex')
   const summary={...totals,matchingFixtures:totals.inputs-totals.empty-totals.invalidEncoding-Object.keys(pending).length}

@@ -212,6 +212,7 @@ make scanner       # compare token streams with the pinned Go scanner
 make parser        # compare syntax trees and parse errors against TypeScript
 make binder        # compare symbol tables and binder errors against TypeScript
 make checker       # compare diagnostics and variable types with TypeScript
+make semantics     # compare virtual class, interface and control-flow projects
 make libraries     # prepare and test the pinned standard libraries
 make project       # compare CLI builds, runtime results and source maps
 make program       # compare multi-file checks against a single tsgo program
