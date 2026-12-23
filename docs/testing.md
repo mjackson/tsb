@@ -52,12 +52,13 @@ does not compete with benchmark processes.
 ## Additional semantic checks
 
 `make semantics` checks the complete pinned `conformance/classes` (468),
-`controlFlow` (61), `interfaces` (69), `enums` (14) and `internalModules` (77)
+`controlFlow` (61), `interfaces` (69), `enums` (14), `internalModules` (77),
+`async` (185), `asyncGenerators` (3) and `generators` (15)
 directories. The
 [driver](../tests/semantics.mjs) reads Git blobs with the front-end corpus
 loader and calls the pinned compiler's splitter. It expands the option lists
 in these directories, including boolean wildcards and target aliases, into
-882 configurations. Each program runs in memory. Paths, source bytes and
+1,156 configurations. Each program runs in memory. Paths, source bytes and
 named variables are compared per file. The repeated `file3.ts` in
 `autoAccessorNoUseDefineForClassFields.ts` uses its last definition on both
 sides. The report records this collision. No upstream code runs.
@@ -79,7 +80,8 @@ diagnostics and 114 with neither diagnostics nor named variables. All
 configurations matched in 174 fixtures. Another 130 configurations were
 incomplete. Adding the enum and internal module suites brought in 92 more
 configurations, 56 of which matched both traces at introduction.
-The [manifest](../tests/semantics-pending.json) records one
+The async and generator suites added 274 more configurations. Initially
+80 matched both traces. The [manifest](../tests/semantics-pending.json) records one
 character per configuration of each outstanding fixture. A dot matches
 both traces. `D` and `T` denote diagnostic and type differences, `X` both
 and `I` an incomplete check. A crash, timeout, changed inventory, lost

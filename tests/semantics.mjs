@@ -8,7 +8,7 @@ import {join, resolve} from 'node:path'
 import {buildReference, git, read, revision} from './upstream.mjs'
 import {bounds, buildDriver, sources} from './virtual.mjs'
 
-const suites = {classes:468,controlFlow:61,interfaces:69,enums:14,internalModules:77}
+const suites = {classes:468,controlFlow:61,interfaces:69,enums:14,internalModules:77,async:185,asyncGenerators:3,generators:15}
 const base = 'tsc/testdata/tests/cases/conformance/'
 const files = git('ls-tree','-rz',revision,...Object.keys(suites).map(name=>base+name))
   .split('\0').filter(line=>/\.tsx?$/.test(line)).map(line=>{
@@ -33,7 +33,8 @@ const supported = ['strict','target','module','allowJs','checkJs','jsx','lib','s
   'strictPropertyInitialization','noImplicitAny','skipLibCheck','declaration','noEmitOnError','noEmit',
   'outDir','declarationMap','sourceMap','useUnknownInCatchVariables','useDefineForClassFields','experimentalDecorators']
 const referenceOnly = ['noUnusedLocals','esModuleInterop','isolatedModules',
-  'allowUnreachableCode','importHelpers','skipDefaultLibCheck','alwaysStrict','ignoreDeprecations']
+  'allowUnreachableCode','importHelpers','skipDefaultLibCheck','alwaysStrict','ignoreDeprecations',
+  'downlevelIteration','noEmitHelpers','noImplicitReturns']
 const names = [...supported,...referenceOnly]
 
 function variants(settings) {
@@ -55,9 +56,12 @@ function projects(fixture) {
   assert.ok(!fixture.error && !fixture.directory && !fixture.symlinks,fixture.path)
   const entries = new Map()
   for (const unit of fixture.files) {
-    assert.ok(!unit.excluded && !unit.name.startsWith('/') && !unit.name.includes('..'),fixture.path)
-    if (entries.has(unit.name)) report.shadowed.push([fixture.path,unit.name])
-    entries.set(unit.name,unit.source)
+    // Both drivers mount the virtual tree at /. A fixture can already
+    // specify a root-relative file, including a .js input paired with .d.ts.
+    const name = unit.name.replace(/^\//,'')
+    assert.ok(!unit.excluded && name && !name.startsWith('/') && !name.includes('..'),fixture.path)
+    if (entries.has(name)) report.shadowed.push([fixture.path,name])
+    entries.set(name,unit.source)
   }
   for (const source of [...entries.values()]) {
     for (const [,name] of source.matchAll(/<reference path="\/(\.lib\/[\w.-]+)"/g)) {

@@ -43,7 +43,7 @@ services such as completion and rename can build on the compiler separately.
 | Binder | 1,292/1,292 | File-local symbol tables and binding diagnostics |
 | Full corpus front end | 11,966/13,213 | 16,075 of 17,469 virtual sources matched both parser and binder |
 | Checker | 661/845 | 652/836 single-file and 9/9 multi-file configurations |
-| Additional semantic checks | 536/882 | Classes, interfaces, control flow, enums and internal modules, including 162 matches with empty traces |
+| Additional semantic checks | 616/1,156 | Classes, interfaces, control flow, enums, internal modules, async and generators, including 186 matches with empty traces |
 | Program | 64/64 | Additional project comparisons against one tsgo program per case |
 | Standard libraries | 116/116 | Parser and binder comparisons for every bundled declaration file |
 | Project CLI | 56/56 | Configuration, runtime behavior, diagnostics, source maps and error handling |
@@ -390,7 +390,7 @@ a source checkout, Go or Node.js installed.
   for syntax trees and local binding. Use the pinned runner to split virtual
   files and preserve names, symlinks, directives and working directories
   in the report. Protect each matching phase for each virtual source.
-- [x] Compare [689 more fixtures](tests/semantics.mjs) across 882 compiler
+- [x] Compare [892 more fixtures](tests/semantics.mjs) across 1,156 compiler
   option combinations. Run complete virtual projects against the standard
   libraries and track diagnostic and type differences separately.
 - [x] Match the diagnostic and named-variable traces of all 14 pinned
