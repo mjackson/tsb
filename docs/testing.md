@@ -1,0 +1,88 @@
+# Choosing a compatibility suite
+
+Use [Microsoft TypeScript 7.1.2](https://github.com/microsoft/TypeScript/tree/v7.1.2/tsc/testdata)
+at `715a8bf8d11b6ffac48be74167ea8caefa09e7a7` as the behavioral reference.
+A case can tell us what to emit, where to point an error, and eventually which
+types and symbols to infer. This lets us write the implementation independently
+in Blood. The same revision was in [tsrs's manifest](https://github.com/oxc-project/tsrs/blob/main/Cargo.toml)
+when this scaffold was created.
+
+## Implementations considered
+
+| Project | What to take from its tests |
+| --- | --- |
+| [Microsoft TypeScript 7, Go](https://github.com/microsoft/TypeScript/blob/v7.1.2/tsc/internal/testrunner/compiler_runner.go) | The primary corpus. Its runner covers errors, JS and declaration emit, types, symbols and maps. Input and expected output live together at one revision. |
+| [Oxc tsrs, Rust](https://github.com/oxc-project/tsrs/blob/main/CONTRIBUTING.md) | A port that checks parity with a specific Go compiler commit. Adopt the pin and verify the harness against that release. Its Rust test binary is coupled to the port. |
+| [tsz, Rust](https://github.com/tsz-org/tsz) | Also measures checker, emit and language service behavior against TypeScript. Track these capabilities separately as tsb grows. |
+| [ferrotype/tsr, Rust](https://github.com/ferrotype/tsr) | Records differences by suite against a pinned upstream. Require working cases to stay green and identify unfinished ones explicitly. |
+| [Oxc parser and transformer](https://github.com/oxc-project/oxc/blob/main/AGENTS.md) | Combines TypeScript, Babel and Test262. Useful extra syntax coverage once the parser grows. |
+| [SWC](https://swc.rs/docs/migrating-from-tsc) | Useful for isolated transforms. Per-file transpilation cannot establish cross-file type compatibility. |
+
+## Scope
+
+At the pin, `tsc/testdata/tests/cases` contains 5,948 conformance and 7,265
+compiler regression files matching the upstream runner's `.ts` and `.tsx`
+filter. These are file counts. The runner skips some files and expands others
+into several configurations. There are 47,556 files in the two corresponding
+baseline directories. A single input often has multiple baselines.
+
+The upstream [license](https://github.com/microsoft/TypeScript/blob/v7.1.2/LICENSE.txt)
+is Apache-2.0. Its [notices](https://github.com/microsoft/TypeScript/blob/v7.1.2/NOTICE.txt)
+cover additional material. We keep the checkout and its notices in an ignored
+cache. The project records paths and reads blobs directly from Git. Review
+applicable notices before redistributing fixtures.
+
+## Scanner tests
+
+`make scanner` runs [a differential test](../tests/scanner.mjs) against the
+[TypeScript scanner](https://github.com/microsoft/TypeScript/tree/v7.1.2/tsc/internal/scanner).
+A small [Go adapter](../tests/scanner.go) builds in a cached copy of the pinned
+Go module so it can access that internal package. The compiler itself uses no
+Go code. Each fixture is split at virtual file boundaries and directives are
+removed. Both scanners see the same source for every virtual file.
+
+The comparison covers all 35 files in `conformance/scanner` plus 16 binary,
+octal and separator fixtures. Two additional checks exercise every upstream
+keyword and selected Unicode and error cases. These checks compare default
+scan results including token classes, punctuator spellings, byte spans,
+preceding line breaks, decoded names, numeric IEEE-754 bits, UTF-16 string
+units and lexical error codes and spans. They do not compare parser-directed
+rescans, all token flags or full compiler behavior. Run
+`./tsb --scan file.ts` to inspect one trace.
+
+`make conformance` checks the full compiler on 33 of the scanner files.
+23 match the committed JS and diagnostics. Ten need more parsing, binding,
+type checking or emit support. Two project cases require additional options
+or virtual files and run only in the scanner comparison. The full runner also
+includes four numeric fixtures and seven earlier regression cases.
+
+The published CLI omits two unresolved-name diagnostics on
+`scannerUnexpectedNullCharacter1.ts` when syntax errors are present.
+`make oracle` reports that exception and checks the CLI's syntax diagnostics
+and JS. The complete upstream diagnostic baseline remains required for tsb.
+
+## Adding a compiler case
+
+1. Run `make conformance`. Search the pinned tree, for example
+   `git --git-dir=.cache/typescript.git ls-tree -r --name-only HEAD tsc/testdata/tests/cases/conformance/scanner`.
+2. Add the path relative to `tests/cases/` to `pending` in
+   [the runner](../tests/conformance.mjs). Run `make oracle` to verify the
+   adapter against published tsc. Investigate any difference before using the
+   fixture. Never regenerate expectations from tsb.
+3. Add a focused Blood regression test next to the relevant phase. Implement
+   the behavior, then move the case into `required` once it matches. Run
+   `make test conformance`. Only a clean unsupported response on a pending
+   case can skip. Crashes, wrong output, and regressions fail.
+
+The compiler adapter handles single-file inputs with no directives or a leading
+ES2015 target. For the old ES5/ES2015 matrix it selects the only committed
+variant, ES2015. It removes the directive and passes the target to tsc.
+It checks JS, the diagnostic summary including positions and messages, and
+exit status. It normalizes CRLF. It does not check annotated error excerpts,
+source maps, declarations, types or symbols. Extend it using the upstream
+[case parser](https://github.com/microsoft/TypeScript/blob/v7.1.2/tsc/internal/testrunner/test_case_parser.go)
+before adding virtual files or options with multiple values. Keep editor
+tests separate until there is a language service.
+
+To change versions, update the tag and SHA in `tests/upstream.mjs` and the npm version
+in the Makefile together. Move the old cached repo aside and run all three checks.

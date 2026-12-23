@@ -1,0 +1,21 @@
+BLOOD ?= $(if $(wildcard .cache/blood),.cache/blood,blood)
+
+.PHONY: test build scanner conformance oracle
+
+test:
+	$(BLOOD) check
+	$(BLOOD) lint
+	$(BLOOD) test
+
+build:
+	$(BLOOD) build
+
+conformance: build
+	node tests/conformance.mjs
+
+oracle:
+	npm install --prefix .cache/oracle --ignore-scripts --no-audit --no-fund --no-save typescript@7.1.2
+	node tests/conformance.mjs --oracle
+
+scanner: build
+	node tests/scanner.mjs
