@@ -207,3 +207,15 @@ test('class bodies can read preceding values and hoisted signatures in distinct 
   'b.ts': 'export class B { value: string = make(1); read(): string { return make(this.value); } } function make(n: string): string { return n; }',
   'use.ts': 'import {A} from "./a"; import {B} from "./b"; const a = new A().read(); const b = new B().read();'
 }))
+
+test('strict and loose null checks preserve residual alias names and types', () => compare({
+  'types.ts':'export type Maybe = string | null;',
+  'use.ts':`import type {Maybe} from "./types";
+    function f(x?: Maybe, u?: unknown) {
+      if (x == undefined) { const a = x; } else { const b = x; }
+      if (x === null) { const c = x; } else { const d = x; }
+      if (undefined !== x) { const e = x; } else { const f = x; }
+      if (null != x) { const g = x; } else { const h = x; }
+      if (u == null) { const i = u; } else { const j = u; }
+    }`
+}))

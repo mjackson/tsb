@@ -36,14 +36,14 @@ services such as completion and rename can build on the compiler separately.
 
 | Area | Result | What the comparison covers |
 | --- | ---: | --- |
-| Blood | 234/234 | Unit and property tests, plus a clean check and lint run |
+| Blood | 236/236 | Unit and property tests, plus a clean check and lint run |
 | Scanner | 55/55 | Token, lexical diagnostic and focused scanner checks |
 | Parser | 894/894 | 819 parser fixtures, 44 async arrow fixtures and 31 type fixtures with interpolation |
 | JSX parser | 209/209 | 3 TSX type fixtures and 206 of 206 JSX fixtures, including all virtual files |
 | Binder | 1,292/1,292 | File-local symbol tables and binding diagnostics |
 | Full corpus front end | 11,894/13,213 | 15,998 of 17,469 virtual sources matched both parser and binder |
 | Checker | 649/845 | 640/836 single-file and 9/9 multi-file configurations |
-| Program | 32/32 | Additional project comparisons against one tsgo program per case |
+| Program | 33/33 | Additional project comparisons against one tsgo program per case |
 | Standard libraries | 116/116 | Parser and binder comparisons for every bundled declaration file |
 | Project CLI | 44/44 | Configuration, runtime behavior, diagnostics, source maps and error handling |
 | Single-file compilation | 44/44 | Selected diagnostics and emitted JavaScript baselines |
@@ -323,7 +323,7 @@ a source checkout, Go or Node.js installed.
 ## 9. Prove compatibility continuously
 
 - [x] Add `make verify` and [guarded Blood verification](tools/verify.mjs).
-  Run each of eight Tape properties for 1,024 seeds and each of the 226
+  Run each of eight Tape properties for 1,024 seeds and each of the 228
   native tests with release optimization and guarded allocations.
 - [x] [Compare the full compiler and conformance corpus](tests/corpus.mjs)
   for syntax trees and local binding. Use the pinned runner to split virtual
@@ -384,18 +384,30 @@ same Apple M5. Fresh builds of 8, 128 and 512 modules measured **4.49×**,
 These synthetic projects exercise a subset of the language. Machine load
 varied substantially between runs. Repeat before drawing broader conclusions.
 
-At `41b2f06` the same host ran [native CLI comparisons](bench/README.md)
+At `91b2f0f` the same host ran [native CLI comparisons](bench/README.md)
 with 20 samples per compiler, default parallelism and identical library
 inputs. The following are median wall-time speedups and median peak RSS
-for the largest project. System load was high. An earlier 512-module edit
-run at `a1e7ea6` measured a speedup ratio of **0.80×** and another at `903fa44`
-measured **1.03×**. Stable 10× performance has yet to be demonstrated.
+for the largest project. The host was under load. The 512-module fresh
+build took 114 ms at the median and 227 ms at p95 in tsb, compared with
+177 ms and 277 ms in tsgo.
 
 | Build | 8 modules | 128 modules | 512 modules | 512-module RSS, tsb / tsgo |
 | --- | ---: | ---: | ---: | ---: |
-| Fresh | 4.35× | 1.96× | 1.48× | 34.5 / 85.1 MiB |
-| Unchanged | 7.35× | 6.79× | 4.62× | 6.9 / 69.4 MiB |
-| One changed module | 2.89× | 2.68× | 1.79× | 35.9 / 71.6 MiB |
+| Fresh | 4.44× | 1.65× | 1.55× | 34.9 / 85.3 MiB |
+| Unchanged | 5.55× | 4.52× | 3.43× | 7.4 / 68.4 MiB |
+| One changed module | 2.79× | 1.85× | 1.40× | 35.2 / 71.4 MiB |
+
+Against the previous tsb build at `5d228b4`, reusing verified JavaScript
+and maps reduced median edit time from 60.34 to 47.79 ms at 512 modules.
+Median CPU time fell 17.9%. At 128 modules elapsed time rose 6.5% and at
+8 modules it fell 0.3%. Earlier 512-module edit comparisons with tsgo ranged
+from 0.80× at `a1e7ea6` to 1.79× at `41b2f06`. Repeat on an idle host.
+
+The declaration-only build of three pinned TypeScript modules took 13.37 ms
+versus 34.58 ms for tsgo, a **2.59×** median speedup. Median CPU time was
+12.63 versus 64.09 ms and peak RSS was 14.92 versus 45.87 MiB. Declaration
+tokens and consumer checks matched. Documentation comments differed and
+tsb wrote 83.6 KiB versus 104.6 KiB. This is a subset of the TypeScript package.
 
 **Acceptance check.** Report speedup as tsgo time divided by tsb time.
 Demonstrate at least 10× on each agreed comparison with equivalent outputs
