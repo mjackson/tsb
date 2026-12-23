@@ -1,6 +1,8 @@
 // All filesystem and runtime checks here use locally authored fixtures.
 import assert from 'node:assert/strict'
-import { spawnSync } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
+import { once } from 'node:events'
+import { createInterface } from 'node:readline'
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join, normalize, relative, resolve } from 'node:path'
@@ -737,4 +739,58 @@ test('explicit CommonJS files use .cjs and support import and export assignments
   p.run(tsc,['-p','.', '--outDir','ref'])
   for (const dir of ['dist','ref']) assert.equal(p.run(process.execPath,[dir+'/main.cjs']).stdout,'42\n')
   assert.equal(p.read('dist/twice.d.cts'), p.read('ref/twice.d.cts'))
+})
+
+test('watch mode recovers after edits, missing dependencies, new roots and config errors', {timeout:45000}, async t => {
+  const base = {compilerOptions:{lib:['es5'],strict:true,rootDir:'.',outDir:'dist',noEmitOnError:true}}
+  const p = project(t,{
+    'tsconfig.json':{extends:'./base', include:['src/*']},
+    'base.json':base,
+    'src/app.ts':"import {value} from '../lib/value.js'; export const answer: number = value;"
+  })
+  const child = spawn(tsb,['-p','.', '--watch'],{cwd:p.cwd,stdio:['ignore','ignore','pipe'],
+    env:{...process.env,TSB_LIB_DIR:libs}})
+  const closed = once(child,'close')
+  const lines = createInterface({input:child.stderr})[Symbol.asyncIterator]()
+  const read = async status => {
+    const errors = []
+    for (;;) {
+      const {value,done} = await lines.next()
+      assert.equal(done,false,'watcher exited: '+errors.join('\n'))
+      const end = value.match(/build finished \(exit (\d+)\)/)
+      if (end) {
+        assert.equal(Number(end[1]),status,errors.join('\n'))
+        const clean = p.run(tsb,['-p','.', '--noEmit'],status)
+        assert.equal(errors.join('\n'),clean.stderr.trim())
+        return errors.join('\n')
+      }
+      errors.push(value)
+    }
+  }
+  const limit = setTimeout(() => child.kill('SIGKILL'),35000)
+  try {
+    assert.match(await read(2),/TS2307/)
+    p.write('lib/value.ts','export const value = 42;')
+    await read(0)
+    const good = p.read('dist/lib/value.js')
+    p.write('lib/value.ts',"export const value = 'bad';")
+    assert.match(await read(2),/TS2322/)
+    assert.equal(p.read('dist/lib/value.js'),good)
+    p.write('lib/value.ts','export const value = 43;')
+    await read(0)
+    assert.match(p.read('dist/lib/value.js'),/43/)
+    p.write('src/new.ts','const bad: number = null;')
+    assert.match(await read(2),/new.ts.*TS2322/)
+    p.write('base.json','{')
+    await read(1)
+    p.write('base.json',{compilerOptions:{...base.compilerOptions,strictNullChecks:false}})
+    await read(0)
+    assert.ok(existsSync(join(p.cwd,'dist/src/new.js')))
+    rmSync(join(p.cwd,'lib/value.ts'))
+    assert.match(await read(2),/TS2307/)
+  } finally {
+    clearTimeout(limit)
+    child.kill()
+    await closed
+  }
 })

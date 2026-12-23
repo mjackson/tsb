@@ -35,7 +35,7 @@ services such as completion and rename can build on the compiler separately.
 
 | Area | Result | What the comparison covers |
 | --- | ---: | --- |
-| Blood | 207/207 | Unit and property tests, plus a clean check and lint run |
+| Blood | 208/208 | Unit and property tests, plus a clean check and lint run |
 | Scanner | 55/55 | Token, lexical diagnostic and focused scanner checks |
 | Parser | 894/894 | 819 parser fixtures, 44 async arrow fixtures and 31 type fixtures with interpolation |
 | JSX parser | 197/209 | 3 TSX type fixtures and 194 of 206 JSX fixtures, including all virtual files |
@@ -43,14 +43,14 @@ services such as completion and rename can build on the compiler separately.
 | Checker | 641/845 | 632/836 single-file and 9/9 multi-file configurations |
 | Program | 28/28 | Additional project comparisons against one tsgo program per case |
 | Standard libraries | 116/116 | Parser and binder comparisons for every bundled declaration file |
-| Project CLI | 34/34 | Configuration, runtime behavior, diagnostics, source maps and error handling |
+| Project CLI | 35/35 | Configuration, runtime behavior, diagnostics, source maps and error handling |
 | Single-file compilation | 44/44 | Selected diagnostics and emitted JavaScript baselines |
 
 These suites overlap. Their counts cannot be added to estimate compiler
 completion. The [checker comparison](tests/checker.mjs) requires matching
 diagnostic codes and byte ranges, plus displayed types and ranges of named
 variables. It leaves **168 mismatches and 36 incomplete checks** among the
-the 845 configurations. All 844 fixtures run, including the three TSX cases.
+845 configurations. All 844 fixtures run, including the three TSX cases.
 One fixture runs with both strictness settings. Diagnostic wording, every expression type,
 and executable behavior need separate verification.
 
@@ -280,6 +280,8 @@ and declaration maps with tsgo across ESM, CommonJS and JSX examples.
   versioned records of inputs, outputs, settings, manifests and unsuccessful
   file probes. Recover from deleted outputs and corrupt build information.
   Avoid rewriting identical output files after edits.
+- [x] Watch project inputs, new roots, manifest and dependency changes by
+  polling. Compare results with clean checks after edits and config recovery.
 - [ ] Reuse per-file program state and public API fingerprints. Restrict
   checking and emission after edits to affected files.
 - [ ] Complete incremental compilation, watch mode, project references,
@@ -289,6 +291,8 @@ and declaration maps with tsgo across ESM, CommonJS and JSX examples.
 - [x] [Package the host binary](tools/package.mjs) with version reporting,
   declarations, indexes and notices. Extract the archive outside the source
   tree and run the compiler without developer tools on the search path.
+- [x] Isolate release builds from the development store and compare two
+  independently built archives byte for byte on the same macOS ARM64 host.
 - [ ] Verify supported platforms in CI, establish reproducible builds across
   independent machines, review release licensing and publish migration docs.
 

@@ -126,6 +126,11 @@ Changed projects get a full check. Files with identical generated contents
 keep their timestamps. Missing outputs or damaged metadata cause a rebuild.
 File listings, type traces and resolution traces always run the compiler.
 
+Run `./tsb -p path/to/project --watch` to recheck after edits. The watcher
+polls file metadata, root discovery and effective project options. It backs
+off to one poll per second when idle. Interrupt it with Ctrl+C. Each change
+currently triggers a fresh project check.
+
 ## Diagnostics and inspection
 
 Diagnostics go to stderr.
