@@ -251,3 +251,17 @@ test('accessor overrides and abstract class diagnostics survive imports', () => 
     const bad = new Base();
     const value = new Sub(2).run();`
 }))
+
+test('private identifiers and static fields retain the declaring class across files', () => compare({
+  'base.ts':`export class Base {
+      #x = 1;
+      protected static nameLength = 5;
+      static read(b: Base): number { return b.#x; }
+    }`,
+  'child.ts':`import {Base} from "./base";
+    class Child extends Base {
+      static lengthOfName(): number { return this.nameLength; }
+    }
+    const size = Child.lengthOfName();
+    const bad = new Child().#x;`
+}))
