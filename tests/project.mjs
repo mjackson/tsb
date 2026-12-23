@@ -794,3 +794,81 @@ test('watch mode recovers after edits, missing dependencies, new roots and confi
     await closed
   }
 })
+
+test('build compiles references once in dependency order and rechecks consumers of changed declarations', t => {
+  const compilerOptions = {composite:true,strict:true,skipLibCheck:true,noEmitOnError:true,rootDir:'src',
+    outDir:'dist',sourceMap:true, module:'esnext',target:'esnext'}
+  const files = {
+    'package.json':{type:'module'},
+    'tsconfig.json':{files:[],references:[{path:'app'},{path:'lib/tsconfig.json'}]},
+    'lib/tsconfig.json':{compilerOptions, include:['src/**/*']},
+    'app/tsconfig.json':{compilerOptions, include:['src/**/*'], references:[{path:'../lib'}]},
+    'lib/src/math.ts':'export function twice(n: number): number { return n * 2; }',
+    'app/src/main.ts':"import { twice } from '../../lib/dist/math.js'; console.log(twice(21));"
+  }
+  const p = project(t,files)
+  const ref = project(t,files)
+  const paths = 'lib/tsconfig.json\napp/tsconfig.json\n'
+  assert.equal(p.run(tsb,['-b','--dry']).stdout,paths)
+  assert.ok(!existsSync(join(p.cwd,'lib/dist')))
+  assert.equal(p.run(tsb,['--build','--verbose']).stdout,paths)
+  ref.run(tsc,['--build'])
+  assert.equal(p.read('lib/dist/math.d.ts'),ref.read('lib/dist/math.d.ts'))
+  assert.equal(p.run(process.execPath,['app/dist/main.js']).stdout,'42\n')
+  assert.equal(ref.run(process.execPath,['app/dist/main.js']).stdout,'42\n')
+  const info = join(p.cwd,'app/dist/tsconfig.tsbbuildinfo')
+  utimesSync(info,1,1)
+  p.run(tsb,['-b'])
+  assert.equal(statSync(info).mtimeMs,1000)
+  p.run(tsb,['-b','--force'])
+  assert.notEqual(statSync(info).mtimeMs,1000)
+  p.write('lib/src/math.ts','export function twice(n: string): string { return n + n; }')
+  assert.match(p.run(tsb,['-b'],2).stderr,/app\/src\/main.ts.*TS2345/)
+  p.write('lib/src/math.ts','export function twice(n: number): number { return 2 * n + 1; }')
+  p.run(tsb,['-b'])
+  assert.equal(p.run(process.execPath,['app/dist/main.js']).stdout,'43\n')
+})
+
+test('references use declarations for source paths and reject cycles before writing outputs', t => {
+  const compilerOptions = {composite:true,rootDir:'src',outDir:'dist',lib:['es5'],skipLibCheck:true}
+  const p = project(t, {
+    'base/tsconfig.json':{compilerOptions, files:['src/types.ts']},
+    'base/src/types.ts':'export interface Data { n: number }',
+    'app/tsconfig.json':{compilerOptions, files:['src/a.ts'], references:[{path:'../base'}]},
+    'app/src/a.ts':"import type {Data} from '../../base/src/types.js'; export const a: Data = {n: 1};"
+  })
+  p.run(tsb,['-b','app'])
+  const trace = p.run(tsb,['-p','app','--noEmit','--listFiles']).stdout
+  assert.match(trace,/base\/dist\/types\.d\.ts/)
+  assert.doesNotMatch(trace,/base\/src\/types\.ts/)
+  p.write('base/tsconfig.json',{compilerOptions,files:['src/types.ts'],references:[{path:'../app'}]})
+  p.write('base/src/types.ts','export interface Data { changed: true }')
+  assert.match(p.run(tsb,['-b','app'],1).stderr,/Circular project reference/)
+  assert.doesNotMatch(p.read('base/dist/types.d.ts'),/changed/)
+})
+
+test('solution clean previews outputs and preserves source, edited and unrelated files', t => {
+  const p = project(t,{
+    'tsconfig.json':{compilerOptions:{composite:true,rootDir:'src',outDir:'dist',
+      lib:['es5'],skipLibCheck:true,sourceMap:true,declarationMap:true}, include:['src/*.ts']},
+    'src/value.ts':'export const n = 1;', 'dist/keep.js':'// external'
+  })
+  p.run(tsb,['-b'])
+  const clean = ['-b','--clean']
+  const list = p.run(tsb,[...clean,'--dry']).stdout.trim().split('\n').sort()
+  assert.deepEqual(list, ['tsconfig.tsbbuildinfo','value.d.ts','value.d.ts.map','value.js','value.js.map'].map(s=>'dist/'+s))
+  const good = p.read('dist/value.js')
+  p.write('dist/value.js','// user edit')
+  assert.match(p.run(tsb,clean,1).stderr,/preserving modified output/)
+  assert.equal(p.read('dist/value.js'),'// user edit')
+  assert.equal(p.read('dist/keep.js'),'// external')
+  p.write('dist/value.js',good)
+  p.run(tsb,clean)
+  p.run(tsb,clean)
+  assert.deepEqual(readdirSync(join(p.cwd,'dist')), ['keep.js'])
+  assert.equal(p.read('src/value.ts'),'export const n = 1;')
+  p.run(tsb,['-b'])
+  p.write('dist/tsconfig.tsbbuildinfo','broken')
+  assert.match(p.run(tsb,clean,1).stderr,/preserving unrecognized/)
+  assert.equal(p.read('dist/value.js'),good)
+})

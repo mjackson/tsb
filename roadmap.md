@@ -35,7 +35,7 @@ services such as completion and rename can build on the compiler separately.
 
 | Area | Result | What the comparison covers |
 | --- | ---: | --- |
-| Blood | 208/208 | Unit and property tests, plus a clean check and lint run |
+| Blood | 209/209 | Unit and property tests, plus a clean check and lint run |
 | Scanner | 55/55 | Token, lexical diagnostic and focused scanner checks |
 | Parser | 894/894 | 819 parser fixtures, 44 async arrow fixtures and 31 type fixtures with interpolation |
 | JSX parser | 197/209 | 3 TSX type fixtures and 194 of 206 JSX fixtures, including all virtual files |
@@ -43,7 +43,7 @@ services such as completion and rename can build on the compiler separately.
 | Checker | 641/845 | 632/836 single-file and 9/9 multi-file configurations |
 | Program | 28/28 | Additional project comparisons against one tsgo program per case |
 | Standard libraries | 116/116 | Parser and binder comparisons for every bundled declaration file |
-| Project CLI | 35/35 | Configuration, runtime behavior, diagnostics, source maps and error handling |
+| Project CLI | 38/38 | Configuration, runtime behavior, diagnostics, source maps and error handling |
 | Single-file compilation | 44/44 | Selected diagnostics and emitted JavaScript baselines |
 
 These suites overlap. Their counts cannot be added to estimate compiler
@@ -284,8 +284,11 @@ and declaration maps with tsgo across ESM, CommonJS and JSX examples.
   polling. Compare results with clean checks after edits and config recovery.
 - [ ] Reuse per-file program state and public API fingerprints. Restrict
   checking and emission after edits to affected files.
-- [ ] Complete incremental compilation, watch mode, project references,
-  composite builds, build ordering, clean and forced rebuilds.
+- [x] [Build composite projects](src/project/build.blood) in dependency
+  order, detect cycles, redirect source imports to declarations, support
+  dry runs and forced rebuilds, and clean verified outputs of current roots.
+- [ ] Complete incremental invalidation, reference diagnostics, watch mode
+  across a solution, build continuation after errors and stale output cleanup.
 - [ ] Handle edits, deletions, renames, changed configuration and dependency
   updates, including previously unresolved imports that become available.
 - [x] [Package the host binary](tools/package.mjs) with version reporting,

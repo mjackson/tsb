@@ -1,0 +1,175 @@
+namespace tsb
+
+priv struct Solution {
+    projects: Vec<ProjectConfig> = []
+    error: str = ""
+}
+
+priv struct BuildVisit {
+    path: str
+    exit: bool = false
+}
+
+// Traverse with an explicit stack. Validate the complete graph before the
+// first write. A shared dependency is built once, ahead of every consumer.
+priv fn build_order(roots: Vec<str>) -> Solution needs { std.sys.Fs } fails { std.sys.IoError } {
+    let pending: Vec<BuildVisit> = []
+    let active: Map<str,ProjectConfig> = Map.new()
+    let finished: Set<str> = Set.new()
+    let result = Solution {}
+    for i in 0..roots.len() {
+        pending.push(BuildVisit { path: roots[roots.len()-1-i].clone() })
+    }
+    while !pending.is_empty() {
+        let visit = pending.pop() ?? { break }
+        if visit.exit {
+            let config = active.remove(visit.path) ?? { continue }
+            finished.insert(visit.path.clone())
+            result.projects.push(move config)
+            continue
+        }
+        let config = parse_project_args(["-p", visit.path.clone()])?
+        if !config.error.is_empty() {
+            result.error = config.error
+            break
+        }
+        let id = std.sys.Fs.resolve(config.file) ?? config.file.clone()
+        if finished.contains(id) { continue }
+        if active.contains(id) {
+            result.error = "Circular project reference involving '${config.file}'."
+            break
+        }
+        pending.push(BuildVisit { path: id.clone(), exit: true })
+        let count = config.references.len()
+        for i in 0..count {
+            pending.push(BuildVisit { path: config.references[count-1-i].clone() })
+        }
+        active.insert(move id, move config)
+    }
+    move result
+}
+
+priv fn solution_only(config: ProjectConfig) -> bool {
+    if config.references.is_empty() { return false }
+    if config.files is .Some(files) && files.is_empty() && config.include.is_none() { return true }
+    false
+}
+
+priv fn reference_redirects(mut config: ProjectConfig) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for path in config.references {
+        let dependency = parse_project_args(["-p", path.clone()])?
+        if !dependency.error.is_empty() { config.error = dependency.error; return }
+        if solution_only(dependency) { continue }
+        if !dependency.composite || dependency.no_emit {
+            config.error = "Referenced project '${dependency.file}' must emit composite declarations."
+            return
+        }
+        for input in project_roots(dependency)? {
+            if declaration_file(input) { continue }
+            let declaration = output_path(dependency, input, true) ?? {
+                config.error = "Cannot determine declaration path for '$input'."
+                return
+            }
+            config.lookup.redirects.insert(input.clone(), move declaration)
+        }
+    }
+}
+
+priv fn build_solution(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    let roots: Vec<str> = []
+    let force = false
+    let verbose = false
+    let dry = false
+    let clean = false
+    for i in 1..args.len() {
+        let arg = args[i]
+        match arg {
+            "--force" | "-f" => force = true,
+            "--verbose" | "-v" => verbose = true,
+            "--dry" => dry = true,
+            "--clean" => clean = true,
+            _ => {
+                if arg.starts_with("-") { return usage() }
+                roots.push(arg.clone())
+            },
+        }
+    }
+    if force && clean { return usage() }
+    if roots.is_empty() { roots.push(".") }
+    let solution = build_order(roots)?
+    if !solution.error.is_empty() {
+        std.sys.Stdio.eprintln("tsb: ${solution.error}")
+        return 1
+    }
+    let skipped = false
+    for config in solution.projects {
+        if solution_only(config) { continue }
+        if clean {
+            if !clean_project(config, dry, verbose)? { skipped = true }
+            continue
+        }
+        if dry || verbose { std.sys.Stdio.write_out("${config.file}\n")? }
+        if dry { continue }
+        let state = WatchState {}
+        let project: Vec<str> = ["-p", config.file.clone(), "--incremental"]
+        let status = run_project(project, mut state, force)?
+        if status != 0 { return status }
+    }
+    if skipped { 1 } else { 0 }
+}
+
+// Build metadata alone never grants authority to delete a file. Derive
+// eligible paths independently from the current project roots and require
+// that each regular file still matches the bytes this compiler produced.
+priv fn clean_project(config: ProjectConfig, dry: bool, verbose: bool) -> bool
+    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let info = build_info_path(config)
+    if !std.sys.Fs.exists(info)? { return true }
+    let .Some(records) = read_build_fields(info) else {
+        std.sys.Stdio.eprintln("tsb: preserving unrecognized build information '$info'")
+        return false
+    }
+    let roots = project_roots(config)?
+    let eligible: Set<str> = Set.new()
+    for root in roots {
+        if declaration_file(root) || config.no_emit { continue }
+        if !config.declaration_only && output_path(config, root) is .Some(js) {
+            if config.source_map { eligible.insert("$js.map") }
+            eligible.insert(js.clone())
+        }
+        if config.declaration && output_path(config, root, true) is .Some(dts) {
+            if config.declaration_map { eligible.insert("$dts.map") }
+            eligible.insert(dts.clone())
+        }
+    }
+    for root in roots { eligible.remove(root) }
+    let i: u64 = 1
+    while i < records.len() && !records[i].is_empty() {
+        if records[i] == info { return false }
+        eligible.remove(records[i])
+        i += 2
+    }
+    if i >= records.len() || info == config.file { return false }
+    i += 1
+    let complete = true
+    while i < records.len() {
+        let path = records[i]
+        let digest = records[i+1]
+        i += 2
+        if !eligible.contains(path) || !std.sys.Fs.exists(path)? { continue }
+        let file = std.sys.Fs.lstat(path)?
+        if file.kind != .File || digest.len() < 64 || !std.text.is_char_boundary(digest,64) ||
+            !file_digest_matches(path,digest[0..64]) {
+            std.sys.Stdio.eprintln("tsb: preserving modified output '$path'")
+            complete = false
+            continue
+        }
+        if dry || verbose { std.sys.Stdio.write_out("$path\n")? }
+        if !dry { std.sys.Fs.remove(path)? }
+    }
+    if complete {
+        if dry || verbose { std.sys.Stdio.write_out("$info\n")? }
+        if !dry { std.sys.Fs.remove(info)? }
+    }
+    complete
+}

@@ -131,6 +131,25 @@ polls file metadata, root discovery and effective project options. It backs
 off to one poll per second when idle. Interrupt it with Ctrl+C. Each change
 currently triggers a fresh project check.
 
+## Project references
+
+Use `./tsb -b` for a solution with a top-level `references` array. Mark
+dependencies with `"composite": true` to emit declarations and incremental
+build information. Referenced source files resolve to their declaration
+outputs. The build checks for cycles and stops at the first failed project.
+
+```sh
+./tsb -b path/to/solution --dry
+./tsb -b path/to/solution --verbose
+./tsb -b path/to/solution --force
+./tsb -b path/to/solution --clean --dry
+```
+
+`--clean` removes matching generated files for current roots. It preserves
+modified files, unrelated files and outputs missing from tsb's metadata.
+Preview the paths first with `--dry`. Combined build and watch mode is
+still pending.
+
 ## Diagnostics and inspection
 
 Diagnostics go to stderr.
