@@ -1136,3 +1136,42 @@ test('decorated static fields distinguish arrows and ordinary function receivers
     assert.equal(actual.includes('TS2816'),experimentalDecorators)
   }
 })
+
+test('private identifiers emit one brand and subclasses forward the public constructor', t => {
+  const source = `export class Box {
+    #amount: number;
+    constructor(public label: string, amount: number) { this.#amount = amount; }
+    #read() { return this.#amount; }
+    get amount(): number { return this.#read(); }
+    static accepts(item: object): item is Box { return #amount in item; }
+}
+export class Child extends Box { #amount = "own"; }
+export class Other { static #value = 1; }`
+  const p = project(t,{
+    'tsconfig.json':{compilerOptions:{target:'esnext',module:'esnext',strict:true,skipLibCheck:true,
+      declaration:true,outDir:'dist',noEmitOnError:true},files:['api.ts']},
+    'package.json':{type:'module'},
+    'api.ts':source,
+    'run.mjs':`const {Box,Child} = await import('./'+process.argv[2]+'/api.js');
+      const item = new Child("book", 42);
+      console.log(item.label, item.amount, Box.accepts(item), Box.accepts({}));`
+  })
+  p.run(tsb,['-p','.'])
+  p.run(tsc,['-p','.', '--outDir','ref'])
+  const api = p.read('dist/api.d.ts')
+  assert.equal(api,p.read('ref/api.d.ts').replaceAll('\r\n','\n'))
+  assert.equal((api.match(/#private;/g)??[]).length,3)
+  assert.doesNotMatch(api,/#amount|#read|#value/)
+  for (const out of ['ref','dist']) assert.equal(p.run(process.execPath,['run.mjs',out]).stdout,'book 42 true false\n')
+  const use = 'import { Box, Child } from "./api"; const b: Box = new Child("x",1);'
+  const q = project(t,{
+    'api.d.ts':api, 'use.ts':use,
+    'tsconfig.json':{compilerOptions:{target:'esnext',lib:['es2015'],module:'esnext',strict:true,noEmit:true},
+      files:['use.ts']}
+  })
+  for (const compiler of [tsb,tsc]) q.run(compiler,['-p','.'])
+  q.write('use.ts',use+'\nconst fake: Box = {label:"bad", amount:0};')
+  const bad = q.run(tsb,['-p','.'],2)
+  assert.match(bad.stderr, /TS2741.*'#private'/)
+  assert.equal(bad.stderr,q.run(tsc,['-p','.', '--pretty','false'],2).stdout)
+})

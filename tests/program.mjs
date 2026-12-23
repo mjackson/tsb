@@ -365,3 +365,16 @@ test('forwarding an optional argument selects the correct overload and preserves
     const n = numeric(input);
     const bad = numeric(missing);`
 }))
+
+test('a subclass without a constructor forwards constraints and visibility from the base', () => compare({
+  'model.ts':`export class Box<T> { constructor(public value: T) {} }
+    export class Secret { private constructor(label: string) {} }
+    export class Protected { protected constructor(id: number) {} }`,
+  'app.ts':`import {Box,Secret,Protected} from "./model";
+    class TextBox extends Box<string> {}
+    class Invalid extends Secret {}
+    class Hidden extends Protected {}
+    const good = new TextBox("ok");
+    const bad = new TextBox(2);
+    const hidden = new Hidden(1);`
+}))
