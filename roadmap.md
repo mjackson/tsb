@@ -36,15 +36,15 @@ services such as completion and rename can build on the compiler separately.
 
 | Area | Result | What the comparison covers |
 | --- | ---: | --- |
-| Blood | 268/268 | Unit and property tests, plus a clean check and lint run |
+| Blood | 273/273 | Unit and property tests, plus a clean check and lint run |
 | Scanner | 55/55 | Token, lexical diagnostic and focused scanner checks |
 | Parser | 894/894 | 819 parser fixtures, 44 async arrow fixtures and 31 type fixtures with interpolation |
 | JSX parser | 209/209 | 3 TSX type fixtures and 206 of 206 JSX fixtures, including all virtual files |
 | Binder | 1,292/1,292 | File-local symbol tables and binding diagnostics |
 | Full corpus front end | 11,895/13,213 | 15,999 of 17,469 virtual sources matched both parser and binder |
-| Checker | 652/845 | 643/836 single-file and 9/9 multi-file configurations |
-| Additional semantic checks | 372/790 | Class, interface and control-flow suites, including 151 matches with empty traces |
-| Program | 37/37 | Additional project comparisons against one tsgo program per case |
+| Checker | 653/845 | 644/836 single-file and 9/9 multi-file configurations |
+| Additional semantic checks | 409/790 | Class, interface and control-flow suites, including 153 matches with empty traces |
+| Program | 38/38 | Additional project comparisons against one tsgo program per case |
 | Standard libraries | 116/116 | Parser and binder comparisons for every bundled declaration file |
 | Project CLI | 48/48 | Configuration, runtime behavior, diagnostics, source maps and error handling |
 | Single-file compilation | 44/44 | Selected diagnostics and emitted JavaScript baselines |
@@ -52,7 +52,7 @@ services such as completion and rename can build on the compiler separately.
 These suites overlap. Their counts cannot be added to estimate compiler
 completion. The [checker comparison](tests/checker.mjs) requires matching
 diagnostic codes and byte ranges, plus displayed types and ranges of named
-variables. It leaves **157 mismatches and 36 incomplete checks** among the
+variables. It leaves **156 mismatches and 36 incomplete checks** among the
 845 configurations. All 844 fixtures run, including the three TSX cases.
 One fixture runs with both strictness settings. Diagnostic wording, every expression type,
 and executable behavior need separate verification.
@@ -117,7 +117,7 @@ progress to EOF or a controlled limit without crashes or silent truncation.
 - [x] Implement indexed access, `keyof`, mapped and conditional types,
   `infer`, template literal types, key remapping and string intrinsics.
 - [x] Grow the protected single-file matches from 303 to 463, 572, 592, 610,
-  614, 622, 629, 640 and [643](tests/checker-passing.txt). Require all nine eligible projects.
+  614, 622, 629, 640 and [644](tests/checker-passing.txt). Require all nine eligible projects.
 - [ ] Finish recursive assignability, subtype and identity relations,
   discriminated unions, weak types, variance and overload compatibility.
 - [ ] Complete contextual typing, inference across multiple arguments,
@@ -139,12 +139,14 @@ progress to EOF or a controlled limit without crashes or silent truncation.
   lexical class access for private identifiers and protected members.
 - [x] Check reads of later fields and parameter properties in initializers
   and static blocks. Account for native field order in ES2022 and later.
+- [x] Check private identifier scope, shadowing, conflicting modifiers,
+  method writes, invalid destructuring and private-name membership tests.
 - [ ] Finish class initialization, polymorphic `this`, accessibility,
   overrides, abstract members, iteration, generators and async functions.
 - [ ] Match diagnostic codes, spans, wording, ordering and related information
   under each compiler option. Add focused Blood tests for every fix.
 
-**Acceptance check.** Resolve the 193 outstanding configurations, verify all
+**Acceptance check.** Resolve the 192 outstanding configurations, verify all
 844 type fixtures and expand to checker cases outside `conformance/types`.
 
 ## 4. Finish the program and standard library
@@ -341,7 +343,7 @@ a source checkout, Go or Node.js installed.
 ## 9. Prove compatibility continuously
 
 - [x] Add `make verify` and [guarded Blood verification](tools/verify.mjs).
-  Run each of nine Tape properties for 1,024 seeds and each of the 259
+  Run each of nine Tape properties for 1,024 seeds and each of the 264
   native tests with release optimization and guarded allocations.
 - [x] [Compare the full compiler and conformance corpus](tests/corpus.mjs)
   for syntax trees and local binding. Use the pinned runner to split virtual

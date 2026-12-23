@@ -276,3 +276,19 @@ test('static blocks see imports, earlier bindings and later method declarations'
     }
     const observed = result;`
 }))
+
+test('private declarations, brand tests and method writes report precise spans', () => compare({
+  'api.ts':`export class Box {
+      #n = 1;
+      #reset() {}
+      read(value: object) {
+        if (#n in value) { const n = value.#n; }
+        this.#reset = () => {};
+        delete this.#n;
+      }
+    }`,
+  'app.ts':`import {Box} from "./api";
+    const box = new Box();
+    const bad = box.#n;
+    const invalid = { #key: 3 };`
+}))
