@@ -1826,3 +1826,48 @@ export const n: number = extra;`
   assert.match(p.run(tsb, ['-p', '.'], 1).stderr, /allowImportingTsExtensions/)
   assert.match(p.run(tsc, ['-p', '.', '--pretty', 'false'], 2).stdout, /TS5096/)
 })
+
+test('react-jsxdev, react-native, removeComments, sourceRoot and mapRoot match tsgo', t => {
+  const p = project(t, {
+    'package.json': {type: 'module'},
+    'tsconfig.json': {compilerOptions: {
+      jsx: 'react-jsxdev', jsxImportSource: 'myjsx', module: 'esnext', rootDir: 'src', outDir: 'dist',
+      strict: true, skipLibCheck: true, removeComments: true, sourceMap: true,
+      sourceRoot: 'https://src.example/', mapRoot: 'https://maps.example/'
+    }, files: ['src/view.tsx']},
+    'node_modules/myjsx/package.json': {
+      name: 'myjsx', type: 'module',
+      exports: {'./jsx-dev-runtime': {types: './dev.d.ts', default: './dev.js'}}
+    },
+    'node_modules/myjsx/dev.d.ts': `export const Fragment: unique symbol;
+export function jsxDEV(type: any, props: any, key: any, isStatic: boolean, source: any, self: any): any;
+export namespace JSX { interface IntrinsicElements { div: { id?: string; children?: any }; span: { children?: any } } }`,
+    'node_modules/myjsx/dev.js': `export const Fragment = Symbol('Fragment');
+export function jsxDEV(type, props, key, isStatic, source) { return { type, props, key, isStatic, line: source.lineNumber, col: source.columnNumber }; }`,
+    'src/view.tsx': `// top comment
+export const el = /* mid */ <div id="x"><span>1</span><span>2</span></div>;
+console.log(JSON.stringify(el));`
+  })
+  p.run(tsb, ['-p', '.'])
+  p.run(tsc, ['-p', '.', '--outDir', 'ref'])
+  const actualJs = p.read('dist/view.js')
+  assert.ok(!actualJs.includes('top comment') && !actualJs.includes('mid'))
+  assert.ok(actualJs.includes('//# sourceMappingURL=https://maps.example/view.js.map'))
+  const actualMap = JSON.parse(p.read('dist/view.js.map'))
+  const refMap = JSON.parse(p.read('ref/view.js.map'))
+  assert.equal(actualMap.sourceRoot, 'https://src.example/')
+  assert.equal(actualMap.sourceRoot, refMap.sourceRoot)
+  assert.equal(p.run(process.execPath, ['dist/view.js']).stdout, p.run(process.execPath, ['ref/view.js']).stdout)
+
+  // react-native preserves JSX syntax into a .js file matching tsgo.
+  const rn = project(t, {
+    'tsconfig.json': {compilerOptions: {jsx: 'react-native', module: 'esnext', rootDir: 'src', outDir: 'dist', strict: true, skipLibCheck: true},
+      files: ['src/jsx.d.ts', 'src/view.tsx']},
+    'src/jsx.d.ts': 'declare namespace JSX { interface IntrinsicElements { div: { id?: string; children?: any }; span: { children?: any } } }',
+    'src/view.tsx': 'export const el = <div id="x"><span>1</span></div>;'
+  })
+  rn.run(tsb, ['-p', '.'])
+  rn.run(tsc, ['-p', '.', '--outDir', 'ref'])
+  assert.ok(rn.read('dist/view.js').includes('<div id="x">'))
+  assert.ok(rn.read('ref/view.js').includes('<div id="x">'))
+})
