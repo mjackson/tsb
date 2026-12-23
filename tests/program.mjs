@@ -265,3 +265,14 @@ test('private identifiers and static fields retain the declaring class across fi
     const size = Child.lengthOfName();
     const bad = new Child().#x;`
 }))
+
+test('static blocks see imports, earlier bindings and later method declarations', () => compare({
+  'dep.ts':'export const initial: number = 42;',
+  'app.ts':`import {initial} from "./dep";
+    let result: number;
+    class Store {
+      static { result = Store.normalize(initial); }
+      static normalize(n: number): number { return n; }
+    }
+    const observed = result;`
+}))
