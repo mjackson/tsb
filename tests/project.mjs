@@ -101,6 +101,10 @@ for (const [label, text] of Object.entries({
     }
     const read = (x: Shape) => x.area();
     console.log(read(new Square(3)));`,
+  'enum arithmetic, forward and reverse mappings': `
+    export enum Status { Zero, Value = 6 * 7, Next, Tag = 'ok', Also = Tag, Both = (1 << 6) | 1 }
+    enum Other { Copy = Status.Value, Next }
+    console.log(Status.Zero, Status[42], Status.Next, Status.Tag, Status.Also, Status.Both, Other[43]);`,
   'binding patterns and default arguments': `
     const fn = ({ a, b = 3 }: {a:number; b?:number}, ...rest: number[]) => [a, b, ...rest];
     let [first, ...others]: number[] = fn({a: 2}, 4, 6);
@@ -206,7 +210,7 @@ for (const inline of [false, true]) {
 test('unsupported runtime transforms prevent publishing any planned file', t => {
   const p = project(t, {
     'tsconfig.json': { compilerOptions: {outDir: 'dist'}, files: ['a.ts', 'b.ts'] },
-    'a.ts': 'export const a = 1;', 'b.ts': 'export enum State { Active, Inactive }'
+    'a.ts': 'export const a = 1;', 'b.ts': 'export namespace State { export const active = true; }'
   })
   assert.match(p.run(tsb, ['-p', '.'], 3).stderr, /b\.ts/)
   assert.ok(!existsSync(join(p.cwd, 'dist/a.js')))

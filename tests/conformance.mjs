@@ -11,7 +11,7 @@ const oracle = process.argv[2] === '--oracle'
 const binary = resolve(oracle ? '.cache/oracle/node_modules/.bin/tsc' : 'tsb')
 
 const scannerPending = new Set([
-  'scanner10.1.1-8gs', 'scannerAdditiveExpression1', 'scannerClass2', 'scannerEnum1',
+  'scanner10.1.1-8gs', 'scannerAdditiveExpression1', 'scannerClass2',
   'scannerImportDeclaration1', 'scannerS7.2_A1.5_T2', 'scannerS7.3_A1.1_T2',
   'scannerS7.6_A4.2_T1', 'scannerUnexpectedNullCharacter1', 'scannertest1',
 ])
