@@ -153,6 +153,13 @@ inputs are reported separately. After a build, use
 to remove passing cases. Reference output is cached under `.cache` by
 upstream revision, adapter contents, filename, input and compiler options.
 
+## Standard library tests
+
+`make libraries` reads all 116 bundled `lib*.d.ts` files from the pinned Git
+tree. The [runner](../tests/libraries.mjs) compares complete parser traces
+and file-local binder tables, including diagnostics, against the Go
+adapters. This checks the front end independently of semantic checking.
+
 ## Program tests
 
 `make program` checks multiple files together. The [runner](../tests/program.mjs)

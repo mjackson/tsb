@@ -36,3 +36,7 @@ bench:
 .PHONY: program
 program: build
 	node tests/program.mjs
+
+.PHONY: libraries
+libraries: build
+	node tests/libraries.mjs

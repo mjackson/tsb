@@ -68,6 +68,7 @@ make scanner       # compare token streams with the pinned Go scanner
 make parser        # compare syntax trees and parse errors against TypeScript
 make binder        # compare symbol tables and binder errors against TypeScript
 make checker       # compare diagnostics and variable types with TypeScript
+make libraries     # compare parsing and binding of all 116 standard library files
 make program       # compare multi-file checks against a single tsgo program
 make conformance   # compare compiler diagnostics and emitted JavaScript
 make oracle        # use npm to verify the same cases against tsc 7.1.2
