@@ -204,6 +204,7 @@ Node dependency.
 ```sh
 make verify        # run the full local compatibility and package checks
 make verify-blood  # run seeded properties and guarded native release tests
+make corpus        # compare syntax and symbols across the pinned corpus
 make scanner       # compare token streams with the pinned Go scanner
 make parser        # compare syntax trees and parse errors against TypeScript
 make binder        # compare symbol tables and binder errors against TypeScript

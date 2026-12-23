@@ -53,8 +53,10 @@ export function buildReference(name) {
     execFileSync('tar', ['-xf', archive, '-C', root])
     rmSync(archive)
   }
-  copyFileSync('tests/' + name + '.go', join(cwd, name + '.go'))
-  execFileSync('go', ['build', '-o', binary, name + '.go'], { cwd, stdio: 'inherit' })
+  const adapters = [name + '.go']
+  if (['parser','binder','corpus'].includes(name)) adapters.push('traces.go')
+  for (const source of adapters) copyFileSync(join('tests',source), join(cwd,source))
+  execFileSync('go', ['build', '-o', binary, ...adapters], { cwd, stdio: 'inherit' })
   return binary
 }
 

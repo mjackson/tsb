@@ -49,6 +49,35 @@ Read the counts printed by each phase and see the [roadmap](../roadmap.md)
 for the outstanding cases. Performance runs are separate so test activity
 does not compete with benchmark processes.
 
+## Full front-end corpus
+
+`make corpus` runs the pinned compiler and conformance suites through
+[Microsoft's fixture splitter](../tests/corpus.go). The Go oracle and the
+[Blood test entry point](../tests/corpus.blood.in) exchange batches to
+avoid launching two processes per virtual file. The adapters use the same
+syntax and binder traces as the focused suites. Paths, options, directory
+and link metadata stay in memory. No fixture paths are written to the host
+and no test program or content mapper is executed.
+
+All 13,213 pinned input files are accounted for. At the initial comparison,
+15,888 parser traces and 15,903 binder traces matched across 17,469 script
+files. Both matched for 15,318 scripts. Another 813 virtual files are
+non-script inputs such as package manifests, configuration and mapper
+sources. Twelve fixtures have only non-script inputs. The invalid UTF-8
+regex fixture cannot be represented by a Blood string. Neither those
+fixtures nor three controlled nesting limits count as passes.
+
+Inspect `.cache/corpus/latest.json` for per-file results and the first differing
+record. Use `BLOOD=.cache/blood node tests/corpus.mjs --details` to print
+differences. After reviewing new matches run with `--record` to update
+[the outstanding cases](../tests/corpus-pending.json). The manifest records
+one character per script in fixture order. A dot matches both phases,
+`P` differs in parsing, `B` in binding, `X` in both and `L` reached a controlled
+limit. An omitted fixture with script inputs must match throughout.
+A regression, process failure or changed inventory fails the run even
+when recording. This comparison runs once per virtual file. Configurations,
+project linking, type checks and output comparisons require separate runs.
+
 ## Scanner tests
 
 `make scanner` runs [a differential test](../tests/scanner.mjs) against the
