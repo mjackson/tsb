@@ -687,3 +687,54 @@ test('automatic JSX chooses helpers, preserves keys and avoids collisions with u
   assert.match(result,/many/)
   assert.match(result,/ok/)
 })
+
+test('CommonJS live imports, shorthand properties, unbound calls and re-exports match tsgo', t => {
+  const files = {
+    'package.json': {type:'commonjs'},
+    'tsconfig.json': {compilerOptions:{module:'commonjs',target:'es2022',rootDir:'src',outDir:'dist',
+      strict:true,noEmitOnError:true,sourceMap:true,skipLibCheck:true}, include:['src/**/*']},
+    'src/state.ts':[
+      'export let count = 0;',
+      'export function increment(this: void) { console.log(this === undefined); count++; }',
+      'export default function double(n: number) { return n * 2; }',
+      'export enum Status { Running, Done }'
+    ].join('\n'),
+    'src/index.ts':[
+      "import twice, { count as n, increment, Status } from './state.js';",
+      "import * as state from './state.js';",
+      "import type { Nothing } from './types.js';",
+      'const __tsb_mod1 = "user";',
+      'function shadow(n: string) { return n; }',
+      'const snapshot = { n };',
+      'increment();',
+      'console.log(twice(n), snapshot.n, state.count, Status.Done, shadow(__tsb_mod1));',
+      'export { n };',
+      "export * from './state.js';",
+      "export { default as scale } from './state.js';"
+    ].join('\n'),
+    'src/types.ts':'export interface Nothing {}',
+    'run.cjs':"const api = require('./'+process.argv[2]+'/index.js'); api.increment(); console.log(api.n,api.count,api.scale(api.count));"
+  }
+  const p = project(t,files)
+  p.run(tsb,['-p','.'])
+  p.run(tsc,['-p','.', '--outDir','ref'])
+  const expected = p.run(process.execPath,['run.cjs','ref']).stdout
+  // The second invocation is a method call on the exported namespace.
+  assert.equal(expected,'true\n2 0 1 1 user\nfalse\n2 2 4\n')
+  assert.equal(p.run(process.execPath,['run.cjs','dist']).stdout,expected)
+  assert.doesNotMatch(p.read('dist/index.js'),/types\.js/)
+  assert.equal(JSON.parse(p.read('dist/index.js.map')).file,'index.js')
+})
+
+test('explicit CommonJS files use .cjs and support import and export assignments', t => {
+  const p = project(t,{
+    'tsconfig.json':{compilerOptions:{target:'esnext',module:'commonjs',strict:true,
+      noEmitOnError:true,skipLibCheck:true,declaration:true,rootDir:'src',outDir:'dist'},files:['src/main.cts']},
+    'src/main.cts':"import twice = require('./twice.cjs'); console.log(twice(21));",
+    'src/twice.cts':'function twice(x: number) { return x * 2; } export = twice;'
+  })
+  p.run(tsb,['-p','.'])
+  p.run(tsc,['-p','.', '--outDir','ref'])
+  for (const dir of ['dist','ref']) assert.equal(p.run(process.execPath,[dir+'/main.cjs']).stdout,'42\n')
+  assert.equal(p.read('dist/twice.d.cts'), p.read('ref/twice.d.cts'))
+})

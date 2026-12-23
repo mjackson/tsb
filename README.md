@@ -102,8 +102,13 @@ Project builds use the standard library graph for the configured target.
 The default target is ES2026. A source checkout needs `make libraries` once. Use `--lib` to override the graph or `--noLib` to
 supply your own global definitions. Use `--traceResolution` to inspect imports.
 
+Set `"module": "commonjs"` for CommonJS output. Explicit `.cts` files
+produce `.cjs` and `.mts` files produce `.mjs`. Initial support covers
+named, default and namespace imports, live exports, re-exports and
+`import = require()` / `export =`. Cycles and interop need wider testing.
+
 Project emit preserves modern JavaScript syntax. Target-specific lowering,
-CommonJS, full module resolution modes and many compiler
+full module resolution modes and many compiler
 options are still missing. Unknown compiler options produce an error.
 Use `--transpile FILE.ts` for modern JavaScript on stdout without type checking.
 The original single-file command `tsb FILE.ts` checks and prints a narrower
