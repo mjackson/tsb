@@ -935,3 +935,37 @@ test('exactOptionalPropertyTypes distinguishes omission from explicit undefined'
   for (const binary of [tsb,tsc]) p.run(binary,['-p','.'])
   assert.match(p.run(tsb,['-p','.', '--exactOptionalPropertyTypes','--strictNullChecks=false'],1).stderr,/strictNullChecks/)
 })
+
+test('quoted module names execute through re-exports in ESM and CommonJS', t => {
+  for (const module of ['esnext','commonjs']) {
+    const p = project(t,{
+      'package.json': {type:module === 'esnext' ? 'module' : 'commonjs'},
+      'tsconfig.json': {compilerOptions:{module,target:'es2022',rootDir:'src',outDir:'dist',
+        strict:true,noEmitOnError:true,skipLibCheck:true},include:['src/**/*.ts']},
+      'src/value.ts':'const n = 42; export {n as "odd key"};',
+      'src/relay.ts':'export {"odd key" as "new key"} from "./value.js";',
+      'src/app.ts':'import {"new key" as x} from "./relay.js"; console.log(x);'
+    })
+    p.run(tsc,['-p','.', '--outDir','ref'])
+    p.run(tsb,['-p','.'])
+    const expected = p.run(process.execPath,['ref/app.js']).stdout
+    assert.equal(expected,'42\n')
+    assert.equal(p.run(process.execPath,['dist/app.js']).stdout,expected)
+  }
+})
+
+test('runtime import attributes survive ESM emit and are rejected for CommonJS', t => {
+  const p = project(t, {
+    'tsconfig.json': {compilerOptions:{module:'esnext',target:'esnext',outDir:'dist',skipLibCheck:true,
+      noEmitOnError:true},files:['app.ts']},
+    'app.ts': 'import "./side.js" with { type: "demo" };',
+    'side.ts':'console.log("loaded");'
+  })
+  p.run(tsb,['-p','.'])
+  p.run(tsc,['-p','.', '--outDir','ref'])
+  assert.equal(p.read('dist/app.js').trim(),p.read('ref/app.js').trim())
+  const args = ['-p','.', '--module','commonjs']
+  const result = p.run(tsb,args,2)
+  assert.match(result.stderr,/TS2823/)
+  assert.equal(result.stderr,p.run(tsc,[...args,'--pretty','false'],1).stdout)
+})

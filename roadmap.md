@@ -36,16 +36,16 @@ services such as completion and rename can build on the compiler separately.
 
 | Area | Result | What the comparison covers |
 | --- | ---: | --- |
-| Blood | 224/224 | Unit and property tests, plus a clean check and lint run |
+| Blood | 227/227 | Unit and property tests, plus a clean check and lint run |
 | Scanner | 55/55 | Token, lexical diagnostic and focused scanner checks |
 | Parser | 894/894 | 819 parser fixtures, 44 async arrow fixtures and 31 type fixtures with interpolation |
 | JSX parser | 209/209 | 3 TSX type fixtures and 206 of 206 JSX fixtures, including all virtual files |
 | Binder | 1,292/1,292 | File-local symbol tables and binding diagnostics |
-| Full corpus front end | 11,681/13,213 | 15,704 of 17,469 virtual sources matched both parser and binder |
+| Full corpus front end | 11,731/13,213 | 15,812 of 17,469 virtual sources matched both parser and binder |
 | Checker | 649/845 | 640/836 single-file and 9/9 multi-file configurations |
-| Program | 28/28 | Additional project comparisons against one tsgo program per case |
+| Program | 31/31 | Additional project comparisons against one tsgo program per case |
 | Standard libraries | 116/116 | Parser and binder comparisons for every bundled declaration file |
-| Project CLI | 40/40 | Configuration, runtime behavior, diagnostics, source maps and error handling |
+| Project CLI | 42/42 | Configuration, runtime behavior, diagnostics, source maps and error handling |
 | Single-file compilation | 44/44 | Selected diagnostics and emitted JavaScript baselines |
 
 These suites overlap. Their counts cannot be added to estimate compiler
@@ -190,6 +190,9 @@ diagnostics, syntax errors and incomplete-check reporting.
   and `--listFiles`.
 - [x] Resolve [installed packages](src/program/packages.blood), conditional
   exports, wildcard subpaths, self-references, import aliases and `@types` fallback.
+- [x] Link quoted import and export names through re-exports in ESM and
+  CommonJS. Preserve runtime import attributes in ESM and resolve type-only
+  requests with separate `import` and `require` conditions in the same file.
 - [x] Follow leading triple-slash path references through the program graph,
   including relative declaration files and missing-file diagnostics.
 - [x] Resolve qualified import aliases against nested namespace exports
@@ -315,7 +318,7 @@ a source checkout, Go or Node.js installed.
 ## 9. Prove compatibility continuously
 
 - [x] Add `make verify` and [guarded Blood verification](tools/verify.mjs).
-  Run each of seven Tape properties for 1,024 seeds and each of the 217
+  Run each of seven Tape properties for 1,024 seeds and each of the 220
   native tests with release optimization and guarded allocations.
 - [x] [Compare the full compiler and conformance corpus](tests/corpus.mjs)
   for syntax trees and local binding. Use the pinned runner to split virtual

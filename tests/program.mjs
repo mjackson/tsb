@@ -173,3 +173,31 @@ test('inherited accessor reads and writes use different types', () => compare({
   'lib.d.ts': 'interface Base { get value(): number; set value(x: string | number); } interface Child extends Base {} declare const child: Child;',
   'main.ts': 'child.value = "4"; const n = child.value; child.value = true;'
 }))
+
+test('quoted names survive an intermediate re-export', () => compare({
+  'source.ts':'const a = 42; export {a as "odd key"};',
+  'relay.ts':'export {"odd key" as "new key"} from "./source.js";',
+  'use.ts':'import {"new key" as answer} from "./relay.js"; const n = answer; const bad: string = n;'
+}, ['use.ts']))
+
+test('one package can supply both import and require declarations', () => compare({
+  'use.ts':[
+    'import type {T as Str} from "pkg" with {"resolution-mode": "import"};',
+    'type Num = import("pkg", {with: {"resolution-mode": "require"}}).T;',
+    'declare const s: Str; declare const n: Num;',
+    'const a = s.value; const b = n.value; const bad: string = n.value;'
+  ].join('\n'),
+  'node_modules/pkg/package.json': JSON.stringify({exports:{'.':{import:'./esm.mjs',require:'./cjs.cjs'}}}),
+  'node_modules/pkg/esm.d.mts':'export interface T {value:string}',
+  'node_modules/pkg/cjs.d.cts':'export interface T {value:number}'
+}, ['use.ts']))
+
+test('resolution mode and import attribute diagnostics preserve spans', () => compare({
+  'use.ts':[
+    'import {x} from "./source.js" with {"resolution-mode": "import"};',
+    'export type {T} from "./source.js" with {"resolution-mode": "invalid"};',
+    'type Bad = import("./source.js", {with: {"resolution-mode": "bad"}}).T;',
+    'const kind = "x"; import "./source.js" with {type: kind};'
+  ].join('\n'),
+  'source.ts':'export const x = 1; export type T = number;'
+}, ['use.ts']))
