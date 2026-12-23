@@ -35,7 +35,7 @@ services such as completion and rename can build on the compiler separately.
 
 | Area | Result | What the comparison covers |
 | --- | ---: | --- |
-| Blood | 201/201 | Unit and property tests, plus a clean check and lint run |
+| Blood | 204/204 | Unit and property tests, plus a clean check and lint run |
 | Scanner | 55/55 | Token, lexical diagnostic and focused scanner checks |
 | Parser | 894/894 | 819 parser fixtures, 44 async arrow fixtures and 31 type fixtures with interpolation |
 | JSX parser | 197/209 | 3 TSX type fixtures and 194 of 206 JSX fixtures, including all virtual files |
@@ -43,13 +43,13 @@ services such as completion and rename can build on the compiler separately.
 | Checker | 641/845 | 632/836 single-file and 9/9 multi-file configurations |
 | Program | 28/28 | Additional project comparisons against one tsgo program per case |
 | Standard libraries | 116/116 | Parser and binder comparisons for every bundled declaration file |
-| Project CLI | 30/30 | Configuration, runtime behavior, diagnostics, source maps and error handling |
+| Project CLI | 31/31 | Configuration, runtime behavior, diagnostics, source maps and error handling |
 | Single-file compilation | 44/44 | Selected diagnostics and emitted JavaScript baselines |
 
 These suites overlap. Their counts cannot be added to estimate compiler
 completion. The [checker comparison](tests/checker.mjs) requires matching
 diagnostic codes and byte ranges, plus displayed types and ranges of named
-variables. It leaves **166 mismatches and 38 incomplete checks** among the
+variables. It leaves **168 mismatches and 36 incomplete checks** among the
 the 845 configurations. All 844 fixtures run, including the three TSX cases.
 One fixture runs with both strictness settings. Diagnostic wording, every expression type,
 and executable behavior need separate verification.
@@ -226,7 +226,10 @@ and diagnostics. Test resolution both on disk and in a virtual filesystem.
   classes with direct `super()` calls. Check properties before constructor bodies.
 - [ ] Transform computed and const enums, namespaces, remaining constructor
   patterns, class fields, decorators and metadata.
-- [ ] Implement module emit and interop, JSX runtimes, target-specific
+- [x] Lower JSX to classic factory calls, including custom factories,
+  fragments, imported components, spreads and embedded expressions.
+  Compare evaluation order and generated program output with tsgo.
+- [ ] Implement module emit and interop, automatic JSX runtimes, target-specific
   downlevel transforms and helper management. Preserve evaluation order,
   receiver binding and side effects.
 - [ ] Produce external and inline source maps with correct source locations,

@@ -78,8 +78,10 @@ diagnostics. Set `outDir` to keep generated files separate from the inputs.
 A leading `// @ts-check` or `// @ts-nocheck` overrides the file's JS checking
 setting. Support for JSDoc and CommonJS conventions is partial.
 
-For TSX, set `"jsx": "preserve"` to check component attributes and emit
-`.jsx` files for a separate JSX transform.
+For TSX, set `"jsx": "preserve"` to emit `.jsx` for a separate transform.
+Use `"jsx": "react"` for JavaScript factory calls. The defaults are
+`React.createElement` and `React.Fragment`. Override them with `jsxFactory`
+and `jsxFragmentFactory`. `--transpile FILE.tsx` uses the classic defaults.
 
 For a package build, add `--declaration` to emit types alongside JavaScript.
 To generate only declarations and their maps in a separate directory, run

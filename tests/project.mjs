@@ -607,3 +607,43 @@ test('preserved TSX keeps elements and checks imported component attributes', t 
   assert.equal(actual.match(/view.tsx\(2,\d+\): error TS2322/)?.[0],expected.match(/view.tsx\(2,\d+\): error TS2322/)?.[0])
   assert.match(actual,/error TS2322/)
 })
+
+test('a classic JSX factory preserves imported components, spreads and child evaluation order', t => {
+  const p = project(t, {
+    'package.json': {type:'module'},
+    'tsconfig.json': {compilerOptions:{
+      jsx:'react',jsxFactory:'h',jsxFragmentFactory:'Fragment',module:'esnext',target:'esnext',
+      strict:true,skipLibCheck:true,sourceMap:true,rootDir:'src',outDir:'dist',noEmitOnError:true
+    },include:['src/**/*']},
+    'src/elements.d.ts': 'declare namespace JSX { interface Element {} interface IntrinsicElements { div: any; span: any; } }',
+    'src/paint.ts': [
+      'export function Fragment(props: any): any { return props; }',
+      'export function h(type: any, props: any, ...children: any[]): any {',
+      '  return [typeof type === "string" ? type : type.name, props, ...children];',
+      '}',
+      'export function Leaf(props: { value: number }): JSX.Element { return props; }'
+    ].join('\n'),
+    'src/main.tsx': [
+      'import { h, Fragment, Leaf } from "./paint.js";',
+      'function trace(x: number) { console.log(x); return x; }',
+      'const shared = { mode: "quiet" };',
+      'const tree = <>',
+      '  <div title="A &amp; B" enabled {...shared} count={trace(1)}>',
+      '    <Leaf value={trace(2) as number} />',
+      '    <span> hello',
+      '       world &#x1f4a1; </span>',
+      '    {/* hidden */}',
+      '    {trace(3)}',
+      '  </div>',
+      '</>;',
+      'console.log(JSON.stringify(tree));'
+    ].join('\n')
+  })
+  p.run(tsb,['-p','.'])
+  p.run(tsc,['-p','.', '--outDir','ref'])
+  const result = p.run(process.execPath,['dist/main.js']).stdout
+  assert.equal(result,p.run(process.execPath,['ref/main.js']).stdout)
+  assert.match(result,/^1\n2\n3\n/)
+  assert.match(result,/hello world 💡/)
+  assert.match(result,/Leaf/)
+})
