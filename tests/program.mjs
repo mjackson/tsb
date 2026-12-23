@@ -661,3 +661,31 @@ test('generic await is deferred until substitution and preserves primitive bound
     const bad: Resolved<Promise<string>> = 5;
     async function other() { const v = await nested; return v; }`
 }))
+
+test('promise executors take their result type from annotations, returns and awaited expressions', () => compare({
+  'executor.ts': `interface Obj { key: "value"; }
+    async function read(): Promise<Obj> {
+      const obj: Obj = await new Promise(resolve => resolve({key: "value"}));
+      return new Promise(resolve => resolve({key: "value"}));
+    }
+    const one = Promise.resolve(3);
+    const two = Promise.resolve(one);
+    const done = Promise.resolve();
+    const failed = Promise.reject("no");
+    const empty = new Promise(resolve => resolve());
+    const val = new Promise<number>(resolve => resolve('bad'));
+    const typed: Promise<string> = new Promise(resolve => resolve('s'));
+    const nested: Awaited<Promise<Promise<string>>> = "foo";
+    async function unwrap<T>(p: Promise<T>) { return await p; }
+    const n = unwrap(one);
+    function shadow(Promise: new (n: number) => Obj) { const other = new Promise(3); }`
+}))
+
+test('a void callback context permits resolving an async promise without a value', () => compare({
+  'void.ts': `declare function run(f: () => void): void;
+    run(async () => { return new Promise((ok, fail) => { ok(); }); });
+    const callback: () => void = async () => new Promise(ok => ok());
+    const empty = new Promise<void>(resolve => resolve());
+    const invalid = new Promise<number>(resolve => resolve());
+    const typed: Promise<number> = new Promise(resolve => resolve('bad'));`
+}))
