@@ -44,7 +44,7 @@ services such as completion and rename can build on the compiler separately.
 | Full corpus front end | 11,988/13,213 | 16,104 of 17,469 virtual sources matched both parser and binder |
 | Checker | 661/845 | 652/836 single-file and 9/9 multi-file configurations |
 | Additional semantic checks | 677/1,156 | Classes, interfaces, control flow, enums, internal modules, async and generators, including 190 matches with empty traces |
-| Program | 67/67 | Additional project comparisons against one tsgo program per case |
+| Program | 69/69 | Additional project comparisons against one tsgo program per case |
 | Standard libraries | 116/116 | Parser and binder comparisons for every bundled declaration file |
 | Project CLI | 57/57 | Configuration, runtime behavior, diagnostics, source maps and error handling |
 | Single-file compilation | 44/44 | Selected diagnostics and emitted JavaScript baselines |
@@ -133,6 +133,9 @@ progress to EOF or a controlled limit without crashes or silent truncation.
   resolved values of their returns and unwrap nested promises and unions
   in `await`. Check top-level await with module syntax and compare generated
   declarations and execution with the pinned compiler.
+- [x] Reduce `Awaited<T>` after generic substitution and inspect structural
+  thenables. Diagnose non-callable fulfillment parameters and cycles
+  in the callback's value type.
 - [ ] Complete contextual typing, inference across multiple arguments,
   constraints and defaults, instantiation expressions and type predicates.
 - [x] Honor `exactOptionalPropertyTypes` in project settings and the checker

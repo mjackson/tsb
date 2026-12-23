@@ -631,3 +631,33 @@ test('await diagnostics use the enclosing function or namespace and the keyword 
       const sync = () => await read();
     }`
 }))
+
+test('await inspects structural thenables, invalid callbacks and recursive handlers', () => compare({
+  'handlers.ts': `interface Delay<T> { then(done: (value: T) => void): void }
+    interface Bad { then(handler: number): void }
+    interface Loop { then(handler: (value: Loop) => void): void }
+    interface Field { then: string }
+    declare const o: Delay<Promise<string>>, b: Bad, l: Loop, f: Field;
+    async function test() {
+      const s = await o;
+      const v = await b;
+      const z = await l;
+      const w = await f;
+    }
+    async function err() { return b; }
+    async function cycle() { return l; }
+    const t = err();
+    const u = cycle();
+    let a: Awaited<Bad>;
+    let obj: Awaited<Field>;`
+}))
+
+test('generic await is deferred until substitution and preserves primitive bounds', () => compare({
+  'generic.ts': `async function read<T>(p: Promise<T>) { const v = await p; return v; }
+    async function constrained<T extends string>(x: T) { const v = await x; return v; }
+    type Resolved<T> = Awaited<T>;
+    declare const nested: Promise<Promise<number> | undefined>;
+    const inner: Awaited<typeof nested> = 5;
+    const bad: Resolved<Promise<string>> = 5;
+    async function other() { const v = await nested; return v; }`
+}))

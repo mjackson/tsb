@@ -23,26 +23,111 @@ priv fn promise_of(mut c: Checker, ty: u64) -> u64 {
     add_type(mut c, Type { form: .Record, name: move name, generic_origin: origin, arguments: [ty] })
 }
 
-priv fn awaited_type(mut c: Checker, ty: u64, depth: u64 = 0) -> u64 {
-    if ty <= OBJECT || depth >= 64 { return ty }
-    if promise_payload(c,ty,true) is .Some(inner) { return awaited_type(mut c,inner,depth+1) }
-    let id = identity_type(c,ty)
-    if c.arena[id].form != .Union { return ty }
-    let parts = c.arena[id].parts.clone()
-    let changed = false
-    for part in mut parts {
-        let value = awaited_type(mut c,part,depth+1)
-        if part != value { changed = true }
-        part = value
+@derive(Copy, Eq)
+priv enum AwaitUse { Annotation, Operand, Return }
+
+priv struct AwaitWalk {
+    usage: AwaitUse
+    span: Span
+    active: Vec<u64> = []
+    resolved: Map<u64,u64> = Map.new()
+    reported: bool = false
+}
+
+priv fn awaited_type(mut c: Checker, ty: u64, usage: AwaitUse = .Annotation,
+    span: Span = Span { start: 0, end: 0 }) -> u64 {
+    if ty <= OBJECT { return ty }
+    let walk = AwaitWalk { usage, span }
+    unwrap_promise(mut c,ty,mut walk)
+}
+
+priv fn unwrap_promise(mut c: Checker, ty: u64, mut walk: AwaitWalk) -> u64 {
+    if ty <= OBJECT { return ty }
+    if walk.resolved.lookup(ty) is .Some(prior) { return prior }
+    if walk.active.contains(ty) {
+        if walk.span.end != 0 && !walk.reported {
+            c.errors.push(Diagnostic { span: walk.span, code: 1062,
+                message: "Type is referenced directly or indirectly in the fulfillment callback of its own 'then' method." })
+            walk.reported = true
+        }
+        return BAD
     }
-    if changed { union_of(mut c, parts) } else { ty }
+    if walk.active.len() >= 96 {
+        if c.unsupported.is_none() { c.unsupported = .Some(walk.span.start) }
+        return BAD
+    }
+    walk.active.push(ty)
+    let result = resolve_awaited(mut c,ty,mut walk)
+    let _ = walk.active.pop() ?? { return BAD }
+    walk.resolved.insert(ty,result)
+    result
+}
+
+// A structural thenable supplies its result through the first argument
+// to the fulfillment callback. Ignore null and undefined alternatives in
+// the callback type, as in a PromiseLike signature with an optional handler.
+priv fn fulfillment(c: Checker, handler: u64) -> Option<u64> {
+    let id = underlying(c,handler)
+    let t = c.arena[id]
+    if t.form == .Union {
+        for part in t.parts {
+            if !nullable(part) && c.arena[identity_type(c,part)].form == .Function { return fulfillment(c,part) }
+        }
+    }
+    if id == ANY { return .Some(ANY) }
+    if t.form != .Function { return .None }
+    if t.parameters.is_empty() { return .Some(UNKNOWN) }
+    .Some(t.parameters[0].ty)
+}
+
+priv fn resolve_awaited(mut c: Checker, ty: u64, mut walk: AwaitWalk) -> u64 {
+    if promise_payload(c,ty,true) is .Some(inner) { return unwrap_promise(mut c,inner,mut walk) }
+    let id = identity_type(c,ty)
+    let form = c.arena[id].form
+    if form == .Union {
+        let parts = c.arena[id].parts.clone()
+        let changed = false
+        for part in mut parts {
+            let value = unwrap_promise(mut c,part,mut walk)
+            if part != value { changed = true }
+            part = value
+        }
+        return if changed { union_of(mut c, parts) } else { ty }
+    }
+    // A generic return signature exposes Promise<T>. A local await can
+    // retain Awaited<T> until a caller substitutes a concrete argument.
+    if form == .Awaited { return if walk.usage == .Return { c.arena[id].base } else { ty } }
+    if form is .Parameter | .Indexed | .Conditional {
+        if walk.usage == .Return { return ty }
+        let bound = c.arena[id].base
+        if form == .Parameter && bound >= BOOLEAN && bound < OBJECT { return ty }
+        return add_type(mut c,Type { form: .Awaited, base: ty })
+    }
+    if !(form is .Record | .Intersection | .ClassValue | .Namespace) { return ty }
+    request_members(mut c,id)
+    let member = member_type(mut c,id,"then") ?? { return ty }
+    let method = underlying(c,member.ty)
+    if c.arena[method].form != .Function { return ty }
+    if !c.arena[method].parameters.is_empty() {
+        let handler = c.arena[method].parameters[0].ty
+        if fulfillment(c,handler) is .Some(value) { return unwrap_promise(mut c,value,mut walk) }
+    }
+    if walk.usage == .Annotation { return NEVER }
+    if walk.span.end != 0 && !walk.reported {
+        let operand = walk.usage == .Operand
+        let subject = if operand { "Type of 'await' operand" } else { "The return type of an async function" }
+        c.errors.push(Diagnostic { span: walk.span, code: if operand { 1320 } else { 1058 },
+            message: "$subject must either be a valid promise or must not contain a callable 'then' member." })
+        walk.reported = true
+    }
+    BAD
 }
 
 // The signature exposes Promise<T>. A return statement checks the value
 // produced after promise assimilation against T, even without an await.
 priv fn async_result(mut c: Checker, n: Node, result: u64) -> u64 {
     if result == BAD { return BAD }
-    let resolved = awaited_type(mut c,result)
+    let resolved = awaited_type(mut c,result,.Return)
     if promise_payload(c,result,false).is_none() {
         for child in n.children {
             if !annotation_node(child.kind) { continue }
@@ -56,7 +141,9 @@ priv fn async_result(mut c: Checker, n: Node, result: u64) -> u64 {
 
 priv fn return_value(mut c: Checker, n: Node) -> u64 {
     let ty = infer(mut c,n,c.return_context)
-    if c.async_body { awaited_type(mut c,ty) } else { ty }
+    if !c.async_body { return ty }
+    let anchor = c.async_site
+    awaited_type(mut c,ty,.Return,anchor)
 }
 
 @derive(Copy, Eq)
