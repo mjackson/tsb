@@ -34,7 +34,7 @@ services such as completion and rename can build on the compiler separately.
 
 | Area | Result | What the comparison covers |
 | --- | ---: | --- |
-| Blood | 158/158 | Unit and property tests, plus a clean check and lint run |
+| Blood | 161/161 | Unit and property tests, plus a clean check and lint run |
 | Scanner | 55/55 | Token, lexical diagnostic and focused scanner checks |
 | Parser | 894/894 | 819 parser fixtures, 44 async arrow fixtures and 31 type fixtures with interpolation |
 | Binder | 1,292/1,292 | File-local symbol tables and binding diagnostics |
@@ -137,6 +137,9 @@ type fixtures and expand to checker cases outside `conformance/types`.
   ES2015, array, DOM and ESNext iterator programs with tsgo.
 - [x] Under `--skipLibCheck`, [follow declaration dependencies](src/program/demand.blood)
   so unused standard library declarations can remain unprepared.
+- [x] Generate [indexes](src/program/library_index.blood) for large installed
+  libraries and parse reachable declarations under `skipLibCheck`. Verify
+  stale-index recovery and compare selected checks against unindexed builds.
 - [ ] Resolve members and signatures on demand. Preserve structural checks,
   overloads, inherited members, global queries and late augmentations.
   Test lazy and eager results against each other and tsgo.

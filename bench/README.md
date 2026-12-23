@@ -111,6 +111,8 @@ binary from the pinned TypeScript npm package. Both run with their default
 parallelism. Each application contains an entry point, an installed package
 and 8, 128 or 512 local modules. Both compilers check the same ES2015 and DOM
 libraries with `skipLibCheck` and emit ES modules with maps and embedded source.
+As in a regular installation, tsb can read the dependency indexes prepared by
+`make libraries`. Both compilers start each build without project caches.
 Before timing, the driver compares file lists and hashes, checks every map's
 sources, runs both outputs against a known answer and checks an intentional
 cross-file error. Whitespace and exact map segments can differ.

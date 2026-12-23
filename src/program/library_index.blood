@@ -1,0 +1,171 @@
+namespace tsb
+
+// Installed libraries can ship a dependency index. No AST or type IDs
+// survive the installation step. Check the original bytes on every build,
+// and use the ordinary parser if either input changes or is incomplete.
+priv const INDEX_VERSION: u64 = 1
+
+priv fn indexed_name(text: str, stmt: Node) -> Option<u64> {
+    if stmt.kind == .VariableStatement {
+        for list in stmt.children {
+            if list.kind != .VariableDeclarationList || list.children.len() != 1 { continue }
+            let decl = list.children[0]
+            if decl.children.is_empty() || decl.children[0].kind != .Identifier { return .None }
+            return .Some(std.hash.xxh64(spelling(text, decl.children[0]), 0))
+        }
+        return .None
+    }
+    if !(stmt.kind is .InterfaceDeclaration | .TypeAliasDeclaration | .FunctionDeclaration |
+        .EnumDeclaration | .ClassDeclaration | .ModuleDeclaration) { return .None }
+    let i = name_index(stmt)
+    if i >= stmt.children.len() || stmt.children[i].kind != .Identifier { return .None }
+    .Some(std.hash.xxh64(spelling(text, stmt.children[i]), 0))
+}
+
+priv fn library_index(text: str) -> Option<std.bytes.Bytes> {
+    let tree = parse(text) ?? { return .None }
+    if tree.errors.is_empty() { check_declaration_lists(text, mut tree) }
+    if !tree.errors.is_empty() { return .None }
+    let b = bind(text, tree.root, false, true)
+    if b.module_file || !b.type_imports.is_empty() || b.ranges.len() != tree.root.children.len() { return .None }
+    b.ranges.sort_by_key { range => range.index }
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_u64_le(INDEX_VERSION)
+    bytes.push_u64_le(std.hash.xxh64(text, 0))
+    bytes.push_u64_le(0)
+    for range in b.ranges {
+        let stmt = tree.root.children[range.index]
+        if stmt.kind == .EndOfFile { continue }
+        let name = indexed_name(text, stmt) ?? { return .None }
+        bytes.push_u64_le(name)
+        bytes.push_u64_le(stmt.span.start)
+        bytes.push_u64_le(stmt.span.end)
+        bytes.push_u64_le(range.end - range.first)
+        for i in range.first..range.end {
+            let r = b.references[i]
+            let ref = text[r.span.start..r.span.end]
+            if ref.contains("\\") || (ref == "globalThis" && r.meaning != VALUES) { return .None }
+            bytes.push_u64_le(std.hash.xxh64(ref, 0))
+        }
+    }
+    let checksum = std.hash.xxh64(bytes.view_range(24, bytes.len()), 0)
+    bytes.put_u64_le(16, checksum)
+    .Some(move bytes)
+}
+
+priv fn valid_library_index(data: [u8], text: str) -> bool {
+    if data.len() < 56 || std.bytes.load_u64_le(data, 0) != INDEX_VERSION ||
+        std.bytes.load_u64_le(data, 8) != std.hash.xxh64(text, 0) ||
+        std.bytes.load_u64_le(data, 16) != std.hash.xxh64(data[24..data.len()], 0) { return false }
+    let at: u64 = 24
+    let prior: u64 = 0
+    while at < data.len() {
+        if data.len()-at < 32 { return false }
+        let start = std.bytes.load_u64_le(data, at+8)
+        let end = std.bytes.load_u64_le(data, at+16)
+        let count = std.bytes.load_u64_le(data, at+24)
+        if start != prior || end <= start || end > text.len() || !std.text.is_char_boundary(text, end) ||
+            count > (data.len()-at-32)/8 { return false }
+        prior = end
+        at += 32 + count*8
+    }
+    true
+}
+
+priv struct IndexedLibrary {
+    id: u64
+    data: std.bytes.Bytes
+}
+
+@derive(Copy)
+priv struct IndexSite {
+    library: u64
+    offset: u64
+    previous: u64
+    live: bool = false
+}
+
+// Every declaration with the same name participates, including merged
+// declarations in other libraries. A hash collision adds work only.
+priv fn library_selections(program: Program, indexes: Vec<IndexedLibrary>) -> Option<Vec<Vec<Span>>> {
+    let heads: Map<u64,u64> = Map.new()
+    let sites: Vec<IndexSite> = []
+    let selected: Vec<Vec<Span>> = []
+    for i in 0..indexes.len() {
+        selected.push([])
+        let data = indexes[i].data.view_of()
+        let at: u64 = 24
+        while at < data.len() {
+            let key = std.bytes.load_u64_le(data, at)
+            let previous = heads.lookup(key) ?? 0
+            sites.push(IndexSite { library: i, offset: at, previous })
+            heads.insert(key, sites.len())
+            at += 32 + 8 * std.bytes.load_u64_le(data, at+24)
+        }
+    }
+    let pending: Vec<u64> = []
+    for name in ["Object", "Function", "Array", "ReadonlyArray", "String", "Number", "Boolean", "BigInt",
+        "Symbol", "RegExp", "Promise", "PromiseLike"] { pending.push(std.hash.xxh64(name, 0)) }
+    for file in program.files {
+        let b = file.bindings
+        for r in b.references {
+            let name = file.text[r.span.start..r.span.end]
+            if name.contains("\\") || (name == "globalThis" && (!file.library || r.meaning != VALUES)) { return .None }
+            if r.symbol == 0 { pending.push(std.hash.xxh64(name, 0)) }
+        }
+        for id in symbol_ids(b, b.scopes[0].locals) {
+            let name = b.symbols[id].name
+            if name == "@global" { return .None }
+            if !b.module_file { pending.push(std.hash.xxh64(name, 0)) }
+        }
+    }
+    while !pending.is_empty() {
+        let name = pending.pop() ?? { break }
+        let link = heads.remove(name) ?? { continue }
+        while link != 0 {
+            let site = sites[link-1]
+            sites[link-1].live = true
+            let data = indexes[site.library].data.view_of()
+            let count = std.bytes.load_u64_le(data, site.offset+24)
+            for i in 0..count { pending.push(std.bytes.load_u64_le(data, site.offset+32+8*i)) }
+            link = site.previous
+        }
+    }
+    for site in sites {
+        if !site.live { continue }
+        let data = indexes[site.library].data.view_of()
+        selected[site.library].push(Span { start: std.bytes.load_u64_le(data, site.offset+8),
+            end: std.bytes.load_u64_le(data, site.offset+16) })
+    }
+    .Some(move selected)
+}
+
+// Re-enter at statement boundaries in the original file, so diagnostics,
+// identifier lookups and subsequent declaration merging keep byte offsets.
+priv fn parse_selected(text: str, spans: Vec<Span>) -> Option<Parsed> {
+    let root = Node { kind: .SourceFile, start: 0, span: Span { start: 0, end: text.len() } }
+    for span in spans {
+        let s = Scanner { pos: span.start }
+        let token = scan(mut s, text)
+        let p = Parser { text, s: move s, pos: span.start, token: move token }
+        let n = statement(mut p)
+        if p.limited || !p.s.errors.is_empty() || n.span.end != span.end { return .None }
+        root.children.push(move n)
+    }
+    root.children.push(Node { kind: .EndOfFile, start: text.len(), span: Span { start: text.len(), end: text.len() } })
+    .Some(Parsed { root: move root, comments: [], errors: [] })
+}
+
+priv fn finish_libraries(mut program: Program, indexes: Vec<IndexedLibrary>) fails { Unsupported } {
+    if indexes.is_empty() { return }
+    let selected = library_selections(program, indexes) ?? []
+    for i in 0..indexes.len() {
+        let id = indexes[i].id
+        let text = program.files[id].text
+        let partial: Option<Parsed> = if selected.is_empty() { .None } else { parse_selected(text, selected[i]) }
+        let tree = partial ?? parse(text)?
+        let bindings = bind(text, tree.root, false, true)
+        program.files[id].tree = move tree
+        program.files[id].bindings = move bindings
+    }
+}

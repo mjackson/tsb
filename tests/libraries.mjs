@@ -2,7 +2,7 @@
 // Compare declarations before using them as inputs to the shared checker.
 import assert from 'node:assert/strict'
 import { execFileSync, spawnSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { copyFileSync, mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import { buildReference, git, revision } from './upstream.mjs'
@@ -42,6 +42,20 @@ try {
     }
     console.log('Standard library', phase, 'matches', passed, 'of', paths.length, 'declaration files.')
   }
+  const eager = join(work, 'eager')
+  mkdirSync(eager)
+  let indexed = 0
+  for (const path of paths) {
+    const file = join(dir, basename(path))
+    copyFileSync(file, join(eager, basename(path)))
+    if (statSync(file).size < 65536) continue
+    const data = execFileSync('./tsb', ['--index-lib', file], { ...options, encoding: 'buffer' })
+    assert.ok(data.length > 24)
+    writeFileSync(file + '.tsb-index', data)
+    indexed++
+  }
+  assert.equal(indexed, 3)
+  console.log('Prepared dependency indexes for', indexed, 'large libraries.')
   const checker = buildReference('checker')
   function compare(label, libs, source, skipLibCheck = true) {
     const file = join(work, 'input.ts')
@@ -53,6 +67,10 @@ try {
     assert.equal(got.status, /^(?:error|syntax) /m.test(want) ? 2 : 0, got.stderr)
     assert.equal(got.stderr, '', label)
     assert.deepEqual(got.stdout.trimEnd().split('\n').sort(), want.trimEnd().split('\n').sort(), label)
+    const plain = spawnSync('./tsb', ['--types', '--lib', libs, '--libDir', eager, ...flags, file], options)
+    assert.equal(plain.status, got.status, plain.stderr)
+    assert.equal(plain.stdout, got.stdout, 'index must preserve types and diagnostics for ' + label)
+    assert.equal(plain.stderr, got.stderr, label)
     console.log('Standard library types matched for', label)
   }
   compare('ES5 globals and methods', 'es5', `
@@ -95,6 +113,18 @@ try {
     const doubled = xs.map(x => x * 2);
     const first = xs.take(2);
     const bad = xs.take("abc");`)
+
+  // Reuse an old index with changed contents and inject a syntax error
+  // into an otherwise unused declaration. skipLibCheck must still report it.
+  const changed = join(eager, 'lib.es5.d.ts')
+  const stale = changed + '.tsb-index'
+  copyFileSync(join(dir, 'lib.es5.d.ts.tsb-index'), stale)
+  writeFileSync(changed, '\ninterface Broken { value: }\n', {flag:'a'})
+  const probe = join(work, 'probe.ts')
+  writeFileSync(probe, 'const ok = true;')
+  const staleRun = spawnSync('./tsb', ['--check', '--lib', 'es5', '--libDir', eager, '--skipLibCheck', probe], options)
+  assert.equal(staleRun.status, 2, staleRun.stderr)
+  assert.match(staleRun.stderr, /lib\.es5\.d\.ts.*error TS1110/)
 
   // A declaration fragment can depend on types supplied by other libraries.
   // Exercise the loader for every selectable name with a self-contained

@@ -84,6 +84,19 @@ array methods then resolve through the declared interfaces. The checker
 reuses parameter IDs for reopened interfaces and resolves forward `keyof`
 constraints once the target members are present.
 
+For `skipLibCheck`, [library indexes](../src/program/library_index.blood) let
+CLI builds defer parsing large libraries. Each entry stores a declaration's
+name hash, byte range and referenced name hashes. The loader walks all
+matching declarations across indexed files, then parses selected statements
+at their original positions. The ordinary binder and checker still resolve
+each reference. A name hash collision includes extra declarations.
+
+`make libraries` runs `tsb --index-lib` for declarations of at least 64 KiB.
+Indexing requires a successful full parse. Each build checks the index format,
+source and data checksums and range bounds. Missing, outdated or invalid
+indexes trigger normal parsing. Global queries and augmentations can also
+require all declarations. Full library checking always parses the entire file.
+
 ## Scanner contract
 
 `scan(mut scanner, source)` reads one token, with byte offsets into the same

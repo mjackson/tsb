@@ -89,7 +89,8 @@ the filename. The checker can still miss errors on unsupported language
 features. Use `tsc` for authoritative results.
 
 To use real standard library declarations, run `make libraries` once and
-select the desired libraries when checking a file.
+select the desired libraries when checking a file. This also builds optional
+indexes that speed up `--skipLibCheck` for large libraries.
 
 ```sh
 ./tsb --check --lib es2015,dom --skipLibCheck src/app.ts
