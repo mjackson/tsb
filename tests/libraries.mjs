@@ -1,8 +1,8 @@
 // Standard library coverage is separate from the compiler fixture counts.
 // Compare declarations before using them as inputs to the shared checker.
 import assert from 'node:assert/strict'
-import { execFileSync } from 'node:child_process'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { execFileSync, spawnSync } from 'node:child_process'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import { buildReference, git, revision } from './upstream.mjs'
@@ -13,9 +13,13 @@ const paths = git('ls-tree', '-r', '--name-only', revision, root).trim().split('
 assert.equal(paths.length, 116, 'Review the standard library list when updating TypeScript')
 const stages = [['parse', buildReference('parser')], ['bind', buildReference('binder')]]
 const options = { encoding: 'utf8', timeout: 30000, maxBuffer: 64 * 1024 * 1024 }
-const dir = mkdtempSync(join(tmpdir(), 'tsb-libraries-'))
+const dir = join('.cache', 'tsb-lib')
+mkdirSync(dir, { recursive: true })
+for (const path of [...paths, 'LICENSE.txt', 'NOTICE.txt']) {
+  writeFileSync(join(dir, basename(path)), git('show', revision + ':' + path))
+}
+const work = mkdtempSync(join(tmpdir(), 'tsb-libraries-'))
 try {
-  for (const path of paths) writeFileSync(join(dir, basename(path)), git('show', revision + ':' + path))
   for (const [phase, reference] of stages) {
     let passed = 0
     for (const path of paths) {
@@ -38,6 +42,53 @@ try {
     }
     console.log('Standard library', phase, 'matches', passed, 'of', paths.length, 'declaration files.')
   }
+  const checker = buildReference('checker')
+  function compare(label, libs, source, skipLibCheck = true) {
+    const file = join(work, 'input.ts')
+    writeFileSync(file, source)
+    const settings = { strict: true, target: 'es2015', lib: libs.split(','), skipLibCheck }
+    const want = execFileSync(checker, [file, 'input.ts', JSON.stringify(settings)], options)
+    const flags = skipLibCheck ? ['--skipLibCheck'] : []
+    const got = spawnSync('./tsb', ['--types', '--lib', libs, ...flags, file], options)
+    assert.equal(got.status, /^(?:error|syntax) /m.test(want) ? 2 : 0, got.stderr)
+    assert.equal(got.stderr, '', label)
+    assert.deepEqual(got.stdout.trimEnd().split('\n').sort(), want.trimEnd().split('\n').sort(), label)
+    console.log('Standard library types matched for', label)
+  }
+  compare('ES5 globals and methods', 'es5', `
+    const m = Math.max(1, 2);
+    const d = new Date();
+    const t = d.getSeconds();
+    const r = "name".split(",");
+    const parsed = parseInt("32", 10);
+    const k = Object.keys({x:1});
+    const bad = Math.floor("no");`, false)
+  compare('ES2015 references and generic constructors', 'es2015', `
+    const x = "tsb".repeat(2);
+    const y = Number.isInteger(123);
+    const a = Math.trunc(0.8);
+    const b = new Map<string, number>();
+    const s = new Set<number>();
+    const time = Promise.resolve(1);
+    const d = "a".codePointAt(0);`)
+  compare('reopened generic array methods', 'es2015', `
+    const xs = [1,2,3];
+    const last = xs.pop();
+    const text = xs.join("-");
+    const reverse = xs.reverse();
+    const i = xs.indexOf(1);
+    const first = xs.shift();
+    const wrong = xs.push("a");`)
+  compare('DOM overloads and argument types', 'es2015,dom', `
+    const title = document.title;
+    const heading = document.getElementById('heading');
+    const link = document.createElement("a");
+    const text = document.createTextNode('hello');
+    const q = document.querySelector('button');
+    const store = window.localStorage;
+    const r = fetch('/api');
+    const timer = setTimeout(() => {}, 100);
+    const bad = document.getElementById(123);`)
 } finally {
-  rmSync(dir, { recursive: true, force: true })
+  rmSync(work, { recursive: true, force: true })
 }

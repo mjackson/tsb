@@ -158,7 +158,12 @@ upstream revision, adapter contents, filename, input and compiler options.
 `make libraries` reads all 116 bundled `lib*.d.ts` files from the pinned Git
 tree. The [runner](../tests/libraries.mjs) compares complete parser traces
 and file-local binder tables, including diagnostics, against the Go
-adapters. This checks the front end independently of semantic checking.
+adapters. It writes the pinned declarations and notices to `.cache/tsb-lib`.
+Separate semantic comparisons exercise ES5, ES2015, generic array methods
+and DOM overload selection. These use `--lib` with the same libraries as the
+reference adapter. The ES5 example checks the declaration files as well.
+The other examples use `--skipLibCheck` and compare application diagnostics
+and variable types.
 
 ## Program tests
 

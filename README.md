@@ -51,6 +51,20 @@ To disable individual checks, use `--strictNullChecks=false`,
 the filename. The checker can still miss errors on unsupported language
 features. Use `tsc` for authoritative results.
 
+To use real standard library declarations, run `make libraries` once and
+select the desired libraries when checking a file.
+
+```sh
+./tsb --check --lib es2015,dom --skipLibCheck src/app.ts
+```
+
+`--lib` follows library references in the selected files. Use `--libDir DIR`
+or `TSB_LIB_DIR` to override the default `.cache/tsb-lib` directory. Without
+`--lib`, tsb uses its small built-in library. The full declaration checker
+can still report errors inside valid upstream libraries. `--skipLibCheck`
+omits semantic diagnostics in declaration files while preserving errors in
+application source, parser errors and incomplete-check status.
+
 `--scan` prints tokens and lexical errors. `--parse` prints the tree in preorder
 with depth, syntax kind, start and end byte offsets, and selected operators.
 Parser errors follow the tree with a TS code and byte range. `--bind` prints
@@ -68,7 +82,7 @@ make scanner       # compare token streams with the pinned Go scanner
 make parser        # compare syntax trees and parse errors against TypeScript
 make binder        # compare symbol tables and binder errors against TypeScript
 make checker       # compare diagnostics and variable types with TypeScript
-make libraries     # compare parsing and binding of all 116 standard library files
+make libraries     # prepare and test the pinned standard libraries
 make program       # compare multi-file checks against a single tsgo program
 make conformance   # compare compiler diagnostics and emitted JavaScript
 make oracle        # use npm to verify the same cases against tsc 7.1.2

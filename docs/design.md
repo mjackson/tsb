@@ -32,6 +32,7 @@ uses explicit batches at a much larger scale. The default batches suffice here.
 | `program/resolution.blood`, `program/modules.blood` | Locate relative modules and follow import and re-export aliases. |
 | `program.blood`, `program/symbols.blood` | Own parsed files and link their symbols in a shared checker. |
 | `checker.blood` | Check blocks, declarations and branches using binder symbol IDs. |
+| `program/libraries.blood` | Follow library reference directives and load standard declaration files. |
 | `program/namespaces.blood`, `checker/imports.blood` | Index namespace exports and resolve qualified imported types and module objects. |
 | `checker/model.blood`, `library.blood` | Store program types and supply a small intrinsic library. |
 | `checker/annotations.blood`, `declarations.blood` | Read annotations, build signatures and check bodies. |
@@ -70,6 +71,14 @@ a diagnostic. Namespace members refer to the same program symbols as named
 imports. String-literal `import()` types and dynamic imports also participate
 in discovery. Ambient modules can supply type exports without disk access.
 The resolver currently lacks package lookup and project settings.
+
+With `--lib`, the loader walks references in leading comments, deduplicates
+library names and loads dependencies before their dependents. Applications
+can supply equivalent in-memory declarations with `add_library`. These files
+share the program's type and value tables. Primitive wrappers and generic
+array methods then resolve through the declared interfaces. The checker
+reuses parameter IDs for reopened interfaces and resolves forward `keyof`
+constraints once the target members are present.
 
 ## Scanner contract
 
@@ -210,8 +219,9 @@ source has syntax outside the emitter's subset.
 ## Next milestones
 
 1. Expand the standard library, overload selection, conditional and mapped
-   types, and generics. The checker currently uses a small set of intrinsic
-   signatures and does not read project declaration files.
+   types, and generics. The checker defaults to a small intrinsic
+   library. Broaden coverage with the standard declarations and measure
+   their cost before switching the default.
 2. Extend the shared program with module resolution, compiler options and
    checking of exports and imported names.
 3. Extend JS and declaration emit and compare both against upstream baselines.
