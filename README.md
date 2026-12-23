@@ -95,6 +95,18 @@ Use `--transpile FILE.ts` for modern JavaScript on stdout without type checking.
 The original single-file command `tsb FILE.ts` checks and prints a narrower
 subset of expressions, control flow, variables, classes and enums for exact baseline comparisons.
 
+## Repeat builds
+
+Add `--incremental` to a project build to reuse a successful result when
+the compiler, configuration, roots, dependencies and outputs are unchanged.
+tsb stores a `.tsbbuildinfo` file in the output directory or next to the
+project configuration. If you specify `tsBuildInfoFile`, use a separate
+file for tsb and tsc. Their cache formats differ.
+
+Changed projects get a full check. Files with identical generated contents
+keep their timestamps. Missing outputs or damaged metadata cause a rebuild.
+File listings, type traces and resolution traces always run the compiler.
+
 ## Diagnostics and inspection
 
 Diagnostics go to stderr.

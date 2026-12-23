@@ -1,7 +1,7 @@
 // All filesystem and runtime checks here use locally authored fixtures.
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join, normalize, relative, resolve } from 'node:path'
 import test from 'node:test'
@@ -457,4 +457,77 @@ test('noLib omits builtins and reports missing global types', t => {
   assert.equal(actual, p.run(tsc, ['-p','.', '--pretty','false'],2).stdout)
   assert.match(actual, /TS2318/)
   assert.match(p.run(tsb, ['-p','.', '--lib','es5'],1).stderr,/both 'lib' and 'noLib'/)
+})
+
+test('incremental builds validate contents, restore outputs and leave unchanged files alone', t => {
+  const p = project(t, {
+    'tsconfig.json': {compilerOptions: {
+      incremental:true, lib:['es5'], skipLibCheck:true, declaration:true, sourceMap:true,
+      rootDir:'src', outDir:'dist', noEmitOnError:true
+    }, files:['src/app.ts']},
+    'src/app.ts':"import { n } from './model.js'; export const answer: number = n;",
+    'src/model.ts':'export const n: number = 42;'
+  })
+  const file = name => join(p.cwd, 'dist', name)
+  const mark = name => utimesSync(file(name),1,1)
+  const stamped = name => statSync(file(name)).mtimeMs === 1000
+  const build = () => p.run(tsb,['-p','.'])
+  const info = 'tsconfig.tsbbuildinfo'
+  build()
+  assert.match(p.read('dist/'+info), /^tsb-build-1 /)
+  for (const name of [info,'model.js','model.d.ts','app.js']) mark(name)
+  build()
+  assert.ok(stamped(info) && stamped('app.js') && stamped('model.js'))
+  const model = join(p.cwd,'src/model.ts')
+  const firstTime = statSync(model)
+  p.write('src/model.ts','export const n: number = 43;')
+  utimesSync(model, firstTime.atime, firstTime.mtime)
+  build()
+  assert.ok(!stamped(info) && !stamped('model.js'))
+  assert.ok(stamped('app.js') && stamped('model.d.ts'))
+  assert.match(p.read('dist/model.js'), /43/)
+  p.write('dist/app.js','damaged')
+  rmSync(file('model.js.map'))
+  build()
+  assert.match(p.read('dist/app.js'), /answer/)
+  assert.equal(JSON.parse(p.read('dist/model.js.map')).version, 3)
+  p.write('dist/'+info, 'tsb-build-1 truncated')
+  build()
+  assert.match(p.read('dist/'+info), /^tsb-build-1 [0-9a-f]{64}\n/)
+  const good = p.read('dist/model.js')
+  p.write('src/model.ts','export const n = "bad";')
+  const first = p.run(tsb,['-p','.'],2)
+  assert.match(first.stderr,/TS2322/)
+  assert.equal(first.stderr, p.run(tsb,['-p','.'],2).stderr)
+  assert.equal(p.read('dist/model.js'),good)
+  p.write('src/model.ts','export const n: number = 44;')
+  build()
+  assert.match(p.read('dist/model.js'),/44/)
+})
+
+test('incremental noEmit rechecks new higher priority files, package manifests and configuration', t => {
+  const settings = {incremental:true, tsBuildInfoFile:'cache/probe.tsbbuildinfo',noEmit:true,
+    skipLibCheck:true,lib:['es5'],strict:true,paths:{ 'pkg':['./preferred.ts'] }}
+  const p = project(t, {
+    'tsconfig.json': {compilerOptions: settings, files:['app.ts']},
+    'app.ts':"import { name } from 'pkg'; const s: string = name;",
+    'node_modules/pkg/package.json': { types:'good.d.ts' },
+    'node_modules/pkg/good.d.ts':'export declare const name: string;',
+    'node_modules/pkg/bad.d.ts':'export declare const name: number;'
+  })
+  const build = (code=0) => p.run(tsb,['-p','.'],code)
+  build()
+  assert.match(p.read('cache/probe.tsbbuildinfo'),/^tsb-build-1 /)
+  p.write('preferred.ts','export const name: number = 2;')
+  assert.match(build(2).stderr,/TS2322/)
+  rmSync(join(p.cwd,'preferred.ts'))
+  build()
+  p.write('node_modules/pkg/package.json',{types:'bad.d.ts'})
+  assert.match(build(2).stderr,/TS2322/)
+  p.write('node_modules/pkg/package.json',{types:'good.d.ts'})
+  build()
+  p.write('tsconfig.json',{compilerOptions:{...settings,paths:{pkg:['./other.d.ts']}},files:['app.ts']})
+  p.write('other.d.ts','export declare const name: number;')
+  assert.match(build(2).stderr,/TS2322/)
+  assert.ok(!existsSync(join(p.cwd,'app.js')))
 })

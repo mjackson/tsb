@@ -273,3 +273,15 @@ path or an unresolved result. In-memory programs can still gain new sources
 or manifests between checks. The CLI can load a preset by package name,
 its `tsconfig` field or a JSON subpath and accepts an explicit `types` list
 with optional `typeRoots`.
+
+## Incremental project checks
+
+The CLI repeats config parsing and root discovery before consulting a
+successful build record. An unchanged build verifies content hashes for
+the native binary, effective settings, roots, dependencies, manifests and
+outputs. It also checks failed resolution probes, since a newly created
+file can take priority over the previous dependency. An unreadable or
+invalid record triggers a clean check. The compiler publishes new metadata
+only after a successful build and all requested writes. It never deletes
+files based on metadata. This implementation still rebuilds the program
+on any change and does not prune stale outputs after source deletion.

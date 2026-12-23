@@ -35,14 +35,14 @@ services such as completion and rename can build on the compiler separately.
 
 | Area | Result | What the comparison covers |
 | --- | ---: | --- |
-| Blood | 192/192 | Unit and property tests, plus a clean check and lint run |
+| Blood | 193/193 | Unit and property tests, plus a clean check and lint run |
 | Scanner | 55/55 | Token, lexical diagnostic and focused scanner checks |
 | Parser | 894/894 | 819 parser fixtures, 44 async arrow fixtures and 31 type fixtures with interpolation |
 | Binder | 1,292/1,292 | File-local symbol tables and binding diagnostics |
 | Checker | 630/834 | 622/826 single-file and 8/8 multi-file fixtures |
 | Program | 28/28 | Additional project comparisons against one tsgo program per case |
 | Standard libraries | 116/116 | Parser and binder comparisons for every bundled declaration file |
-| Project CLI | 25/25 | Configuration, runtime behavior, diagnostics, source maps and error handling |
+| Project CLI | 27/27 | Configuration, runtime behavior, diagnostics, source maps and error handling |
 | Single-file compilation | 44/44 | Selected diagnostics and emitted JavaScript baselines |
 
 These suites overlap. Their counts cannot be added to estimate compiler
@@ -257,10 +257,13 @@ and declaration maps with tsgo across ESM, CommonJS and JSX examples.
 
 ## 8. Support repeat builds and production use
 
-- [ ] Add reusable program state, dependency invalidation and public API
-  fingerprints. Persist versioned build information and recover safely
-  from missing, stale or corrupt caches.
-- [ ] Implement incremental compilation, watch mode, project references,
+- [x] [Reuse successful unchanged builds](src/project/incremental.blood) with
+  versioned records of inputs, outputs, settings, manifests and unsuccessful
+  file probes. Recover from deleted outputs and corrupt build information.
+  Avoid rewriting identical output files after edits.
+- [ ] Reuse per-file program state and public API fingerprints. Restrict
+  checking and emission after edits to affected files.
+- [ ] Complete incremental compilation, watch mode, project references,
   composite builds, build ordering, clean and forced rebuilds.
 - [ ] Handle edits, deletions, renames, changed configuration and dependency
   updates, including previously unresolved imports that become available.
