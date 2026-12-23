@@ -566,3 +566,28 @@ test('invalid index domains are excluded while string and number unions keep bot
     let obj: { [x: {a: string}]: number };
     let valid: { [x: string | number]: number };`
 }))
+
+test('class expressions contextualize static function fields and preserve method diagnostics', () => compare({
+  'static.ts': `interface Handler { handle(value: { id: number }): void }
+    function arrow(): Handler {
+      return class { static handle = value => { const id = value.id; }; }
+    }
+    function expr(): Handler {
+      return class { static handle = function(value) { const bad: string = value.id; }; }
+    }
+    function method(): Handler {
+      return class { static handle(value) { return value.id; } }
+    }`,
+}))
+
+test('a union in an intersection remains assignable as a whole and preserves grouping', () => compare({
+  'intersection.ts': `interface A { a: number }
+    interface B { b: number }
+    interface C { c: number }
+    interface D { d: number }
+    declare const both: (A | B) & (C | D);
+    const left: A | B = both;
+    const right: C | D = both;
+    const wrong: A = both;
+    const partial: A | C = both;`,
+}))
