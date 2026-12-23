@@ -36,15 +36,15 @@ services such as completion and rename can build on the compiler separately.
 
 | Area | Result | What the comparison covers |
 | --- | ---: | --- |
-| Blood | 295/295 | Unit and property tests, plus a clean check and lint run |
+| Blood | 296/296 | Unit and property tests, plus a clean check and lint run |
 | Scanner | 55/55 | Token, lexical diagnostic and focused scanner checks |
 | Parser | 894/894 | 819 parser fixtures, 44 async arrow fixtures and 31 type fixtures with interpolation |
 | JSX parser | 209/209 | 3 TSX type fixtures and 206 of 206 JSX fixtures, including all virtual files |
 | Binder | 1,292/1,292 | File-local symbol tables and binding diagnostics |
 | Full corpus front end | 11,955/13,213 | 16,064 of 17,469 virtual sources matched both parser and binder |
 | Checker | 657/845 | 648/836 single-file and 9/9 multi-file configurations |
-| Additional semantic checks | 514/882 | Classes, interfaces, control flow, enums and internal modules, including 162 matches with empty traces |
-| Program | 57/57 | Additional project comparisons against one tsgo program per case |
+| Additional semantic checks | 519/882 | Classes, interfaces, control flow, enums and internal modules, including 162 matches with empty traces |
+| Program | 58/58 | Additional project comparisons against one tsgo program per case |
 | Standard libraries | 116/116 | Parser and binder comparisons for every bundled declaration file |
 | Project CLI | 55/55 | Configuration, runtime behavior, diagnostics, source maps and error handling |
 | Single-file compilation | 44/44 | Selected diagnostics and emitted JavaScript baselines |
@@ -376,7 +376,7 @@ a source checkout, Go or Node.js installed.
 ## 9. Prove compatibility continuously
 
 - [x] Add `make verify` and [guarded Blood verification](tools/verify.mjs).
-  Run each of ten Tape properties for 1,024 seeds and each of the 285
+  Run each of ten Tape properties for 1,024 seeds and each of the 286
   native tests with release optimization and guarded allocations.
 - [x] [Compare the full compiler and conformance corpus](tests/corpus.mjs)
   for syntax trees and local binding. Use the pinned runner to split virtual
@@ -385,6 +385,9 @@ a source checkout, Go or Node.js installed.
 - [x] Compare [689 more fixtures](tests/semantics.mjs) across 882 compiler
   option combinations. Run complete virtual projects against the standard
   libraries and track diagnostic and type differences separately.
+- [x] Match the diagnostic and named-variable traces of all 14 pinned
+  `conformance/enums` fixtures, including recovery, invalid constants,
+  computed members, reverse indexes and declaration merging.
 - [ ] Bring the full pinned corpus into CI. The [inventory](docs/testing.md)
   contains 5,948 conformance and 7,265 compiler regression input files.
   Expand each into its applicable configurations and account for upstream

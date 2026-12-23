@@ -510,3 +510,12 @@ test('const enum names and indexed accesses are restricted to constant member re
     const str = C['Y'];
     type T = typeof C;`,
 }))
+
+test('the numeric enum object includes readonly members and a readonly reverse index', () => compare({
+  'object.ts': `enum E { A = 1, B = 2 }
+    var a = E; var a: { readonly A: E.A; readonly B: E.B; readonly [n: number]: string };
+    var b = E; var b: { readonly A: E.A; readonly B: E.B };
+    var c = E; var c: { A: E.A; B: E.B; [n: number]: string };
+    enum S { A = 'a', B = 'b' }
+    var s = S; var s: { readonly A: S.A; readonly B: S.B };`
+}))
