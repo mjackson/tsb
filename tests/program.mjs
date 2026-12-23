@@ -519,3 +519,28 @@ test('the numeric enum object includes readonly members and a readonly reverse i
     enum S { A = 'a', B = 'b' }
     var s = S; var s: { readonly A: S.A; readonly B: S.B };`
 }))
+
+test('newlines separate contextual namespace names from expressions and isolate assignment checks', () => compare({
+  'asi.ts': `var namespace: number;
+    var n: string;
+    namespace
+    n
+    {}
+    namespace Section {
+      namespace
+      n
+      {}
+      var value: number;
+      value;
+    }`,
+}))
+
+test('namespace statements retain empty list, reserved word and invalid modifier diagnostics', () => compare({
+  'grammar.ts': `namespace N {
+    var;
+    let;
+    const;
+    public function read() { return 1; }
+    static var x = 2;
+  }`,
+}))

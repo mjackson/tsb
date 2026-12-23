@@ -41,10 +41,10 @@ services such as completion and rename can build on the compiler separately.
 | Parser | 894/894 | 819 parser fixtures, 44 async arrow fixtures and 31 type fixtures with interpolation |
 | JSX parser | 209/209 | 3 TSX type fixtures and 206 of 206 JSX fixtures, including all virtual files |
 | Binder | 1,292/1,292 | File-local symbol tables and binding diagnostics |
-| Full corpus front end | 11,955/13,213 | 16,064 of 17,469 virtual sources matched both parser and binder |
+| Full corpus front end | 11,966/13,213 | 16,075 of 17,469 virtual sources matched both parser and binder |
 | Checker | 657/845 | 648/836 single-file and 9/9 multi-file configurations |
-| Additional semantic checks | 519/882 | Classes, interfaces, control flow, enums and internal modules, including 162 matches with empty traces |
-| Program | 58/58 | Additional project comparisons against one tsgo program per case |
+| Additional semantic checks | 526/882 | Classes, interfaces, control flow, enums and internal modules, including 162 matches with empty traces |
+| Program | 60/60 | Additional project comparisons against one tsgo program per case |
 | Standard libraries | 116/116 | Parser and binder comparisons for every bundled declaration file |
 | Project CLI | 55/55 | Configuration, runtime behavior, diagnostics, source maps and error handling |
 | Single-file compilation | 44/44 | Selected diagnostics and emitted JavaScript baselines |
