@@ -11,6 +11,7 @@ priv struct DeclarationWriter {
     maps: bool
     indent: str = ""
     explicit: bool = false
+    omitted: Set<str> = Set.new()
 }
 
 priv fn declaration_indent(mut w: DeclarationWriter) {
@@ -199,6 +200,70 @@ priv fn declaration_namespace(mut w: DeclarationWriter, c: Checker, n: Node) -> 
     }
 }
 
+// Use the printed types as roots. They include inferred return types and
+// exclude references used only by executable statements. All declarations
+// of a merged name stay together. Following identifier spellings rather
+// than qualified paths is conservative when two scopes share a name.
+priv fn private_declaration(n: Node) -> bool {
+    if !(n.kind is .InterfaceDeclaration | .TypeAliasDeclaration | .ClassDeclaration |
+        .EnumDeclaration | .ModuleDeclaration) || has_child(n,.ExportKeyword) || n.operator == .Global { return false }
+    let i = name_index(n)
+    i < n.children.len() && n.children[i].kind == .Identifier
+}
+
+priv fn private_surface_name(text: str, stmt: Node) -> str {
+    if private_declaration(stmt) { return spelling(text,stmt.children[name_index(stmt)]) }
+    // A printed variable can be a generated base constructor or a binding
+    // exported via a separate export list.
+    if stmt.kind == .VariableStatement && !has_child(stmt,.ExportKeyword) {
+        for list in stmt.children {
+            if list.kind == .VariableDeclarationList && list.children.len() == 1 &&
+                !list.children[0].children.is_empty() && list.children[0].children[0].kind == .Identifier {
+                return spelling(text,list.children[0].children[0])
+            }
+        }
+    }
+    ""
+}
+
+priv fn unused_declarations(text: str, root: Node) -> Set<str> {
+    let groups: Map<str,Vec<u64>> = Map.new()
+    let pending: Vec<view Node> = []
+    for i in 0..root.children.len() {
+        let stmt: view Node = root.children[i]
+        let key = private_surface_name(text,stmt)
+        if !key.is_empty() {
+            let indices: Vec<u64> = groups.remove(key) ?? []
+            indices.push(i)
+            groups.insert(move key,move indices)
+        } else { pending.push(stmt) }
+    }
+    while !pending.is_empty() && !groups.is_empty() {
+        let n = pending.pop() ?? { break }
+        if n.kind == .Identifier {
+            let name = spelling(text,n)
+            if groups.remove(name) is .Some(indices) {
+                for i in indices {
+                    let stmt: view Node = root.children[i]
+                    pending.push(stmt)
+                }
+            }
+        }
+        for i in 0..n.children.len() {
+            let child: view Node = n.children[i]
+            pending.push(child)
+        }
+    }
+    let unused: Set<str> = Set.new()
+    for name in groups.keys_view() { unused.insert(name.clone()) }
+    move unused
+}
+
+priv fn omit_declaration(w: DeclarationWriter, c: Checker, root: Node, n: Node) -> bool {
+    root.kind == .SourceFile && !w.omitted.is_empty() && private_declaration(n) &&
+        w.omitted.contains(spelling(c.text,n.children[name_index(n)]))
+}
+
 // Only public overloads belong in the surface. Body-local declarations and
 // initializers have already contributed their types to the shared checker.
 priv fn declaration_output(c: Checker, root: Node, b: Bindings, maps: bool) -> Option<DeclarationOutput> {
@@ -206,6 +271,17 @@ priv fn declaration_output(c: Checker, root: Node, b: Bindings, maps: bool) -> O
     if !declaration_block(mut w,c,root,b.module_file) { return .None }
     let verify = parse(w.out.js) ?? { return .None }
     if !verify.errors.is_empty() { return .None }
+    if b.module_file && w.explicit {
+        let omitted = unused_declarations(w.out.js,verify.root)
+        if !omitted.is_empty() {
+            // Reprint the retained surface so map offsets and the ambient
+            // export marker agree with the reduced declaration file.
+            w = DeclarationWriter { maps, omitted: move omitted }
+            if !declaration_block(mut w,c,root,true) { return .None }
+            let final_tree = parse(w.out.js) ?? { return .None }
+            if !final_tree.errors.is_empty() { return .None }
+        }
+    }
     .Some(DeclarationOutput { text: w.out.js, mappings: w.map.output })
 }
 
@@ -216,6 +292,8 @@ priv fn declaration_block(mut w: DeclarationWriter, c: Checker, root: Node, modu
     let overloads: Set<u64> = Set.new()
     let exported: Set<str> = Set.new()
     for n in root.children {
+        if omit_declaration(w,c,root,n) { continue }
+        if module_file && expression_base(n) { private_types = true }
         if module_file && !has_child(n, .ExportKeyword) && n.kind is .InterfaceDeclaration |
             .TypeAliasDeclaration | .ClassDeclaration | .EnumDeclaration | .ModuleDeclaration {
             private_types = true
@@ -236,6 +314,7 @@ priv fn declaration_block(mut w: DeclarationWriter, c: Checker, root: Node, modu
     w.explicit = private_types
     let enums = EnumScope {}
     for n in root.children {
+        if omit_declaration(w,c,root,n) { continue }
         let visible = !module_file || has_child(n, .ExportKeyword)
         match n.kind {
             .ExportAssignment => {
@@ -304,6 +383,24 @@ priv fn declaration_class(mut w: DeclarationWriter, c: Checker, n: Node) -> bool
     let sym = symbol_at(c, name)
     let owner = c.types.lookup(sym) ?? { return false }
     let static_ty = c.values[sym] ?? BAD
+    let base_name = ""
+    if expression_base(n) {
+        if c.arena[static_ty].bases.is_empty() { return false }
+        let constructor = c.arena[static_ty].bases[0]
+        let ty = if c.arena[constructor].name.is_empty() {
+            declared_constructor(c,constructor) ?? { return false }
+        } else { c.arena[constructor].name.clone() }
+        let stem = "${spelling(c.text,name)}_base"
+        base_name = stem.clone()
+        let suffix: u64 = 0
+        while c.text.contains(base_name) {
+            suffix += 1
+            base_name = "${stem}_$suffix"
+        }
+        let prefix = if w.indent.is_empty() { "declare " } else { "" }
+        mark_declaration(mut w,c,n)
+        declaration_text(mut w,"${prefix}const $base_name: $ty;\n")
+    }
     mark_declaration(mut w, c, n)
     declaration_text(mut w, declaration_prefix(w,n))
     if has_child(n, .AbstractKeyword) { declaration_text(mut w, "abstract ") }
@@ -314,7 +411,10 @@ priv fn declaration_class(mut w: DeclarationWriter, c: Checker, n: Node) -> bool
     let has_private_brand = false
     for part in n.children {
         if has_child(part,.PrivateIdentifier) { has_private_brand = true }
-        if part.kind == .HeritageClause { declaration_text(mut w, " ${c.text[part.start..part.span.end]}") }
+        if part.kind == .HeritageClause {
+            if part.operator == .Extends && !base_name.is_empty() { declaration_text(mut w," extends $base_name") }
+            else { declaration_text(mut w, " ${c.text[part.start..part.span.end]}") }
+        }
         if part.kind == .MethodDeclaration && !has_child(part, .Block) && name_index(part) < part.children.len() {
             overloaded.insert(spelling(c.text, part.children[name_index(part)]))
         }

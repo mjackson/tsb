@@ -1536,3 +1536,77 @@ test('strictBindCallApply inherits strict and supports explicit project override
       override ?? strict)
   }
 })
+
+test('declaration pruning keeps transitive helpers and excludes private classes with executable bases', t => {
+  const p = project(t, {
+    'package.json': {type: 'module'},
+    'tsconfig.json': {compilerOptions: {module: 'esnext', target: 'esnext', strict: true, outDir: 'dist',
+      declaration: true, declarationMap: true, skipLibCheck: true, noEmitOnError: true}, files: ['api.ts']},
+    'api.ts': `interface Leaf { n: number }
+      interface Row { leaf: Leaf }
+      interface Spare { next: Unused }
+      interface Unused { prev: Spare }
+      export function read(r: Row) { return r.leaf.n; }
+      export function sum({first = 1, second: more = 2}) { return first + more; }
+      export function pair([x, y]: [number, number]) { return x + y; }
+      class Base { constructor(public n: number) {} static version = 2; read() { return this.n; } }
+      async function load() { return Base; }
+      class Derived extends (await load()) {}
+      console.log(sum({}), sum({second: 4}), pair([1,2]), new Derived(6).read(), Derived.version);`
+  })
+  p.run(tsb, ['-p', '.'])
+  p.run(tsc, ['-p', '.', '--outDir', 'ref'])
+  const expected = p.run(process.execPath, ['ref/api.js']).stdout
+  assert.equal(expected, '3 5 3 6 2\n')
+  assert.equal(p.run(process.execPath, ['dist/api.js']).stdout, expected)
+  const dts = p.read('dist/api.d.ts')
+  assert.doesNotMatch(dts, /Base|Derived|load\(|await|Spare|Unused/)
+  assert.match(dts, /interface Leaf/)
+  assert.match(dts, /interface Row/)
+  assert.match(dts, /sum\(\{ first, second: more \}/)
+  const map = JSON.parse(p.read('dist/api.d.ts.map'))
+  assert.deepEqual(map.sources, JSON.parse(p.read('ref/api.d.ts.map')).sources)
+  assert.ok(map.mappings.length)
+  const q = project(t, {
+    'tsconfig.json': {compilerOptions: {module: 'esnext', strict: true, noEmit: true}, files: ['use.ts']},
+    'api.d.ts': dts,
+    'use.ts': `import { read, sum, pair } from './api.js';
+      const n: number = sum({first: 1}) + pair([3, 4]) + read({leaf: {n: 3}});`
+  })
+  for (const binary of [tsb, tsc]) q.run(binary, ['-p', '.'])
+  q.write('use.ts', "import { sum } from './api.js'; sum({second: 'wrong'});")
+  for (const binary of [tsb, tsc]) {
+    const error = q.run(binary, ['-p', '.'], 2)
+    assert.match(error.stderr + error.stdout, /TS2322/)
+  }
+})
+
+test('exported classes use a declaration-only constructor for an awaited base', t => {
+  const p = project(t, {
+    'package.json': { type: 'module' },
+    'tsconfig.json': {compilerOptions: {module: 'esnext', target: 'esnext', strict: true,
+      declaration: true, outDir: 'dist', skipLibCheck: true, noEmitOnError: true}, files: ['model.ts']},
+    'model.ts': `class Base {
+      constructor(public n: number) {}
+      static version = 2;
+      read() { return this.n; }
+    }
+    async function load() { return Base; }
+    export class Derived extends (await load()) {}`
+  })
+  p.run(tsb, ['-p', '.'])
+  p.run(tsc, ['-p', '.', '--outDir', 'ref'])
+  const dts = p.read('dist/model.d.ts')
+  assert.equal(dts, p.read('ref/model.d.ts'))
+  assert.doesNotMatch(dts, /await|load\(/)
+  const source = `import { Derived } from './model.js';
+    const value: number = new Derived(3).read() + Derived.version;`
+  const q = project(t, {
+    'tsconfig.json': {compilerOptions: {strict: true, module: 'esnext', noEmit: true}, files: ['use.ts']},
+    'model.d.ts': dts, 'use.ts': source
+  })
+  for (const binary of [tsb, tsc]) q.run(binary, ['-p', '.'])
+  q.write('use.ts', source.replace('Derived(3)', 'Derived("bad")'))
+  assert.equal(q.run(tsb, ['-p', '.'], 2).stderr,
+    q.run(tsc, ['-p', '.', '--pretty', 'false'], 2).stdout)
+})

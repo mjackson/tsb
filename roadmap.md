@@ -46,7 +46,7 @@ services such as completion and rename can build on the compiler separately.
 | Additional semantic checks | 803/1,156 | Classes, interfaces, control flow, enums, internal modules, async and generators, including 195 matches with empty traces |
 | Program | 80/80 | Additional project comparisons against one tsgo program per case |
 | Standard libraries | 116/116 | Parser and binder comparisons for every bundled declaration file |
-| Project CLI | 60/60 | Configuration, runtime behavior, diagnostics, source maps and error handling |
+| Project CLI | 62/62 | Configuration, runtime behavior, diagnostics, source maps and error handling |
 | Single-file compilation | 44/44 | Selected diagnostics and emitted JavaScript baselines |
 
 These suites overlap. Their counts cannot be added to estimate compiler
@@ -347,6 +347,10 @@ loading, async behavior and transforms. Check stack traces against source maps.
 - [x] Emit nested, dotted and reopened namespace declarations. Keep helper
   types private, flatten destructured bindings and verify an independent
   consumer with both compilers. Compare a public namespace with tsgo byte for byte.
+- [x] Follow identifier references in the printed surface to remove
+  unreachable top-level private types, including cycles. Retain transitive
+  dependencies and emit a typed constructor for an awaited class base.
+  Check consumers with both compilers.
 - [ ] Complete declaration maps for nested types and generated names.
 - [ ] Serialize inferred public types, generics, overloads, classes, namespaces,
   re-exports and imported names. Diagnose inaccessible or unnameable types.
