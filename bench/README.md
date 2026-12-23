@@ -41,6 +41,8 @@ formatting a trace or writing output.
 | Bind | Build file-local bindings | A new syntax tree for every iteration |
 | Check | Initialize checker state and collect semantic diagnostics | Parsed and bound inputs, including tsgo's in-memory program and library files |
 | Analyze | Create a fresh program from source and collect semantic diagnostics, including parse and bind | Source text, in-memory filesystem and compiler options |
+| Linked | Link tsb symbols and check all user files, or collect tsgo semantic diagnostics for each user file | Parsed and bound files, including tsgo program construction and resolution |
+| Project | Parse, bind, resolve, link and check the complete in-memory project | Input sources, in-memory filesystem and compiler options |
 
 When the checker adapter is available, [the check pass](check.blood.in) is included.
 The check and analyze workloads include 1,000 and 5,000 typed functions,
@@ -48,6 +50,15 @@ The check and analyze workloads include 1,000 and 5,000 typed functions,
 interface and function with alternating string and numeric arguments. Front-end measurements also include the upstream
 `parserRealSource11.ts` recovery fixture and a single function
 with 10,000 updates. The phases overlap. Use the analyze row for the combined measurement.
+
+The two project workloads use one entry file. `shared-128` imports 128 modules
+using the same generic library, with 16 deliberate type errors across 130
+files. `chain-256` traverses 256 successive imports across 257 files. Every
+iteration starts with fresh compiler state. The [program comparison](../tests/program-compare.mjs)
+checks file discovery from the entry, diagnostic spans, and variable types
+before timing. The timed runners receive all inputs in memory and exclude
+JSON decoding and disk access. The tsb program API releases checker storage
+before returning results. The Go program stays live through the timer.
 
 Before timing each row the driver compares normal compiler traces on the same
 input. Scanner and parser traces must match in order. Binder table entries and
@@ -62,7 +73,7 @@ current-thread heap traffic and Go counts process-wide heap traffic. These
 numbers measure allocation pressure, not retained memory or peak RSS. Go GC
 can run inside a measured pass.
 
-Analyze times a new in-memory program on every sample. It includes loading
+Analyze and Project time a new in-memory program on every sample. Both include loading
 and binding the bundled TypeScript library in tsgo. tsb currently constructs
 a small intrinsic library in Blood. This makes the analyze ratio particularly
 sensitive to fixed setup costs on small files. Check excludes tsgo program

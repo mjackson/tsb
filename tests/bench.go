@@ -3,6 +3,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"runtime"
@@ -32,16 +33,31 @@ func parse(text string) *ast.SourceFile {
 }
 
 // Build a fresh program for each check so no previous result can be cached.
-func programOptions(text string) compiler.ProgramOptions {
-	fs := bundled.WrapFS(vfstest.FromMap(map[string]string{
-		"/input.ts":      text,
-		"/tsconfig.json": `{"files":["input.ts"],"compilerOptions":{"strict":true,"target":"es2015","skipLibCheck":true}}`,
-	}, tspath.CaseSensitive))
+func programOptions(text string, multi bool) (compiler.ProgramOptions, []string) {
+	files := map[string]string{}
+	var paths []string
+	if multi {
+		var inputs [][2]string
+		if err := json.Unmarshal([]byte(text), &inputs); err != nil {
+			panic(err)
+		}
+		for _, pair := range inputs {
+			name := "/" + pair[0]
+			files[name] = pair[1]
+			paths = append(paths, name)
+		}
+		files["/tsconfig.json"] = `{"files":["main.ts"],"compilerOptions":{"strict":true,"target":"es2015","module":"esnext","moduleResolution":"bundler","moduleDetection":"legacy","skipLibCheck":true}}`
+	} else {
+		paths = []string{"/input.ts"}
+		files["/input.ts"] = text
+		files["/tsconfig.json"] = `{"files":["input.ts"],"compilerOptions":{"strict":true,"target":"es2015","skipLibCheck":true}}`
+	}
+	fs := bundled.WrapFS(vfstest.FromMap(files, tspath.CaseSensitive))
 	opts, errs := tsoptions.GetParsedCommandLineOfConfigFile("/tsconfig.json", &core.CompilerOptions{}, nil, tsoptions.NewDefaultParseConfigHost(fs), nil)
 	if len(errs) != 0 {
 		panic(errs[0].Code())
 	}
-	return compiler.ProgramOptions{Config: opts, Host: compiler.NewCompilerHost(fs, bundled.LibPath(), nil, nil, nil)}
+	return compiler.ProgramOptions{Config: opts, Host: compiler.NewCompilerHost(fs, bundled.LibPath(), nil, nil, nil)}, paths
 }
 
 func program(ctx context.Context, options compiler.ProgramOptions) *compiler.Program {
@@ -84,20 +100,27 @@ func measure(phase, text string) (result sample) {
 		result.elapsed = time.Since(start)
 		result.count = len(file.BindDiagnostics())
 		runtime.KeepAlive(file)
-	case "check", "analyze":
+	case "check", "analyze", "linked", "project":
 		ctx := context.Background()
-		options := programOptions(text)
+		options, paths := programOptions(text, phase == "linked" || phase == "project")
 		runtime.ReadMemStats(&before)
 		start := time.Now()
 		p := program(ctx, options)
-		file := p.GetSourceFile("/input.ts")
-		if phase == "check" {
+		sources := make([]*ast.SourceFile, len(paths))
+		for i, path := range paths {
+			sources[i] = p.GetSourceFile(tspath.RootedFilePathFromNormalized(path))
+			if sources[i] == nil {
+				panic(path)
+			}
+		}
+		if phase == "check" || phase == "linked" {
 			runtime.ReadMemStats(&before)
 			start = time.Now()
 		}
-		diagnostics := p.GetSemanticDiagnostics(ctx, file)
+		for _, file := range sources {
+			result.count += len(p.GetSemanticDiagnostics(ctx, file))
+		}
 		result.elapsed = time.Since(start)
-		result.count = len(diagnostics)
 		runtime.KeepAlive(p)
 	default:
 		panic("unknown phase")

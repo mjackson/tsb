@@ -7,6 +7,7 @@ import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync,
 import { arch, cpus, platform } from 'node:os'
 import { join, resolve } from 'node:path'
 import { buildReference, inputs, revision, version } from '../tests/upstream.mjs'
+import { compareProgram } from '../tests/program-compare.mjs'
 
 const cache = resolve('.cache/bench')
 const rounds = Number(process.env.BENCH_ROUNDS ?? 8)
@@ -25,8 +26,10 @@ const front = ['scan', 'parse', 'bind']
 const withChecker = existsSync('tests/checker.go')
 if (!withChecker) delete tools.check
 const all = withChecker ? [...front, 'check', 'analyze'] : front
+const withProgram = withChecker && existsSync('src/program.blood')
 const driver = readFileSync('bench/main.blood.in', 'utf8').replace('    // CHECK_PASS',
-  () => withChecker ? readFileSync('bench/check.blood.in', 'utf8').trimEnd() : '    fail Unsupported { at: 0 }')
+  () => (withProgram ? readFileSync('bench/program.blood.in', 'utf8') : '') +
+    (withChecker ? readFileSync('bench/check.blood.in', 'utf8').trimEnd() : '    fail Unsupported { at: 0 }'))
 const functions = n => Array.from({ length: n }, (_, i) =>
   `export function scale${i}(value: number): number { const x = value * 2; return x + 1; }\n`).join('')
 const workloads = [
@@ -47,6 +50,33 @@ const workloads = [
       return `const box${i}: Box<${type}> = { value: ${value} };\nconst out${i} = unbox(box${i});\n`
     }).join(''), all],
 ]
+
+function sharedImports(n) {
+  const files = { 'main.ts': '', 'core.ts':
+    'export interface Box<T> { value: T }\nexport function read<T>(box: Box<T>): T { return box.value; }\n' }
+  for (let i = 0; i < n; i++) {
+    files['main.ts'] += `import { result as v${i} } from './m${i}';\n`
+    files['m' + i + '.ts'] = "import { type Box, read } from './core.js';\n" +
+      Array.from({ length: 8 }, (_, j) => `const box${j}: Box<number> = { value: ${i+j} }; const x${j} = read(box${j});\n`).join('') +
+      'export const result = x0 + x7;\n' + (i % 8 ? '' : 'const wrong: string = result;\n')
+  }
+  files['main.ts'] += `export const sum = v0 + v${n - 1};\n`
+  return files
+}
+
+function importChain(n) {
+  const files = { 'main.ts': "export { value } from './link0';\n" }
+  for (let i = 0; i < n; i++) {
+    files['link' + i + '.ts'] = i + 1 === n ? 'export const value = 0;\n'
+      : `import { value as prev } from './link${i+1}';\nexport const value = prev + 1;\n`
+  }
+  return files
+}
+
+if (withProgram) {
+  workloads.push(['shared-128', sharedImports(128), ['linked', 'project']],
+    ['chain-256', importChain(256), ['linked', 'project']])
+}
 
 function run(cmd, args, cwd, statuses = [0]) {
   const r = spawnSync(cmd, args, {
@@ -107,7 +137,7 @@ function median(values) {
 
 function measure(bins, phase, file, errors) {
   const samples = { tsb: [], tsgo: [] }
-  let count = phase === 'check' || phase === 'analyze' || phase === 'bind' ? errors : undefined
+  let count = phase === 'scan' || phase === 'parse' ? undefined : errors
   // Two blocks in opposite orders, with fresh warmups per process.
   for (const engine of ['tsb', 'tsgo', 'tsgo', 'tsb']) {
     const rows = run(bins[engine], [phase, file, String(warmup + rounds)]).split('\n')
@@ -157,13 +187,18 @@ try {
   console.log(`Median of ${2 * rounds} warm samples. Ratio = tsb / tsgo time. Speedup = tsgo / tsb. KiB allocated per pass.`)
   console.log('Parse includes scanning. Bind and check exclude earlier passes.')
   console.log(withChecker ? 'Analyze includes parse, bind and check. tsgo loads standard libraries, tsb uses a partial intrinsic library.' : 'Checker unavailable in this checkout.')
+  if (withProgram) console.log('Linked checks bound modules. Project includes parsing, binding and resolution in memory.')
   console.log('Workload       Phase      tsb ms   tsgo ms    Ratio  Speedup    tsb KiB   tsgo KiB' + (prior ? '  tsb delta' : ''))
   for (const [workload, source, phases] of workloads) {
-    const file = join(dir, workload + '.ts')
-    writeFileSync(file, source)
+    const multi = typeof source !== 'string'
+    const file = join(dir, workload + (multi ? '.json' : '.ts'))
+    const inputBytes = multi ? Object.values(source).reduce((size, text) => size + Buffer.byteLength(text), 0)
+      : Buffer.byteLength(source)
+    writeFileSync(file, multi ? JSON.stringify(Object.entries(source)) : source)
+    const projectErrors = multi ? compareProgram(bins.refs.check, bins.cli, source, ['main.ts']) : undefined
     for (const phase of phases) {
-      const errors = verify(bins, phase, file)
-      const row = { workload, phase, inputBytes: Buffer.byteLength(source), ...measure(bins, phase, file, errors) }
+      const errors = projectErrors ?? verify(bins, phase, file)
+      const row = { workload, phase, inputBytes, ...measure(bins, phase, file, errors) }
       row.speedup = row.tsgo.ns / row.tsb.ns
       print(row)
       report.rows.push(row)
