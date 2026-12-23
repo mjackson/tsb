@@ -35,3 +35,15 @@ compare('surrogates, invalid escapes, conflict markers and non-ASCII line breaks
   'a\u2028<<<<<<< ours\r\nb\n=======\nc\n>>>>>>> theirs\u2029d',
   'á π #name \\u{10400} 🦀 "foo\\',
 ])
+
+const punctuation = [...'(){}[],;:>@~.+-=*!%&|^?/<']
+compare('punctuation lookahead and numeric boundaries', [
+  ...punctuation.map(first => punctuation.map(second => first + second).join(' ')),
+  'a?.b a?.5 ??= ?= !== === **= &&= ||= <<= >>>= ... .. .0',
+  '0 1 09 010 1. 1..x 2.5 3e+4 4e- 0x 0b1010 1_000 1__0 123n 123abc 123π 1\\u005F0',
+])
+compare('ASCII runs entering Unicode, escapes and comments', [
+  String.raw`x_0 $i xπ π2 val\u0075e \u0061sync a\u{62}c a\u00G #field #π`,
+  'a\v\fb\t123\u00a0var\ufeffid//中\u2028x/*π\u2029*/y',
+  '#!/usr/bin/env node\r\nlet x = "café"; // π\n\'unterminated',
+])
