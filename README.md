@@ -107,6 +107,10 @@ produce `.cjs` and `.mts` files produce `.mjs`. Initial support covers
 named, default and namespace imports, live exports, re-exports and
 `import = require()` / `export =`. Cycles and interop need wider testing.
 
+Class initialization checks use the target and `useDefineForClassFields`.
+The compiler can check projects that use assignment-style fields with
+`--noEmit`. JavaScript emission requires native class field semantics.
+
 Project emit preserves modern JavaScript syntax. Target-specific lowering,
 full module resolution modes and many compiler
 options are still missing. Unknown compiler options produce an error.

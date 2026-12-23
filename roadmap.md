@@ -36,17 +36,17 @@ services such as completion and rename can build on the compiler separately.
 
 | Area | Result | What the comparison covers |
 | --- | ---: | --- |
-| Blood | 250/250 | Unit and property tests, plus a clean check and lint run |
+| Blood | 253/253 | Unit and property tests, plus a clean check and lint run |
 | Scanner | 55/55 | Token, lexical diagnostic and focused scanner checks |
 | Parser | 894/894 | 819 parser fixtures, 44 async arrow fixtures and 31 type fixtures with interpolation |
 | JSX parser | 209/209 | 3 TSX type fixtures and 206 of 206 JSX fixtures, including all virtual files |
 | Binder | 1,292/1,292 | File-local symbol tables and binding diagnostics |
 | Full corpus front end | 11,895/13,213 | 15,999 of 17,469 virtual sources matched both parser and binder |
 | Checker | 652/845 | 643/836 single-file and 9/9 multi-file configurations |
-| Additional semantic checks | 320/790 | Class, interface and control-flow suites, including 144 matches with empty traces |
+| Additional semantic checks | 337/790 | Class, interface and control-flow suites, including 145 matches with empty traces |
 | Program | 36/36 | Additional project comparisons against one tsgo program per case |
 | Standard libraries | 116/116 | Parser and binder comparisons for every bundled declaration file |
-| Project CLI | 45/45 | Configuration, runtime behavior, diagnostics, source maps and error handling |
+| Project CLI | 46/46 | Configuration, runtime behavior, diagnostics, source maps and error handling |
 | Single-file compilation | 44/44 | Selected diagnostics and emitted JavaScript baselines |
 
 These suites overlap. Their counts cannot be added to estimate compiler
@@ -137,6 +137,8 @@ progress to EOF or a controlled limit without crashes or silent truncation.
   abstract classes and diagnose missing implementations after interface merging.
 - [x] Resolve static members through the constructor hierarchy and enforce
   lexical class access for private identifiers and protected members.
+- [x] Check reads of later fields and parameter properties in initializers
+  and static blocks. Account for native field order in ES2022 and later.
 - [ ] Finish class initialization, polymorphic `this`, accessibility,
   overrides, abstract members, iteration, generators and async functions.
 - [ ] Match diagnostic codes, spans, wording, ordering and related information
@@ -330,7 +332,7 @@ a source checkout, Go or Node.js installed.
 ## 9. Prove compatibility continuously
 
 - [x] Add `make verify` and [guarded Blood verification](tools/verify.mjs).
-  Run each of eight Tape properties for 1,024 seeds and each of the 242
+  Run each of eight Tape properties for 1,024 seeds and each of the 245
   native tests with release optimization and guarded allocations.
 - [x] [Compare the full compiler and conformance corpus](tests/corpus.mjs)
   for syntax trees and local binding. Use the pinned runner to split virtual

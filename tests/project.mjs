@@ -1044,3 +1044,19 @@ test('useUnknownInCatchVariables defaults to strict independently of noImplicitA
     assert.equal(JSON.parse(p.run(tsb,['-p','.','--showConfig']).stdout).compilerOptions.useUnknownInCatchVariables,unknown)
   }
 })
+
+test('parameter property initialization follows target and useDefineForClassFields', t => {
+  const p = project(t, {
+    'main.ts':'class View { constructor(public size: number) {} copy = this.size; }'
+  })
+  for (const [target,define,early] of [['es2015',true,false],['es2022',undefined,true],
+    ['esnext',false,false],['esnext',true,true]]) {
+    const compilerOptions = {target,useDefineForClassFields:define,lib:['es2015'],strict:true,
+      noEmit:true,skipLibCheck:true}
+    p.write('tsconfig.json',{compilerOptions,files:['main.ts']})
+    const code = early ? 2 : 0
+    const actual = p.run(tsb,['-p','.'],code).stderr
+    assert.equal(actual,p.run(tsc,['-p','.', '--pretty','false'],code).stdout)
+    if (early) assert.match(actual,/TS2729/)
+  }
+})
