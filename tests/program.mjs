@@ -292,3 +292,31 @@ test('private declarations, brand tests and method writes report precise spans',
     const bad = box.#n;
     const invalid = { #key: 3 };`
 }))
+
+test('typeof narrowing preserves literals, excludes impossible branches and keeps null with object', () => compare({
+  'guard.ts': `function f<T>(x: unknown, mixed: "foo" | "bar" | 42, generic: T, obj: object | null) {
+        const kind = typeof x;
+        if (typeof x === "object") { const yes = x; } else { const no = x; }
+        if (typeof mixed === "string") { const words = mixed; } else { const num = mixed; }
+        if ("object" === typeof generic) { const narrowed = generic; }
+        if (typeof obj === "object") { obj.toString(); } else { obj.toString(); }
+    }`
+}))
+
+test('after a nullable access the result still has its declared type', () => compare({
+  'model.ts':'export interface Row { label: string }',
+  'use.ts':`import type { Row } from "./model";
+    declare const value: Row | null | undefined;
+    const a = value.label;
+    const b = value?.label;
+    const c = value.missing;
+    declare function get(): Row | undefined;
+    const d = get().label;`
+}))
+
+test('tail-recursive functions keep only concrete return candidates', () => compare({
+  'f.ts':`function again() { return again(); }
+    function count(n: number) { if (n) return count(n - 1); return 42; }
+    function empty(n: number) { if (n) return []; return []; }
+    const a = again(); const b = count(2); const c = empty(0);`
+}))
