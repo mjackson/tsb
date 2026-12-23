@@ -126,6 +126,20 @@ try {
     const color = link.style.color;
     const assign: number = address;
     const missing = link.notARealField;`)
+  compare('global object lookups and the Window intersection', 'es2015,dom', `
+    var declared = 1;
+    const hidden = 2;
+    function twice(x: number) { return 2 * x; }
+    const env = globalThis;
+    const loc = globalThis.location.origin;
+    const n = globalThis.declared;
+    const w = globalThis.window;
+    const storage = window.localStorage;
+    const wrong = globalThis.twice('no');
+    const unknownName = env.notARealGlobal;
+    const indexed = env["notARealGlobal"];
+    const local = globalThis.hidden;
+    const localKey = globalThis["hidden"];`)
   compare('ESNext global iterator augmentation', 'esnext', `
     const list = [1, 2, 3];
     const xs = list.values();

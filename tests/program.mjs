@@ -320,3 +320,8 @@ test('tail-recursive functions keep only concrete return candidates', () => comp
     function empty(n: number) { if (n) return []; return []; }
     const a = again(); const b = count(2); const c = empty(0);`
 }))
+
+test('globalThis uses script variables and functions across files without exposing lexical bindings', () => compare({
+  'globals.ts':'var total = 2; const privateCount = 3; function getTotal(): number { return total; }',
+  'app.ts':'const a = globalThis.total; const b = globalThis.getTotal(); const c = globalThis.privateCount;'
+}))

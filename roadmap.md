@@ -36,7 +36,7 @@ services such as completion and rename can build on the compiler separately.
 
 | Area | Result | What the comparison covers |
 | --- | ---: | --- |
-| Blood | 277/277 | Unit and property tests, plus a clean check and lint run |
+| Blood | 278/278 | Unit and property tests, plus a clean check and lint run |
 | Scanner | 55/55 | Token, lexical diagnostic and focused scanner checks |
 | Parser | 894/894 | 819 parser fixtures, 44 async arrow fixtures and 31 type fixtures with interpolation |
 | JSX parser | 209/209 | 3 TSX type fixtures and 206 of 206 JSX fixtures, including all virtual files |
@@ -44,7 +44,7 @@ services such as completion and rename can build on the compiler separately.
 | Full corpus front end | 11,895/13,213 | 15,999 of 17,469 virtual sources matched both parser and binder |
 | Checker | 657/845 | 648/836 single-file and 9/9 multi-file configurations |
 | Additional semantic checks | 411/790 | Class, interface and control-flow suites, including 153 matches with empty traces |
-| Program | 41/41 | Additional project comparisons against one tsgo program per case |
+| Program | 42/42 | Additional project comparisons against one tsgo program per case |
 | Standard libraries | 116/116 | Parser and binder comparisons for every bundled declaration file |
 | Project CLI | 48/48 | Configuration, runtime behavior, diagnostics, source maps and error handling |
 | Single-file compilation | 44/44 | Selected diagnostics and emitted JavaScript baselines |
@@ -190,6 +190,9 @@ progress to EOF or a controlled limit without crashes or silent truncation.
 - [x] Select target-specific libraries for project builds, support explicit
   libraries and `noLib`, and diagnose missing global types. Compare file lists
   against tsgo for the default target, ES2015, ES2022, ES2026 and ESNext.
+- [x] Resolve `globalThis` against program-level script variables and
+  functions, keep lexical bindings private and preserve the type of
+  `Window & typeof globalThis`.
 - [ ] Complete application reference directives and library overrides.
   Verify platform-specific package installation and upgrades.
 - [ ] Make standard declarations the normal source of built-in signatures.
@@ -347,7 +350,7 @@ a source checkout, Go or Node.js installed.
 ## 9. Prove compatibility continuously
 
 - [x] Add `make verify` and [guarded Blood verification](tools/verify.mjs).
-  Run each of nine Tape properties for 1,024 seeds and each of the 268
+  Run each of nine Tape properties for 1,024 seeds and each of the 269
   native tests with release optimization and guarded allocations.
 - [x] [Compare the full compiler and conformance corpus](tests/corpus.mjs)
   for syntax trees and local binding. Use the pinned runner to split virtual
