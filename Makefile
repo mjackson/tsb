@@ -46,3 +46,7 @@ program: build
 .PHONY: libraries
 libraries: build
 	node tests/libraries.mjs
+
+.PHONY: bench-build
+bench-build: oracle-bin libraries
+	BLOOD="$(BLOOD)" node bench/build.mjs

@@ -96,3 +96,33 @@ timestamp. Earlier runs could include destruction of the syntax tree or
 bindings. The protocol hash intentionally prevents comparing those runs
 with the corrected timers. For an optimization comparison, run both
 compiler versions with the same drivers.
+
+## Complete native builds
+
+On macOS or Linux with npm and a C compiler, run the separate build benchmark.
+
+```sh
+make bench-build BENCH_ROUNDS=20 SAVE=before
+make bench-build BENCH_ROUNDS=20 COMPARE=before SAVE=after
+```
+
+[The build driver](build.mjs) uses the release Blood CLI and the native
+binary from the pinned TypeScript npm package. Both run with their default
+parallelism. Each application contains an entry point, an installed package
+and 8, 128 or 512 local modules. Both compilers check the same ES2015 and DOM
+libraries with `skipLibCheck` and emit ES modules with maps and embedded source.
+Before timing, the driver compares file lists and hashes, checks every map's
+sources, runs both outputs against a known answer and checks an intentional
+cross-file error. Whitespace and exact map segments can differ.
+
+[The timer](process.c) uses a monotonic clock around process creation through
+exit and collects CPU time and peak RSS with `wait4`. This includes startup,
+file reads, resolution, checking and output writes. The driver deletes output
+before each launch, discards two warmups per engine and alternates launch
+order. OS caches stay warm. No incremental compiler state carries over.
+
+Each row shows median and nearest-rank p95 wall time, median combined CPU time,
+median peak RSS and output size. Ratios above one favor tsb. The latest JSON
+and named runs live in `.cache/bench/builds/`, including raw resource samples,
+input hashes and binary fingerprints. Compare on the same idle host. Block
+counts describe OS-reported operations and can be zero on cached filesystems.

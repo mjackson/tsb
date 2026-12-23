@@ -62,7 +62,7 @@ Use `inlineSourceMap` in place of `sourceMap` for embedded maps.
 
 Project emit preserves modern JavaScript syntax. Target-specific lowering,
 CommonJS, declarations, full module resolution modes and many compiler
-options are still missing. Some unsupported options can be ignored.
+options are still missing. Unknown compiler options produce an error.
 Use `--transpile FILE.ts` for modern JavaScript on stdout without type checking.
 The original single-file command `tsb FILE.ts` checks and prints a narrower
 subset of expressions and variable declarations for exact baseline comparisons.
@@ -123,11 +123,12 @@ make libraries     # prepare and test the pinned standard libraries
 make project       # compare CLI builds, runtime results and source maps
 make program       # compare multi-file checks against a single tsgo program
 make conformance   # compare compiler diagnostics and emitted JavaScript
+make bench-build   # compare fresh native project builds with tsgo
 make oracle        # use npm to verify the same cases against tsc 7.1.2
 ```
 
 The first run fetches a shallow bare copy of Microsoft/TypeScript in
-`.cache/typescript.git` and checks its commit. `make project` and `make oracle` need npm.
+`.cache/typescript.git` and checks its commit. `make project`, `make bench-build` and `make oracle` need npm.
 The scanner, parser, binder and checker comparisons also need tar and Go with
 toolchain 1.27 available or automatic toolchain downloads enabled. The Go reference runs only in tests. Only locally authored test programs are executed.
 
