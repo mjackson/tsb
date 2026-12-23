@@ -36,7 +36,7 @@ services such as completion and rename can build on the compiler separately.
 
 | Area | Result | What the comparison covers |
 | --- | ---: | --- |
-| Blood | 296/296 | Unit and property tests, plus a clean check and lint run |
+| Blood | 297/297 | Unit and property tests, plus a clean check and lint run |
 | Scanner | 55/55 | Token, lexical diagnostic and focused scanner checks |
 | Parser | 894/894 | 819 parser fixtures, 44 async arrow fixtures and 31 type fixtures with interpolation |
 | JSX parser | 209/209 | 3 TSX type fixtures and 206 of 206 JSX fixtures, including all virtual files |
@@ -379,7 +379,7 @@ a source checkout, Go or Node.js installed.
 ## 9. Prove compatibility continuously
 
 - [x] Add `make verify` and [guarded Blood verification](tools/verify.mjs).
-  Run each of ten Tape properties for 1,024 seeds and each of the 286
+  Run each of eleven Tape properties for 1,024 seeds and each of the 286
   native tests with release optimization and guarded allocations.
 - [x] [Compare the full compiler and conformance corpus](tests/corpus.mjs)
   for syntax trees and local binding. Use the pinned runner to split virtual
@@ -432,6 +432,10 @@ remaining differences. Document any known gaps in interim releases.
   linked check fell from 2,959 to 1,372 KiB relative to `31c1459`. Median
   time was effectively unchanged. The two DOM project medians rose 1–2%
   in the same local comparison.
+- [x] Compact binder scopes and preallocate assignment and declaration
+  ranges. Check symbol lookup and insertion order across the switch from
+  inline IDs to Blood's map. On four local workloads, binding allocated
+  4.6–5.8% fewer bytes than at `6a58657`.
 - [ ] Profile the remaining scanner, parser, binder, type construction,
   member lookup and library costs. Check for regressions on small files and
   large dependency graphs after each change.
