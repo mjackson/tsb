@@ -1390,3 +1390,42 @@ test('const enum edits recompile unchanged importers and barrels in both module 
     assert.doesNotMatch(p.read('dist/user.js'), /M\.Both/)
   }
 })
+
+test('namespace import aliases keep constructors across reopenings and erase type references', t => {
+  for (const module of ['esnext', 'commonjs']) {
+    const main = `import { API } from './library.js';
+      const point: API.T.Point = {x: 23};
+      const line: API.L = API.copy(point);
+      console.log(API.create().start.x, line.start.x, new API.L(point).start.x);`
+    const p = project(t, {
+      'package.json': {type: module === 'esnext' ? 'module' : 'commonjs'},
+      'tsconfig.json': {compilerOptions: {module, target: 'esnext', strict: true, rootDir: 'src',
+        outDir: 'dist', skipLibCheck: true, noEmitOnError: true, declaration: true}, files: ['src/main.ts']},
+      'src/library.ts': `export namespace Types { export interface Point { x: number } }
+        export namespace Defaults { export const enum Coord { X = 1 } }
+        export namespace Model { export class Line { constructor(public start: Types.Point) {} } }
+        export namespace API {
+          export import T = Types;
+          export import L = Model.Line;
+          import Line = Model.Line;
+          export const origin: T.Point = {x: Defaults.Coord.X};
+          export function create(): L { return new Line(origin); }
+        }
+        export namespace API {
+          export function copy(p: T.Point): L { return new L(p); }
+        }`,
+      'src/main.ts': main
+    })
+    p.run(tsb, ['-p', '.'])
+    p.run(tsc, ['-p', '.', '--outDir', 'ref'])
+    assert.doesNotMatch(p.read('dist/library.js'), /Types|Defaults|import |namespace /)
+    const expected = p.run(process.execPath, ['ref/main.js']).stdout
+    assert.equal(expected, '1 23 23\n')
+    assert.equal(p.run(process.execPath, ['dist/main.js']).stdout, expected)
+    const consumer = project(t, {
+      'tsconfig.json': {compilerOptions: {strict: true, noEmit: true, module: 'esnext'}, files: ['main.ts']},
+      'library.d.ts': p.read('dist/library.d.ts'), 'main.ts': main
+    })
+    for (const binary of [tsb, tsc]) consumer.run(binary, ['-p', '.'])
+  }
+})

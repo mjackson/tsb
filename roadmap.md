@@ -46,7 +46,7 @@ services such as completion and rename can build on the compiler separately.
 | Additional semantic checks | 536/882 | Classes, interfaces, control flow, enums and internal modules, including 162 matches with empty traces |
 | Program | 62/62 | Additional project comparisons against one tsgo program per case |
 | Standard libraries | 116/116 | Parser and binder comparisons for every bundled declaration file |
-| Project CLI | 55/55 | Configuration, runtime behavior, diagnostics, source maps and error handling |
+| Project CLI | 56/56 | Configuration, runtime behavior, diagnostics, source maps and error handling |
 | Single-file compilation | 44/44 | Selected diagnostics and emitted JavaScript baselines |
 
 These suites overlap. Their counts cannot be added to estimate compiler
@@ -280,7 +280,10 @@ and diagnostics. Test resolution both on disk and in a virtual filesystem.
 - [x] Inline numeric and string const enum members through named, namespace
   and re-exported imports. Support `preserveConstEnums` and check the emitted
   declarations with a separate consumer.
-- [ ] Complete enum constant expressions, namespace aliases and cross-file
+- [x] Emit exported and local namespace import aliases. Preserve class
+  constructors across reopenings, erase type-only aliases and omit runtime
+  wrappers for namespaces that contain only erased const enums.
+- [ ] Complete enum constant expressions, namespace import elision and cross-file
   merges, remaining constructor patterns, class fields, decorators and metadata.
 - [x] Lower JSX to classic factory calls, including custom factories,
   fragments, imported components, spreads and embedded expressions.
