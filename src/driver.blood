@@ -13,33 +13,51 @@ priv fn read_input(path: str) -> Option<str> needs { std.sys.Fs, std.sys.Stdio }
     }
 }
 
+priv struct LibraryJob {
+    path: str
+    text: str
+}
+
+priv struct LibraryPlan {
+    path: str
+    text: str = ""
+    index_data: Option<std.bytes.Bytes> = .None
+    parse_slot: u64 = 0
+}
+
+priv fn parse_one_library(path: str, move text: str, resolution: ResolutionOptions) -> Option<SourceFile> {
+    try { .Some(parse_and_bind_source(path, move text, resolution)?) } catch {
+        Unsupported { .. } => .None,
+    }
+}
+
 priv fn load_libraries(mut program: Program, directory: str, names: Vec<str>, use_indexes: bool, mut indexes: Vec<IndexedLibrary>) -> u8
-    needs { std.sys.Fs, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
     // Each file has an enter and a finish visit. Mark it on entry to
-    // break cycles, and bind it on exit after processing its references.
+    // break cycles, and collect it in postorder on exit so non-indexed
+    // libraries can be parsed and bound in parallel before registration.
     let pending: Vec<(str,bool)> = []
     let seen: Set<str> = Set.new()
     let files: Map<str,str> = Map.new()
+    let plans: Vec<LibraryPlan> = []
+    let to_parse: Vec<LibraryJob> = []
     for i in 0..names.len() { pending.push((names[names.len()-1-i].clone(), false)) }
     while !pending.is_empty() {
         let visit = pending.pop() ?? { break }
         if visit.1 {
             let path = visit.0
             let .Some(text) = files.remove(path) else { return 1 }
-            if use_indexes && text.len() >= 65536 && !program.paths.contains(path) {
+            if program.paths.contains(path) { continue }
+            if use_indexes && text.len() >= 65536 {
                 let data = std.sys.Fs.read_regular_bounded("$path.tsb-index", 16*1024*1024) ?? std.bytes.Bytes.new()
                 if valid_library_index(data.view_of(), text) {
-                    // Reserve the original file ID until the application graph is complete.
-                    let id = add_library(mut program, path, "") ?? { return 3 }
-                    program.files[id].text = move text
-                    indexes.push(IndexedLibrary { id, data: move data })
+                    plans.push(LibraryPlan { path: move path, text: move text, index_data: .Some(move data) })
                     continue
                 }
             }
-            add_library(mut program, path, move text) ?? {
-                std.sys.Stdio.eprintln("tsb: parser nesting limit exceeded in $path")
-                return 3
-            }
+            let slot = to_parse.len()
+            to_parse.push(LibraryJob { path: path.clone(), text: move text })
+            plans.push(LibraryPlan { path: move path, parse_slot: slot })
             continue
         }
         let file = library_filename(visit.0)
@@ -57,6 +75,41 @@ priv fn load_libraries(mut program: Program, directory: str, names: Vec<str>, us
         files.insert(path.clone(), move text)
         pending.push((move path, true))
         for i in 0..deps.len() { pending.push((deps[deps.len()-1-i].clone(), false)) }
+    }
+    let resolution = program.resolution.clone()
+    let parsed: Vec<Option<SourceFile>> = if to_parse.len() >= 4 {
+        std.tasks.par_map(to_parse.view_of()) { job =>
+            parse_one_library(job.path, job.text.clone(), resolution)
+        }
+    } else {
+        let out: Vec<Option<SourceFile>> = Vec.with_capacity(to_parse.len())
+        for job in move to_parse {
+            out.push(parse_one_library(job.path, move job.text, resolution))
+        }
+        move out
+    }
+    for plan in move plans {
+        if plan.index_data is .Some(data) {
+            if !program.paths.contains(plan.path) {
+                let id = add_library(mut program, plan.path, "") ?? { return 3 }
+                program.files[id].text = move plan.text
+                indexes.push(IndexedLibrary { id, data: move data })
+            }
+            continue
+        }
+        let maybe = std.mem.take(mut parsed[plan.parse_slot])
+        let .Some(file) = maybe else {
+            std.sys.Stdio.eprintln("tsb: parser nesting limit exceeded in ${plan.path}")
+            return 3
+        }
+        let name = std.path.normalize(plan.path)
+        if !program.paths.contains(name) {
+            file.library = true
+            let id = program.files.len()
+            program.paths.insert(move name, id)
+            program.files.push(move file)
+            program.libraries += 1
+        }
     }
     0
 }
@@ -98,7 +151,7 @@ priv fn load_source_wave(mut program: Program, paths: [str]) -> u8
         batch.push(move name)
     }
     if batch.is_empty() { return 0 }
-    if batch.len() < 8 {
+    if batch.len() < 4 {
         for name in batch {
             let status = load_source(mut program, name)
             if status != 0 { return status }
