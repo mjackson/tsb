@@ -1294,3 +1294,33 @@ test('namespace declarations preserve public types across reopenings and hide pr
     assert.match(r.stdout + r.stderr, /main.ts\(8,19\): error TS2694: .*'Internal'/)
   }
 })
+
+test('computed enum values preserve imports, evaluation order, reverse maps and declaration output', t => {
+  for (const module of ['esnext', 'commonjs']) {
+    const p = project(t, {
+      'package.json': {type: module === 'esnext' ? 'module' : 'commonjs'},
+      'tsconfig.json': {compilerOptions: {module, target: 'esnext', strict: true, rootDir: 'src',
+        outDir: 'dist', skipLibCheck: true, noEmitOnError: true, declaration: true, sourceMap: true},
+        files: ['src/main.ts']},
+      'src/next.ts': `export let calls = 0;
+        export function next(n: number) { calls++; console.log(n); return n * 2; }`,
+      'src/codes.ts': `import {next} from './next.js';
+        export enum Codes {
+          First = next(1), Other = next(First as number), Label = "abc",
+          Fallback = Other | 1, Fixed = 11, Auto
+        }
+        export enum Codes { Last = next(Other) }`,
+      'src/main.ts': `import {Codes} from './codes.js';
+        import {calls} from './next.js';
+        console.log(Codes[Codes.First], Codes.Other, Codes[Codes.Other], Codes.Label,
+          Codes.Fallback, Codes.Last, Codes.Auto, calls);`
+    })
+    p.run(tsb, ['-p', '.'])
+    p.run(tsc, ['-p', '.', '--outDir', 'ref'])
+    const expected = p.run(process.execPath, ['ref/main.js']).stdout
+    assert.equal(expected, '1\n2\n4\nFirst 4 Other abc 5 8 12 3\n')
+    assert.equal(p.run(process.execPath, ['dist/main.js']).stdout, expected)
+    const declarations = dir => p.read(dir + '/codes.d.ts').match(/export declare enum Codes[^]*$/)[0]
+    assert.equal(declarations('dist'), declarations('ref'))
+  }
+})

@@ -446,3 +446,25 @@ test('an ambient export marker hides helper types without changing later reopeni
     const result = API.run(ok);
     const hidden: API.Hidden = ok;`,
 }, ['use.ts']))
+
+test('computed numeric members retain distinct identities and support reverse indexing', () => compare({
+  'flag.ts': `enum C { A = get(), B = get(), W = A | B, Txt = 's' }
+    function get() { return 2 }
+    const x = C[C.A];
+    const y = C[1];
+    const z = C.W;
+    let code: C = 10;
+    const a: C.A = C.B;
+    const b: C.B = 5;
+    const c: C.A = C.A;`
+}))
+
+test('invalid computed members report initializer and reference spans', () => compare({
+  'invalid.ts': `function text() { return "string"; }
+    function get() { return 2; }
+    enum E { X = text(), Y = true, Z = {}, T = get(), A }
+    const enum C { X = get(), Y = 'x' }
+    enum R { Later = End, End = 2 }
+    enum S { A = 'a' }
+    const label = S[1];`
+}))

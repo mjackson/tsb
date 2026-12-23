@@ -52,11 +52,12 @@ does not compete with benchmark processes.
 ## Additional semantic checks
 
 `make semantics` checks the complete pinned `conformance/classes` (468),
-`controlFlow` (61) and `interfaces` (69) directories. The
+`controlFlow` (61), `interfaces` (69), `enums` (14) and `internalModules` (77)
+directories. The
 [driver](../tests/semantics.mjs) reads Git blobs with the front-end corpus
 loader and calls the pinned compiler's splitter. It expands the option lists
 in these directories, including boolean wildcards and target aliases, into
-790 configurations. Each program runs in memory. Paths, source bytes and
+882 configurations. Each program runs in memory. Paths, source bytes and
 named variables are compared per file. The repeated `file3.ts` in
 `autoAccessorNoUseDefineForClassFields.ts` uses its last definition on both
 sides. The report records this collision. No upstream code runs.
@@ -73,10 +74,12 @@ The reference receives all classified compiler options. Options that tsb
 does not implement are listed under `referenceOnly` for each configuration.
 A matching trace establishes agreement on the observed records only.
 
-At introduction, 239 configurations matched both traces, including 87 with
+At introduction, 239 of the original 790 configurations matched both traces, including 87 with
 diagnostics and 114 with neither diagnostics nor named variables. All
 configurations matched in 174 fixtures. Another 130 configurations were
-incomplete. The [manifest](../tests/semantics-pending.json) records one
+incomplete. Adding the enum and internal module suites brought in 92 more
+configurations, 56 of which matched both traces at introduction.
+The [manifest](../tests/semantics-pending.json) records one
 character per configuration of each outstanding fixture. A dot matches
 both traces. `D` and `T` denote diagnostic and type differences, `X` both
 and `I` an incomplete check. A crash, timeout, changed inventory, lost

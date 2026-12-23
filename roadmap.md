@@ -36,17 +36,17 @@ services such as completion and rename can build on the compiler separately.
 
 | Area | Result | What the comparison covers |
 | --- | ---: | --- |
-| Blood | 293/293 | Unit and property tests, plus a clean check and lint run |
+| Blood | 294/294 | Unit and property tests, plus a clean check and lint run |
 | Scanner | 55/55 | Token, lexical diagnostic and focused scanner checks |
 | Parser | 894/894 | 819 parser fixtures, 44 async arrow fixtures and 31 type fixtures with interpolation |
 | JSX parser | 209/209 | 3 TSX type fixtures and 206 of 206 JSX fixtures, including all virtual files |
 | Binder | 1,292/1,292 | File-local symbol tables and binding diagnostics |
 | Full corpus front end | 11,955/13,213 | 16,064 of 17,469 virtual sources matched both parser and binder |
 | Checker | 657/845 | 648/836 single-file and 9/9 multi-file configurations |
-| Additional semantic checks | 444/790 | Class, interface and control-flow suites, including 153 matches with empty traces |
-| Program | 52/52 | Additional project comparisons against one tsgo program per case |
+| Additional semantic checks | 500/882 | Classes, interfaces, control flow, enums and internal modules, including 162 matches with empty traces |
+| Program | 54/54 | Additional project comparisons against one tsgo program per case |
 | Standard libraries | 116/116 | Parser and binder comparisons for every bundled declaration file |
-| Project CLI | 53/53 | Configuration, runtime behavior, diagnostics, source maps and error handling |
+| Project CLI | 54/54 | Configuration, runtime behavior, diagnostics, source maps and error handling |
 | Single-file compilation | 44/44 | Selected diagnostics and emitted JavaScript baselines |
 
 These suites overlap. Their counts cannot be added to estimate compiler
@@ -272,7 +272,9 @@ and diagnostics. Test resolution both on disk and in a virtual filesystem.
 - [x] Lower [runtime namespaces](src/emit/namespaces.blood) in ESM and
   CommonJS. Preserve mutable exports, destructuring, shadowed parameters,
   nested and dotted declarations, reopenings and local declaration merges.
-- [ ] Transform computed and const enums, namespace aliases and cross-file
+- [x] Check and emit computed numeric enum members. Compare initializer
+  order, reverse lookups, merged declarations and imported calls with tsgo.
+- [ ] Transform const enums, namespace aliases and cross-file
   merges, remaining constructor patterns, class fields, decorators and metadata.
 - [x] Lower JSX to classic factory calls, including custom factories,
   fragments, imported components, spreads and embedded expressions.
@@ -367,13 +369,13 @@ a source checkout, Go or Node.js installed.
 ## 9. Prove compatibility continuously
 
 - [x] Add `make verify` and [guarded Blood verification](tools/verify.mjs).
-  Run each of ten Tape properties for 1,024 seeds and each of the 283
+  Run each of ten Tape properties for 1,024 seeds and each of the 284
   native tests with release optimization and guarded allocations.
 - [x] [Compare the full compiler and conformance corpus](tests/corpus.mjs)
   for syntax trees and local binding. Use the pinned runner to split virtual
   files and preserve names, symlinks, directives and working directories
   in the report. Protect each matching phase for each virtual source.
-- [x] Compare [598 more fixtures](tests/semantics.mjs) across 790 compiler
+- [x] Compare [689 more fixtures](tests/semantics.mjs) across 882 compiler
   option combinations. Run complete virtual projects against the standard
   libraries and track diagnostic and type differences separately.
 - [ ] Bring the full pinned corpus into CI. The [inventory](docs/testing.md)

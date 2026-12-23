@@ -8,7 +8,7 @@ import {join, resolve} from 'node:path'
 import {buildReference, git, read, revision} from './upstream.mjs'
 import {bounds, buildDriver, sources} from './virtual.mjs'
 
-const suites = {classes:468,controlFlow:61,interfaces:69}
+const suites = {classes:468,controlFlow:61,interfaces:69,enums:14,internalModules:77}
 const base = 'tsc/testdata/tests/cases/conformance/'
 const files = git('ls-tree','-rz',revision,...Object.keys(suites).map(name=>base+name))
   .split('\0').filter(line=>/\.tsx?$/.test(line)).map(line=>{
@@ -33,7 +33,7 @@ const supported = ['strict','target','module','allowJs','checkJs','jsx','lib','s
   'strictPropertyInitialization','noImplicitAny','skipLibCheck','declaration','noEmitOnError','noEmit',
   'outDir','declarationMap','sourceMap','useUnknownInCatchVariables','useDefineForClassFields','experimentalDecorators']
 const referenceOnly = ['noUnusedLocals','esModuleInterop','isolatedModules',
-  'allowUnreachableCode','importHelpers','skipDefaultLibCheck']
+  'allowUnreachableCode','importHelpers','skipDefaultLibCheck','alwaysStrict','ignoreDeprecations']
 const names = [...supported,...referenceOnly]
 
 function variants(settings) {
