@@ -117,3 +117,34 @@ test('a late generic base augmentation retains each inherited type argument', ()
   'a.ts': 'interface Base<T> { x: T } interface Child<T> extends Base<T> {}',
   'b.ts': 'interface Base<T> { extra: T } declare const a: Child<string>; const s = a.extra;',
 }))
+
+test('a scoped dependency selects types from an exported subpath', () => compare({
+  'src/main.ts': "import {format} from '@scope/codec/text'; const s = format(123); const n: number = s;",
+  'node_modules/@scope/codec/package.json': JSON.stringify({
+    name: '@scope/codec', exports: { './*': { types: './types/*.d.ts', import: './js/*.js' } }
+  }),
+  'node_modules/@scope/codec/types/text.d.ts': 'export declare function format(x: number): string;',
+  'node_modules/@scope/codec/js/text.js': 'export const format = String;'
+}, ['src/main.ts']))
+
+test('package types and @types fallback are discovered through parent directories', () => compare({
+  'src/main.ts': "import {p} from 'widget'; import {n} from 'legacy'; export const total = p + n;",
+  'node_modules/widget/package.json': '{"types":"dist/types.d.ts","main":"dist/app.js"}',
+  'node_modules/widget/dist/types.d.ts': 'export declare const p: number;',
+  'node_modules/@types/legacy/index.d.ts': 'export declare const n: number;'
+}, ['src/main.ts']))
+
+test('exports hide internal files even when they exist on disk', () => compare({
+  'entry.ts': "import {secret} from 'widget/private'; const s = secret;",
+  'node_modules/widget/package.json': '{"exports":{".":"./index.js"}}',
+  'node_modules/widget/private.d.ts': 'export declare const secret: string;'
+}, ['entry.ts']))
+
+test('package imports and self-references honor exact entries ahead of wildcard paths', () => compare({
+  'src/main.ts': "import {s} from '#alias'; import {n} from 'app/foo'; const t = s + n;",
+  'package.json': JSON.stringify({name: 'app', imports: {'#alias':'./src/a.ts'},
+    exports:{'./*':'./types/*.js', './foo': {types:'./types/special.d.ts'}}}),
+  'src/a.ts': 'export const s = 123;',
+  'types/foo.d.ts': 'export declare const n: string;',
+  'types/special.d.ts': 'export declare const n: number;'
+}, ['src/main.ts']))

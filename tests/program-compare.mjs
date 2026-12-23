@@ -9,9 +9,10 @@ import { dirname, join } from 'node:path'
 const defaults = { strict: true, target: 'es2015', module: 'esnext', moduleResolution: 'bundler',
   moduleDetection: 'legacy', skipLibCheck: true }
 
-function records(output) {
+function records(output, roots) {
   const rows = []
-  let path
+  // One resolved file uses the single-file trace without a header.
+  let path = roots.length === 1 ? roots[0] : undefined
   for (const line of output.trimEnd().split('\n')) {
     if (line.startsWith('file ')) {
       path = JSON.parse(line.slice(5))
@@ -36,7 +37,7 @@ export function compareProgram(reference, cli, files, roots = Object.keys(files)
     assert.equal(want.status, 0, want.stderr)
     const got = spawnSync(cli, ['--types', ...flags, ...roots], common)
     assert.equal(got.status, /^(syntax|error) /m.test(want.stdout) ? 2 : 0, got.stderr || got.stdout)
-    assert.deepEqual(records(got.stdout), records(want.stdout))
+    assert.deepEqual(records(got.stdout, roots), records(want.stdout, roots))
     return (want.stdout.match(/^(?:error|syntax) /gm) ?? []).length
   } finally {
     rmSync(cwd, { recursive: true, force: true })

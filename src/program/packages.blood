@@ -1,0 +1,187 @@
+namespace tsb
+
+// Package manifests are inputs to the program, just like source files.
+// In-memory clients populate the catalog without touching the filesystem.
+pub fn add_package_json(mut program: Program, path: str, move json: str) fails { std.json.Bad } {
+    let cursor = std.json.Cursor.new(json)
+    cursor.skip_value()?
+    let dir = std.path.normalize(std.path.parent(path) ?? ".")
+    program.manifests.insert(dir, move json)
+}
+
+priv struct PackageName {
+    name: str
+    subpath: str
+    types: str
+}
+
+priv fn split_package(spec: str) -> Option<PackageName> {
+    if spec.is_empty() || spec.starts_with(".") || spec.starts_with("/") ||
+        spec.contains("\\") || spec.contains(":") || spec.contains("\0") { return .None }
+    let parts = spec.split("/")
+    for part in parts {
+        if part.is_empty() || part == "." || part == ".." || part == "node_modules" { return .None }
+    }
+    let scoped = spec.starts_with("@")
+    if scoped && (parts.len() < 2 || parts[0].len() < 2) { return .None }
+    let name = if scoped { "${parts[0]}/${parts[1]}" } else { parts[0].clone() }
+    let types = if scoped { "${parts[0][1..parts[0].len()]}__${parts[1]}" } else { name.clone() }
+    let subpath = if name.len() == spec.len() { "." } else { ".${spec[name.len()..spec.len()]}" }
+    .Some(PackageName { name: move name, subpath: move subpath, types: move types })
+}
+
+priv fn ancestor_dirs(path: str) -> Vec<str> {
+    let dir = std.path.parent(path) ?? "."
+    let dirs: Vec<str> = []
+    loop {
+        if dir.is_empty() { dir = "." }
+        dirs.push(dir.clone())
+        if dir == "." { break }
+        let next = std.path.parent(dir) ?? "."
+        if next == dir { break }
+        dir = move next
+    }
+    move dirs
+}
+
+priv fn package_root(dir: str, name: str) -> str {
+    project_path(dir, "node_modules/$name")
+}
+
+priv fn module_paths(base: str) -> Vec<str> {
+    if ts_source(base) { return [base.clone()] }
+    if base.ends_with(".js") {
+        let stem = base[0..base.len()-3]
+        return ["$stem.ts", "$stem.d.ts"]
+    }
+    if base.ends_with(".mjs") || base.ends_with(".cjs") {
+        let stem = base[0..base.len()-4]
+        let ext = if base.ends_with(".mjs") { "mts" } else { "cts" }
+        return ["$stem.$ext", "$stem.d.$ext"]
+    }
+    let index = std.path.join(base, "index")
+    ["$base.ts", "$base.d.ts", "$index.ts", "$index.d.ts"]
+}
+
+priv fn safe_target(target: str) -> bool {
+    if !target.starts_with("./") || target.contains("\\") || target.contains("\0") { return false }
+    let rest = target[2..target.len()].clone()
+    for part in rest.split("/") {
+        if part == ".." || part == "." || part == "node_modules" { return false }
+    }
+    true
+}
+
+// Conditional targets are visited in manifest order. Collect valid
+// fallbacks so filesystem and virtual resolution can test the same list.
+priv fn collect_targets(value: std.json.Cursor, capture: str, require_mode: bool, depth: u64, mut out: Vec<str>)
+    fails { std.json.Bad } {
+    if depth >= 32 { return }
+    let node = value
+    match node.kind()? {
+        .Str => {
+            let path = node.as_str()?.replace("*", capture)
+            if safe_target(path) { out.push(move path) }
+        },
+        .Array => {
+            while node.next_elem()? is .Some(item) { collect_targets(item, capture, require_mode, depth+1, mut out)? }
+        },
+        .Object => {
+            while node.next_field()? is .Some(field) {
+                let key = field.key_str()?
+                if key == "types" || key == "default" || (require_mode && key == "require") ||
+                    (!require_mode && key == "import") {
+                    collect_targets(field.value, capture, require_mode, depth+1, mut out)?
+                    if field.value.kind()? == .Null { break }
+                }
+            }
+        },
+        _ => {},
+    }
+}
+
+priv fn export_paths(value: std.json.Cursor, spec: str, require_mode: bool) -> Vec<str> fails { std.json.Bad } {
+    let out: Vec<str> = []
+    if value.kind()? != .Object {
+        if spec == "." { collect_targets(value, "", require_mode, 0, mut out)? }
+        return move out
+    }
+    if value.get_field(spec)? is .Some(exact) {
+        collect_targets(exact, "", require_mode, 0, mut out)?
+        return move out
+    }
+    let fields = value
+    let subpaths = false
+    let best = ""
+    let prefix: u64 = 0
+    while fields.next_field()? is .Some(field) {
+        let key = field.key_str()?
+        if key.starts_with(".") || key.starts_with("#") { subpaths = true }
+        let i = key.find("*") ?? { continue }
+        if key.len()-1 > spec.len() || !spec.starts_with(key[0..i]) || !spec.ends_with(key[i+1..key.len()]) { continue }
+        if best.is_empty() || i > prefix || (prefix == i && key.len() > best.len()) {
+            best = move key
+            prefix = i
+        }
+    }
+    if !best.is_empty() {
+        let capture = spec[prefix..spec.len()-(best.len()-prefix-1)]
+        collect_targets(value.field(best)?, capture, require_mode, 0, mut out)?
+    } else if !subpaths && spec == "." { collect_targets(value, "", require_mode, 0, mut out)? }
+    move out
+}
+
+priv fn append_package(mut candidates: Vec<str>, root: str, spec: str, catalog: Map<str,str>, require_mode: bool)
+    fails { std.json.Bad } {
+    if catalog.get_view(root) is .Some(json) {
+        let manifest = std.json.Cursor.new(json)
+        if manifest.get_field("exports")? is .Some(exports) {
+            for target in export_paths(exports, spec, require_mode)? {
+                for path in module_paths(project_path(root, target)) { candidates.push(path.clone()) }
+            }
+            return
+        }
+        if spec == "." {
+            for key in ["types", "typings", "main"] {
+                if manifest.opt_str(key)? is .Some(path) {
+                    for option in module_paths(project_path(root, path)) { candidates.push(option.clone()) }
+                }
+            }
+        }
+    }
+    let path = if spec == "." { root.clone() } else { project_path(root, spec) }
+    for candidate in module_paths(path) { candidates.push(candidate.clone()) }
+}
+
+priv fn package_candidates(path: str, spec: str, catalog: Map<str,str>) -> Vec<str> fails { std.json.Bad } {
+    let .Some(pkg) = split_package(spec) else { return [] }
+    let dirs = ancestor_dirs(path)
+    let require_mode = path.ends_with(".cts")
+    let out: Vec<str> = []
+    for dir in dirs {
+        let .Some(json) = catalog.get_view(dir) else { continue }
+        let manifest = std.json.Cursor.new(json)
+        if spec.starts_with("#") {
+            if manifest.get_field("imports")? is .Some(imports) {
+                for target in export_paths(imports, spec, require_mode)? {
+                    for candidate in module_paths(project_path(dir, target)) { out.push(candidate.clone()) }
+                }
+            }
+            return move out
+        }
+        if manifest.opt_str("name")? == .Some(pkg.name.clone()) && manifest.get_field("exports")?.is_some() {
+            append_package(mut out, dir, pkg.subpath, catalog, require_mode)?
+            return move out
+        }
+        break
+    }
+    for dir in dirs {
+        if (std.path.file_name(dir) ?? "") == "node_modules" { continue }
+        append_package(mut out, package_root(dir, pkg.name), pkg.subpath, catalog, require_mode)?
+        if !pkg.name.starts_with("@types/") {
+            let types = package_root(dir, "@types/${pkg.types}")
+            append_package(mut out, types, pkg.subpath, catalog, require_mode)?
+        }
+    }
+    move out
+}
