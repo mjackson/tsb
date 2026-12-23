@@ -36,17 +36,17 @@ services such as completion and rename can build on the compiler separately.
 
 | Area | Result | What the comparison covers |
 | --- | ---: | --- |
-| Blood | 299/299 | Unit and property tests, plus a clean check and lint run |
+| Blood | 300/300 | Unit and property tests, plus a clean check and lint run |
 | Scanner | 55/55 | Token, lexical diagnostic and focused scanner checks |
 | Parser | 894/894 | 819 parser fixtures, 44 async arrow fixtures and 31 type fixtures with interpolation |
 | JSX parser | 209/209 | 3 TSX type fixtures and 206 of 206 JSX fixtures, including all virtual files |
 | Binder | 1,292/1,292 | File-local symbol tables and binding diagnostics |
-| Full corpus front end | 12,001/13,213 | 16,117 of 17,469 virtual sources matched both parser and binder |
+| Full corpus front end | 12,022/13,213 | 16,141 of 17,469 virtual sources matched both parser and binder |
 | Checker | 665/845 | 656/836 single-file and 9/9 multi-file configurations |
-| Additional semantic checks | 803/1,156 | Classes, interfaces, control flow, enums, internal modules, async and generators, including 195 matches with empty traces |
+| Additional semantic checks | 811/1,156 | Classes, interfaces, control flow, enums, internal modules, async and generators, including 195 matches with empty traces |
 | Program | 80/80 | Additional project comparisons against one tsgo program per case |
 | Standard libraries | 116/116 | Parser and binder comparisons for every bundled declaration file |
-| Project CLI | 62/62 | Configuration, runtime behavior, diagnostics, source maps and error handling |
+| Project CLI | 63/63 | Configuration, runtime behavior, diagnostics, source maps and error handling |
 | Single-file compilation | 44/44 | Selected diagnostics and emitted JavaScript baselines |
 
 These suites overlap. Their counts cannot be added to estimate compiler
@@ -359,6 +359,9 @@ loading, async behavior and transforms. Check stack traces against source maps.
   and file directives. Use JSDoc parameter, return, generic typedef, cast and
   property annotations. Emit JavaScript, declarations and maps for a first
   mixed package. Run all six JavaScript fixtures in the type suite.
+- [x] Parse JSDoc callback types and associate parameter and return tags
+  with arrow initializers. Check a separate TypeScript consumer of the
+  emitted JavaScript library declarations.
 - [ ] Finish `allowJs`, `checkJs`, JSDoc inference, CommonJS exports,
   JavaScript declaration generation and mixed JS/TS project checking.
 - [x] Check initial intrinsic element and component props, overloads, generic
@@ -409,7 +412,7 @@ a source checkout, Go or Node.js installed.
 ## 9. Prove compatibility continuously
 
 - [x] Add `make verify` and [guarded Blood verification](tools/verify.mjs).
-  Run each of twelve Tape properties for 1,024 seeds and each of the 287
+  Run each of twelve Tape properties for 1,024 seeds and each of the 288
   native tests with release optimization and guarded allocations.
 - [x] [Compare the full compiler and conformance corpus](tests/corpus.mjs)
   for syntax trees and local binding. Use the pinned runner to split virtual

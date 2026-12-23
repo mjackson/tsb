@@ -1610,3 +1610,39 @@ test('exported classes use a declaration-only constructor for an awaited base', 
   assert.equal(q.run(tsb, ['-p', '.'], 2).stderr,
     q.run(tsc, ['-p', '.', '--pretty', 'false'], 2).stdout)
 })
+
+test('JSDoc callbacks and async arrow annotations supply declarations to TypeScript consumers', t => {
+  const p = project(t, {
+    'tsconfig.json': {compilerOptions: {strict: true, checkJs: true, module: 'esnext', target: 'esnext',
+      rootDir: 'src', outDir: 'dist', noEmitOnError: true, declaration: true, skipLibCheck: true}, files: ['src/main.ts']},
+    'package.json': {type: 'module'},
+    'src/work.js': `/**
+ * @callback Fetch
+ * @param {number} id
+ * @returns {Promise<string>}
+ */
+/** @type {Fetch} */
+export const load = async id => String(id);
+/** @param {number} n @returns {Promise<number>} */
+export const twice = async n => n * 2;`,
+    'src/main.ts': `import {load, twice} from "./work.js";
+      const label: string = await load(3);
+      const result: number = await twice(4);
+      console.log(label, result);`
+  })
+  p.run(tsb, ['-p', '.'])
+  p.run(tsc, ['-p', '.', '--outDir', 'ref'])
+  const js = dir => p.run(process.execPath, [dir + '/main.js']).stdout
+  assert.equal(js('ref'), '3 8\n')
+  assert.equal(js('dist'), js('ref'))
+  const api = dir => p.read(dir + '/work.d.ts').replace(/\/\*\*[^]*?\*\/\s*/g, '').trim()
+  assert.equal(api('dist'), api('ref'))
+  const q = project(t, {
+    'tsconfig.json': {compilerOptions: {strict: true, module: 'esnext', noEmit: true}, files: ['consumer.ts']},
+    'work.d.ts': p.read('dist/work.d.ts'),
+    'consumer.ts': 'import {load, type Fetch} from "./work.js"; const f: Fetch = load; const value: string = await f(3);'
+  })
+  for (const binary of [tsb,tsc]) q.run(binary, ['-p', '.'])
+  q.write('consumer.ts', 'import {load} from "./work.js"; load("bad");')
+  assert.equal(q.run(tsb, ['-p', '.'], 2).stderr, q.run(tsc, ['-p', '.', '--pretty', 'false'], 2).stdout)
+})
