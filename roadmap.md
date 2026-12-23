@@ -36,7 +36,7 @@ services such as completion and rename can build on the compiler separately.
 
 | Area | Result | What the comparison covers |
 | --- | ---: | --- |
-| Blood | 287/287 | Unit and property tests, plus a clean check and lint run |
+| Blood | 291/291 | Unit and property tests, plus a clean check and lint run |
 | Scanner | 55/55 | Token, lexical diagnostic and focused scanner checks |
 | Parser | 894/894 | 819 parser fixtures, 44 async arrow fixtures and 31 type fixtures with interpolation |
 | JSX parser | 209/209 | 3 TSX type fixtures and 206 of 206 JSX fixtures, including all virtual files |
@@ -44,9 +44,9 @@ services such as completion and rename can build on the compiler separately.
 | Full corpus front end | 11,895/13,213 | 15,999 of 17,469 virtual sources matched both parser and binder |
 | Checker | 657/845 | 648/836 single-file and 9/9 multi-file configurations |
 | Additional semantic checks | 444/790 | Class, interface and control-flow suites, including 153 matches with empty traces |
-| Program | 50/50 | Additional project comparisons against one tsgo program per case |
+| Program | 51/51 | Additional project comparisons against one tsgo program per case |
 | Standard libraries | 116/116 | Parser and binder comparisons for every bundled declaration file |
-| Project CLI | 51/51 | Configuration, runtime behavior, diagnostics, source maps and error handling |
+| Project CLI | 52/52 | Configuration, runtime behavior, diagnostics, source maps and error handling |
 | Single-file compilation | 44/44 | Selected diagnostics and emitted JavaScript baselines |
 
 These suites overlap. Their counts cannot be added to estimate compiler
@@ -268,8 +268,11 @@ and diagnostics. Test resolution both on disk and in a virtual filesystem.
   auto-increment, member aliases, merged output and numeric reverse maps.
 - [x] Emit constructor parameter properties for base classes and derived
   classes with direct `super()` calls. Check properties before constructor bodies.
-- [ ] Transform computed and const enums, namespaces, remaining constructor
-  patterns, class fields, decorators and metadata.
+- [x] Lower [runtime namespaces](src/emit/namespaces.blood) in ESM and
+  CommonJS. Preserve mutable exports, destructuring, shadowed parameters,
+  nested and dotted declarations, reopenings and local declaration merges.
+- [ ] Transform computed and const enums, namespace aliases and cross-file
+  merges, remaining constructor patterns, class fields, decorators and metadata.
 - [x] Lower JSX to classic factory calls, including custom factories,
   fragments, imported components, spreads and embedded expressions.
   Compare evaluation order and generated program output with tsgo.
@@ -360,7 +363,7 @@ a source checkout, Go or Node.js installed.
 ## 9. Prove compatibility continuously
 
 - [x] Add `make verify` and [guarded Blood verification](tools/verify.mjs).
-  Run each of nine Tape properties for 1,024 seeds and each of the 278
+  Run each of ten Tape properties for 1,024 seeds and each of the 281
   native tests with release optimization and guarded allocations.
 - [x] [Compare the full compiler and conformance corpus](tests/corpus.mjs)
   for syntax trees and local binding. Use the pinned runner to split virtual

@@ -419,3 +419,17 @@ test('inferred class methods read primitive values in the enclosing namespace', 
   }
   const bad: string = State.result;`,
 }))
+
+test('namespace variable writes distinguish const declarations and imported module objects', () => compare({
+  'state.ts': `export let count = 1;
+    export namespace State {
+      export let count = 1;
+      export const code = 42;
+      export const { flag } = { flag: true };
+    }`,
+  'use.ts': `import * as lib from './state';
+    lib.count = 2;
+    lib.State.count = 2;
+    lib.State.code = 1;
+    lib.State.flag = false;`,
+}, ['use.ts']))

@@ -232,7 +232,7 @@ for (const inline of [false, true]) {
 test('unsupported runtime transforms prevent publishing any planned file', t => {
   const p = project(t, {
     'tsconfig.json': { compilerOptions: {outDir: 'dist'}, files: ['a.ts', 'b.ts'] },
-    'a.ts': 'export const a = 1;', 'b.ts': 'export namespace State { export const active = true; }'
+    'a.ts': 'export const a = 1;', 'b.ts': 'declare function dec(c: any): void; @dec export class Example {}'
   })
   assert.match(p.run(tsb, ['-p', '.'], 3).stderr, /b\.ts/)
   assert.ok(!existsSync(join(p.cwd, 'dist/a.js')))
@@ -1207,4 +1207,41 @@ export function changed(x: unknown) { x = 1; return typeof x === "number"; }`
       if (isNum(v)) { const n: number = v; }`
   })
   for (const compiler of [tsb,tsc]) q.run(compiler,['-p','.'])
+})
+
+test('reopened namespaces preserve live bindings, destructuring, nested exports and shadowing', t => {
+  for (const module of ['esnext', 'commonjs']) {
+    const p = project(t, {
+      'package.json': {type: module === 'esnext' ? 'module' : 'commonjs'},
+      'tsconfig.json': {compilerOptions: {module, target: 'esnext', strict: true, rootDir: 'src',
+        outDir: 'dist', skipLibCheck: true, noEmitOnError: true, sourceMap: true}, files: ['src/main.ts']},
+      'src/delta.ts': 'export function delta() { return 2; }',
+      'src/state.ts': `import { delta } from './delta.js';
+        export namespace State {
+          export interface Shape { count: number }
+          export let count = 1, saved = count;
+          export let pending: number;
+          export const { x, y: label } = { x: 2, y: 'bar' };
+          export function add(n = delta()) { count += n; return {count, saved}; }
+          export function shadow(count: string, State: number) { return count + State + saved; }
+          export class Box { read() { return count; } }
+          export enum Mode { A, B }
+          export namespace Child { export const value = new Box().read(); }
+        }
+        export namespace State {
+          export function run() { return add(Child.value); }
+          export const num = Mode.B;
+        }
+        export namespace State.Child.Deep { export const a = value + 1; }`,
+      'src/main.ts': `import {State} from './state.js';
+        console.log(State.run(), State.Child.Deep.a, State.x, State.label, State.num);
+        State.count = 8;
+        console.log(State.add(), State.count, State.shadow("ok", 2), "pending" in State);`
+    })
+    p.run(tsb, ['-p', '.'])
+    p.run(tsc, ['-p', '.', '--outDir', 'ref'])
+    const expected = p.run(process.execPath, ['ref/main.js']).stdout
+    assert.equal(expected, '{ count: 2, saved: 1 } 2 2 bar 1\n{ count: 10, saved: 1 } 10 ok21 false\n')
+    assert.equal(p.run(process.execPath, ['dist/main.js']).stdout, expected)
+  }
 })
