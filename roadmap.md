@@ -36,7 +36,7 @@ services such as completion and rename can build on the compiler separately.
 
 | Area | Result | What the comparison covers |
 | --- | ---: | --- |
-| Blood | 256/256 | Unit and property tests, plus a clean check and lint run |
+| Blood | 257/257 | Unit and property tests, plus a clean check and lint run |
 | Scanner | 55/55 | Token, lexical diagnostic and focused scanner checks |
 | Parser | 894/894 | 819 parser fixtures, 44 async arrow fixtures and 31 type fixtures with interpolation |
 | JSX parser | 209/209 | 3 TSX type fixtures and 206 of 206 JSX fixtures, including all virtual files |
@@ -334,7 +334,7 @@ a source checkout, Go or Node.js installed.
 ## 9. Prove compatibility continuously
 
 - [x] Add `make verify` and [guarded Blood verification](tools/verify.mjs).
-  Run each of eight Tape properties for 1,024 seeds and each of the 248
+  Run each of eight Tape properties for 1,024 seeds and each of the 249
   native tests with release optimization and guarded allocations.
 - [x] [Compare the full compiler and conformance corpus](tests/corpus.mjs)
   for syntax trees and local binding. Use the pinned runner to split virtual
@@ -373,6 +373,9 @@ remaining differences. Document any known gaps in interim releases.
   time, user and system CPU time, peak RSS and output bytes.
 - [x] Benchmark unchanged builds and leaf edits in separate project trees,
   verifying diagnostics, execution and source-map freshness.
+- [x] Reduce repeated allocation during library checking by sizing signature
+  and member tables before filling them. Verify stable overload ordering
+  for all 729 six-member combinations of call, index and named signatures.
 - [ ] Profile the remaining scanner, parser, binder, type construction,
   member lookup and library costs. Check for regressions on small files and
   large dependency graphs after each change.
