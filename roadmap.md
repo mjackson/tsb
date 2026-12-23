@@ -42,17 +42,17 @@ services such as completion and rename can build on the compiler separately.
 | JSX parser | 209/209 | 3 TSX type fixtures and 206 of 206 JSX fixtures, including all virtual files |
 | Binder | 1,292/1,292 | File-local symbol tables and binding diagnostics |
 | Full corpus front end | 12,001/13,213 | 16,117 of 17,469 virtual sources matched both parser and binder |
-| Checker | 664/845 | 655/836 single-file and 9/9 multi-file configurations |
-| Additional semantic checks | 765/1,156 | Classes, interfaces, control flow, enums, internal modules, async and generators, including 190 matches with empty traces |
-| Program | 75/75 | Additional project comparisons against one tsgo program per case |
+| Checker | 665/845 | 656/836 single-file and 9/9 multi-file configurations |
+| Additional semantic checks | 786/1,156 | Classes, interfaces, control flow, enums, internal modules, async and generators, including 195 matches with empty traces |
+| Program | 77/77 | Additional project comparisons against one tsgo program per case |
 | Standard libraries | 116/116 | Parser and binder comparisons for every bundled declaration file |
-| Project CLI | 58/58 | Configuration, runtime behavior, diagnostics, source maps and error handling |
+| Project CLI | 59/59 | Configuration, runtime behavior, diagnostics, source maps and error handling |
 | Single-file compilation | 44/44 | Selected diagnostics and emitted JavaScript baselines |
 
 These suites overlap. Their counts cannot be added to estimate compiler
 completion. The [checker comparison](tests/checker.mjs) requires matching
 diagnostic codes and byte ranges, plus displayed types and ranges of named
-variables. It leaves **148 mismatches and 33 incomplete checks** among the
+variables. It leaves **152 mismatches and 28 incomplete checks** among the
 845 configurations. All 844 fixtures run, including the three TSX cases.
 One fixture runs with both strictness settings. Diagnostic wording, every expression type,
 and executable behavior need separate verification.
@@ -120,7 +120,7 @@ progress to EOF or a controlled limit without crashes or silent truncation.
 - [x] Implement indexed access, `keyof`, mapped and conditional types,
   `infer`, template literal types, key remapping and string intrinsics.
 - [x] Grow the protected single-file matches from 303 to 463, 572, 592, 610,
-  614, 622, 629, 640 and [655](tests/checker-passing.txt). Require all nine eligible projects.
+  614, 622, 629, 640 and [656](tests/checker-passing.txt). Require all nine eligible projects.
 - [ ] Finish recursive assignability, subtype and identity relations,
   discriminated unions, weak types, variance and overload compatibility.
 - [x] Infer predicates from simple stable parameter tests, specialize
@@ -169,12 +169,15 @@ progress to EOF or a controlled limit without crashes or silent truncation.
 - [x] Validate calls to base constructors and type inherited `super`
   properties. Track `this` availability through conditionals and loop
   bodies. Check static initializer receivers under `experimentalDecorators`.
+- [x] Check sync and async generators, including yielded, returned and
+  sent values. Compare delegation, spread, destructuring, `for await`,
+  native execution and a declaration-only consumer.
 - [ ] Finish class initialization, polymorphic `this`, accessibility,
   overrides, abstract members, iteration, generators and async functions.
 - [ ] Match diagnostic codes, spans, wording, ordering and related information
   under each compiler option. Add focused Blood tests for every fix.
 
-**Acceptance check.** Resolve the 181 outstanding configurations, verify all
+**Acceptance check.** Resolve the 180 outstanding configurations, verify all
 844 type fixtures and expand to checker cases outside `conformance/types`.
 
 ## 4. Finish the program and standard library

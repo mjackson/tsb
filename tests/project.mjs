@@ -1482,3 +1482,40 @@ test('promise constructors, aggregate results and top-level await survive declar
   assert.equal(expected, "[ 3, 'ok' ] [ 2, 4 ] [ 1, 'x', 'ok' ] 4\n")
   assert.equal(p.run(process.execPath, ['dist/main.js']).stdout, expected)
 })
+
+test('native sync and async generators preserve iteration, return values and declaration signatures', t => {
+  const p = project(t, {
+    'package.json': {type: 'module'},
+    'tsconfig.json': {compilerOptions: {target: 'esnext', module: 'esnext', strict: true,
+      rootDir: 'src', outDir: 'dist', declaration: true, noEmitOnError: true, skipLibCheck: true},
+      files: ['src/main.ts']},
+    'src/work.ts': `export function* choose() {
+        const flag: boolean = yield 3;
+        return flag ? 'yes' : 'no';
+      }
+      export function* pair() { yield 1; yield 2; }
+      export function* forward() { return yield* choose(); }
+      export async function* produce() { yield Promise.resolve(1); yield 2; return false; }`,
+    'src/main.ts': `import {forward, pair, produce} from './work.js';
+      const values = [...pair()];
+      const g = forward();
+      console.log(values, g.next(), g.next(true));
+      for await (const n of produce()) { console.log(n); }`
+  })
+  p.run(tsb, ['-p', '.'])
+  p.run(tsc, ['-p', '.', '--outDir', 'ref'])
+  assert.equal(p.read('dist/work.d.ts'), p.read('ref/work.d.ts'))
+  const run = dir => p.run(process.execPath, [dir + '/main.js']).stdout
+  assert.equal(run('ref'), "[ 1, 2 ] { value: 3, done: false } { value: 'yes', done: true }\n1\n2\n")
+  assert.equal(run('dist'), run('ref'))
+  const q = project(t, {
+    'tsconfig.json': {compilerOptions: {strict: true, noEmit: true, module: 'esnext', target: 'esnext'}, files: ['use.ts']},
+    'work.d.ts': p.read('dist/work.d.ts'),
+    'use.ts': `import {choose, pair, produce} from './work.js';
+      const g = choose();
+      const first: IteratorResult<number, "yes" | "no"> = g.next();
+      const numbers: number[] = [...pair()];
+      for await (const v of produce()) { const n: number = v; }`
+  })
+  for (const binary of [tsb, tsc]) q.run(binary, ['-p', '.'])
+})

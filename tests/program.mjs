@@ -734,3 +734,26 @@ test('async modifier placement and defaults retain distinct diagnostics', () => 
 test('a missing await operand keeps the parameter error and inferred arrow signature', () => compare({
   'missing.ts': 'const f = async (a = await): Promise<void> => {};',
 }))
+
+test('generator calls expose distinct yielded, returned and sent values', () => compare({
+  'generator.ts': `function* empty() {}
+    function* once() { yield 1; return true; }
+    function* many() { yield 1; yield 3; return false; }
+    function* paired() { const x: string = yield 3; const y: boolean = yield x; return y; }
+    function* nested() { const x = yield* once(); return x; }
+    const a = empty(), b = once(), c = many(), d = paired(), e = nested();
+    const reply = b.next();
+    const val = reply.value;
+    const done = reply.done;`
+}))
+
+test('generator input is checked at next calls, spreads, destructuring and delegation', () => compare({
+  'input.ts': `declare const gen: Generator<number, string, boolean>;
+    const first = gen.next();
+    const sent = gen.next(true);
+    const wrong = gen.next(2);
+    const early = gen.return("ok");
+    const spread = [...gen];
+    const [value] = gen;
+    function* nested(): Generator<number, void, string> { yield* gen; }`
+}))

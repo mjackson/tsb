@@ -1,0 +1,183 @@
+namespace tsb
+
+@derive(Copy)
+priv struct Iteration {
+    element: u64
+    returned: u64 = ANY
+    sent: u64 = ANY
+    asynchronous: bool = false
+}
+
+// The depth distinguishes yields in a generator from those in nested
+// functions. Ordinary calls do not need to allocate a generator frame.
+priv struct GeneratorBody {
+    depth: u64
+    asynchronous: bool
+    declared: Option<Iteration>
+    outputs: Vec<u64> = []
+    inputs: Vec<u64> = []
+}
+
+priv fn iterator_name(name: str) -> bool {
+    name == "Generator" || name == "AsyncGenerator" || name == "Iterator" || name == "AsyncIterator" ||
+        name == "IterableIterator" || name == "AsyncIterableIterator" || name == "Iterable" || name == "AsyncIterable"
+}
+
+priv fn iterator_parts(c: Checker, ty: u64, async_allowed: bool, depth: u64 = 0) -> Option<Iteration> {
+    if ty <= OBJECT || depth > 12 { return .None }
+    let id = underlying(c,ty)
+    let t = c.arena[id]
+    if t.form == .Union {
+        for member in t.parts {
+            if iterator_parts(c,member,async_allowed,depth+1) is .Some(found) && found.asynchronous == async_allowed {
+                return .Some(found)
+            }
+        }
+        return .None
+    }
+    if t.generic_origin != BAD && !t.arguments.is_empty() {
+        let name = c.arena[t.generic_origin].name
+        if iterator_name(name) && c.intrinsic.lookup(name) == .Some(t.generic_origin) {
+            let asynchronous = name.starts_with("Async")
+            if asynchronous && !async_allowed { return .None }
+            let returned = if t.arguments.len() >= 2 { t.arguments[1] } else { ANY }
+            let sent = if t.arguments.len() >= 3 { t.arguments[2] } else { ANY }
+            return .Some(Iteration { element: t.arguments[0], returned, sent, asynchronous })
+        }
+    }
+    if t.form == .Record {
+        for field in t.fields {
+            if field.name == "[Symbol.iterator]" || (async_allowed && field.name == "[Symbol.asyncIterator]") {
+                if c.arena[field.ty].form == .Function {
+                    return iterator_parts(c,c.arena[field.ty].base,async_allowed,depth+1)
+                }
+            }
+        }
+    }
+    for base in t.bases {
+        if iterator_parts(c,base,async_allowed,depth+1) is .Some(found) { return .Some(found) }
+    }
+    .None
+}
+
+priv fn begin_generator(mut c: Checker, declared: u64, contextual: u64, asynchronous: bool) -> u64 {
+    let target = if declared == BAD { contextual } else { declared }
+    let parts = iterator_parts(c,target,asynchronous)
+    c.generators.push(GeneratorBody { depth: c.function_depth+1, asynchronous, declared: parts })
+    if parts is .Some(info) { info.returned } else { BAD }
+}
+
+priv fn inferred_generator(mut c: Checker, n: Node, move body: GeneratorBody, returned: u64) -> u64 {
+    let element = union_of(mut c,body.outputs)
+    if !c.options.strict_nulls && nullable(element) {
+        element = ANY
+        if c.options.implicit_any {
+            let i = name_index(n)
+            if i < n.children.len() && n.children[i].kind == .Identifier {
+                let key = n.children[i]
+                problem(mut c,key,7055,"'${spelling(c.text,key)}', which lacks return-type annotation, implicitly has an 'any' yield type.")
+            } else {
+                let span = Span { start: n.start, end: n.start+8 }
+                c.errors.push(Diagnostic { span, code: 7025, message: "Generator implicitly has yield type 'any'. Consider supplying a return type annotation." })
+            }
+        }
+    }
+    if c.arena[element].fresh { element = inferred_value(mut c,element) }
+    let sent = if body.inputs.is_empty() { UNKNOWN } else { intersection_of(mut c,body.inputs) }
+    let name = if body.asynchronous { "AsyncGenerator" } else { "Generator" }
+    let origin = c.intrinsic.lookup(name) ?? {
+        let id = add_type(mut c,Type { form: .Record, name: name.clone() })
+        c.intrinsic.insert(name.clone(),id)
+        id
+    }
+    let values: Vec<u64> = [element,returned,sent]
+    if c.arena[origin].generics.len() == 3 {
+        let env: Map<u64,u64> = Map.new()
+        for i in 0..3 { env.insert(c.arena[origin].generics[i],values[i]) }
+        return substitute(mut c,origin,env,0)
+    }
+    let display = "$name<${type_name(c,element)}, ${type_name(c,returned)}, ${type_name(c,sent)}>"
+    add_type(mut c,Type { form: .Record, name: move display, generic_origin: origin, arguments: move values })
+}
+
+priv fn check_yield(mut c: Checker, n: Node, context: u64) -> u64 {
+    let span = Span { start: n.start, end: n.start+5 }
+    if c.generators.is_empty() || c.generators[c.generators.len()-1].depth != c.function_depth {
+        c.errors.push(Diagnostic { span, code: 1163, message: "A 'yield' expression is only allowed in a generator body." })
+        return BAD
+    }
+    let index = c.generators.len()-1
+    let asynchronous = c.generators[index].asynchronous
+    let declared = c.generators[index].declared
+    let expected = if declared is .Some(info) { info.element } else { BAD }
+    let delegate = has_child(n,.AsteriskToken)
+    let emitted = UNDEFINED
+    let received = BAD
+    if delegate && n.children.len() == 2 {
+        let source = n.children[1]
+        let id = underlying(c,infer(mut c,source,BAD))
+        if iterator_parts(c,id,asynchronous) is .Some(other) {
+            emitted = other.element
+            received = other.returned
+            if declared is .Some(info) && !accepts(c,other.sent,info.sent) {
+                let want = type_name(c,other.sent)
+                let actual = type_name(c,info.sent)
+                problem(mut c,source,2766,"Cannot delegate iteration to value because the 'next' method of its iterator expects type '$want', but the containing generator will always send '$actual'.")
+            } else if other.sent != ANY && other.sent != UNKNOWN { c.generators[index].inputs.push(other.sent) }
+        } else {
+            emitted = iteration_value(mut c,source,id)
+            if !c.options.strict_nulls && source.kind == .ArrayLiteralExpression && source.children.is_empty() {
+                emitted = UNDEFINED
+            }
+            received = if id == ANY { ANY } else { UNDEFINED }
+        }
+    } else if !n.children.is_empty() {
+        emitted = infer(mut c,n.children[0],expected)
+    }
+    if asynchronous { emitted = awaited_type(mut c,emitted,.Return,span) }
+    if expected != BAD {
+        if n.children.is_empty() { assignment(mut c,expected,emitted,n) }
+        else { assignment(mut c,expected,emitted,n.children[n.children.len()-1]) }
+    }
+    c.generators[index].outputs.push(emitted)
+    if delegate { return received }
+    if declared is .Some(info) { return info.sent }
+    if context == VOID { return ANY }
+    if context == BAD {
+        if c.options.implicit_any {
+            c.errors.push(Diagnostic { span, code: 7057, message: "'yield' expression implicitly results in an 'any' type because its containing generator lacks a return-type annotation." })
+        }
+        return ANY
+    }
+    if !c.generators[index].inputs.contains(context) { c.generators[index].inputs.push(context) }
+    context
+}
+
+// Unused yield results do not contribute an implicit any or a constraint
+// on values that can be sent to the generator.
+priv fn discard_expression(mut c: Checker, n: Node) -> u64 {
+    if !c.generators.is_empty() && n.kind is .YieldExpression | .ParenthesizedExpression | .BinaryExpression {
+        return infer(mut c,n,VOID)
+    }
+    infer(mut c,n,BAD)
+}
+
+priv fn validate_iteration(mut c: Checker, at_node: Node, info: Iteration, code: u64) {
+    if accepts(c,info.sent,UNDEFINED) { return }
+    let usage = if code == 2763 { "for-of" } else if code == 2764 { "array spread" } else { "array destructuring" }
+    let expected = type_name(c,info.sent)
+    problem(mut c,at_node,code,"Cannot iterate value because the 'next' method of its iterator expects type '$expected', but $usage will always send 'undefined'.")
+}
+
+// The built-in environment does not load IteratorResult from the library.
+// Keep the yield and return alternatives separate until reading .value.
+priv fn iterator_method(mut c: Checker, info: Iteration, name: str) -> u64 {
+    let ty = union_of(mut c,[info.element,info.returned])
+    let label = "IteratorResult<${type_name(c,info.element)}, ${type_name(c,info.returned)}>"
+    let output = add_type(mut c,Type { form: .Record, name: move label,
+        fields: [Field { name: "done", ty: BOOLEAN, optional: true }, Field { name: "value", ty }] })
+    if info.asynchronous { output = promise_of(mut c,output) }
+    let arg = if name == "next" { info.sent } else if name == "return" { info.returned } else { ANY }
+    add_type(mut c,Type { form: .Function, base: output,
+        parameters: [Field { name: "value", ty: arg, optional: name == "next" || arg == VOID }] })
+}
