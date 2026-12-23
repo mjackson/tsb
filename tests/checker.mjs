@@ -73,7 +73,7 @@ function addTsx(path, unit, options, flags) {
 }
 function addCase(path, raw, units, options, suffix) {
   const strict = options.strict ?? true
-  const flags = ['strictNullChecks', 'noImplicitThis', 'noImplicitAny', 'strictPropertyInitialization', 'useUnknownInCatchVariables']
+  const flags = ['strictNullChecks', 'strictBindCallApply', 'noImplicitThis', 'noImplicitAny', 'strictPropertyInitialization', 'useUnknownInCatchVariables']
     .filter(k => !(options[k] ?? strict)).map(k => '--' + k + '=false')
   if (options.exactOptionalPropertyTypes) flags.push('--exactOptionalPropertyTypes')
   if (units.length === 1 && units[0].name.endsWith('.tsx')) return addTsx(path,units[0],options,flags)

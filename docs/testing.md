@@ -222,8 +222,8 @@ source offsets, checks that both loaded every requested library and compares
 the application records. Declaration files must have no diagnostics.
 For legacy ES5/ES2015 target pairs the runner selects ES2015. The reference
 receives supported fixture options and uses `skipLibCheck`. tsb receives
-the strict-null, implicit-any, implicit-this, exact optional property and
-property-initialization settings.
+the strict-null, implicit-any, implicit-this, exact optional property,
+strict bind/call/apply, catch variable and property-initialization settings.
 
 A combined match requires the same diagnostic codes and byte ranges and
 the same displayed types and byte ranges for all variable declarations with

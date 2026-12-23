@@ -757,3 +757,23 @@ test('generator input is checked at next calls, spreads, destructuring and deleg
     const [value] = gen;
     function* nested(): Generator<number, void, string> { yield* gen; }`
 }))
+
+test('call, apply and bind preserve receivers, argument lists and callback results', () => compare({
+  'calls.ts': `function combine(this: {n: number}, flag: boolean, x: number, suffix?: string) {
+      return flag ? this.n + x : x;
+    }
+    const ctx = {n: 3};
+    const r1 = combine.call(ctx, true, 5);
+    const r2 = combine.apply(ctx, [false, 3]);
+    const bound = combine.bind(ctx, true);
+    const r3 = bound(6);
+    const bad = combine.apply(ctx, [1, 2]);
+    const fail = combine.call({}, true, 2);
+    const bad2 = bound("x");
+    function other() {}
+    function run() {
+      const capture = async () => arguments;
+      const n = arguments.length;
+      const v = other.apply(this, arguments);
+    }`
+}))

@@ -30,7 +30,7 @@ const report = {revision,head:execFileSync('git',['rev-parse','HEAD'],{encoding:
 const pending = {}
 const totals = {inputs:files.length,configurations:0,diagnostics:0,types:0,combined:0,negative:0,incomplete:0,empty:0}
 const supported = ['strict','target','module','allowJs','checkJs','jsx','lib','strictNullChecks',
-  'strictPropertyInitialization','noImplicitAny','skipLibCheck','declaration','noEmitOnError','noEmit',
+  'strictPropertyInitialization','strictBindCallApply','noImplicitAny','skipLibCheck','declaration','noEmitOnError','noEmit',
   'outDir','declarationMap','sourceMap','useUnknownInCatchVariables','useDefineForClassFields','experimentalDecorators']
 const referenceOnly = ['noUnusedLocals','esModuleInterop','isolatedModules',
   'allowUnreachableCode','importHelpers','skipDefaultLibCheck','alwaysStrict','ignoreDeprecations',

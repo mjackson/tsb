@@ -43,10 +43,10 @@ services such as completion and rename can build on the compiler separately.
 | Binder | 1,292/1,292 | File-local symbol tables and binding diagnostics |
 | Full corpus front end | 12,001/13,213 | 16,117 of 17,469 virtual sources matched both parser and binder |
 | Checker | 665/845 | 656/836 single-file and 9/9 multi-file configurations |
-| Additional semantic checks | 786/1,156 | Classes, interfaces, control flow, enums, internal modules, async and generators, including 195 matches with empty traces |
-| Program | 77/77 | Additional project comparisons against one tsgo program per case |
+| Additional semantic checks | 792/1,156 | Classes, interfaces, control flow, enums, internal modules, async and generators, including 195 matches with empty traces |
+| Program | 78/78 | Additional project comparisons against one tsgo program per case |
 | Standard libraries | 116/116 | Parser and binder comparisons for every bundled declaration file |
-| Project CLI | 59/59 | Configuration, runtime behavior, diagnostics, source maps and error handling |
+| Project CLI | 60/60 | Configuration, runtime behavior, diagnostics, source maps and error handling |
 | Single-file compilation | 44/44 | Selected diagnostics and emitted JavaScript baselines |
 
 These suites overlap. Their counts cannot be added to estimate compiler
@@ -138,6 +138,9 @@ progress to EOF or a controlled limit without crashes or silent truncation.
 - [x] Reduce `Awaited<T>` after generic substitution and inspect structural
   thenables. Diagnose non-callable fulfillment parameters and cycles
   in the callback's value type.
+- [x] Check receivers and argument lists for `call`, `apply` and partial
+  `bind` with `strictBindCallApply`. Preserve captured `IArguments` inside
+  arrow functions and compare project overrides with the reference.
 - [ ] Complete contextual typing, inference across multiple arguments,
   constraints and defaults, instantiation expressions and type predicates.
 - [x] Honor `exactOptionalPropertyTypes` in project settings and the checker

@@ -1519,3 +1519,20 @@ test('native sync and async generators preserve iteration, return values and dec
   })
   for (const binary of [tsb, tsc]) q.run(binary, ['-p', '.'])
 })
+
+test('strictBindCallApply inherits strict and supports explicit project overrides', t => {
+  const p = project(t, {
+    'main.ts': `function twice(x: number) { return x * 2; }
+      const bound = twice.bind(null);
+      const result = bound("bad");`
+  })
+  for (const [strict, override] of [[true, undefined], [false, undefined], [true, false], [false, true]]) {
+    p.write('tsconfig.json', {compilerOptions: {strict, strictBindCallApply: override,
+      skipLibCheck: true, noEmit: true}, files: ['main.ts']})
+    const status = (override ?? strict) ? 2 : 0
+    const expected = p.run(tsc, ['-p', '.', '--pretty', 'false'], status).stdout
+    assert.equal(p.run(tsb, ['-p', '.'], status).stderr, expected)
+    assert.equal(JSON.parse(p.run(tsb, ['-p', '.', '--showConfig']).stdout).compilerOptions.strictBindCallApply,
+      override ?? strict)
+  }
+})
