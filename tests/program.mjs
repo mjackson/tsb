@@ -689,3 +689,34 @@ test('a void callback context permits resolving an async promise without a value
     const invalid = new Promise<number>(resolve => resolve());
     const typed: Promise<number> = new Promise(resolve => resolve('bad'));`
 }))
+
+test('mapped Awaited applies by position to arrays, labeled tuples and rest elements', () => compare({
+  'mapped.ts': `type Values<T> = { [P in keyof T]: Awaited<T[P]> };
+    declare function resolveAll<T extends unknown[] | []>(input: T): Values<T>;
+    declare const fixed: [Promise<string>, Promise<number>];
+    declare const labeled: [first: Promise<string>, last: Promise<number>, ...rest: Promise<boolean>[]];
+    declare const list: Promise<string>[];
+    const a = resolveAll(fixed);
+    const b = resolveAll(list);
+    const c = resolveAll(labeled);
+    const d = resolveAll([1, 'hi']);
+    const e = resolveAll([1, 'hi'] as const);
+    const wrong: boolean = a[0];`
+}))
+
+test('Promise.all keeps positions, empty tuples and contextual async mapper results', () => compare({
+  'all.ts': `async function add(n: number) { return n + 1; }
+    const a = Promise.all([add(1), "ok", true]);
+    const b = Promise.all([1, "x", Promise.resolve(2)] as const);
+    const c = Promise.all([Promise.resolve(2), undefined]);
+    const d = Promise.all([]);
+    const e = Promise.all([1, 2].map(async n => n + 1));
+    async function f() {
+      const nums = await e;
+      const rows: [number,string][] = await Promise.all([1, 2].map(async n => [n, "ok"]));
+      const labels: string[] = await e;
+      const mixed = await a;
+    }
+    const fastest = Promise.race([Promise.resolve("a"), 1]);
+    const never = Promise.race([]);`
+}))

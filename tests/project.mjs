@@ -1457,3 +1457,28 @@ test('async exports expose resolved result types in declarations and run with na
   assert.equal(p.run(tsb, ['-p', '.'], 2).stderr, expected)
   assert.equal(run('dist'), '7 7 done 7\n')
 })
+
+test('promise constructors, aggregate results and top-level await survive declaration emit', t => {
+  const p = project(t, {
+    'package.json': {type: 'module'},
+    'tsconfig.json': {compilerOptions: {target: 'esnext', module: 'esnext', strict: true, rootDir: 'src',
+      outDir: 'dist', declaration: true, skipLibCheck: true, noEmitOnError: true}, files: ['src/main.ts']},
+    'src/work.ts': `export async function label(): Promise<string> {
+        return new Promise(resolve => resolve("ok"));
+      }
+      export const pair = Promise.all([Promise.resolve(3), label()]);
+      export const rows = Promise.all([1, 2].map(async n => n * 2));
+      export const constant = Promise.all([1, "x", label()] as const);
+      export const nested = Promise.resolve(Promise.resolve(4));`,
+    'src/main.ts': `import {pair, rows, constant, nested} from './work.js';
+      const tuple: [number, string] = await pair;
+      const values: number[] = await rows;
+      console.log(tuple, values, await constant, await nested);`
+  })
+  p.run(tsb, ['-p', '.'])
+  p.run(tsc, ['-p', '.', '--outDir', 'ref'])
+  assert.equal(p.read('dist/work.d.ts'), p.read('ref/work.d.ts'))
+  const expected = p.run(process.execPath, ['ref/main.js']).stdout
+  assert.equal(expected, "[ 3, 'ok' ] [ 2, 4 ] [ 1, 'x', 'ok' ] 4\n")
+  assert.equal(p.run(process.execPath, ['dist/main.js']).stdout, expected)
+})
