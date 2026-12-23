@@ -1,7 +1,7 @@
 // All filesystem and runtime checks here use locally authored fixtures.
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, normalize, resolve } from 'node:path'
 import test from 'node:test'
@@ -220,4 +220,30 @@ test('rootDir cannot be escaped by an input outside the configured tree', t => {
   p.run(tsb, ['-p', '.'], 3)
   assert.ok(!existsSync(join(p.cwd, 'outside.js')))
   assert.ok(!existsSync(join(p.cwd, 'dist/main.js')))
+})
+
+test('first build publishes a nested tree and later builds preserve unrelated files', t => {
+  const p = project(t, {
+    'tsconfig.json': {compilerOptions: {rootDir: 'src', outDir: 'build/js', sourceMap: true}},
+    'src/nested/main.ts': 'export const result: number = 1;'
+  })
+  p.run(tsb, ['-p', '.'])
+  assert.deepEqual(readdirSync(join(p.cwd, 'build')), ['js'])
+  assert.match(p.read('build/js/nested/main.js'), /result = 1/)
+  assert.deepEqual(JSON.parse(p.read('build/js/nested/main.js.map')).sources, ['../../../src/nested/main.ts'])
+  p.write('build/js/extra.txt', 'keep')
+  p.write('src/nested/main.ts', 'export const result: number = 2;')
+  p.run(tsb, ['-p', '.'])
+  assert.equal(p.read('build/js/extra.txt'), 'keep')
+  assert.match(p.read('build/js/nested/main.js'), /result = 2/)
+})
+
+test('failed directory creation leaves existing files alone', t => {
+  const p = project(t, {
+    'tsconfig.json': {compilerOptions: {rootDir: 'src', outDir: 'build/js'}},
+    'src/main.ts': 'export const n = 1;', 'build': 'keep'
+  })
+  assert.match(p.run(tsb, ['-p', '.'], 1).stderr, /could not write project output/)
+  assert.equal(p.read('build'), 'keep')
+  assert.ok(!readdirSync(p.cwd).some(name => name.startsWith('.tsb-')))
 })

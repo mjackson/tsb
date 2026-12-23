@@ -228,6 +228,9 @@ It records source edits for erased syntax and unused imports, then copies
 the surviving JavaScript and tracks its original positions in UTF-16 units.
 The [output planner](../src/emit/project.blood) checks every destination
 and prepares all JavaScript and source maps before writing the first file.
-Each write is atomic. An I/O failure can still leave a mix of old and new files.
+For a new output directory, tsb writes the full tree into a sibling staging
+directory and publishes it with one rename. For an existing tree, it replaces
+each output atomically and preserves unrelated files. An I/O failure in this
+case can leave a mix of old and new files.
 
 See the [roadmap](../roadmap.md) for remaining work.

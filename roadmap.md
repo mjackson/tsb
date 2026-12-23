@@ -41,7 +41,7 @@ services such as completion and rename can build on the compiler separately.
 | Checker | 622/834 | 614/826 single-file and 8/8 multi-file fixtures |
 | Program | 23/23 | Additional project comparisons against one tsgo program per case |
 | Standard libraries | 116/116 | Parser and binder comparisons for every bundled declaration file |
-| Project CLI | 13/13 | Configuration, runtime behavior, diagnostics, source maps and error handling |
+| Project CLI | 15/15 | Configuration, runtime behavior, diagnostics, source maps and error handling |
 | Single-file compilation | 34 passed, 10 skipped | Selected diagnostics and emitted JavaScript baselines |
 
 These suites overlap. Their counts cannot be added to estimate compiler
