@@ -36,23 +36,23 @@ services such as completion and rename can build on the compiler separately.
 
 | Area | Result | What the comparison covers |
 | --- | ---: | --- |
-| Blood | 364/364 | Unit, property, formal contract, and zero-alloc `@budget` tests, plus a clean check and 0 lint findings |
+| Blood | 380/380 | Unit, property (13 Tape properties × 1,024 seeds), formal contract, 367 native release guarded-allocation tests, and zero-alloc `@budget` tests, plus a clean check and 0 lint findings |
 | Scanner | 55/55 | Token, lexical diagnostic and focused scanner checks |
 | Parser | 894/894 | 819 parser fixtures, 44 async arrow fixtures and 31 type fixtures with interpolation |
 | JSX parser | 209/209 | 3 TSX type fixtures and 206 of 206 JSX fixtures, including all virtual files |
 | Binder | 1,292/1,292 | File-local symbol tables and binding diagnostics |
-| Full corpus front end | 12,139/13,213 | 16,285 of 17,469 virtual sources matched both parser and binder |
-| Checker | 677/845 | 668/836 single-file and 9/9 multi-file configurations |
-| Additional semantic checks | 892/1,156 | Classes, interfaces (69/69), control flow, enums (14/14), internal modules (77/77), async (185/185) and generators (`683/892` matching fixtures, including 209 matches with empty traces) |
+| Full corpus front end | 12,389/13,213 | 16,572 of 17,469 virtual sources matched both parser and binder |
+| Checker | 688/845 | 679/836 single-file and 9/9 multi-file configurations |
+| Additional semantic checks | 1,004/1,156 | Classes, interfaces (69/69), control flow, enums (14/14), internal modules (77/77), async (185/185) and generators (`769/892` matching fixtures, including 220 matches with empty traces) |
 | Program | 80/80 | Additional project comparisons against one tsgo program per case |
 | Standard libraries | 116/116 | Parser and binder comparisons for every bundled declaration file, plus 13 full declaration graphs |
-| Project CLI | 65/65 | Configuration, runtime behavior, diagnostics, source maps, stale cleanup, `stripInternal` and error handling |
+| Project CLI | 72/72 | Configuration, resolution, `libReplacement`, JSX/source-map options, `isolatedDeclarations`, solution builds, stale cleanup, `stripInternal` and error handling |
 | Single-file compilation | 44/44 | Selected diagnostics and emitted JavaScript baselines |
 
 These suites overlap. Their counts cannot be added to estimate compiler
 completion. The [checker comparison](tests/checker.mjs) requires matching
 diagnostic codes and byte ranges, plus displayed types and ranges of named
-variables. It leaves **168 mismatches and 0 incomplete checks** among the
+variables. It leaves **157 mismatches and 0 incomplete checks** among the
 845 configurations (and **0 incomplete checks** across all 1,156 additional
 semantic configurations — 0 of 2,001 total). All 844 fixtures run, including the three TSX cases.
 One fixture runs with both strictness settings. Diagnostic wording, every expression type,
@@ -100,6 +100,14 @@ remain visible as separate outcomes. A passing case cannot silently disappear.
   and diagnostic ordering. Require all 209 cases in the parser runner.
 - [x] Recover async parameter initializers and prefix updates, check
   modifier placement, and retain the types of annotated recursive arrows.
+- [x] Enforce strict-mode binding checks (`TS1210`–`TS1215`, `TS1262`,
+  `TS1359`), labeled declaration diagnostics (`TS1344`), `CONST_ENUM_ONLY_MODULE`
+  flags, ambient module pattern diagnostics (`TS5061`, `TS1550`), unary `**`
+  (`TS17006`), optional private identifiers (`TS18030`), unparenthesized
+  function/constructor types in unions/intersections (`TS1385`, `TS1386`),
+  decorator placement (`TS1433`, `TS1436`), and escaped/misspelled keywords
+  (`TS1260`, `TS1435`), advancing the full corpus front end to 12,389/13,213
+  fixtures (16,572/17,469 virtual files).
 - [ ] Complete JSX and TSX syntax, JavaScript and JSDoc parsing, decorators,
   import attributes and remaining version-specific grammar.
 - [ ] Close gaps in binding computed and private names, CommonJS patterns,
@@ -121,7 +129,13 @@ progress to EOF or a controlled limit without crashes or silent truncation.
 - [x] Implement indexed access, `keyof`, mapped and conditional types,
   `infer`, template literal types, key remapping and string intrinsics.
 - [x] Grow the protected single-file matches from 303 to 463, 572, 592, 610,
-  614, 622, 629, 640 and [656](tests/checker-passing.txt). Require all nine eligible projects.
+  614, 622, 629, 640, 656 and [679](tests/checker-passing.txt). Require all nine eligible projects.
+- [x] Reduce enum intersections and intersect union-indexed write targets,
+  evaluate homomorphic mapped types over `unknown`, narrow `unknown` on strict
+  equality, union switch fallthrough labels, support `NoInfer<T>`, `<const T>`
+  inference/diagnostics, and `typeof fn<T>` instantiation queries, and check
+  constructor accessibility, duplicate constructors, inherited `readonly`,
+  circular class `extends`, abstract constructor assignability, and static blocks.
 - [ ] Finish recursive assignability, subtype and identity relations,
   discriminated unions, weak types, variance and overload compatibility.
 - [x] Infer predicates from simple stable parameter tests, specialize
@@ -188,7 +202,7 @@ progress to EOF or a controlled limit without crashes or silent truncation.
 - [ ] Match diagnostic codes, spans, wording, ordering and related information
   under each compiler option. Add focused Blood tests for every fix.
 
-**Acceptance check.** Resolve the 180 outstanding configurations, verify all
+**Acceptance check.** Resolve the 157 outstanding configurations, verify all
 844 type fixtures and expand to checker cases outside `conformance/types`.
 
 ## 4. Finish the program and standard library
@@ -234,8 +248,9 @@ progress to EOF or a controlled limit without crashes or silent truncation.
 - [x] Resolve `globalThis` against program-level script variables and
   functions, keep lexical bindings private and preserve the type of
   `Window & typeof globalThis`.
-- [ ] Complete application reference directives and library overrides.
-  Verify platform-specific package installation and upgrades.
+- [x] Support application `/// <reference lib="..."/>` and `/// <reference types="..."/>`
+  directives and `libReplacement` package overrides (`@typescript/lib-*`).
+- [ ] Verify platform-specific package installation and upgrades.
 - [ ] Make standard declarations the normal source of built-in signatures.
   Retain compiler-specific behavior only where the language requires it.
 
@@ -272,10 +287,11 @@ diagnostics, syntax errors and incomplete-check reporting.
   a disk build and report selected paths with `--traceResolution`.
 - [x] Resolve relative JSON imports in project builds. Check object and array
   values, copy runtime data for ESM and CommonJS and track changes across builds.
-- [ ] Handle `package.json` exports, imports, conditions, type declarations,
-  version selection and the Node16, NodeNext and bundler resolution modes.
-  Cover ESM and CommonJS boundaries, file extensions, symlinks, case
-  sensitivity, JSON modules and resolution caching.
+- [x] Support `package.json` `typesVersions` range selection, `node16`/`nodenext`
+  ESM/CJS boundary resolution, `customConditions`, `allowImportingTsExtensions`,
+  and module augmentation merged exports.
+- [ ] Handle remaining `package.json` exports/imports edge cases, symlinks,
+  case sensitivity, and resolution caching across wider real-world graphs.
 - [ ] Complete cross-file merging, module augmentation, import elision
   decisions, missing-export diagnostics and circular initialization checks.
 
@@ -322,6 +338,8 @@ and diagnostics. Test resolution both on disk and in a virtual filesystem.
 - [x] Emit automatic JSX runtime imports for single and multiple children,
   fragments, literal keys and a custom `jsxImportSource`. Verify name collisions
   and explicit keys following spread attributes.
+- [x] Support `react-jsxdev` (`jsxDEV` with source/dev arguments and `Fragment`),
+  `jsx-runtime` namespace lookup, `removeComments`, `sourceRoot`, and `mapRoot`.
 - [x] [Emit CommonJS](src/emit/commonjs.blood) for a first set of imports,
   live exports, re-exports and `export =`. Compare runtime results and
   `.d.cts` export assignments with tsgo.
@@ -362,7 +380,8 @@ loading, async behavior and transforms. Check stack traces against source maps.
 - [x] Support `stripInternal` in `tsconfig.json`, `--stripInternal`, incremental
   build keys, and declaration emit (omitting JSDoc `@internal` declarations,
   interface/class members, and their now-unreachable helper types).
-- [ ] Support `isolatedDeclarations` and related options.
+- [x] Support `isolatedDeclarations`, `TS4023`/`TS4058` public visibility
+  diagnostics, and expression default export declarations.
 - [x] Check a mixed JavaScript and TypeScript graph with `allowJs`, `checkJs`
   and file directives. Use JSDoc parameter, return, generic typedef, cast and
   property annotations. Emit JavaScript, declarations and maps for a first
@@ -403,8 +422,9 @@ and declaration maps with tsgo across ESM, CommonJS and JSX examples.
   dry runs and forced rebuilds, and clean verified outputs of current roots.
 - [x] Watch solution graphs, recover from reference cycles and skip consumers
   when dependencies change without altering the declarations they read.
-- [ ] Complete incremental invalidation, reference diagnostics, build
-  continuation after errors and stale output cleanup.
+- [x] Complete incremental invalidation, reference diagnostics, build
+  continuation after errors (`--stopBuildOnErrors` and independent project
+  continuation in solution builds) and verified stale output cleanup.
 - [ ] Handle edits, deletions, renames, changed configuration and dependency
   updates, including previously unresolved imports that become available.
 - [x] [Package the host binary](tools/package.mjs) with version reporting,
@@ -422,7 +442,7 @@ a source checkout, Go or Node.js installed.
 ## 9. Prove compatibility continuously
 
 - [x] Add `make verify` and [guarded Blood verification](tools/verify.mjs).
-  Run each of twelve Tape properties for 1,024 seeds and each of the 288
+  Run each of thirteen Tape properties for 1,024 seeds and each of the 367
   native tests with release optimization and guarded allocations.
 - [x] [Compare the full compiler and conformance corpus](tests/corpus.mjs)
   for syntax trees and local binding. Use the pinned runner to split virtual
@@ -587,6 +607,38 @@ Eliminating the speculative replay on the 4-module declaration-only build cut
 wall time from 18.61 ms to **13.07 ms** vs 25.04 ms (**1.92×** faster), CPU
 from 21.38 ms to **15.89 ms** vs 52.83 ms (**3.32×** less CPU), and peak RSS
 from 19.31 MiB to **17.54 MiB** vs 46.80 MiB (**2.67×** less RSS).
+
+At `0f3b8d6` (after per-member lazy library materialization, checker arena
+compaction, eliminating the duplicate library global index, O(1) `LibrarySite`
+lookup, zero-alloc `key_matches`, and pre-sized demand/omitted tables),
+`BENCH_ROUNDS=20` Apple M5 Pro runs (40 warm samples per row in `make bench`,
+20 rounds in all CLI suites) beat `tsgo` across **36 of 36** in-memory rows and
+every CLI metric:
+
+- **In-memory highlights**: `dom-128 linked` jumped from 1.22× to **3.78×**
+  (1.257 vs 4.753 ms; allocations cut **-64.3%** from 9,913.2 to **3,536.9 KiB**),
+  `dom-members linked` jumped from 1.18× to **3.71×** (1.326 vs 4.920 ms;
+  allocations cut **-67.0%** from 10,856.5 to **3,585.5 KiB**), `dom-128 project`
+  rose to **2.74×** (10.061 vs 27.610 ms), `dom-members project` rose to **2.78×**
+  (9.949 vs 27.642 ms), `es5-128 linked` hit **9.31×** while cutting allocations
+  **-53.1%** to **1,897.6 KiB** (below `tsgo`'s 2,119.2 KiB), `es5-128 project`
+  measured **6.31×** (7,657.1 vs 9,095.7 KiB), and 8 rows exceeded 10×
+  (`chain-256 project` **73.56×**, `generic-boxes analyze` **40.46×**,
+  `records analyze` **28.98×**, `1k-functions analyze` **24.46×**,
+  `generic-boxes check` **23.20×**, `shared-128 project` **22.02×**,
+  `chain-256 linked` **13.81×**, `shared-128 linked` **11.85×**). All 6 scan
+  rows beat `tsgo` (**1.06×–1.46×**, 0.0 KiB heap allocations on synthetic inputs).
+
+| Build (`0f3b8d6`, 20 rounds) | 8 modules | 128 modules | 512 modules | 512-module RSS, tsb / tsgo |
+| --- | ---: | ---: | ---: | ---: |
+| Fresh | 3.43× (5.83× CPU, 3.63× RSS) | 1.70× (4.43× CPU, 3.17× RSS) | 1.49× (4.37× CPU, 2.66× RSS) | 32.56 / 86.59 MiB |
+| Unchanged | 6.55× (8.89× CPU, 6.00× RSS) | 5.92× (3.82× CPU, 5.90× RSS) | 3.49× (1.93× CPU, 7.63× RSS) | 9.73 / 74.18 MiB |
+| One changed module | 3.34× (4.23× CPU, 3.52× RSS) | 3.31× (3.12× CPU, 3.81× RSS) | 2.56× (1.87× CPU, 5.07× RSS) | 15.14 / 76.78 MiB |
+
+The 4-module real TypeScript API declaration-only build (`make bench-declarations`,
+20 rounds) measured **17.47 ms** vs 23.30 ms (**1.33×** wall), **19.23 ms** vs
+51.99 ms CPU (**2.70×** less CPU), and **17.25 MiB** vs 48.32 MiB peak RSS
+(**2.80×** less RSS).
 
 **Acceptance check.** Report speedup as tsgo time divided by tsb time.
 Demonstrate at least 10× on each agreed comparison with equivalent outputs
