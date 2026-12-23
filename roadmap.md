@@ -556,6 +556,34 @@ The 4-module declaration-only build measured 18.61 ms vs 24.75 ms (**1.33×**
 faster), 21.38 ms vs 52.82 ms CPU (**2.47×** less CPU), and 19.31 MiB vs
 47.08 MiB peak RSS (**2.44×** less RSS).
 
+With lazy library position indexing (including `ModuleDeclaration` ranges,
+exact `shape_dependencies` leaf-span lookup, proved `position_bucket` bounds,
+and on-demand `request_members` loading in calls, overloads, heritage, and
+`.Function` signatures), `BENCH_ROUNDS=20` Apple M5 runs stayed **36 of 36**
+rows faster than `tsgo` and **10 of 36** at least 10× faster (`chain-256 project`
+**81.24×**, `generic-boxes analyze` **45.20×**, `records analyze` **33.33×**,
+`1k-functions analyze` **25.85×**, `generic-boxes check` **24.61×**,
+`shared-128 project` **23.44×**, `chain-256 linked` **17.78×**,
+`shared-128 linked` **12.57×**, `es5-128 linked` **11.60×** at 0.622 ms /
+4,048.8 KiB, `records check` **11.52×**, `es5-128 project` **6.95×**,
+`dom-128 linked` **1.22×** at 4.837 ms / 9,913.2 KiB, `dom-members linked`
+**1.18×** at 5.151 ms / 10,856.5 KiB, `dom-128 project` **2.19×**,
+`dom-members project` **2.07×**, and `10k-updates scan` **1.15×** at 0.335 ms).
+`dom-128 linked` and `dom-members linked` each cut ~378 KiB per pass relative
+to `c26c7a5`. Native CLI comparisons (median wall-time speedup, CPU ratio,
+and peak RSS):
+
+| Build | 8 modules | 128 modules | 512 modules | 512-module RSS, tsb / tsgo |
+| --- | ---: | ---: | ---: | ---: |
+| Fresh | 3.67× (5.53× CPU) | 1.67× (3.82× CPU) | 1.51× (3.86× CPU) | 34.24 / 83.61 MiB |
+| Unchanged | 4.94× (6.97× CPU) | 4.59× (4.32× CPU) | 3.63× (3.12× CPU) | 8.98 / 70.12 MiB |
+| One changed module | 3.05× (4.14× CPU) | 2.95× (3.30× CPU) | 2.77× (3.03× CPU) | 14.82 / 71.87 MiB |
+
+Eliminating the speculative replay on the 4-module declaration-only build cut
+wall time from 18.61 ms to **13.07 ms** vs 25.04 ms (**1.92×** faster), CPU
+from 21.38 ms to **15.89 ms** vs 52.83 ms (**3.32×** less CPU), and peak RSS
+from 19.31 MiB to **17.54 MiB** vs 46.80 MiB (**2.67×** less RSS).
+
 **Acceptance check.** Report speedup as tsgo time divided by tsb time.
 Demonstrate at least 10× on each agreed comparison with equivalent outputs
 and reproducible measurements, including complete project builds. Keep
