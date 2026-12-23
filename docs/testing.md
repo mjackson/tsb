@@ -97,11 +97,8 @@ fails the run.
 
 The TSX comparison adds the three TSX type fixtures and all 206 `.tsx`
 fixtures under `conformance/jsx`. It checks all 306 virtual files in the
-latter suite. The [JSX regression list](../tests/jsx-parser-passing.txt)
-protects 204 matching fixtures. Inspect the two differences with
-`node tests/parser.mjs --jsx --details` and record reviewed improvements
-with `node tests/parser.mjs --record-jsx`.
-There is no skip list. Use `./tsb --parse file.ts` to inspect a tree.
+latter suite. Every case is required. Run just these comparisons with
+`node tests/parser.mjs --jsx`.
 
 These tests do not compare diagnostic wording, every node flag, inferred types,
 symbol resolution, project options or emitted JS. The full compiler comparison

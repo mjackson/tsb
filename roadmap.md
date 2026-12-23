@@ -13,7 +13,7 @@ incremental builds and project references. They also check that a type
 error preserves previous output with `noEmitOnError`.
 
 **Next milestone** — close the remaining discrepancies in the selected
-type and JSX fixtures, expand the upstream project corpus, and measure
+type fixtures, expand the upstream project corpus, and measure
 larger real projects. Full TypeScript compatibility and the 10× performance
 target remain open.
 
@@ -36,10 +36,10 @@ services such as completion and rename can build on the compiler separately.
 
 | Area | Result | What the comparison covers |
 | --- | ---: | --- |
-| Blood | 211/211 | Unit and property tests, plus a clean check and lint run |
+| Blood | 214/214 | Unit and property tests, plus a clean check and lint run |
 | Scanner | 55/55 | Token, lexical diagnostic and focused scanner checks |
 | Parser | 894/894 | 819 parser fixtures, 44 async arrow fixtures and 31 type fixtures with interpolation |
-| JSX parser | 207/209 | 3 TSX type fixtures and 204 of 206 JSX fixtures, including all virtual files |
+| JSX parser | 209/209 | 3 TSX type fixtures and 206 of 206 JSX fixtures, including all virtual files |
 | Binder | 1,292/1,292 | File-local symbol tables and binding diagnostics |
 | Checker | 641/845 | 632/836 single-file and 9/9 multi-file configurations |
 | Program | 28/28 | Additional project comparisons against one tsgo program per case |
@@ -92,6 +92,8 @@ remain visible as separate outcomes. A passing case cannot silently disappear.
 - [x] Parse JSX elements, fragments, expressions, attributes, spreads,
   member names and raw children. Compare JSX syntax trees and run seeded
   recovery tests on malformed TSX.
+- [x] Match the full selected JSX parser suite, including malformed input
+  and diagnostic ordering. Require all 209 cases in the parser runner.
 - [ ] Complete JSX and TSX syntax, JavaScript and JSDoc parsing, decorators,
   import attributes and remaining version-specific grammar.
 - [ ] Close gaps in binding computed and private names, CommonJS patterns,
@@ -309,7 +311,7 @@ a source checkout, Go or Node.js installed.
 ## 9. Prove compatibility continuously
 
 - [x] Add `make verify` and [guarded Blood verification](tools/verify.mjs).
-  Run each of seven Tape properties for 1,024 seeds and each of the 204
+  Run each of seven Tape properties for 1,024 seeds and each of the 207
   native tests with release optimization and guarded allocations.
 - [ ] Bring the full pinned corpus into CI. The [inventory](docs/testing.md)
   contains 5,948 conformance and 7,265 compiler regression input files.
