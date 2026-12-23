@@ -1646,3 +1646,28 @@ export const twice = async n => n * 2;`,
   q.write('consumer.ts', 'import {load} from "./work.js"; load("bad");')
   assert.equal(q.run(tsb, ['-p', '.'], 2).stderr, q.run(tsc, ['-p', '.', '--pretty', 'false'], 2).stdout)
 })
+
+test('incremental rebuild prunes verified stale outputs and preserves edited or unrelated files', t => {
+  const p = project(t, {
+    'tsconfig.json': {compilerOptions: {strict: true, incremental: true, declaration: true,
+      sourceMap: true, rootDir: 'src', outDir: 'dist', lib: ['es5'], skipLibCheck: true}, include: ['src/*.ts']},
+    'src/keep.ts': 'export const keep = 1;',
+    'src/gone.ts': 'export const gone = 2;',
+    'src/edited.ts': 'export const edited = 3;',
+    'dist/unrelated.js': '// unrelated'
+  })
+  p.run(tsb, ['-p', '.'])
+  assert.ok(existsSync(join(p.cwd, 'dist/gone.js')))
+  assert.ok(existsSync(join(p.cwd, 'dist/gone.js.map')))
+  assert.ok(existsSync(join(p.cwd, 'dist/gone.d.ts')))
+  p.write('dist/edited.js', '// user modified')
+  rmSync(join(p.cwd, 'src/gone.ts'))
+  rmSync(join(p.cwd, 'src/edited.ts'))
+  p.run(tsb, ['-p', '.'])
+  assert.ok(existsSync(join(p.cwd, 'dist/keep.js')))
+  assert.ok(!existsSync(join(p.cwd, 'dist/gone.js')))
+  assert.ok(!existsSync(join(p.cwd, 'dist/gone.js.map')))
+  assert.ok(!existsSync(join(p.cwd, 'dist/gone.d.ts')))
+  assert.equal(p.read('dist/edited.js'), '// user modified')
+  assert.equal(p.read('dist/unrelated.js'), '// unrelated')
+})
