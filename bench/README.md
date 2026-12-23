@@ -63,9 +63,12 @@ before timing. The timed runners receive all inputs in memory and exclude
 JSON decoding and disk access. The tsb program API releases checker storage
 before returning results. The Go program stays live through the timer.
 
-The `es5-128` and `dom-128` controls use the shared project with real
-standard library calls. The former includes the ES5 declaration tree and
-the latter includes the ES2015 and DOM trees. Both timers receive the same
+The `es5-128`, `dom-128` and `dom-members` controls use the shared project with real
+standard library calls. The first includes the ES5 declaration tree and
+the other two include the ES2015 and DOM trees. Both DOM cases create an
+anchor element. The member case also checks structural compatibility,
+accesses nested style and collection properties and rejects assignment of
+a URL string to a number. Both timers receive the same
 declaration bytes from the pinned revision, including reference dependencies.
 The Go timing host lists these libraries explicitly as roots and disables
 automatic default libraries. Before timing, the oracle checks the application
@@ -87,7 +90,7 @@ numbers measure allocation pressure, not retained memory or peak RSS. Go GC
 can run inside a measured pass.
 
 Analyze and Project time a new in-memory program on every sample. The
-`es5-128` and `dom-128` controls are the most useful comparisons for project
+`es5-128`, `dom-128` and `dom-members` controls are the most useful comparisons for project
 work. For every other workload, tsgo uses its bundled library and tsb uses
 a smaller intrinsic environment. This difference can dominate times on
 small projects. Matching the measured traces does not establish general

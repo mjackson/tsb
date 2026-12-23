@@ -100,6 +100,28 @@ source and data checksums and range bounds. Missing, outdated or invalid
 indexes trigger normal parsing. Global queries and augmentations can also
 require all declarations. Full library checking always parses the entire file.
 
+### Library interface checks
+
+Under `skipLibCheck`, both the in-memory host and the CLI compute
+[declaration dependencies](../src/program/demand.blood) after linking.
+Public names, overloads, bases and key queries seed the work list. An
+interface mentioned in a signature can supply its identity and generic
+constraints without building a table of all its members.
+
+After checking the standard library files, the checker retains their text,
+statements and binding tables for [on-demand lookups](../src/program/interface_bodies.blood).
+Reading a property or checking an assignment can load a non-generic interface
+and its bases in the original file contexts. Reopened interfaces keep their
+declaration order. A read-only query that needs a still-deferred shape sets
+a flag through Blood's `std.cell.Cell`. The checker restores the program
+buffers and drops the partial results before repeating the check with every
+reachable interface prepared. This also handles specialized records and
+queries that occur before all library files have been visited.
+
+`make semantics` compares application traces from both strategies before
+checking for upstream agreement. The two DOM benchmarks exercise overload
+selection alone and with subsequent access to inherited and merged members.
+
 ## Scanner contract
 
 `scan(mut scanner, source)` reads one token, with byte offsets into the same

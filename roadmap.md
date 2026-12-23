@@ -36,7 +36,7 @@ services such as completion and rename can build on the compiler separately.
 
 | Area | Result | What the comparison covers |
 | --- | ---: | --- |
-| Blood | 262/262 | Unit and property tests, plus a clean check and lint run |
+| Blood | 265/265 | Unit and property tests, plus a clean check and lint run |
 | Scanner | 55/55 | Token, lexical diagnostic and focused scanner checks |
 | Parser | 894/894 | 819 parser fixtures, 44 async arrow fixtures and 31 type fixtures with interpolation |
 | JSX parser | 209/209 | 3 TSX type fixtures and 206 of 206 JSX fixtures, including all virtual files |
@@ -169,6 +169,9 @@ progress to EOF or a controlled limit without crashes or silent truncation.
   `skipLibCheck`. Discard the speculative result and check again with all
   reachable interfaces if a structural query needs a deferred member table.
   Compare the two paths across the additional semantic suite.
+- [x] Load non-generic library members, bases and merged declarations at
+  property access and assignment sites. Restore source buffers on success
+  and on fallback. Exercise nested DOM access in `make bench`.
 - [ ] Resolve members and signatures on demand. Preserve structural checks,
   overloads, inherited members, global queries and late augmentations.
   Test lazy and eager results against each other and tsgo.
@@ -338,7 +341,7 @@ a source checkout, Go or Node.js installed.
 ## 9. Prove compatibility continuously
 
 - [x] Add `make verify` and [guarded Blood verification](tools/verify.mjs).
-  Run each of nine Tape properties for 1,024 seeds and each of the 253
+  Run each of nine Tape properties for 1,024 seeds and each of the 256
   native tests with release optimization and guarded allocations.
 - [x] [Compare the full compiler and conformance corpus](tests/corpus.mjs)
   for syntax trees and local binding. Use the pinned runner to split virtual

@@ -99,7 +99,18 @@ if (withProgram) {
       const files = sharedImports(128)
       files['main.ts'] += 'export const rounded = Math.floor(sum);\n'
       if (libs.includes('dom')) files['main.ts'] += 'export const node = document.createElement("a");\n'
-      workloads.push([name, files, ['linked', 'project'], libs, declarations(libs)])
+      const library = declarations(libs)
+      workloads.push([name, files, ['linked', 'project'], libs, library])
+      if (libs.includes('dom')) {
+        // Exercise actual inherited and merged members after overload
+        // selection, including one intentional application type error.
+        const main = files['main.ts'] +
+          'const anchor: {href: string} = node;\n' +
+          'export const color = node.style.color;\n' +
+          'export const count = node.children.length;\n' +
+          'const wrongLink: number = node.href;\n'
+        workloads.push(['dom-members', {...files, 'main.ts':main}, ['linked','project'], libs, library])
+      }
     }
   }
 }
