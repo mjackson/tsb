@@ -10,10 +10,11 @@ import { buildReference, git, inputs, revision, version } from '../tests/upstrea
 import { compareProgram } from '../tests/program-compare.mjs'
 
 const cache = resolve('.cache/bench')
-const rounds = Number(process.env.BENCH_ROUNDS ?? 8)
+const smoke = process.argv.includes('--smoke')
+const rounds = smoke ? 1 : Number(process.env.BENCH_ROUNDS ?? 8)
 const warmup = 3
-const save = process.env.SAVE
-const compare = process.env.COMPARE
+const save = smoke ? undefined : process.env.SAVE
+const compare = smoke ? undefined : process.env.COMPARE
 if (!Number.isInteger(rounds) || rounds < 1 || rounds > 100) throw Error('Set BENCH_ROUNDS between 1 and 100')
 for (const key of [save, compare]) {
   if (key && !/^[a-zA-Z0-9_-]+$/.test(key)) throw Error('Use letters, numbers, - or _ in benchmark names')
@@ -199,6 +200,20 @@ mkdirSync(cache, {recursive: true})
 const dir = mkdtempSync(join(cache, 'build-'))
 try {
   const bins = build(dir)
+  if (smoke) {
+    const file = join(dir, 'input.ts')
+    writeFileSync(file, 'const n: number = 42;\n')
+    const errors = verify(bins, 'scan', file)
+    measure(bins, 'scan', file, errors)
+    console.log('Verified the Blood and Go benchmark entry points.')
+  } else {
+    runBenchmarks(bins)
+  }
+} finally {
+  rmSync(dir, {recursive: true, force: true})
+}
+
+function runBenchmarks(bins) {
   const report = {
     protocol, date: new Date().toISOString(), cpu: cpus()[0].model, os: platform(), arch: arch(),
     head: run('git', ['rev-parse', 'HEAD']), binary: digest(readFileSync(bins.tsb)),
@@ -255,6 +270,4 @@ try {
   writeFileSync(join(dir, 'results.json'), json)
   renameSync(join(dir, 'results.json'), join(cache, 'latest.json'))
   console.log('Raw samples: .cache/bench/latest.json')
-} finally {
-  rmSync(dir, {recursive: true, force: true})
 }

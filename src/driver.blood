@@ -1,0 +1,237 @@
+namespace tsb
+
+priv fn read_input(path: str) -> Option<str> needs { std.sys.Fs, std.sys.Stdio } {
+    try { .Some(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("tsb: cannot read $path")
+            return .None
+        },
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("tsb: expected UTF-8 in $path")
+            return .None
+        },
+    }
+}
+
+priv fn load_libraries(mut program: Program, directory: str, names: Vec<str>, use_indexes: bool, mut indexes: Vec<IndexedLibrary>) -> u8
+    needs { std.sys.Fs, std.sys.Stdio } {
+    // Each file has an enter and a finish visit. Mark it on entry to
+    // break cycles, and bind it on exit after processing its references.
+    let pending: Vec<(str,bool)> = []
+    let seen: Set<str> = Set.new()
+    let files: Map<str,str> = Map.new()
+    for i in 0..names.len() { pending.push((names[names.len()-1-i].clone(), false)) }
+    while !pending.is_empty() {
+        let visit = pending.pop() ?? { break }
+        if visit.1 {
+            let path = visit.0
+            let .Some(text) = files.remove(path) else { return 1 }
+            if use_indexes && text.len() >= 65536 && !program.paths.contains(path) {
+                let data = std.sys.Fs.read_regular_bounded("$path.tsb-index", 16*1024*1024) ?? std.bytes.Bytes.new()
+                if valid_library_index(data.view_of(), text) {
+                    // Reserve the original file ID until the application graph is complete.
+                    let id = add_library(mut program, path, "") ?? { return 3 }
+                    program.files[id].text = move text
+                    indexes.push(IndexedLibrary { id, data: move data })
+                    continue
+                }
+            }
+            add_library(mut program, path, move text) ?? {
+                std.sys.Stdio.eprintln("tsb: parser nesting limit exceeded in $path")
+                return 3
+            }
+            continue
+        }
+        let file = library_filename(visit.0)
+        if file.is_empty() {
+            std.sys.Stdio.eprintln("tsb: invalid library name '${visit.0}'")
+            return 1
+        }
+        if !seen.insert(file.clone()) { continue }
+        let path = std.path.join(directory, file)
+        let text = read_input(path) ?? {
+            if program.track_probes { program.absent.insert(path.clone()) }
+            return 1
+        }
+        let deps = library_references(text)
+        files.insert(path.clone(), move text)
+        pending.push((move path, true))
+        for i in 0..deps.len() { pending.push((deps[deps.len()-1-i].clone(), false)) }
+    }
+    0
+}
+
+priv fn load_source(mut program: Program, path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if program.paths.contains(std.path.normalize(path)) { return 0 }
+    let text = read_input(path) ?? { return 1 }
+    add_source(mut program, path, move text) ?? {
+        std.sys.Stdio.eprintln("tsb: parser nesting limit exceeded in $path")
+        return 3
+    }
+    0
+}
+
+priv fn check_paths(paths: [str], options: CheckOptions, trace_types: bool, library_dir: str, libs: Vec<str>) -> u8
+    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let program = new_program()
+    program.resolution.allow_js = true
+    program.resolution.jsx = true
+    let status = load_program(mut program, paths, library_dir, libs, options.skip_lib_check)?
+    if status != 0 { return status }
+    let results = check_program(mut program, options, trace_types)
+    return report_checks(program, results, trace_types)?
+}
+
+priv fn load_program(mut program: Program, paths: [str], library_dir: str, libs: Vec<str>, use_indexes: bool) -> u8
+    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let indexes: Vec<IndexedLibrary> = []
+    if !libs.is_empty() {
+        let status = load_libraries(mut program, library_dir, libs, use_indexes, mut indexes)
+        if status != 0 { return status }
+    }
+    for path in paths {
+        if path.starts_with("--") { return usage() }
+        let status = load_source(mut program, path)
+        if status != 0 { return status }
+    }
+    let cache: Map<str,str> = Map.new()
+    let index: u64 = 0
+    while index < program.files.len() {
+        let missing = missing_sources(mut program, index, mut cache)?
+        for path in missing {
+            let status = load_source(mut program, path)
+            if status != 0 { return status }
+        }
+        index += 1
+    }
+    finish_libraries(mut program, indexes) ?? { return 3 }
+    0
+}
+
+priv fn report_checks(program: Program, results: Vec<Checked>, trace_types: bool) -> u8
+    needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let status: u8 = 0
+    for i in 0..results.len() {
+        let file = program.files[i]
+        let checked = results[i]
+        if trace_types && !file.library {
+            if results.len() - program.libraries > 1 { std.sys.Stdio.write_out("file ${std.json.encode(file.path)}\n")? }
+            std.sys.Stdio.write_out(checked.trace)?
+        } else { print_errors(file.text, file.path, checked.diagnostics) }
+        if checked.unsupported is .Some(at) {
+            std.sys.Stdio.eprintln("tsb: checking is incomplete in ${file.path} at byte $at")
+            status = 3
+        } else if status == 0 && !checked.diagnostics.is_empty() { status = 2 }
+    }
+    status
+}
+
+priv fn run_project(args: Vec<str>, mut watch: WatchState, force: bool = false) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    let config = parse_project_args(args)?
+    if config.error.is_empty() && !config.show_config { reference_redirects(mut config)? }
+    if !config.error.is_empty() {
+        if watch.enabled { watch.request = config.error.clone() }
+        std.sys.Stdio.eprintln("tsb: ${config.error}")
+        return 1
+    }
+    let roots = project_roots(config)?
+    if watch.enabled {
+        watch.request = watch_request(config, roots)
+        for path in roots { watch_path(mut watch, path) }
+    }
+    if config.show_config {
+        std.sys.Stdio.write_out(show_project(config, roots))?
+        return 0
+    }
+    if solution_only(config) { return 0 }
+    if roots.is_empty() {
+        std.sys.Stdio.eprintln("tsb: no TypeScript inputs found in ${config.directory}")
+        return 1
+    }
+    if !config.lookup.jsx {
+        for path in roots {
+            if jsx_source(path) {
+                std.sys.Stdio.eprintln("tsb: JSX input '$path' requires a JSX mode")
+                return 1
+            }
+        }
+    }
+    if !config.lookup.allow_js {
+        for path in roots {
+            if javascript_source(path) {
+                std.sys.Stdio.eprintln("tsb: JavaScript input '$path' requires 'allowJs' or 'checkJs'")
+                return 1
+            }
+        }
+    }
+    if !config.no_lib && !config.explicit_libs { config.libs.push(default_lib(config.target)) }
+    if config.library_dir.is_empty() && !config.libs.is_empty() { config.library_dir = library_directory()? }
+    let key = build_key(config, roots)
+    let info = if key.is_empty() { "" } else { build_info_path(config) }
+    let saved: Map<str,str> = Map.new()
+    if !force && !watch.enabled && build_unchanged(info, key, mut saved) { return 0 }
+    let program = new_program(config.lookup.clone())
+    program.track_probes = watch.enabled || !key.is_empty()
+    let error = explicit_type_packages(mut program, config)?
+    if !error.is_empty() {
+        if watch.enabled { watch_program(mut watch, program) }
+        std.sys.Stdio.eprintln("tsb: $error")
+        return 1
+    }
+    let status = load_program(mut program, roots, config.library_dir, config.libs, config.skip_lib_check)?
+    if watch.enabled { watch_program(mut watch, program) }
+    if status != 0 { return status }
+    if config.trace_resolution { trace_resolution(program)? }
+    let options = config_options(config)
+    let missing = if options.no_lib { missing_global_types(program, config.strict) } else { Vec.new() }
+    for name in missing { std.sys.Stdio.eprintln("error TS2318: Cannot find global type '$name'.") }
+    let results = check_program(mut program, options, config.trace_types)
+    let checked = report_checks(program, results, config.trace_types)?
+    if checked == 0 && !missing.is_empty() { checked = 2 }
+    if config.list_files {
+        for file in program.files { std.sys.Stdio.write_out("${file.path}\n")? }
+    }
+    if checked == 3 || (checked != 0 && (config.no_emit || config.no_emit_on_error)) { return checked }
+    if !key.is_empty() && (program.paths.contains(info) || info == config.file) {
+        std.sys.Stdio.eprintln("tsb: refusing to overwrite input '$info' with build metadata")
+        return 1
+    }
+    let outputs: Vec<Artifact> = []
+    let error = if config.no_emit { "" } else { project_artifacts(program, config, mut results, mut outputs) }
+    if !error.is_empty() {
+        std.sys.Stdio.eprintln("tsb: $error")
+        return 3
+    }
+    if !saved.is_empty() {
+        for output in mut outputs {
+            if saved.remove(output.path) is .Some(record) && fingerprint(output.text) == record[0..64] {
+                output.verified = move record
+            }
+        }
+    }
+    let destination = if config.declaration_dir.is_empty() { config.out_dir.clone() }
+        else if config.declaration_only { config.declaration_dir.clone() } else { "" }
+    try {
+        write_artifacts(outputs, destination, config.incremental || watch.enabled)?
+        if checked == 0 && !key.is_empty() { save_build_record(info, program, outputs, key)? }
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("tsb: could not write project output")
+            return 1
+        },
+    }
+    checked
+}
+
+priv fn usage() -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("usage: tsb -b [PROJECT ...] or tsb -p PROJECT [--noEmit] [--watch] or tsb [--scan|--parse|--bind|--transpile] FILE.ts or tsb [--check|--types] [--lib NAMES] [--libDir DIR] [--skipLibCheck] FILE.ts ...")
+    1
+}
+
+priv fn print_errors(source: str, path: str, errors: Vec<Diagnostic>) needs { std.sys.Stdio } {
+    let pos = Position {}
+    for d in errors {
+        advance(mut pos, source, d.span.start)
+        std.sys.Stdio.eprintln("$path(${pos.line},${pos.column}): error TS${d.code}: ${d.message}")
+    }
+}

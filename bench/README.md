@@ -11,6 +11,9 @@ make bench COMPARE=before
 make bench COMPARE=before SAVE=after BENCH_ROUNDS=20
 ```
 
+`make verify-bench` builds both runners and checks a scan sample without
+updating saved measurements. It runs as part of `make verify`.
+
 Each row reports median milliseconds per pass, tsb time divided by tsgo time,
 the inverse ratio (speedup), and cumulative KiB allocated per pass.
 A speedup of 10 means tsb took one tenth of the tsgo time. The summary

@@ -12,7 +12,9 @@ uses explicit batches at a much larger scale. The default batches suffice here.
 
 | File under `src/` | Responsibility |
 | --- | --- |
-| `main.blood` | Request environment, filesystem and terminal services. Own the source text and translate results into process output. |
+| `main.blood` | Select the CLI mode and provide host services. The benchmark replaces only this entry point. |
+| `driver.blood` | Load source files and libraries, drive project builds and report diagnostics. |
+| `project/` | Parse settings, enumerate roots, order solution builds, monitor inputs and validate incremental records. |
 | `compiler.blood` | Expose a pure `compile(source)` entry point usable in tests. |
 | `syntax/scanner.blood` | Advance through trivia, classify tokens and retain comments, byte spans and line breaks. |
 | `syntax/names.blood`, `unicode.blood` | Classify keywords, private names and Unicode identifiers, including escapes. |
@@ -24,7 +26,8 @@ uses explicit batches at a much larger scale. The default batches suffice here.
 | `syntax/declarations.blood`, `statements.blood` | Parse declarations, members, blocks, control flow and modules. |
 | `syntax/types.blood` | Parse references, generics, type operators, unions, intersections and signatures. |
 | `diagnostics.blood` | Keep unsupported syntax distinct from source diagnostics. Convert byte offsets to one-based lines and UTF-16 columns. |
-| `emitter.blood` | Borrow the source and syntax tree to print JS. |
+| `emitter.blood` | Print the supported single-file baseline syntax. |
+| `emit/` | Transform modern JS, JSX and CommonJS, produce declarations and maps, and publish project artifacts. |
 | `binder.blood` | Collect symbols and lexical references, then resolve references. |
 | `binder/declarations.blood`, `binder/names.blood` | Choose declaration scopes and distinguish local, member and export names. |
 | `binder/symbols.blood` | Assign symbol IDs, merge declarations, track property writes and look up names. |
