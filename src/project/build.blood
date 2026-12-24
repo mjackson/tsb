@@ -91,6 +91,60 @@ priv fn has_failed_reference(config: ProjectConfig, failed: Set<str>) -> bool ne
     false
 }
 
+priv struct ParallelProjectRun {
+    status: u8
+    stdout: str
+    stderr: str
+}
+
+priv fn run_solution_project_captured(file: str, force: bool, default_lib_dir: str, exe_key: str) -> ParallelProjectRun
+    needs { std.sys.Fs, std.tasks.Tasks } {
+    provide { std.sys.Stdio.Capture } {
+        let state = WatchState {}
+        let project: Vec<str> = ["-p", file.clone(), "--incremental"]
+        let status: u8 = try { run_project_with_env(project, mut state, force, default_lib_dir, exe_key)? } catch {
+            std.sys.IoError { .. } => 1,
+        }
+        let out = std.sys.Stdio.Capture.stdout_text() ?? ""
+        let err = std.sys.Stdio.Capture.stderr_text() ?? ""
+        ParallelProjectRun { status, stdout: move out, stderr: move err }
+    }
+}
+
+priv fn run_solution_project(file: str, force: bool, default_lib_dir: str, exe_key: str) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let state = WatchState {}
+    let project: Vec<str> = ["-p", file.clone(), "--incremental"]
+    try { run_project_with_env(project, mut state, force, default_lib_dir, exe_key)? } catch {
+        std.sys.IoError { .. } => 1,
+    }
+}
+
+priv fn build_solution_waves(projects: Vec<ProjectConfig>) -> Vec<Vec<u64>> needs { std.sys.Fs } {
+    let n = projects.len()
+    let ids: Vec<str> = [canonical_config_path(p.file) for p in projects]
+    let id_to_idx: Map<str,u64> = Map.new()
+    for i in 0..n { id_to_idx.insert(ids[i].clone(), i) }
+    let level: Vec<u64> = Vec.filled(n, 0)
+    let max_level: u64 = 0
+    for i in 0..n {
+        let lv: u64 = 0
+        for ref_path in projects[i].references {
+            let rid = canonical_config_path(ref_path)
+            if id_to_idx.lookup(rid) is .Some(dep) && dep < i {
+                let candidate = level[dep] + 1
+                if candidate > lv { lv = candidate }
+            }
+        }
+        level[i] = lv
+        if lv > max_level { max_level = lv }
+    }
+    let waves: Vec<Vec<u64>> = []
+    for _ in 0..(max_level + 1) { waves.push([]) }
+    for i in 0..n { waves[level[i]].push(i) }
+    move waves
+}
+
 priv fn build_solution(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
     let roots: Vec<str> = []
     let force = false
@@ -128,30 +182,78 @@ priv fn build_solution(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, st
     let skipped = false
     let overall_status: u8 = 0
     let failed: Set<str> = Set.new()
-    for config in solution.projects {
-        if solution_only(config) { continue }
-        if clean {
-            if !clean_project(config, dry, verbose)? { skipped = true }
-            continue
+    if clean || dry || stop_on_errors {
+        for config in solution.projects {
+            if solution_only(config) { continue }
+            if clean {
+                if !clean_project(config, dry, verbose)? { skipped = true }
+                continue
+            }
+            let id = canonical_config_path(config.file)
+            if has_failed_reference(config, failed) {
+                failed.insert(move id)
+                if verbose { std.sys.Stdio.write_out("Skipping ${config.file} due to upstream errors\n")? }
+                continue
+            }
+            if dry || verbose { std.sys.Stdio.write_out("${config.file}\n")? }
+            if dry { continue }
+            let state = WatchState {}
+            let project: Vec<str> = ["-p", config.file.clone(), "--incremental"]
+            let status = run_project(project, mut state, force)?
+            if status != 0 {
+                if overall_status == 0 { overall_status = status }
+                failed.insert(move id)
+                if stop_on_errors { return overall_status }
+            }
         }
-        let id = canonical_config_path(config.file)
-        if has_failed_reference(config, failed) {
-            failed.insert(move id)
-            if verbose { std.sys.Stdio.write_out("Skipping ${config.file} due to upstream errors\n")? }
-            continue
+        if skipped { return 1 }
+        return overall_status
+    }
+    let default_lib_dir = library_directory()?
+    let exe_key = resolve_exe_key()
+    let waves = build_solution_waves(solution.projects)
+    for wave in waves {
+        let ready: Vec<u64> = []
+        for idx in wave {
+            let config = solution.projects[idx]
+            if solution_only(config) { continue }
+            let id = canonical_config_path(config.file)
+            if has_failed_reference(config, failed) {
+                failed.insert(move id)
+                if verbose { std.sys.Stdio.write_out("Skipping ${config.file} due to upstream errors\n")? }
+                continue
+            }
+            if verbose { std.sys.Stdio.write_out("${config.file}\n")? }
+            ready.push(idx)
         }
-        if dry || verbose { std.sys.Stdio.write_out("${config.file}\n")? }
-        if dry { continue }
-        let state = WatchState {}
-        let project: Vec<str> = ["-p", config.file.clone(), "--incremental"]
-        let status = run_project(project, mut state, force)?
-        if status != 0 {
-            if overall_status == 0 { overall_status = status }
-            failed.insert(move id)
-            if stop_on_errors { return overall_status }
+        if ready.is_empty() { continue }
+        if ready.len() == 1 {
+            let config = solution.projects[ready[0]]
+            let lock = acquire_build_lock(build_info_path(config))
+            let status = run_solution_project(config.file, force, default_lib_dir, exe_key)
+            let _ = release_build_lock(lock)
+            if status != 0 {
+                if overall_status == 0 { overall_status = status }
+                failed.insert(canonical_config_path(config.file))
+            }
+        } else {
+            let locks: Vec<str> = [acquire_build_lock(build_info_path(solution.projects[idx])) for idx in ready]
+            let runs = std.tasks.par_map(ready.view_of()) { idx =>
+                let config = solution.projects[idx]
+                run_solution_project_captured(config.file, force, default_lib_dir, exe_key)
+            }
+            for lock in locks { let _ = release_build_lock(lock) }
+            for i in 0..ready.len() {
+                let run = runs[i]
+                if !run.stdout.is_empty() { std.sys.Stdio.write_out(run.stdout)? }
+                if !run.stderr.is_empty() { std.sys.Stdio.write_err_bytes(run.stderr)? }
+                if run.status != 0 {
+                    if overall_status == 0 { overall_status = run.status }
+                    failed.insert(canonical_config_path(solution.projects[ready[i]].file))
+                }
+            }
         }
     }
-    if skipped { return 1 }
     overall_status
 }
 
