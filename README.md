@@ -33,16 +33,21 @@ tsb -b             # build a project-reference monorepo in parallel
 ## Table of Contents
 
 1. [Chapter 1: Getting Started](docs/getting-started.md) — Installing `tsb`, setting up a project, everyday commands, and diagnosing issues.
-2. [Chapter 2: Migrating from `tsc` and `tsgo`](docs/migration.md) — Switching an existing codebase to `tsb`, TypeScript 7.0 changes, and intentional differences.
-3. [Chapter 3: Projects, Monorepos & CI](docs/projects.md) — Incremental builds, project references (`-b`), native watch mode, response files, and CI pipelines.
-4. [Chapter 4: How `tsb` Works](docs/design.md) — A tour of the compiler pipeline, standard library indexing, and what makes `tsb` fast.
+2. [Chapter 2: Configuring Projects & Modules](docs/configuration.md) — Module resolution (`nodenext`, `bundler`), `extends` and `${configDir}`, `paths`, libraries, and JSDoc checking.
+3. [Chapter 3: Emitting JavaScript, JSX & Declarations](docs/emitting.md) — Targets and downlevel transforms, JSX runtimes, `.d.ts` publishing, source maps, and atomic output writes.
+4. [Chapter 4: Projects, Monorepos & CI](docs/projects.md) — Incremental caching, project references (`-b`), native watch mode, response files, and CI pipelines.
+5. [Chapter 5: Migrating from `tsc` and `tsgo`](docs/migration.md) — Switching an existing codebase to `tsb`, TypeScript 7.0 changes, and intentional differences.
+6. [Chapter 6: How `tsb` Works](docs/design.md) — A tour of the compiler pipeline, standard library indexing, and what makes `tsb` fast.
+7. [Chapter 7: Security & Safety](docs/security.md) — Threat model, capability bounds, output containment, cache recovery, and resource limits.
 
 ### Appendices
 
 - [Appendix A: CLI & `tsconfig.json` Reference](docs/reference.md) — Supported compiler options, CLI flags, exit codes, and environment variables.
 - [Appendix B: Blood API & Versioning](docs/api-stability.md) — Semantic versioning policy and public Blood embedding APIs.
 - [Appendix C: Verification & Compatibility](docs/testing.md) — Differential testing against TypeScript 7.1.2 and verification targets.
-- [Appendix D: Third-Party Notices](THIRD-PARTY-NOTICES.md) — Licenses and attribution for bundled libraries and components.
 
-For benchmark methodology and running performance comparisons, see
-[bench/README.md](bench/README.md).
+---
+
+See [bench/README.md](bench/README.md) for benchmarks and
+[THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) for third-party licenses and
+notices.

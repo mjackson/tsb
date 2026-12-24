@@ -79,4 +79,4 @@ Boolean CLI flags accept `--flag`, `--flag=true`, `--flag=false`,
 
 ---
 
-← Previous: [Chapter 4: How `tsb` Works](design.md) · [Table of Contents](../README.md#table-of-contents) · Next: [Appendix B: Blood API & Versioning](api-stability.md) →
+← Previous: [Chapter 7: Security & Safety](security.md) · [Table of Contents](../README.md#table-of-contents) · Next: [Appendix B: Blood API & Versioning](api-stability.md) →

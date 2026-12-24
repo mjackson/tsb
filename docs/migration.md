@@ -1,4 +1,4 @@
-# Chapter 2: Migrating from `tsc` and `tsgo`
+# Chapter 5: Migrating from `tsc` and `tsgo`
 
 `tsb` is designed as a drop-in replacement for `tsc` and `tsgo`. Most modern
 TypeScript projects switch by replacing the executable name in `package.json`
@@ -101,4 +101,4 @@ complete list of supported options.
 
 ---
 
-← Previous: [Chapter 1: Getting Started](getting-started.md) · [Table of Contents](../README.md#table-of-contents) · Next: [Chapter 3: Projects, Monorepos & CI](projects.md) →
+← Previous: [Chapter 4: Projects, Monorepos & CI](projects.md) · [Table of Contents](../README.md#table-of-contents) · Next: [Chapter 6: How `tsb` Works](design.md) →

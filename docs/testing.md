@@ -69,4 +69,4 @@ npm oracle version lives in [`Makefile`](../Makefile).
 
 ---
 
-← Previous: [Appendix B: Blood API & Versioning](api-stability.md) · [Table of Contents](../README.md#table-of-contents) · Next: [Appendix D: Third-Party Notices](../THIRD-PARTY-NOTICES.md) →
+← Previous: [Appendix B: Blood API & Versioning](api-stability.md) · [Table of Contents](../README.md#table-of-contents)
