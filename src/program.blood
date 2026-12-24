@@ -255,7 +255,7 @@ priv fn execute_program_passes(
         for i in order {
             c.file_index = i
             program_pass(mut c, mut program.files[i], mut states[i], pass)
-            if lazy && c.demand_miss.get() {
+            if lazy && demand_missed(c) {
                 restore_interfaces(mut c, mut program, mut states)
                 return false
             }
@@ -267,7 +267,10 @@ priv fn execute_program_passes(
                 c.libraries_ready = remaining == 0
             }
         }
-        if pass == .Prepare && !c.pending_keys.is_empty() { refresh_keys(mut c) }
+        if pass == .Prepare {
+            if !c.pending_inherits.is_empty() { flush_pending_inherits(mut c) }
+            if !c.pending_keys.is_empty() { refresh_keys(mut c) }
+        }
     }
     if lazy { restore_interfaces(mut c, mut program, mut states) }
     true
@@ -283,7 +286,7 @@ priv fn run_program_passes(
     let c = init_program_checker(program, options, record_observations, record_expression_types, lazy)
     let (states, order, namespaces) = link_symbols(mut c, program)
     if c.real_lib && options.skip_lib_check {
-        let reserved = select_declarations(c, program, mut states, lazy)
+        let reserved = select_declarations(mut c, program, mut states, lazy)
         apply_library_selection(mut c, program, mut states, namespaces, move reserved, lazy)
     }
     if !execute_program_passes(mut c, mut program, mut states, order, lazy) { return .None }
@@ -307,59 +310,217 @@ priv fn prepare_file_diagnostics(mut c: Checker, file: SourceFile, options: Chec
     apply_comment_directives(c.text, file.tree.comments, mut c.errors, syntax_count)
 }
 
+priv fn clear_one_state(mut st: FileState) {
+    st.erased_enum_exports = Set.new()
+    st.ids = []
+    st.depends = []
+    st.imports = Map.new()
+    st.omitted = Set.new()
+    st.import_types = Map.new()
+    st.symbols = SourceSymbols {}
+    st.signatures = Map.new()
+    st.deferred_members = Map.new()
+    st.constraints = []
+    st.predicates = Map.new()
+    st.type_only = Set.new()
+    st.observations = []
+    st.expression_types = Map.new()
+    st.errors = []
+}
+
 priv fn clear_states_parallel(mut states: Vec<FileState>) needs { std.tasks.Tasks } {
     if states.len() < 128 { return }
     let chunk = std.num.max(states.len() / 16, 16)
     std.tasks.par_for_chunks_mut(mut states, chunk) { _, mut slice =>
-        for st in mut slice {
-            st.erased_enum_exports = Set.new()
-            st.ids = []
-            st.depends = []
-            st.imports = Map.new()
-            st.omitted = Set.new()
-            st.import_types = Map.new()
-            st.symbols = SourceSymbols {}
-            st.signatures = Map.new()
-            st.deferred_members = Map.new()
-            st.constraints = []
-            st.predicates = Map.new()
-            st.type_only = Set.new()
-            st.observations = []
-            st.expression_types = Map.new()
-            st.errors = []
+        for st in mut slice { clear_one_state(mut st) }
+    }
+}
+
+priv fn is_pure_barrel(file: SourceFile) -> bool {
+    if file.library || declaration_file(file.path) || !file.bindings.module_file || file.path.ends_with(".json") { return false }
+    for stmt in file.tree.root.children {
+        if !(stmt.kind is .ImportDeclaration | .ExportDeclaration | .EmptyStatement | .EndOfFile) {
+            return false
         }
     }
+    true
+}
+
+priv fn has_module_augmentation(file: SourceFile) -> bool {
+    for scope in file.bindings.scopes {
+        if scope.owner.kind == .ModuleDeclaration { return true }
+    }
+    false
+}
+
+priv fn find_parallel_leaves(program: Program, states: Vec<FileState>, options: CheckOptions) -> Vec<bool> {
+    let n = program.files.len()
+    let needs_seq: Vec<bool> = Vec.filled(n, false)
+    let queued: Vec<bool> = Vec.filled(n, false)
+    let work: Vec<u64> = []
+    for i in 0..n {
+        let barrel = !options.declaration && is_pure_barrel(program.files[i])
+        if !barrel {
+            queued[i] = true
+            work.push(i)
+        }
+    }
+    while !work.is_empty() {
+        let cur = work.pop() ?? { break }
+        for dep in states[cur].depends {
+            if dep != cur {
+                needs_seq[dep] = true
+                if !queued[dep] {
+                    queued[dep] = true
+                    work.push(dep)
+                }
+            }
+        }
+    }
+    let is_leaf: Vec<bool> = Vec.filled(n, false)
+    for i in 0..n {
+        if !needs_seq[i] && states[i].ready && !program.files[i].library &&
+            !declaration_file(program.files[i].path) && program.files[i].bindings.module_file &&
+            !program.files[i].path.ends_with(".json") && !has_module_augmentation(program.files[i]) {
+            is_leaf[i] = true
+        }
+    }
+    move is_leaf
+}
+
+priv struct LeafTaskItem {
+    index: u64
+    state: FileState
+}
+
+priv struct LeafWorkQueue {
+    items: Vec<LeafTaskItem> = []
+}
+
+priv struct LeafCheckResult {
+    index: u64
+    result: Checked
+    fallback: bool = false
+    fallback_state: FileState = FileState {}
+}
+
+priv fn rollback_leaf_state(mut st: FileState, prev_errs: u64, prev_obs: u64, prev_constraints: u64, prev_unsup: Option<u64>) {
+    while st.errors.len() > prev_errs { let _ = st.errors.pop() ?? { break } }
+    while st.observations.len() > prev_obs { let _ = st.observations.pop() ?? { break } }
+    while st.constraints.len() > prev_constraints { let _ = st.constraints.pop() ?? { break } }
+    st.unsupported = prev_unsup
+}
+
+priv fn run_leaf_worker(
+    c: Checker,
+    files: [SourceFile],
+    queue: view std.sync.Shared<std.sync.Mutex<LeafWorkQueue>>,
+    options: CheckOptions,
+    trace_types: bool,
+    collect_facts: bool,
+    lazy: bool,
+) -> Vec<LeafCheckResult> {
+    let local = clone_checker_for_leaf(c)
+    let out: Vec<LeafCheckResult> = []
+    loop {
+        let next_item: Option<LeafTaskItem> = std.sync.Shared.with_mutex(queue) { mut q =>
+            if q.items.is_empty() { .None }
+            else if (try q.items.pop()) is .Ok(it) { .Some(move it) }
+            else { .None }
+        }
+        let .Some(item) = move next_item else { break }
+        let idx = item.index
+        let st = move item.state
+        local.file_index = idx
+        let prev_errs = st.errors.len()
+        let prev_obs = st.observations.len()
+        let prev_constraints = st.constraints.len()
+        let prev_unsup = st.unsupported
+        set_demand_miss(local, false)
+        let txt = files[idx].text.clone()
+        check_leaf_file(mut local, files[idx], mut txt, mut st)
+        let missed = lazy && demand_missed(local)
+        let res = if !missed {
+            let r = finalize_one_file(mut local, files[idx], mut txt, mut st, options, trace_types, collect_facts)
+            if lazy && demand_missed(local) {
+                missed = true
+                Checked { diagnostics: [], trace: "", unsupported: .None }
+            } else { move r }
+        } else {
+            Checked { diagnostics: [], trace: "", unsupported: .None }
+        }
+        if missed {
+            rollback_leaf_state(mut st, prev_errs, prev_obs, prev_constraints, prev_unsup)
+            out.push(LeafCheckResult { index: idx, result: move res, fallback: true, fallback_state: move st })
+        } else {
+            clear_one_state(mut st)
+            out.push(LeafCheckResult { index: idx, result: move res, fallback: false })
+        }
+    }
+    move out
+}
+
+priv fn check_leaf_file(mut c: Checker, file: SourceFile, mut text: str, mut state: FileState) {
+    exchange_file(mut c, mut text, mut state)
+    c.javascript = file.bindings.javascript
+    c.module_file = file.bindings.module_file
+    c.json_module = false
+    c.standard = false
+    c.ambient = false
+    c.skip_declaration_checks = false
+    check_statements(mut c, file.tree.root, false)
+    exchange_file(mut c, mut text, mut state)
+}
+
+priv fn finalize_one_file(
+    mut c: Checker,
+    file: SourceFile,
+    mut text: str,
+    mut state: FileState,
+    options: CheckOptions,
+    trace_types: bool,
+    collect_facts: bool,
+) -> Checked {
+    let syntax_count = file.tree.errors.len()
+    exchange_file(mut c, mut text, mut state)
+    let eff_syntax = prepare_file_diagnostics(mut c, file, options, syntax_count)
+    if syntax_count == 0 && !skip_output(file) && !file.path.ends_with(".json") {
+        if options.isolated_declarations {
+            check_isolated_declarations(c.text, file.tree.root, file.bindings, mut c.errors)
+        }
+        if options.declaration_errors {
+            check_declaration_visibility(mut c, file.tree.root, file.bindings)
+        }
+    }
+    let result = finish_checks(mut c, eff_syntax, trace_types && !file.library)
+    if collect_facts && syntax_count == 0 && result.unsupported.is_none() && !skip_output(file) {
+        result.facts.erased_exports = std.mem.take(mut state.erased_enum_exports)
+        collect_emit_facts(mut result.facts, c, file.tree.root)
+    }
+    if options.declaration && syntax_count == 0 && result.unsupported.is_none() && !skip_output(file) &&
+        !file.path.ends_with(".json") {
+        result.declaration = declaration_output(c, file.tree.root, file.bindings, options.declaration_map, options.strip_internal)
+    }
+    exchange_file(mut c, mut text, mut state)
+    move result
+}
+
+priv fn has_prunable_node_modules(program: Program, prune_nm: bool = true) -> bool {
+    for file in program.files {
+        if !file.library && is_prunable_dts(file, prune_nm) { return true }
+    }
+    false
 }
 
 priv fn check_program_parallel(mut program: Program, options: CheckOptions, trace_types: bool, collect_facts: bool) -> Vec<Checked> needs { std.tasks.Tasks } {
     if program.files.len() < 128 {
         return check_program_with_facts(mut program, options, trace_types, collect_facts)
     }
-    if options.skip_lib_check && program.libraries != 0 {
+    if options.skip_lib_check && program.libraries != 0 && !has_prunable_node_modules(program, !trace_types) {
         let attempt = check_pass_parallel(mut program, options, trace_types, true, collect_facts)
         if !attempt.retry { return attempt.results }
     }
     check_pass_parallel(mut program, options, trace_types, false, collect_facts).results
-}
-
-priv fn run_program_passes_parallel(
-    mut program: Program,
-    options: CheckOptions,
-    record_observations: bool,
-    record_expression_types: bool,
-    lazy: bool,
-) -> Option<ProgramRun> needs { std.tasks.Tasks } {
-    let c = init_program_checker(program, options, record_observations, record_expression_types, lazy)
-    let (states, order, namespaces) = link_symbols_parallel(mut c, program)
-    if c.real_lib && options.skip_lib_check {
-        let reserved = select_declarations_parallel(c, program, mut states, lazy)
-        apply_library_selection(mut c, program, mut states, namespaces, move reserved, lazy)
-    }
-    if !execute_program_passes(mut c, mut program, mut states, order, lazy) {
-        clear_states_parallel(mut states)
-        return .None
-    }
-    .Some(ProgramRun { checker: move c, states: move states })
 }
 
 priv fn finalize_check_results(
@@ -373,41 +534,152 @@ priv fn finalize_check_results(
     check_casing_collisions(program, mut states, options)
     let results: Vec<Checked> = Vec.with_capacity(program.files.len())
     for i in 0..program.files.len() {
-        let syntax_count = program.files[i].tree.errors.len()
-        exchange_file(mut c, mut program.files[i].text, mut states[i])
-        let eff_syntax = prepare_file_diagnostics(mut c, program.files[i], options, syntax_count)
-        if syntax_count == 0 && !skip_output(program.files[i]) && !program.files[i].path.ends_with(".json") {
-            if options.isolated_declarations {
-                check_isolated_declarations(c.text, program.files[i].tree.root, program.files[i].bindings, mut c.errors)
-            }
-            if options.declaration_errors {
-                check_declaration_visibility(mut c, program.files[i].tree.root, program.files[i].bindings)
-            }
-        }
-        let result = finish_checks(mut c, eff_syntax, trace_types && !program.files[i].library)
-        if collect_facts && syntax_count == 0 && result.unsupported.is_none() && !skip_output(program.files[i]) {
-            result.facts.erased_exports = std.mem.take(mut states[i].erased_enum_exports)
-            collect_emit_facts(mut result.facts,c,program.files[i].tree.root)
-        }
-        if options.declaration && syntax_count == 0 && result.unsupported.is_none() && !skip_output(program.files[i]) &&
-            !program.files[i].path.ends_with(".json") {
-            result.declaration = declaration_output(c, program.files[i].tree.root, program.files[i].bindings, options.declaration_map, options.strip_internal)
-        }
+        let file_text = std.mem.take(mut program.files[i].text)
+        let result = finalize_one_file(mut c, program.files[i], mut file_text, mut states[i], options, trace_types, collect_facts)
+        program.files[i].text = move file_text
         results.push(move result)
-        exchange_file(mut c, mut program.files[i].text, mut states[i])
     }
     move results
 }
 
-priv fn check_pass_parallel(mut program: Program, options: CheckOptions, trace_types: bool, lazy: bool, collect_facts: bool = true) -> CheckAttempt needs { std.tasks.Tasks } {
-    let run = match run_program_passes_parallel(mut program, options, trace_types, false, lazy) {
-        .Some(r) => move r,
-        .None => return CheckAttempt { retry: true },
+priv fn run_check_pass_subset(
+    mut c: Checker,
+    mut program: Program,
+    mut states: Vec<FileState>,
+    order: Vec<u64>,
+    skip_mask: Vec<bool>,
+    lazy: bool,
+) -> bool {
+    let remaining = program.libraries
+    for i in order {
+        if !skip_mask.is_empty() && skip_mask[i] { continue }
+        c.file_index = i
+        program_pass(mut c, mut program.files[i], mut states[i], .Check)
+        if lazy && demand_missed(c) {
+            restore_interfaces(mut c, mut program, mut states)
+            return false
+        }
+        if lazy && program.files[i].library {
+            retain_interfaces(mut c, i, mut program.files[i], mut states[i])
+            remaining -= 1
+            c.libraries_ready = remaining == 0
+        }
     }
-    let c = move run.checker
-    let states = move run.states
-    let results = finalize_check_results(mut c, mut program, mut states, options, trace_types, collect_facts)
-    let missed = lazy && c.demand_miss.get()
+    true
+}
+
+priv fn check_pass_parallel(mut program: Program, options: CheckOptions, trace_types: bool, lazy: bool, collect_facts: bool = true) -> CheckAttempt needs { std.tasks.Tasks } {
+    let c = init_program_checker(program, options, trace_types, false, lazy)
+    let (states, order, namespaces) = link_symbols_parallel(mut c, program)
+    if c.real_lib && options.skip_lib_check {
+        let reserved = select_declarations_parallel(mut c, program, mut states, lazy)
+        apply_library_selection(mut c, program, mut states, namespaces, move reserved, lazy)
+    }
+    for pass in [ProgramPass.Declare, ProgramPass.Prepare, ProgramPass.Publish] {
+        for i in order {
+            c.file_index = i
+            program_pass(mut c, mut program.files[i], mut states[i], pass)
+            if lazy && demand_missed(c) {
+                restore_interfaces(mut c, mut program, mut states)
+                clear_states_parallel(mut states)
+                return CheckAttempt { retry: true }
+            }
+        }
+        if pass == .Prepare {
+            if !c.pending_inherits.is_empty() { flush_pending_inherits(mut c) }
+            if !c.pending_keys.is_empty() { refresh_keys(mut c) }
+        }
+    }
+    let is_leaf = find_parallel_leaves(program, states, options)
+    let leaf_order: Vec<u64> = []
+    let leaf_bytes: u64 = 0
+    for i in order {
+        if is_leaf[i] {
+            leaf_order.push(i)
+            leaf_bytes += program.files[i].text.len()
+        }
+    }
+    if leaf_order.len() < 8 || leaf_bytes < 65536 || leaf_bytes < c.arena.len() * 2 {
+        if !run_check_pass_subset(mut c, mut program, mut states, order, [], lazy) {
+            clear_checker_parallel(mut c)
+            clear_states_parallel(mut states)
+            return CheckAttempt { retry: true }
+        }
+        if lazy { restore_interfaces(mut c, mut program, mut states) }
+        let results = finalize_check_results(mut c, mut program, mut states, options, trace_types, collect_facts)
+        let missed = lazy && demand_missed(c)
+        clear_checker_parallel(mut c)
+        clear_states_parallel(mut states)
+        if missed { return CheckAttempt { retry: true } }
+        return CheckAttempt { results: move results }
+    }
+    // Check all non-leaf files sequentially so every shared declaration,
+    // exported value, inferred return type, and library interface is settled.
+    if !run_check_pass_subset(mut c, mut program, mut states, order, is_leaf, lazy) {
+        clear_checker_parallel(mut c)
+        clear_states_parallel(mut states)
+        return CheckAttempt { retry: true }
+    }
+    check_casing_collisions(program, mut states, options)
+    // Sort ascending so pop() hands out largest files first (dynamic LPT work-stealing).
+    leaf_order.sort_by_key { idx => program.files[idx].text.len() }
+    let max_w = std.num.min(std.tasks.Tasks.width(), 8)
+    let by_bytes = std.num.max(leaf_bytes / 131072, 2)
+    let workers = std.num.max(std.num.min(std.num.min(max_w, by_bytes), leaf_order.len() / 2), 1)
+    let work_items: Vec<LeafTaskItem> = Vec.with_capacity(leaf_order.len())
+    for idx in leaf_order {
+        work_items.push(LeafTaskItem { index: idx, state: std.mem.replace(mut states[idx], FileState {}) })
+    }
+    let queue = std.sync.Shared.new_mutex(LeafWorkQueue { items: move work_items })
+    let files = program.files.view_of()
+    let worker_outs = std.tasks.run_workers(workers) { _ =>
+        run_leaf_worker(c, files, queue, options, trace_types, collect_facts, lazy)
+    }
+    match std.sync.Shared.try_unwrap_mutex(move queue) {
+        .Ok(_) => (),
+        .Err(s) => std.sync.Shared.release_mutex(move s),
+    }
+    // Re-check any leaf that needed an on-demand library interface on the main checker.
+    let leaf_slot: Vec<(u64, u64)> = Vec.filled(program.files.len(), (0, 0))
+    let fallbacks: Vec<u64> = []
+    for w in 0..worker_outs.len() {
+        for k in 0..worker_outs[w].len() {
+            let idx = worker_outs[w][k].index
+            if worker_outs[w][k].fallback {
+                states[idx] = std.mem.replace(mut worker_outs[w][k].fallback_state, FileState {})
+                is_leaf[idx] = false
+                fallbacks.push(idx)
+            } else {
+                leaf_slot[idx] = (w, k)
+            }
+        }
+    }
+    for idx in fallbacks {
+        c.file_index = idx
+        program_pass(mut c, mut program.files[idx], mut states[idx], .Check)
+        if lazy && demand_missed(c) {
+            restore_interfaces(mut c, mut program, mut states)
+            clear_checker_parallel(mut c)
+            clear_states_parallel(mut states)
+            return CheckAttempt { retry: true }
+        }
+    }
+    if lazy { restore_interfaces(mut c, mut program, mut states) }
+    let results: Vec<Checked> = Vec.with_capacity(program.files.len())
+    for i in 0..program.files.len() {
+        if is_leaf[i] {
+            let slot = leaf_slot[i]
+            let placeholder = Checked { diagnostics: [], trace: "", unsupported: .None }
+            results.push(std.mem.replace(mut worker_outs[slot.0][slot.1].result, move placeholder))
+        } else {
+            let file_text = std.mem.take(mut program.files[i].text)
+            let result = finalize_one_file(mut c, program.files[i], mut file_text, mut states[i], options, trace_types, collect_facts)
+            program.files[i].text = move file_text
+            results.push(move result)
+        }
+    }
+    let missed = lazy && demand_missed(c)
+    clear_checker_parallel(mut c)
     clear_states_parallel(mut states)
     if missed { return CheckAttempt { retry: true } }
     CheckAttempt { results: move results }
@@ -421,6 +693,6 @@ priv fn check_pass(mut program: Program, options: CheckOptions, trace_types: boo
     let c = move run.checker
     let states = move run.states
     let results = finalize_check_results(mut c, mut program, mut states, options, trace_types, collect_facts)
-    if lazy && c.demand_miss.get() { return CheckAttempt { retry: true } }
+    if lazy && demand_missed(c) { return CheckAttempt { retry: true } }
     CheckAttempt { results: move results }
 }

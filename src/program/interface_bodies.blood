@@ -209,6 +209,10 @@ priv fn leave_library_context(mut c: Checker, saved: SavedLibraryContext) {
 // Non-generic interfaces become deferred shells without indexing their bodies.
 priv fn materialize_library_type(mut c: Checker, symbol: u64) {
     if !c.libraries_ready || c.types.lookup(symbol).is_some() { return }
+    if c.leaf_worker {
+        if c.omitted_types.contains(symbol) { set_demand_miss(c, true) }
+        return
+    }
     let .Some(head) = c.omitted_types.remove(symbol) else { return }
     let sites: Vec<InterfaceBody> = []
     let cur = head
@@ -232,7 +236,7 @@ priv fn materialize_library_type(mut c: Checker, symbol: u64) {
             if c.active_interface_source == .Some(fsrc) { spelling(c.text, stmt.children[k]) }
             else { spelling(c.interface_sources[fsrc].text, stmt.children[k]) }
         } else { "" }
-        let id = add_type(mut c, Type { form: .Record, name: move name, flags: TF_DEFERRED_SHAPE})
+        let id = add_type(mut c, Type { form: .Record, name: move name, flags: TF_DEFERRED_SHAPE | TF_STANDARD })
         let _ = ensure_self_type(mut c, id)
         c.types.insert(symbol, id)
         c.interface_bodies.insert(id, head)
@@ -262,6 +266,10 @@ priv fn materialize_library_type(mut c: Checker, symbol: u64) {
 // only its HeritageClause bases without materializing any named members.
 priv fn ensure_bases(mut c: Checker, id: u64) {
     if !type_flag(c.arena[id], TF_DEFERRED_SHAPE) { return }
+    if c.leaf_worker {
+        set_demand_miss(c, true)
+        return
+    }
     let sites = collect_interface_sites(c, id)
     if sites.is_empty() { return }
     set_type_flag(mut c.arena[id], TF_DEFERRED_SHAPE, false)
@@ -341,65 +349,120 @@ priv fn key_matches(text: str, key: Node, name: str) -> bool {
     key_name(text, key) == .Some(name.clone())
 }
 
-// Materialize only the named member (including all overloads and reopened
-// declarations) on a lazy library interface and its base chain.
-priv fn request_member(mut c: Checker, value: u64, name: str, depth: u64 = 0) {
-    if value <= OBJECT || !c.libraries_ready || c.interface_sources.is_empty() || depth >= 24 { return }
+priv fn resolve_member_owner(c: Checker, value: u64) -> u64 {
     let id = identity_type(c, value)
     for i in 0..24 {
         if c.arena[id].form != .Parameter || c.arena[id].base == BAD { break }
         id = identity_type(c, c.arena[id].base)
     }
+    id
+}
+
+priv fn request_member_self(mut c: Checker, id: u64, name: str) -> bool {
+    if type_flag(c.arena[id], TF_DEFERRED_SHAPE) { ensure_bases(mut c, id) }
+    if !type_flag(c.arena[id], TF_LAZY_MEMBERS) { return false }
+    if own_field_raw(c, id, name) { return true }
+    if !c.missing_members.is_empty() && c.missing_members.contains((id, name.clone())) { return false }
+    if c.leaf_worker {
+        set_demand_miss(c, true)
+        return true
+    }
+    let sites = collect_interface_sites(c, id)
+    let matched_any = false
+    let saved = enter_library_context(mut c, extra_of(c, id).self_id)
+    for site in sites {
+        let matched: Vec<Node> = []
+        let ssrc = site.source.to_u64()
+        let same_active = c.active_interface_source == .Some(ssrc)
+        let stmt = c.interface_sources[ssrc].statements[site.statement.to_u64()]
+        for part in stmt.children {
+            if !(part.kind is .PropertyDeclaration | .PropertySignature | .MethodDeclaration |
+                .MethodSignature | .GetAccessor | .SetAccessor) { continue }
+            let idx = name_index(part)
+            if idx >= part.children.len() { continue }
+            let key = part.children[idx]
+            let hit = if same_active { key_matches(c.text, key, name) }
+                else { key_matches(c.interface_sources[ssrc].text, key, name) }
+            if hit { matched.push(part.clone()) }
+        }
+        if matched.is_empty() { continue }
+        matched_any = true
+        let site_prior = c.arena[id].fields.len()
+        let prev = enter_interface_source(mut c, ssrc)
+        for part in matched {
+            index_site_span(mut c, ssrc, site.range_index.to_u64(), part.start, part.span.end)
+            fill_single_library_member(mut c, part, id, name)
+        }
+        leave_interface_source(mut c, ssrc, prev)
+        reorder_merged_methods(mut c, id, site_prior)
+    }
+    leave_library_context(mut c, saved)
+    if matched_any {
+        invalidate_origin(mut c, id)
+        return true
+    }
+    c.missing_members.insert((id, name.clone()))
+    false
+}
+
+priv fn request_member_walk(mut c: Checker, value: u64, name: str, depth: u64, mut visited: Vec<u64>) {
+    if value <= OBJECT || depth >= 24 { return }
+    let id = resolve_member_owner(c, value)
+    if id <= OBJECT || visited.contains(id) { return }
+    visited.push(id)
     if c.arena[id].form is .Union | .Intersection {
         let parts = c.arena[id].parts.clone()
-        for part in parts { request_member(mut c, part, name, depth + 1) }
+        for part in parts { request_member_walk(mut c, part, name, depth + 1, mut visited) }
         return
     }
-    if type_flag(c.arena[id], TF_DEFERRED_SHAPE) { ensure_bases(mut c, id) }
-    if type_flag(c.arena[id], TF_LAZY_MEMBERS) {
-        if own_field_raw(c, id, name) { return }
-        if c.missing_members.is_empty() || !c.missing_members.contains((id, name.clone())) {
-            let sites = collect_interface_sites(c, id)
-            let matched_any = false
-            let saved = enter_library_context(mut c, extra_of(c, id).self_id)
-            for site in sites {
-                let matched: Vec<Node> = []
-                let ssrc = site.source.to_u64()
-                let same_active = c.active_interface_source == .Some(ssrc)
-                let stmt = c.interface_sources[ssrc].statements[site.statement.to_u64()]
-                for part in stmt.children {
-                    if !(part.kind is .PropertyDeclaration | .PropertySignature | .MethodDeclaration |
-                        .MethodSignature | .GetAccessor | .SetAccessor) { continue }
-                    let idx = name_index(part)
-                    if idx >= part.children.len() { continue }
-                    let key = part.children[idx]
-                    let hit = if same_active { key_matches(c.text, key, name) }
-                        else { key_matches(c.interface_sources[ssrc].text, key, name) }
-                    if hit {
-                        matched.push(part.clone())
-                    }
-                }
-                if matched.is_empty() { continue }
-                matched_any = true
-                let prev = enter_interface_source(mut c, ssrc)
-                for part in matched {
-                    index_site_span(mut c, ssrc, site.range_index.to_u64(), part.start, part.span.end)
-                    fill_single_library_member(mut c, part, id, name)
-                }
-                leave_interface_source(mut c, ssrc, prev)
-            }
-            leave_library_context(mut c, saved)
-            if matched_any {
-                invalidate_specializations(mut c)
-                return
-            }
-            c.missing_members.insert((id, name.clone()))
-        }
-    }
+    if request_member_self(mut c, id, name) { return }
+    if extra_of(c, id).bases.is_empty() { return }
     let bases = extra_of(c, id).bases.clone()
-    for parent in bases {
-        request_member(mut c, parent, name, depth + 1)
+    for parent in bases { request_member_walk(mut c, parent, name, depth + 1, mut visited) }
+}
+
+// Materialize only the named member (including all overloads and reopened
+// declarations) on a lazy library interface and its base chain.
+priv fn request_member(mut c: Checker, value: u64, name: str, depth: u64 = 0) {
+    if value <= OBJECT || !c.libraries_ready || (!c.leaf_worker && c.interface_sources.is_empty()) || depth >= 24 { return }
+    let id = resolve_member_owner(c, value)
+    if id <= OBJECT { return }
+    if c.arena[id].form is .Union | .Intersection {
+        let parts = c.arena[id].parts.clone()
+        if parts.len() == 1 {
+            request_member(mut c, parts[0], name, depth + 1)
+        } else if !parts.is_empty() {
+            let visited: Vec<u64> = [id]
+            for part in parts { request_member_walk(mut c, part, name, depth + 1, mut visited) }
+        }
+        return
     }
+    if request_member_self(mut c, id, name) { return }
+    let base_count = extra_of(c, id).bases.len()
+    if base_count == 0 { return }
+    if base_count == 1 {
+        let only = extra_of(c, id).bases[0]
+        request_member(mut c, only, name, depth + 1)
+        return
+    }
+    let visited: Vec<u64> = [id]
+    let bases = extra_of(c, id).bases.clone()
+    for parent in bases { request_member_walk(mut c, parent, name, depth + 1, mut visited) }
+}
+
+priv fn ensure_bases_chain_walk(mut c: Checker, id: u64, depth: u64, mut visited: Vec<u64>) {
+    if id <= OBJECT || depth >= 24 { return }
+    let cur = identity_type(c, id)
+    if cur <= OBJECT || visited.contains(cur) { return }
+    visited.push(cur)
+    if c.arena[cur].form == .Parameter {
+        if c.arena[cur].base != BAD { ensure_bases_chain_walk(mut c, c.arena[cur].base, depth + 1, mut visited) }
+        return
+    }
+    if type_flag(c.arena[cur], TF_DEFERRED_SHAPE) { ensure_bases(mut c, cur) }
+    if extra_of(c, cur).bases.is_empty() { return }
+    let bases = extra_of(c, cur).bases.clone()
+    for parent in bases { ensure_bases_chain_walk(mut c, parent, depth + 1, mut visited) }
 }
 
 priv fn ensure_bases_chain(mut c: Checker, id: u64, depth: u64 = 0) {
@@ -411,26 +474,63 @@ priv fn ensure_bases_chain(mut c: Checker, id: u64, depth: u64 = 0) {
         return
     }
     if type_flag(c.arena[cur], TF_DEFERRED_SHAPE) { ensure_bases(mut c, cur) }
+    let base_count = extra_of(c, cur).bases.len()
+    if base_count == 0 { return }
+    if base_count == 1 {
+        let only = extra_of(c, cur).bases[0]
+        ensure_bases_chain(mut c, only, depth + 1)
+        return
+    }
+    let visited: Vec<u64> = [cur]
     let bases = extra_of(c, cur).bases.clone()
-    for parent in bases { ensure_bases_chain(mut c, parent, depth + 1) }
+    for parent in bases { ensure_bases_chain_walk(mut c, parent, depth + 1, mut visited) }
+}
+
+priv fn derived_from_loaded_walk(c: Checker, child: u64, base: u64, depth: u64, mut visited: Vec<u64>) -> bool {
+    let ce = extra_of(c, child)
+    if child == base || ce.generic_origin == base { return true }
+    if depth >= 24 || visited.contains(child) { return false }
+    visited.push(child)
+    for parent in ce.bases {
+        if derived_from_loaded_walk(c, parent, base, depth + 1, mut visited) { return true }
+    }
+    false
 }
 
 priv fn derived_from_loaded(c: Checker, child: u64, base: u64, depth: u64 = 0) -> bool {
     let ce = extra_of(c, child)
     if child == base || ce.generic_origin == base { return true }
-    if depth >= 24 { return false }
+    if depth >= 24 || ce.bases.is_empty() { return false }
+    if ce.bases.len() == 1 { return derived_from_loaded(c, ce.bases[0], base, depth + 1) }
+    let visited: Vec<u64> = [child]
     for parent in ce.bases {
-        if derived_from_loaded(c, parent, base, depth + 1) { return true }
+        if derived_from_loaded_walk(c, parent, base, depth + 1, mut visited) { return true }
     }
     false
+}
+
+priv fn field_of_loaded_walk(c: Checker, owner: u64, key: str, depth: u64, mut visited: Vec<u64>) -> Option<Field> {
+    if depth > 12 || owner <= OBJECT { return .None }
+    let id = identity_type(c, owner)
+    if visited.contains(id) { return .None }
+    visited.push(id)
+    for f in c.arena[id].fields { if f.name == key { return .Some(f.clone()) } }
+    for parent in extra_of(c, id).bases {
+        if field_of_loaded_walk(c, parent, key, depth + 1, mut visited) is .Some(f) { return .Some(f) }
+    }
+    .None
 }
 
 priv fn field_of_loaded(c: Checker, owner: u64, key: str, depth: u64 = 0) -> Option<Field> {
     if depth > 12 || owner <= OBJECT { return .None }
     let id = identity_type(c, owner)
     for f in c.arena[id].fields { if f.name == key { return .Some(f.clone()) } }
-    for parent in extra_of(c, id).bases {
-        if field_of_loaded(c, parent, key, depth + 1) is .Some(f) { return .Some(f) }
+    let bases = extra_of(c, id).bases
+    if bases.is_empty() { return .None }
+    if bases.len() == 1 { return field_of_loaded(c, bases[0], key, depth + 1) }
+    let visited: Vec<u64> = [id]
+    for parent in bases {
+        if field_of_loaded_walk(c, parent, key, depth + 1, mut visited) is .Some(f) { return .Some(f) }
     }
     .None
 }
@@ -440,7 +540,7 @@ priv fn field_of_loaded(c: Checker, owner: u64, key: str, depth: u64 = 0) -> Opt
 // member names are materialized on a lazy library source.
 priv fn request_for_relation(mut c: Checker, target: u64, source: u64, depth: u64 = 0) {
     if target == source || target <= OBJECT || source <= OBJECT || depth > 8 ||
-        !c.libraries_ready || c.interface_sources.is_empty() { return }
+        !c.libraries_ready || (!c.leaf_worker && c.interface_sources.is_empty()) { return }
     let to = identity_type(c, target)
     let from = identity_type(c, source)
     if to == from { return }
@@ -520,7 +620,7 @@ priv fn request_members(mut c: Checker, value: u64) {
 }
 
 priv fn load_all_members(mut c: Checker, value: u64, depth: u64 = 0) {
-    if value <= OBJECT || depth >= 12 || !c.libraries_ready || c.interface_sources.is_empty() { return }
+    if value <= OBJECT || depth >= 12 || !c.libraries_ready || (!c.leaf_worker && c.interface_sources.is_empty()) { return }
     let id = identity_type(c, value)
     if type_flag(c.arena[id], TF_DEFERRED_SHAPE) || type_flag(c.arena[id], TF_LAZY_MEMBERS) { load_interface(mut c, id) }
     else if c.arena[id].form == .Record && !extra_of(c, id).bases.is_empty() {
@@ -551,6 +651,10 @@ priv fn load_all_members(mut c: Checker, value: u64, depth: u64 = 0) {
 // original merge order. Safe to call after partial per-member loads.
 priv fn load_interface(mut c: Checker, id: u64, depth: u64 = 0) {
     if (!type_flag(c.arena[id], TF_DEFERRED_SHAPE) && !type_flag(c.arena[id], TF_LAZY_MEMBERS)) || depth >= 48 { return }
+    if c.leaf_worker {
+        set_demand_miss(c, true)
+        return
+    }
     let head = c.interface_bodies.remove(id) ?? { return }
     let sites: Vec<InterfaceBody> = []
     let dependencies: Vec<u64> = []
@@ -571,7 +675,7 @@ priv fn load_interface(mut c: Checker, id: u64, depth: u64 = 0) {
     for sym in dependencies {
         if c.types.lookup(sym) is .Some(parent) { load_interface(mut c, parent, depth + 1) }
     }
-    if c.demand_miss.get() { return }
+    if demand_missed(c) { return }
     let old_std = c.standard
     let old_ambient = c.ambient
     let old_skip = c.skip_declaration_checks
@@ -590,7 +694,7 @@ priv fn load_interface(mut c: Checker, id: u64, depth: u64 = 0) {
     set_type_flag(mut c.arena[id], TF_LAZY_MEMBERS, false)
     c.arena[id].fields = []
     if c.arena[id].extra != 0 { c.extras[c.arena[id].extra.to_u64()].bases = [] }
-    invalidate_specializations(mut c)
+    invalidate_origin(mut c, id)
     for site in sites {
         let ssrc = site.source.to_u64()
         let stmt = c.interface_sources[ssrc].statements[site.statement.to_u64()].clone()
@@ -598,7 +702,7 @@ priv fn load_interface(mut c: Checker, id: u64, depth: u64 = 0) {
         index_site_full(mut c, ssrc, site.range_index.to_u64())
         fill_members(mut c, stmt, id, BAD)
         leave_interface_source(mut c, ssrc, prev)
-        invalidate_specializations(mut c)
+        invalidate_origin(mut c, id)
     }
     c.flow_depth = old_flow
     c.function_depth = old_depth

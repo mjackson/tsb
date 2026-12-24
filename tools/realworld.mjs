@@ -130,23 +130,24 @@ function parseDiagSummary(res) {
   return { errs, inc, out };
 }
 
-function timeCheck(bin, tsconfig, rounds, timeoutMs) {
+function timeCheck(bin, tsconfig, extraArgs, rounds, timeoutMs) {
+  const args = ['-p', tsconfig, '--noEmit', '--incremental', 'false', '--composite', 'false', ...extraArgs];
   const samples = [];
   let last = null;
   // Warmup when taking multi-round medians.
   if (rounds > 1) {
-    last = runCmd(bin, ['-p', tsconfig, '--noEmit'], { timeout: timeoutMs });
+    last = runCmd(bin, args, { timeout: timeoutMs });
     if (last.signal || last.error) return { timedOut: true, samples: [last.ms], medianMs: last.ms, status: last.status, errs: 0, inc: 0 };
   }
   for (let i = 0; i < rounds; i++) {
-    last = runCmd(bin, ['-p', tsconfig, '--noEmit'], { timeout: timeoutMs });
+    last = runCmd(bin, args, { timeout: timeoutMs });
     samples.push(last.ms);
     if (last.signal || last.error) {
       return { timedOut: true, samples, medianMs: median(samples), status: last.status, errs: 0, inc: 0 };
     }
   }
   const { errs, inc } = parseDiagSummary(last);
-  const rssMiB = measureRssMiB(bin, ['-p', tsconfig, '--noEmit'], timeoutMs);
+  const rssMiB = measureRssMiB(bin, args, timeoutMs);
   return {
     timedOut: false,
     samples,
@@ -335,8 +336,10 @@ function main() {
       continue;
     }
 
-    const tsb = timeCheck(opts.bin, tsconfig, opts.rounds, opts.timeoutMs);
-    const tsgo = timeCheck(opts.oracle, tsconfig, opts.rounds, opts.timeoutMs);
+    const tsconfigDir = path.dirname(tsconfig);
+    const checkArgs = (entry.checkArgs || []).map(a => a.replace(/\$\{tsconfigDir\}/g, tsconfigDir));
+    const tsb = timeCheck(opts.bin, tsconfig, checkArgs, opts.rounds, opts.timeoutMs);
+    const tsgo = timeCheck(opts.oracle, tsconfig, checkArgs, opts.rounds, opts.timeoutMs);
     const emit = opts.emit ? verifyEmit(entry, tsconfig, opts.bin, opts.oracle, opts.timeoutMs) : null;
     const fault = opts.fault ? verifyFault(entry, tsconfig, opts.bin, opts.oracle, opts.timeoutMs) : null;
 
