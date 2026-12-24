@@ -10,6 +10,7 @@ pub struct Checked {
 
 priv fn check_source(text: str, file: Parsed, b: Bindings, options: CheckOptions, trace_types: bool = true) -> Checked {
     let c = start_checker(text, b, options)
+    c.record_observations = trace_types
     c.javascript = b.javascript
     c.module_file = b.module_file
     library(mut c)
@@ -53,7 +54,7 @@ priv fn finish_checks(mut c: Checker, syntax_count: u64, trace_types: bool) -> C
     }
     for v in c.observations {
         let label = if v.inferred { "inferred" } else { "declared" }
-        trace.push("$label ${v.span.start} ${v.span.end} ${type_name(c, v.ty)}\n")
+        trace.push("$label ${v.start} ${v.end} ${type_name(c, v.ty.to_u64())}\n")
     }
     Checked { diagnostics: std.mem.take(mut c.errors), trace: move trace, unsupported: c.unsupported }
 }
@@ -267,8 +268,44 @@ priv fn check_statement_type(mut c: Checker, n: Node) {
     if is_named_type(n.kind) { return }
     match n.kind {
         .NamespaceExportDeclaration | .EmptyStatement | .EndOfFile | .DebuggerStatement => {},
-        .BreakStatement => record_loop_break(mut c),
-        .ContinueStatement => record_loop_continue(mut c),
+        .BreakStatement => {
+            if !n.children.is_empty() && n.children[0].kind == .Identifier {
+                let target = spelling(c.text, n.children[0])
+                let cur_depth = c.function_depth + c.static_block_depth
+                let i = c.labels.len()
+                while i > 0 {
+                    i -= 1
+                    if c.labels[i].0 == target {
+                        if c.labels[i].1 != cur_depth {
+                            problem(mut c, n, 1107, "Jump target cannot cross function boundary.")
+                        }
+                        break
+                    }
+                }
+            } else if c.await_context == .StaticBlock && c.loop_depth == 0 && c.switch_depth == 0 && c.outer_loop_depth > 0 {
+                problem(mut c, n, 1107, "Jump target cannot cross function boundary.")
+            }
+            record_loop_break(mut c)
+        },
+        .ContinueStatement => {
+            if !n.children.is_empty() && n.children[0].kind == .Identifier {
+                let target = spelling(c.text, n.children[0])
+                let cur_depth = c.function_depth + c.static_block_depth
+                let i = c.labels.len()
+                while i > 0 {
+                    i -= 1
+                    if c.labels[i].0 == target {
+                        if c.labels[i].1 != cur_depth {
+                            problem(mut c, n, 1107, "Jump target cannot cross function boundary.")
+                        }
+                        break
+                    }
+                }
+            } else if c.await_context == .StaticBlock && c.loop_depth == 0 && c.outer_loop_depth > 0 {
+                problem(mut c, n, 1107, "Jump target cannot cross function boundary.")
+            }
+            record_loop_continue(mut c)
+        },
         .VariableStatement => {
             for list in n.children {
                 if list.kind == .VariableDeclarationList {
@@ -322,14 +359,19 @@ priv fn check_statement_type(mut c: Checker, n: Node) {
             for expr in n.children { infer(mut c,expr,BAD) }
         },
         .ReturnStatement => {
+            if c.await_context == .StaticBlock {
+                problem(mut c, begin_return(n), 18041, "A 'return' statement cannot be used inside a class static block.")
+                if !n.children.is_empty() { let _ = infer(mut c, n.children[0], BAD) }
+                return
+            }
             let expected = c.expected_return
             let actual = if n.children.is_empty() { UNDEFINED } else { return_value(mut c,n.children[0]) }
-            if expected != BAD {
+            if expected != BAD && !(n.children.is_empty() && c.super_context.in_constructor) {
                 let anchor = begin_return(n)
                 if !n.children.is_empty() && n.children[0].kind is .ArrayLiteralExpression | .ObjectLiteralExpression {
                     check_initializer(mut c, expected, actual, anchor, n.children[0])
                 } else { assignment(mut c, expected, actual, anchor) }
-            } else {
+            } else if expected == BAD {
                 // Direct recursion contributes no new result candidate. The
                 // call itself was still checked for argument diagnostics.
                 let recursive = !n.children.is_empty() && tail_recursion(c,n.children[0])
@@ -337,7 +379,12 @@ priv fn check_statement_type(mut c: Checker, n: Node) {
             }
         },
         .LabeledStatement => {
-            if n.children.len() > 1 { check_statement_type(mut c,n.children[1]) }
+            if n.children.len() > 1 {
+                let label = spelling(c.text, n.children[0])
+                c.labels.push((move label, c.function_depth + c.static_block_depth))
+                check_statement_type(mut c,n.children[1])
+                let _ = c.labels.pop() ?? { return }
+            }
         },
         .TryStatement => check_try(mut c, n),
         .SwitchStatement => check_switch(mut c, n),
@@ -370,8 +417,23 @@ priv fn check_variables(mut c: Checker, list: Node, ambient: bool) {
         let sym = symbol_at(c, key)
         let previous = declared_type_of(c, sym)
         let circular = false
-        let index: u64 = if has_child(decl, .ExclamationToken) { 2 } else { 1 }
+        let has_excl = has_child(decl, .ExclamationToken)
+        let index: u64 = if has_excl { 2 } else { 1 }
         let annotated = decl.children.len() > index && annotation_node(decl.children[index].kind)
+        if has_excl {
+            for ch in decl.children {
+                if ch.kind == .ExclamationToken {
+                    if ambient || c.ambient || constant {
+                        problem(mut c, ch, 1255, "A definite assignment assertion '!' is not permitted in this context.")
+                    } else if decl.operator == .Equals {
+                        problem(mut c, ch, 1263, "Declarations with initializers cannot also have definite assignment assertions.")
+                    } else if !annotated {
+                        problem(mut c, ch, 1264, "Declarations with definite assignment assertions must also have type annotations.")
+                    }
+                    break
+                }
+            }
+        }
         if annotated && sym != 0 { c.declarations[sym].initializing = true }
         let ty = if annotated { read_type(mut c, decl.children[index]) } else { BAD }
         if annotated && sym != 0 {
@@ -394,10 +456,17 @@ priv fn check_variables(mut c: Checker, list: Node, ambient: bool) {
                 set_value(mut c,sym,signature)
                 check_body(mut c,rhs,signature)
                 signature
+            } else if !annotated && rhs.kind == .ClassExpression {
+                class_expression_type(mut c, rhs, ty, sym, spelling(c.text, key))
             } else { infer(mut c, rhs, ty) }
-            if rhs.kind == .ClassExpression && c.arena[actual].form == .ClassValue {
+            if rhs.kind == .ClassExpression && c.arena[actual].form == .ClassValue &&
+                (c.arena[actual].name.is_empty() || c.arena[actual].name == "typeof (Anonymous class)") {
                 let class_name = spelling(c.text, key)
                 c.arena[actual].name = "typeof $class_name"
+                let base_id = c.arena[actual].base
+                if base_id != BAD && (c.arena[base_id].name.is_empty() || c.arena[base_id].name == "(Anonymous class)") {
+                    c.arena[base_id].name = move class_name
+                }
             }
             c.declarations[sym].initializing = false
             circular = c.declarations[sym].circular
@@ -415,12 +484,18 @@ priv fn check_variables(mut c: Checker, list: Node, ambient: bool) {
             if constant && !annotated && sym != 0 && typeof_guard(c,rhs) is .Some(guard) {
                 c.guards.insert(sym,guard)
             }
-            if constant && !annotated && sym != 0 && rhs.kind == .PropertyAccessExpression && rhs.children.len() >= 2 {
-                let recv = unwrap_target(rhs.children[0])
+            let urhs = unwrap_target(rhs)
+            if constant && !annotated && sym != 0 && urhs.kind == .PropertyAccessExpression && urhs.children.len() >= 2 {
+                let recv = unwrap_target(urhs.children[0])
                 if recv.kind == .Identifier {
                     let owner_sym = symbol_at(c, recv)
-                    if owner_sym != 0 && !c.declarations[owner_sym].assigned && c.arena[underlying(c, c.values[owner_sym] ?? BAD)].form == .Union {
-                        c.discriminant_aliases.insert(sym, (owner_sym, spelling(c.text, rhs.children[rhs.children.len() - 1])))
+                    if owner_sym != 0 && !c.declarations[owner_sym].assigned && c.arena[identity_type(c, c.values[owner_sym] ?? BAD)].form == .Union {
+                        c.discriminant_aliases.insert(sym, (owner_sym, spelling(c.text, urhs.children[urhs.children.len() - 1])))
+                    }
+                } else if recv.kind == .PropertyAccessExpression {
+                    if current_access_type(mut c, recv) is .Some((slot, recv_ty)) && c.arena[identity_type(c, recv_ty)].form == .Union {
+                        set_value(mut c, slot, recv_ty)
+                        c.discriminant_aliases.insert(sym, (slot, spelling(c.text, urhs.children[urhs.children.len() - 1])))
                     }
                 }
             }
@@ -429,7 +504,12 @@ priv fn check_variables(mut c: Checker, list: Node, ambient: bool) {
             } else if (!constant || !c.options.strict_nulls) && nullable(actual) && rhs.kind is .NullKeyword | .Identifier { ty = ANY }
             else if rhs.kind == .ArrayLiteralExpression && rhs.children.is_empty() && c.options.implicit_any {
                 ty = array_of(mut c, ANY)
-            } else if constant || rhs.kind is .AsExpression | .TypeAssertionExpression { ty = actual }
+            } else if constant || rhs.kind is .AsExpression | .TypeAssertionExpression {
+                if constant && !(rhs.kind is .AsExpression | .TypeAssertionExpression) &&
+                    c.arena[actual].form == .Literal && c.arena[actual].base == SYMBOL {
+                    ty = SYMBOL
+                } else { ty = actual }
+            }
             else { ty = inferred_value(mut c, actual) }
             c.unassigned.remove(sym)
             let flow_ty = if annotated && !circular { narrow_by_assignment(mut c, ty, actual) } else { ty }
@@ -465,7 +545,7 @@ priv fn check_variables(mut c: Checker, list: Node, ambient: bool) {
                 }
                 c.pending_var_queries = move keep
             }
-            c.observations.push(Observation { span: name_span(key), inferred: !annotated, ty })
+            record_observation(mut c, name_span(key), !annotated, ty)
             continue
         } else {
             if !annotated { ty = ANY }
@@ -504,7 +584,7 @@ priv fn check_variables(mut c: Checker, list: Node, ambient: bool) {
             }
             c.pending_var_queries = move keep
         }
-        c.observations.push(Observation { span: name_span(key), inferred: !annotated, ty })
+        record_observation(mut c, name_span(key), !annotated, ty)
     }
 }
 
@@ -608,7 +688,7 @@ priv fn narrow(mut c: Checker, condition_node: Node, truth: bool) {
         if !c.property_slots.is_empty() || !truth {
             if current_access_type(mut c, condition_node) is .Some((slot, ty)) {
                 let owner_sym = property_receiver(c, unwrap_target(condition_node.children[0])) ?? 0
-                let owner = if owner_sym == 0 { super_base(c, false) } else { underlying(c, c.values[owner_sym] ?? BAD) }
+                let owner = receiver_type(c, owner_sym)
                 if c.arena[owner].form != .Union {
                     let filtered = truth_filter(mut c, ty, truth)
                     if filtered != ty { set_value(mut c, slot, filtered) }
@@ -632,6 +712,7 @@ priv fn narrow(mut c: Checker, condition_node: Node, truth: bool) {
         let ty = c.values[id] ?? BAD
         let filtered = truth_filter(mut c, ty, truth)
         set_value(mut c, id, filtered)
+        if truth { c.unassigned.remove(id) }
         if filtered != ty { propagate_dependent_narrowing(mut c, id, filtered) }
     }
     if condition_node.kind == .CallExpression && c.predicates.lookup(condition_node.start) is .Some(guard_info) {
@@ -692,6 +773,9 @@ priv fn narrow(mut c: Checker, condition_node: Node, truth: bool) {
     if condition_node.children[1].kind == .InstanceOfKeyword {
         let rhs = condition_node.children[2]
         let sym = symbol_at(c, rhs)
+        if sym != 0 && c.libraries_ready && c.types.lookup(sym).is_none() && c.omitted_types.contains(sym) {
+            materialize_library_type(mut c, sym)
+        }
         let key = spelling(c.text, rhs)
         let ty = c.types.lookup(sym) ?? c.intrinsic.lookup(key) ?? BAD
         narrow_instance(mut c, condition_node.children[0], ty, truth)
@@ -746,12 +830,16 @@ priv fn narrow(mut c: Checker, condition_node: Node, truth: bool) {
             let memo: Map<u64,u64> = Map.new()
             let result = nullish_branch(mut c,old,tag,loose,eq == truth,mut memo)
             set_value(mut c,sym,result)
+            let umemo: Map<u64,u64> = Map.new()
+            if nullish_branch(mut c, UNDEFINED, tag, loose, eq == truth, mut umemo) == NEVER {
+                c.unassigned.remove(sym)
+            }
             if result != old { propagate_dependent_narrowing(mut c, sym, result) }
             return
         }
         if tag != BAD && (tested.kind is .PropertyAccessExpression | .ElementAccessExpression) {
             let owner_sym = property_receiver(c, unwrap_target(tested.children[0])) ?? 0
-            let owner = if owner_sym == 0 { super_base(c, false) } else { underlying(c, c.values[owner_sym] ?? BAD) }
+            let owner = receiver_type(c, owner_sym)
             if tested.kind == .ElementAccessExpression || !(c.arena[owner].form is .Union | .Intersection) {
                 if current_access_type(mut c, tested) is .Some((slot, old)) {
                     let loose = op is .EqualsEqualsToken | .ExclamationEqualsToken
@@ -763,15 +851,44 @@ priv fn narrow(mut c: Checker, condition_node: Node, truth: bool) {
             }
         }
     }
+    let strict_eq = op is .EqualsEqualsEqualsToken | .ExclamationEqualsEqualsToken
     if left.kind == .Identifier || right.kind == .Identifier {
         let reversed = left.kind != .Identifier
         let tested = if reversed { right } else { left }
-        let tag = constant_tag(mut c, if reversed { left } else { right })
-        if tag != BAD && !nullable(tag) { filter_value(mut c, tested, tag, truth == eq) }
+        let other = if reversed { left } else { right }
+        let tested_sym = symbol_at(c, tested)
+        let tested_ty = underlying(c, c.values[tested_sym] ?? BAD)
+        let tag = constant_tag(mut c, other)
+        if tag != BAD && !nullable(tag) {
+            if tested_ty != UNKNOWN || strict_eq { filter_value(mut c, tested, tag, truth == eq) }
+        } else if strict_eq && truth == eq {
+            // Strict equality against a typed expression narrows `unknown` to
+            // the other operand's type, and narrows unions against unit types
+            // (including `unique symbol` constants).
+            let other_ty = if other.kind == .Identifier { c.values[symbol_at(c, other)] ?? BAD } else { BAD }
+            if tested_ty == UNKNOWN && other_ty != BAD && other_ty != ANY && other_ty != UNKNOWN {
+                set_value(mut c, tested_sym, other_ty)
+                propagate_dependent_narrowing(mut c, tested_sym, other_ty)
+            } else if other_ty != BAD && c.arena[underlying(c, other_ty)].form == .Literal && !nullable(other_ty) {
+                filter_value(mut c, tested, other_ty, true)
+            }
+            if other.kind == .Identifier {
+                let other_sym = symbol_at(c, other)
+                let other_u = underlying(c, c.values[other_sym] ?? BAD)
+                let left_ty = c.values[tested_sym] ?? BAD
+                if other_u == UNKNOWN && left_ty != BAD && left_ty != ANY && left_ty != UNKNOWN {
+                    set_value(mut c, other_sym, left_ty)
+                    propagate_dependent_narrowing(mut c, other_sym, left_ty)
+                }
+            }
+        }
     }
     if left.kind == .PropertyAccessExpression {
         let ty = constant_tag(mut c, right)
         if ty != BAD { narrow_tag(mut c, left, ty, truth == eq) }
+    } else if right.kind == .PropertyAccessExpression {
+        let ty = constant_tag(mut c, left)
+        if ty != BAD { narrow_tag(mut c, right, ty, truth == eq) }
     }
     if typeof_guard(c,condition_node) is .Some(guard) { apply_guard(mut c,guard,truth) }
     else if apply_access_typeof(mut c, condition_node, truth) { }
@@ -823,7 +940,7 @@ priv fn check_try(mut c: Checker, n: Node) {
                     let sym = symbol_at(c, key)
                     if sym != 0 && sym < c.declarations.len() { c.declarations[sym].declared_type = ty }
                     set_value(mut c, sym, ty)
-                    c.observations.push(Observation { span: name_span(key), inferred: !annotated, ty })
+                    record_observation(mut c, name_span(key), !annotated, ty)
                 }
             }
         }
@@ -839,17 +956,42 @@ priv fn check_switch(mut c: Checker, n: Node) {
         if clause.kind == .CaseClause { labels.push(infer(mut c, clause.children[0], value)) }
         else { labels.push(BAD) }
     }
+    c.switch_depth += 1
+    let entry_u = c.unassigned.clone()
     let fallthrough = false
+    let fallthrough_labels: Vec<u64> = []
     for index in 0..n.children[1].children.len() {
         let clause = n.children[1].children[index]
         let saved = mark_values(mut c)
+        if !fallthrough {
+            c.unassigned = entry_u.clone()
+            fallthrough_labels = []
+        }
         let start: u64 = 0
         let other = labels[index]
         if clause.kind == .CaseClause {
             if !nullable(other) && !overlaps(c, value, other, 0) {
                 problem(mut c, clause.children[0], 2678, "Type '${type_name(c, other)}' is not comparable to type '${type_name(c, value)}'.")
             }
-            if !fallthrough { narrow_tag(mut c, n.children[0], other, true) }
+            fallthrough_labels.push(other)
+            if fallthrough_labels.len() == 1 {
+                narrow_tag(mut c, n.children[0], other, true)
+            } else if n.children[0].kind == .Identifier {
+                let sym = symbol_at(c, n.children[0])
+                let gathered: Vec<u64> = []
+                for lbl in fallthrough_labels.clone() {
+                    let probe = mark_values(mut c)
+                    narrow_tag(mut c, n.children[0], lbl, true)
+                    let narrowed = c.values[sym] ?? BAD
+                    restore_values(mut c, probe)
+                    if narrowed != BAD && narrowed != NEVER { gathered.push(narrowed) }
+                }
+                if !gathered.is_empty() {
+                    let merged = union_of(mut c, gathered)
+                    set_value(mut c, sym, merged)
+                    propagate_dependent_narrowing(mut c, sym, merged)
+                }
+            }
             start = 1
         } else if !fallthrough {
             for label in labels {
@@ -862,11 +1004,18 @@ priv fn check_switch(mut c: Checker, n: Node) {
         if clause.children.len() > start {
             let tail = clause.children[clause.children.len() - 1]
             if tail.kind is .ReturnStatement | .ThrowStatement | .BreakStatement | .ContinueStatement { fallthrough = false }
-            if tail.kind is .ReturnStatement | .ThrowStatement && (c.arena[other].form == .Literal || nullable(other)) {
-                narrow_tag(mut c, n.children[0], other, false)
+            if tail.kind is .ReturnStatement | .ThrowStatement {
+                for lbl in fallthrough_labels.clone() {
+                    if c.arena[lbl].form == .Literal || nullable(lbl) {
+                        narrow_tag(mut c, n.children[0], lbl, false)
+                    }
+                }
             }
+            if !fallthrough { fallthrough_labels = [] }
         }
     }
+    c.unassigned = move entry_u
+    c.switch_depth -= 1
 }
 
 priv fn tail_recursion(c: Checker, expr: Node) -> bool {

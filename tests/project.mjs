@@ -1711,3 +1711,231 @@ export function publicFn(b: Box): string { return b.publicField; }`
   assert.match(q.run(tsb, ['-p', '.'], 2).stderr, /use\.ts\(1,9\): error TS2305:.*'secretFn'/)
   assert.match(q.run(tsc, ['-p', '.', '--pretty', 'false'], 2).stdout, /use\.ts\(1,9\): error TS2305:.*'secretFn'/)
 })
+
+test('application reference lib and types directives match tsgo and diagnose missing targets', t => {
+  const p = project(t, {
+    'tsconfig.json': {compilerOptions: {target: 'es2015', lib: ['es5'], strict: true, noEmit: true, skipLibCheck: true, types: []},
+      files: ['src/app.ts']},
+    'node_modules/@types/demo/index.d.ts': 'declare const demoValue: number;',
+    'src/app.ts': `/// <reference lib="es2015.promise" />
+/// <reference types="demo" />
+const p: Promise<number> = Promise.resolve(demoValue);`
+  })
+  assert.deepEqual(projectInputs(p, tsb), projectInputs(p, tsc))
+  p.write('src/app.ts', `/// <reference lib="es2015.promise" />
+/// <reference types="demo" />
+const p: Promise<number> = Promise.resolve(demoValue);
+const bad: string = demoValue;`)
+  const actual = p.run(tsb, ['-p', '.'], 2).stderr
+  const expected = p.run(tsc, ['-p', '.', '--pretty', 'false'], 2).stdout
+  assert.match(actual, /src\/app\.ts\(4,7\): error TS2322/)
+  assert.match(expected, /src\/app\.ts\(4,7\): error TS2322/)
+
+  const bad = project(t, {
+    'tsconfig.json': {compilerOptions: {target: 'es2015', lib: ['es5'], strict: true, noEmit: true, skipLibCheck: true},
+      files: ['a.ts']},
+    'a.ts': `/// <reference lib="not_a_lib" />
+/// <reference types="missing_pkg" />
+const n: number = 1;`
+  })
+  const bActual = bad.run(tsb, ['-p', '.'], 2).stderr
+  const bExpected = bad.run(tsc, ['-p', '.', '--pretty', 'false'], 2).stdout
+  assert.match(bActual, /a\.ts\(1,21\): error TS2726: Cannot find lib definition for 'not_a_lib'\./)
+  assert.match(bActual, /a\.ts\(2,23\): error TS2688: Cannot find type definition file for 'missing_pkg'\./)
+  assert.match(bExpected, /a\.ts\(1,21\): error TS2726: Cannot find lib definition for 'not_a_lib'\./)
+  assert.match(bExpected, /a\.ts\(2,23\): error TS2688: Cannot find type definition file for 'missing_pkg'\./)
+})
+
+test('libReplacement resolves @typescript/lib-* overrides only when enabled matching tsgo', t => {
+  const p = project(t, {
+    'tsconfig.json': {compilerOptions: {target: 'es2015', lib: ['es5', 'dom'], strict: true, noEmit: true, skipLibCheck: true, libReplacement: true},
+      files: ['app.ts']},
+    'node_modules/@typescript/lib-dom/package.json': {name: '@typescript/lib-dom', types: 'index.d.ts'},
+    'node_modules/@typescript/lib-dom/index.d.ts': 'declare const customDomBrand: number;',
+    'app.ts': 'const v: number = customDomBrand;'
+  })
+  assert.deepEqual(projectInputs(p, tsb), projectInputs(p, tsc))
+  p.write('app.ts', 'const v: number = customDomBrand; const bad: string = customDomBrand;')
+  assert.match(p.run(tsb, ['-p', '.'], 2).stderr, /app\.ts\(1,41\): error TS2322/)
+  assert.match(p.run(tsc, ['-p', '.', '--pretty', 'false'], 2).stdout, /app\.ts\(1,41\): error TS2322/)
+  // With libReplacement disabled, bundled lib.dom.d.ts is used and customDomBrand is not found.
+  assert.match(p.run(tsb, ['-p', '.', '--libReplacement=false'], 2).stderr, /error TS2304:.*'customDomBrand'/)
+  assert.match(p.run(tsc, ['-p', '.', '--libReplacement', 'false', '--pretty', 'false'], 2).stdout, /error TS2304:.*'customDomBrand'/)
+})
+
+test('nodenext resolution follows package.json type, typesVersions, customConditions and extension rules matching tsgo', t => {
+  const p = project(t, {
+    'package.json': {type: 'module'},
+    'tsconfig.json': {compilerOptions: {module: 'nodenext', outDir: 'dist', strict: true, skipLibCheck: true, customConditions: ['mycond']},
+      files: ['a.ts', 'b.cts']},
+    'node_modules/tvpkg/package.json': {name: 'tvpkg', types: 'index.d.ts', typesVersions: {'>=4.0': {'*': ['ts4/*']}}},
+    'node_modules/tvpkg/index.d.ts': 'export declare const v: string;',
+    'node_modules/tvpkg/ts4/index.d.ts': 'export declare const v: number;',
+    'node_modules/dual/package.json': {name: 'dual', exports: {'.': {import: './esm.d.ts', require: './cjs.d.ts'}}},
+    'node_modules/dual/esm.d.ts': 'export declare const kind: "esm";',
+    'node_modules/dual/cjs.d.ts': 'export declare const kind: "cjs";',
+    'node_modules/ccpkg/package.json': {name: 'ccpkg', exports: {'.': {mycond: './custom.d.ts', default: './def.d.ts'}}},
+    'node_modules/ccpkg/custom.d.ts': 'export declare const flag: boolean;',
+    'node_modules/ccpkg/def.d.ts': 'export declare const flag: string;',
+    'dep.ts': 'export const dep = 1;',
+    'a.ts': `import {v} from 'tvpkg';
+import {kind} from 'dual';
+import {flag} from 'ccpkg';
+import {dep} from './dep.js';
+export const out: [number, 'esm', boolean, number] = [v, kind, flag, dep];`,
+    'b.cts': 'import {kind} from "dual"; export const cjsKind: "cjs" = kind;'
+  })
+  const shown = JSON.parse(p.run(tsb, ['-p', '.', '--showConfig']).stdout)
+  assert.equal(shown.compilerOptions.moduleResolution, 'nodenext')
+  p.run(tsb, ['-p', '.'])
+  p.run(tsc, ['-p', '.', '--outDir', 'ref'])
+  assert.ok(p.read('dist/a.js').includes('export const out'))
+  assert.ok(p.read('dist/b.cjs').includes('Object.defineProperty(exports, "__esModule"'))
+  assert.ok(p.read('dist/b.cjs').includes('"cjsKind"'))
+
+  // Extensionless relative import in nodenext ESM reports TS2835 matching tsgo.
+  p.write('a.ts', "import {dep} from './dep'; export const x = dep;")
+  assert.match(p.run(tsb, ['-p', '.', '--noEmit'], 2).stderr, /a\.ts\(1,19\): error TS2835:.*'\.\/dep\.js'/)
+  assert.match(p.run(tsc, ['-p', '.', '--noEmit', '--pretty', 'false'], 2).stdout, /a\.ts\(1,19\): error TS2835:.*'\.\/dep\.js'/)
+
+  // Package with type: commonjs resolves dual package via require condition and emits CJS for .ts.
+  p.write('package.json', {type: 'commonjs'})
+  p.write('a.ts', 'import {kind} from "dual"; export const k: "cjs" = kind;')
+  p.run(tsb, ['-p', '.'])
+  p.run(tsc, ['-p', '.', '--outDir', 'ref2'])
+  assert.ok(p.read('dist/a.js').includes('Object.defineProperty(exports, "__esModule"'))
+  assert.ok(p.read('dist/a.js').includes('"k"'))
+})
+
+test('allowImportingTsExtensions and module augmentation with new exports match tsgo', t => {
+  const p = project(t, {
+    'package.json': {type: 'module'},
+    'tsconfig.json': {compilerOptions: {module: 'nodenext', allowImportingTsExtensions: true, noEmit: true, strict: true, skipLibCheck: true},
+      files: ['aug.ts']},
+    'base.ts': 'export interface Widget { id: number }\n',
+    'aug.ts': `import {Widget, extra} from './base.ts';
+declare module './base.ts' {
+  export const extra: number;
+  interface Widget { tag: string }
+}
+export const w: Widget = { id: 1, tag: 'ok' };
+export const n: number = extra;`
+  })
+  for (const binary of [tsb, tsc]) p.run(binary, ['-p', '.'])
+  p.write('tsconfig.json', {compilerOptions: {module: 'esnext', allowImportingTsExtensions: true}, files: ['base.ts']})
+  assert.match(p.run(tsb, ['-p', '.'], 1).stderr, /allowImportingTsExtensions/)
+  assert.match(p.run(tsc, ['-p', '.', '--pretty', 'false'], 2).stdout, /TS5096/)
+})
+
+test('react-jsxdev, react-native, removeComments, sourceRoot and mapRoot match tsgo', t => {
+  const p = project(t, {
+    'package.json': {type: 'module'},
+    'tsconfig.json': {compilerOptions: {
+      jsx: 'react-jsxdev', jsxImportSource: 'myjsx', module: 'esnext', rootDir: 'src', outDir: 'dist',
+      strict: true, skipLibCheck: true, removeComments: true, sourceMap: true,
+      sourceRoot: 'https://src.example/', mapRoot: 'https://maps.example/'
+    }, files: ['src/view.tsx']},
+    'node_modules/myjsx/package.json': {
+      name: 'myjsx', type: 'module',
+      exports: {'./jsx-dev-runtime': {types: './dev.d.ts', default: './dev.js'}}
+    },
+    'node_modules/myjsx/dev.d.ts': `export const Fragment: unique symbol;
+export function jsxDEV(type: any, props: any, key: any, isStatic: boolean, source: any, self: any): any;
+export namespace JSX { interface IntrinsicElements { div: { id?: string; children?: any }; span: { children?: any } } }`,
+    'node_modules/myjsx/dev.js': `export const Fragment = Symbol('Fragment');
+export function jsxDEV(type, props, key, isStatic, source) { return { type, props, key, isStatic, line: source.lineNumber, col: source.columnNumber }; }`,
+    'src/view.tsx': `// top comment
+export const el = /* mid */ <div id="x"><span>1</span><span>2</span></div>;
+console.log(JSON.stringify(el));`
+  })
+  p.run(tsb, ['-p', '.'])
+  p.run(tsc, ['-p', '.', '--outDir', 'ref'])
+  const actualJs = p.read('dist/view.js')
+  assert.ok(!actualJs.includes('top comment') && !actualJs.includes('mid'))
+  assert.ok(actualJs.includes('//# sourceMappingURL=https://maps.example/view.js.map'))
+  const actualMap = JSON.parse(p.read('dist/view.js.map'))
+  const refMap = JSON.parse(p.read('ref/view.js.map'))
+  assert.equal(actualMap.sourceRoot, 'https://src.example/')
+  assert.equal(actualMap.sourceRoot, refMap.sourceRoot)
+  assert.equal(p.run(process.execPath, ['dist/view.js']).stdout, p.run(process.execPath, ['ref/view.js']).stdout)
+
+  // react-native preserves JSX syntax into a .js file matching tsgo.
+  const rn = project(t, {
+    'tsconfig.json': {compilerOptions: {jsx: 'react-native', module: 'esnext', rootDir: 'src', outDir: 'dist', strict: true, skipLibCheck: true},
+      files: ['src/jsx.d.ts', 'src/view.tsx']},
+    'src/jsx.d.ts': 'declare namespace JSX { interface IntrinsicElements { div: { id?: string; children?: any }; span: { children?: any } } }',
+    'src/view.tsx': 'export const el = <div id="x"><span>1</span></div>;'
+  })
+  rn.run(tsb, ['-p', '.'])
+  rn.run(tsc, ['-p', '.', '--outDir', 'ref'])
+  assert.ok(rn.read('dist/view.js').includes('<div id="x">'))
+  assert.ok(rn.read('ref/view.js').includes('<div id="x">'))
+})
+
+test('isolatedDeclarations and inaccessible public type diagnostics match tsgo', t => {
+  const p = project(t, {
+    'tsconfig.json': {compilerOptions: {declaration: true, emitDeclarationOnly: true, isolatedDeclarations: true, strict: true, skipLibCheck: true},
+      files: ['a.ts']},
+    'a.ts': `export function ok(x: number): number { return x; }
+export const okNum = 42;
+export function badFn(x: number) { if (x > 0) return 1; return 2; }
+export const badVar = 1 + 2;
+export const badArr = [1, 2];
+export class Box {
+  m(x: number) { if (x > 0) return 1; return 2; }
+  get g() { if (Math.random() > 0.5) return 1; return 2; }
+  p = 1 + 2;
+}
+export default 1 + 2;`
+  })
+  const actual = p.run(tsb, ['-p', '.'], 2).stderr
+  const expected = p.run(tsc, ['-p', '.', '--pretty', 'false'], 1).stdout
+  assert.equal(actual, expected)
+  for (const code of ['TS9007', 'TS9010', 'TS9017', 'TS9008', 'TS9009', 'TS9012', 'TS9037']) {
+    assert.ok(actual.includes(code), 'tsb missing ' + code + ': ' + actual)
+    assert.ok(expected.includes(code), 'tsc missing ' + code + ': ' + expected)
+  }
+
+  // isolatedDeclarations without declaration fails cleanly.
+  p.write('tsconfig.json', {compilerOptions: {isolatedDeclarations: true, noEmit: true}, files: ['a.ts']})
+  assert.match(p.run(tsb, ['-p', '.'], 1).stderr, /isolatedDeclarations/)
+  assert.match(p.run(tsc, ['-p', '.', '--pretty', 'false'], 2).stdout, /TS5069/)
+
+  // TS4023 on exported variable using unnameable external type.
+  const q = project(t, {
+    'tsconfig.json': {compilerOptions: {declaration: true, emitDeclarationOnly: true, strict: true, skipLibCheck: true},
+      files: ['b.ts']},
+    'other.ts': 'interface Hidden { k: number }\nexport function make(): Hidden { return { k: 1 }; }\n',
+    'b.ts': 'import { make } from "./other.js";\nexport const leaked = make();\n'
+  })
+  assert.match(q.run(tsb, ['-p', '.'], 2).stderr, /b\.ts\(2,14\): error TS4023:.*'leaked'.*'Hidden'/)
+  assert.match(q.run(tsc, ['-p', '.', '--pretty', 'false'], 1).stdout, /b\.ts\(2,14\): error TS4023:.*'leaked'.*'Hidden'/)
+})
+
+test('solution build continues independent siblings after errors, skips dependents, and supports --stopBuildOnErrors and stale clean', t => {
+  const p = project(t, {
+    'tsconfig.json': {files: [], references: [{path: './bad'}, {path: './dep'}, {path: './good'}]},
+    'bad/tsconfig.json': {compilerOptions: {composite: true, rootDir: 'src', outDir: 'dist', strict: true, skipLibCheck: true, lib: ['es5']}, include: ['src/*.ts']},
+    'bad/src/index.ts': 'export const bad: number = "oops";',
+    'dep/tsconfig.json': {compilerOptions: {composite: true, rootDir: 'src', outDir: 'dist', strict: true, skipLibCheck: true, lib: ['es5']}, include: ['src/*.ts'], references: [{path: '../bad'}]},
+    'dep/src/index.ts': 'import {bad} from "../../bad/src/index.js"; export const v = bad;',
+    'good/tsconfig.json': {compilerOptions: {composite: true, rootDir: 'src', outDir: 'dist', strict: true, skipLibCheck: true, lib: ['es5']}, include: ['src/*.ts']},
+    'good/src/index.ts': 'export const ok: number = 1;',
+    'good/src/temp.ts': 'export const temp: number = 2;'
+  })
+  // By default, bad fails, dep (which depends on bad) is skipped, and independent sibling good still builds!
+  p.run(tsb, ['-b', '.'], 2)
+  assert.ok(!existsSync(join(p.cwd, 'dep/dist/index.js')))
+  assert.ok(existsSync(join(p.cwd, 'good/dist/index.js')))
+  assert.ok(existsSync(join(p.cwd, 'good/dist/temp.js')))
+
+  // Removing good/src/temp.ts and running -b --clean removes even the deleted root's verified stale output.
+  rmSync(join(p.cwd, 'good/src/temp.ts'))
+  p.run(tsb, ['-b', '--clean', 'good'])
+  assert.ok(!existsSync(join(p.cwd, 'good/dist/index.js')))
+  assert.ok(!existsSync(join(p.cwd, 'good/dist/temp.js')))
+
+  // --stopBuildOnErrors halts at the first failing project without building good.
+  p.run(tsb, ['-b', '--stopBuildOnErrors', '.'], 2)
+  assert.ok(!existsSync(join(p.cwd, 'good/dist/index.js')))
+})

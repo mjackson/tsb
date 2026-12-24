@@ -31,9 +31,9 @@ const pending = {}
 const totals = {inputs:files.length,configurations:0,diagnostics:0,types:0,combined:0,negative:0,incomplete:0,empty:0}
 const supported = ['strict','target','module','allowJs','checkJs','jsx','lib','strictNullChecks',
   'strictPropertyInitialization','strictBindCallApply','noImplicitAny','skipLibCheck','declaration','noEmitOnError','noEmit',
-  'outDir','declarationMap','sourceMap','useUnknownInCatchVariables','useDefineForClassFields','experimentalDecorators']
+  'outDir','declarationMap','sourceMap','useUnknownInCatchVariables','useDefineForClassFields','experimentalDecorators','allowUnreachableCode']
 const referenceOnly = ['noUnusedLocals','esModuleInterop','isolatedModules',
-  'allowUnreachableCode','importHelpers','skipDefaultLibCheck','alwaysStrict','ignoreDeprecations',
+  'importHelpers','skipDefaultLibCheck','alwaysStrict','ignoreDeprecations',
   'downlevelIteration','noEmitHelpers','noImplicitReturns']
 const names = [...supported,...referenceOnly]
 
