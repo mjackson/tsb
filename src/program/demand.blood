@@ -23,8 +23,12 @@ priv struct LibrarySite {
     next: u64
 }
 
+priv fn in_node_modules_path(path: str) -> bool {
+    path.starts_with("node_modules/") || path.contains("/node_modules/")
+}
+
 priv fn is_prunable_dts(file: SourceFile, prune_nm: bool = true) -> bool {
-    (file.library && !file.bindings.module_file) || (prune_nm && declaration_file(file.path) && file.path.contains("/node_modules/"))
+    (file.library && !file.bindings.module_file) || (prune_nm && declaration_file(file.path) && in_node_modules_path(file.path))
 }
 
 priv fn library_name_id_in(file: SourceFile, state: FileState, key: Node, sym_first: u64, sym_end: u64, allow_root_local: bool) -> u64 {
@@ -151,10 +155,43 @@ priv fn import_type_member(text: str, pos: u64) -> Option<str> {
     dotted_member(text, p + 1)
 }
 
-priv fn global_this_member(text: str, end: u64) -> Option<str> {
+priv fn quoted_identifier_at(text: str, pos: u64) -> Option<(str, u64)> {
+    let n = text.len()
+    let p = skip_ascii_ws(text, pos)
+    if p >= n { return .None }
+    let q = text.byte(p)
+    if q != '\'' && q != '"' { return .None }
+    p += 1
+    let start = p
+    while p < n {
+        let b = text.byte(p)
+        if b == q { return .Some((text[start..p].clone(), p + 1)) }
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '$'
+        if !ok { return .None }
+        p += 1
+    }
+    .None
+}
+
+priv fn global_this_member(text: str, start: u64, end: u64) -> Option<str> {
     if dotted_member(text, end) is .Some(member) { return .Some(move member) }
     let n = text.len()
     let p = skip_ascii_ws(text, end)
+    // `(_a = globalThis).Prop` or `(globalThis).Prop`
+    if p < n && text.byte(p) == ')' {
+        if dotted_member(text, p + 1) is .Some(member) { return .Some(move member) }
+    }
+    // `globalThis['Prop']` or `globalThis["Prop"]`
+    if p < n && text.byte(p) == '[' {
+        if quoted_identifier_at(text, p + 1) is .Some((member, after)) {
+            let k = skip_ascii_ws(text, after)
+            if k < n && text.byte(k) == ']' { return .Some(move member) }
+        }
+    }
+    // `Object.getOwnPropertyDescriptor(globalThis, 'Prop')` / `Reflect.deleteProperty(globalThis, 'Prop')`
+    if p < n && text.byte(p) == ',' {
+        if quoted_identifier_at(text, p + 1) is .Some((member, _)) { return .Some(move member) }
+    }
     if p + 2 <= n && text.byte(p) == 'a' && text.byte(p + 1) == 's' {
         let next = if p + 2 < n { text.byte(p + 2) } else { ' ' }
         if next == ' ' || next == '\t' || next == '\n' || next == '\r' || next == '(' || next == '{' || next == '<' {
@@ -162,6 +199,24 @@ priv fn global_this_member(text: str, end: u64) -> Option<str> {
         }
     }
     if p + 1 < n && (text.byte(p) == '=' || text.byte(p) == '!') && text.byte(p + 1) == '=' {
+        return .Some("")
+    }
+    let q = start
+    while q > 0 && (text.byte(q - 1) == ' ' || text.byte(q - 1) == '\t' || text.byte(q - 1) == '\n' || text.byte(q - 1) == '\r') { q -= 1 }
+    // `typeof globalThis` only queries runtime typeof string without touching properties.
+    if q >= 6 && text[q - 6..q] == "typeof" {
+        let prev = if q >= 7 { text.byte(q - 7) } else { ' ' }
+        let is_id = (prev >= 'a' && prev <= 'z') || (prev >= 'A' && prev <= 'Z') || (prev >= '0' && prev <= '9') || prev == '_' || prev == '$'
+        if !is_id { return .Some("") }
+    }
+    // `'Prop' in globalThis` tests membership at runtime without reading typed properties.
+    if q >= 2 && text.byte(q - 2) == 'i' && text.byte(q - 1) == 'n' {
+        let prev = if q >= 3 { text.byte(q - 3) } else { ' ' }
+        let is_id = (prev >= 'a' && prev <= 'z') || (prev >= 'A' && prev <= 'Z') || (prev >= '0' && prev <= '9') || prev == '_' || prev == '$'
+        if !is_id { return .Some("") }
+    }
+    // `.bind(globalThis)` passes globalThis only as `thisArg`.
+    if p < n && text.byte(p) == ')' && q >= 6 && text[q - 6..q] == ".bind(" {
         return .Some("")
     }
     .None
@@ -196,7 +251,7 @@ priv fn push_references_filtered(decls: [DeclarationInfo], globals: Map<str,Glob
             // A consumer of globalThis or a qualified global type may refer
             // to a binding through a property name. A library's plain typeof
             // globalThis annotation itself only names the global object.
-            match global_this_member(file.text, r.span.end.to_u64()) {
+            match global_this_member(file.text, r.span.start.to_u64(), r.span.end.to_u64()) {
                 .Some(member) => {
                     if !member.is_empty() && globals.lookup(member) is .Some(binding) {
                         if is_demand_target(binding.id, heads, trigger_syms) {
@@ -214,13 +269,14 @@ priv fn push_references_filtered(decls: [DeclarationInfo], globals: Map<str,Glob
 priv fn push_references(c: Checker, ns_all: Set<u64>, file: SourceFile, state: FileState, first: u64, end: u64, mut pending: Vec<LibraryUse>, mut shapes: Vec<u64>, mut ns_refs: Vec<(u64,str)>, lazy: bool, mut escaped: bool)
     requires first <= end && end <= file.bindings.references.len() {
     let empty_triggers: Set<u64> = Set.new()
-    push_references_filtered(c.declarations.view_of(), c.globals, [], ns_all, empty_triggers, file, state, first, end, mut pending, mut shapes, mut ns_refs, lazy, !c.record_observations, mut escaped)
+    push_references_filtered(c.declarations.view_of(), c.globals, [], ns_all, empty_triggers, file, state, first, end, mut pending, mut shapes, mut ns_refs, lazy, c.options.skip_lib_check && !c.record_observations, mut escaped)
 }
 
 priv struct UserDemandChunk {
     pending: Vec<LibraryUse> = []
     shapes: Vec<u64> = []
     ns_refs: Vec<(u64,str)> = []
+    used_ambient: Vec<str> = []
     has_yield: bool = false
     has_using: bool = false
     has_jsx: bool = false
@@ -251,9 +307,37 @@ priv fn shape_dependencies_in(globals: Map<str,GlobalBinding>, heads: [u64], tex
         for base in n.children { push_shape_if(globals, heads, text, state, base, mut shapes) }
     } else if n.kind is .TypeOperator | .IndexedAccessType {
         if !n.children.is_empty() { push_shape_if(globals, heads, text, state, n.children[0], mut shapes) }
+    } else if n.kind == .TypeReference && n.children.len() >= 2 && n.children[0].kind == .Identifier {
+        let name = text[n.children[0].start..n.children[0].span.end]
+        if name == "Exclude" || name == "Extract" || name == "Pick" || name == "Omit" ||
+            name == "Partial" || name == "Required" || name == "Readonly" {
+            for i in 1..n.children.len() { push_shape_if(globals, heads, text, state, n.children[i], mut shapes) }
+        }
     }
     for child in n.children {
         if !child.children.is_empty() { shape_dependencies_in(globals, heads, text, state, child, mut shapes, depth+1) }
+    }
+}
+
+priv fn collect_ambient_call_literals(ambient_modules: Map<str,u64>, text: str, n: Node, mut used_ambient: Vec<str>, depth: u64 = 0) {
+    if depth >= 96 { return }
+    if n.kind == .CallExpression && n.children.len() >= 2 {
+        let callee = n.children[0]
+        let callee_is_loader = callee.span.end <= text.len() && (
+            text[callee.start..callee.span.end].ends_with("getBuiltinModule") ||
+            text[callee.start..callee.span.end].ends_with("require")
+        )
+        for i in 1..n.children.len() {
+            let arg = n.children[i]
+            if arg.kind != .StringLiteral { continue }
+            let spec = spelling(text, arg)
+            if (callee_is_loader || spec.starts_with("node:")) && ambient_modules.contains(spec) {
+                used_ambient.push(move spec)
+            }
+        }
+    }
+    for child in n.children {
+        if !child.children.is_empty() { collect_ambient_call_literals(ambient_modules, text, child, mut used_ambient, depth + 1) }
     }
 }
 
@@ -270,6 +354,7 @@ priv fn push_merged_globals(decls: [DeclarationInfo], heads: [u64], b: Bindings,
 priv fn scan_user_demand_chunk(
     decls: [DeclarationInfo],
     globals: Map<str,GlobalBinding>,
+    ambient_modules: Map<str,u64>,
     heads: [u64],
     ns_aliases: Set<u64>,
     trigger_syms: Set<u64>,
@@ -280,6 +365,7 @@ priv fn scan_user_demand_chunk(
     prune_nm: bool,
 ) -> UserDemandChunk {
     let out = UserDemandChunk {}
+    let has_ambient = lazy && !ambient_modules.is_empty()
     for i in indices {
         let file = files[i]
         let b = file.bindings
@@ -302,6 +388,9 @@ priv fn scan_user_demand_chunk(
         }
         if lazy {
             shape_dependencies_in(globals, heads, file.text, state, file.tree.root, mut out.shapes)
+            if has_ambient && !file.library && (file.text.contains("node:") || file.text.contains("getBuiltinModule") || file.text.contains("require(")) {
+                collect_ambient_call_literals(ambient_modules, file.text, file.tree.root, mut out.used_ambient)
+            }
         }
     }
     move out
@@ -490,7 +579,9 @@ priv fn collect_module_block_sites(
             if parent_site == 0 {
                 push_references(c, d.ns_all, file, state, mr.first.to_u64(), mr.end.to_u64(), mut d.pending, mut d.shapes, mut d.ns_refs, lazy, mut d.global_this_escaped)
                 if !state.import_types.is_empty() {
-                    expand_span_import_types(c, file.text, state, child.start, child.span.end, d.ns_member_map, mut expanded_ns, mut d.pending, mut d.shapes, mut d.ns_refs, lazy)
+                    let dummy_used: Set<u64> = Set.new()
+                    let dummy_skip: Vec<u64> = []
+                    expand_span_import_types(c, file.text, state, child.start, child.span.end, d.ns_member_map, mut expanded_ns, mut d.pending, mut d.shapes, mut d.ns_refs, false, dummy_used, mut dummy_skip)
                 }
             }
             continue
@@ -553,7 +644,7 @@ priv fn collect_library_sites(c: Checker, program: Program, states: Vec<FileStat
         let file = program.files[i]
         let b = file.bindings
         let state = states[i]
-        if !is_prunable_dts(file, !c.record_observations) || b.ranges.is_empty() || !file.tree.errors.is_empty() {
+        if !is_prunable_dts(file, c.options.skip_lib_check && !c.record_observations) || b.ranges.is_empty() || !file.tree.errors.is_empty() {
             d.user_indices.push(i)
             continue
         }
@@ -574,7 +665,9 @@ priv fn collect_library_sites(c: Checker, program: Program, states: Vec<FileStat
             if entry.id == 0 {
                 push_references(c, d.ns_all, file, state, range.first.to_u64(), range.end.to_u64(), mut d.pending, mut d.shapes, mut d.ns_refs, lazy, mut d.global_this_escaped)
                 if !file.library && !state.import_types.is_empty() {
-                    expand_span_import_types(c, file.text, state, stmt.start, stmt.span.end, d.ns_member_map, mut expanded_ns, mut d.pending, mut d.shapes, mut d.ns_refs, lazy)
+                    let dummy_used: Set<u64> = Set.new()
+                    let dummy_skip: Vec<u64> = []
+                    expand_span_import_types(c, file.text, state, stmt.start, stmt.span.end, d.ns_member_map, mut expanded_ns, mut d.pending, mut d.shapes, mut d.ns_refs, false, dummy_used, mut dummy_skip)
                 }
                 if lazy { shape_dependencies(c, file.text, state, stmt, mut d.shapes) }
                 continue
@@ -604,6 +697,8 @@ priv fn push_implicit_global_types(c: Checker, names: [str], lazy: bool, mut pen
 
 priv fn push_implicit_library_uses(
     c: Checker,
+    program: Program,
+    states: Vec<FileState>,
     ns_all: Set<u64>,
     ns_member_map: Map<u64,Map<str,Vec<u64>>>,
     has_yield: bool,
@@ -628,6 +723,23 @@ priv fn push_implicit_library_uses(
                 for jname in ["JSX", "createElement", "Fragment"] {
                     if members.get_view(jname) is .Some(syms) {
                         push_split_ns_syms(syms.view_of(), ns_member_map, mut pending, mut shapes, mut ns_refs, lazy)
+                    }
+                }
+            }
+        }
+        let prune_nm = c.options.skip_lib_check && !c.record_observations
+        for i in 0..program.files.len() {
+            let file = program.files[i]
+            if !file.bindings.module_file || !is_prunable_dts(file, prune_nm) { continue }
+            let exp = scope_exports(file.bindings, file.bindings.scopes[0])
+            for jname in ["JSX", "jsx", "jsxs", "jsxDEV", "Fragment"] {
+                let local = find_name(file.bindings, exp, jname)
+                if local != 0 {
+                    let sym = states[i].ids[local].to_u64()
+                    if sym != 0 {
+                        pending.push(LibraryUse { id: sym, meaning: TYPES | VALUES | NAMESPACE })
+                        if lazy { shapes.push(sym) }
+                        if ns_all.contains(sym) || ns_member_map.contains(sym) { ns_refs.push((sym, "")) }
                     }
                 }
             }
@@ -659,8 +771,9 @@ priv struct DemandInit {
 
 priv fn init_library_demand(c: Checker, program: Program, states: Vec<FileState>, lazy: bool) -> DemandInit {
     let count: u64 = 0
+    let prune_nm = c.options.skip_lib_check && !c.record_observations
     for file in program.files {
-        if is_prunable_dts(file, !c.record_observations) { count += file.bindings.ranges.len() + file.bindings.module_ranges.len() }
+        if is_prunable_dts(file, prune_nm) { count += file.bindings.ranges.len() + file.bindings.module_ranges.len() }
     }
     let d = DemandInit {
         heads: Vec.filled(decl_len(c), 0),
@@ -685,30 +798,52 @@ priv fn select_declarations_parallel(mut c: Checker, program: Program, mut state
     let chunk_ids: Vec<u64> = [k for k in 0..num_chunks]
     let decls = c.declarations.view_of()
     let globals = c.globals.clone()
+    let ambient_modules = c.ambient_modules.clone()
     let ns_aliases = init.ns_all.clone()
     let trigger_syms = init.trigger_syms.clone()
     let heads_view = init.heads.view_of()
     let files_view = program.files.view_of()
     let states_view = states.view_of()
     let uidxs = init.user_indices.view_of()
-    let prune_nm = !c.record_observations
+    let prune_nm = c.options.skip_lib_check && !c.record_observations
     let chunks = std.tasks.par_map(chunk_ids.view_of()) { k =>
         let lo = k * chunk_size
         let hi = std.num.min(lo + chunk_size, uidxs.len())
         if lo >= hi { UserDemandChunk {} }
-        else { scan_user_demand_chunk(decls, globals, heads_view, ns_aliases, trigger_syms, files_view, states_view, uidxs[lo..hi], lazy, prune_nm) }
+        else { scan_user_demand_chunk(decls, globals, ambient_modules, heads_view, ns_aliases, trigger_syms, files_view, states_view, uidxs[lo..hi], lazy, prune_nm) }
     }
     for ch in move chunks {
         if ch.global_this_escaped { escaped = true }
         if ch.has_yield { has_yield = true }
         if ch.has_using { has_using = true }
         if ch.has_jsx { has_jsx = true }
-        for u in move ch.pending { init.pending.push(u) }
-        for s in move ch.shapes { init.shapes.push(s) }
-        for r in move ch.ns_refs { init.ns_refs.push(move r) }
+        merge_user_demand_chunk(mut c, mut init, move ch)
     }
-    push_implicit_library_uses(c, init.ns_all, init.ns_member_map, has_yield, has_using, has_jsx, lazy, mut init.pending, mut init.shapes, mut init.ns_refs)
+    push_implicit_library_uses(c, program, states, init.ns_all, init.ns_member_map, has_yield, has_using, has_jsx, lazy, mut init.pending, mut init.shapes, mut init.ns_refs)
     finish_select_declarations(mut c, program, mut states, move init, lazy, escaped)
+}
+
+priv fn merge_user_demand_chunk(mut c: Checker, mut init: DemandInit, move ch: UserDemandChunk) {
+    for u in move ch.pending { init.pending.push(u) }
+    for s in move ch.shapes { init.shapes.push(s) }
+    for r in move ch.ns_refs { init.ns_refs.push(move r) }
+    for spec in move ch.used_ambient {
+        if init.ambient_sites.remove(spec) is .Some(sids) {
+            for sid in move sids { init.pending_sites.push(sid) }
+        }
+        c.used_ambient_modules.insert(move spec)
+    }
+}
+
+priv fn collect_used_ambient_ns(c: Checker, mut used_ambient_ns: Set<u64>) {
+    for spec in c.ambient_modules.keys_view() {
+        let used = c.used_ambient_modules.contains(spec) ||
+            (!spec.starts_with("node:") && c.used_ambient_modules.contains("node:$spec")) ||
+            (spec.starts_with("node:") && c.used_ambient_modules.contains(spec[5..spec.len()]))
+        if used {
+            if c.ambient_modules.lookup(spec) is .Some(ns_ty) { used_ambient_ns.insert(ns_ty) }
+        }
+    }
 }
 
 priv fn expand_ns_members(c: Checker, ns_ty: u64, ns_member_map: Map<u64,Map<str,Vec<u64>>>, mut expanded_ns: Set<u64>, mut pending: Vec<LibraryUse>, mut shapes: Vec<u64>, mut ns_refs: Vec<(u64,str)>, lazy: bool) {
@@ -748,12 +883,23 @@ priv fn expand_ns_member_or_all(c: Checker, ns_ty: u64, member: str, ns_member_m
     expand_ns_members(c, ns_ty, ns_member_map, mut expanded_ns, mut pending, mut shapes, mut ns_refs, lazy)
 }
 
-priv fn expand_span_import_types(c: Checker, text: str, state: FileState, start: u64, end: u64, ns_member_map: Map<u64,Map<str,Vec<u64>>>, mut expanded_ns: Set<u64>, mut pending: Vec<LibraryUse>, mut shapes: Vec<u64>, mut ns_refs: Vec<(u64,str)>, lazy: bool) {
+priv fn expand_span_import_types(c: Checker, text: str, state: FileState, start: u64, end: u64, ns_member_map: Map<u64,Map<str,Vec<u64>>>, mut expanded_ns: Set<u64>, mut pending: Vec<LibraryUse>, mut shapes: Vec<u64>, mut ns_refs: Vec<(u64,str)>, lazy: bool, used_ambient_ns: Set<u64>, mut skipped_ns: Vec<u64>) {
     if state.import_types.is_empty() { return }
+    let span_count: u64 = 0
+    if lazy {
+        for pos in state.import_types.keys_view() {
+            if pos >= start && pos < end { span_count += 1 }
+        }
+    }
+    let defer_bulk = lazy && span_count >= 16
     for pos in state.import_types.keys_view() {
         if pos >= start && pos < end {
             if state.import_types.lookup(pos) is .Some(ns_ty) {
                 let member = import_type_member(text, pos) ?? ""
+                if defer_bulk && member.is_empty() && c.ambient_module_files.contains(ns_ty) && !used_ambient_ns.contains(ns_ty) {
+                    skipped_ns.push(ns_ty)
+                    continue
+                }
                 expand_ns_member_or_all(c, ns_ty, member, ns_member_map, mut expanded_ns, mut pending, mut shapes, mut ns_refs, lazy)
             }
         }
@@ -808,6 +954,8 @@ priv struct DemandWork {
     needed: Vec<bool> = []
     expanded_ns: Set<u64> = Set.new()
     expanded_split_ns: Set<u64> = Set.new()
+    used_ambient_ns: Set<u64> = Set.new()
+    skipped_ns: Vec<u64> = []
     global_this_escaped: bool = false
 }
 
@@ -816,7 +964,8 @@ priv fn expand_site_refs(c: Checker, file: SourceFile, state: FileState, entry: 
         mut work.pending, mut work.shapes, mut work.ns_refs, graph.lazy, mut work.global_this_escaped)
     if !file.library && !state.import_types.is_empty() {
         expand_span_import_types(c, file.text, state, entry.stmt_start.to_u64(), entry.stmt_end.to_u64(),
-            graph.ns_member_map, mut work.expanded_ns, mut work.pending, mut work.shapes, mut work.ns_refs, graph.lazy)
+            graph.ns_member_map, mut work.expanded_ns, mut work.pending, mut work.shapes, mut work.ns_refs, graph.lazy,
+            work.used_ambient_ns, mut work.skipped_ns)
     }
 }
 
@@ -861,6 +1010,7 @@ priv fn drain_pending_sites(mut c: Checker, program: Program, states: Vec<FileSt
             if work.ambient_sites.remove(mod_spec) is .Some(others) {
                 for osid in move others { work.pending_sites.push(osid) }
             }
+            if lookup_ambient_module(c, mod_spec) is .Some(ns_ty) { work.used_ambient_ns.insert(ns_ty) }
             c.used_ambient_modules.insert(move mod_spec)
         }
         expand_site_refs(c, file, states[entry.file], entry, graph, mut work)
@@ -920,6 +1070,9 @@ priv fn drain_pending_uses(mut c: Checker, program: Program, states: Vec<FileSta
                 if has_child(stmt, .TypeParameter) { work.shapes.push(request.id) }
                 continue
             }
+            if graph.lazy && entry.meaning == INTERFACE && !program.files[entry.file].library && !work.needed[request.id] {
+                work.shapes.push(request.id)
+            }
             if work.expanded[site_id] { continue }
             work.expanded[site_id] = true
             let file = program.files[entry.file]
@@ -931,7 +1084,7 @@ priv fn drain_pending_uses(mut c: Checker, program: Program, states: Vec<FileSta
                     let sym = reference_symbol_id(c, file, state, refs[ri])
                     if sym != 0 { work.shapes.push(sym) }
                 }
-            } else if graph.lazy && !entry.in_block && (entry.meaning == TYPE_ALIAS || entry.meaning == INTERFACE || (entry.meaning & NAMESPACE) != 0) {
+            } else if graph.lazy && !entry.in_block && (!file.library || entry.meaning == TYPE_ALIAS || entry.meaning == INTERFACE || (entry.meaning & NAMESPACE) != 0) {
                 let stmt = file.tree.root.children[range.index.to_u64()]
                 shape_dependencies(c, file.text, state, stmt, mut work.shapes)
             }
@@ -997,6 +1150,7 @@ priv fn finish_select_declarations(
         needed: Vec.filled(if lazy { decl_len(c) } else { 0 }, false),
         global_this_escaped: escaped,
     }
+    if lazy && !c.used_ambient_modules.is_empty() { collect_used_ambient_ns(c, mut work.used_ambient_ns) }
     let globals_marked = false
     loop {
         if work.global_this_escaped && !globals_marked {
@@ -1009,6 +1163,14 @@ priv fn finish_select_declarations(
         drain_pending_uses(mut c, program, states, graph, mut work)
         drain_shapes(mut c, program, states, graph, mut work)
     }
+    if !work.skipped_ns.is_empty() {
+        collect_used_ambient_ns(c, mut work.used_ambient_ns)
+        for ns_ty in work.skipped_ns {
+            if !work.expanded_ns.contains(ns_ty) && !work.used_ambient_ns.contains(ns_ty) {
+                c.omitted_namespaces.insert(ns_ty)
+            }
+        }
+    }
     let reserved: Set<u64> = Set.new()
     let omitted_counts: Vec<u64> = Vec.filled(program.files.len(), 0)
     for i in 0..graph.sites.len() {
@@ -1017,9 +1179,13 @@ priv fn finish_select_declarations(
             omitted_counts[entry.file] += 1
             continue
         }
-        if lazy && !entry.in_block && entry.meaning == INTERFACE {
-            let stmt = program.files[entry.file].tree.root.children[entry.range.index.to_u64()]
-            if has_child(stmt, .TypeParameter) { work.needed[entry.id.to_u64()] = true }
+        if lazy && entry.meaning == INTERFACE {
+            if !program.files[entry.file].library {
+                work.needed[entry.id.to_u64()] = true
+            } else if !entry.in_block {
+                let stmt = program.files[entry.file].tree.root.children[entry.range.index.to_u64()]
+                if has_child(stmt, .TypeParameter) { work.needed[entry.id.to_u64()] = true }
+            }
         }
     }
     for f in 0..omitted_counts.len() {
@@ -1045,14 +1211,15 @@ priv fn finish_select_declarations(
 priv fn select_declarations(mut c: Checker, program: Program, mut states: Vec<FileState>, lazy: bool = false) -> Set<u64> {
     let init = init_library_demand(c, program, states, lazy)
     let ch = scan_user_demand_chunk(
-        c.declarations.view_of(), c.globals, init.heads.view_of(), init.ns_all, init.trigger_syms,
-        program.files.view_of(), states.view_of(), init.user_indices.view_of(), lazy, !c.record_observations,
+        c.declarations.view_of(), c.globals, c.ambient_modules, init.heads.view_of(), init.ns_all, init.trigger_syms,
+        program.files.view_of(), states.view_of(), init.user_indices.view_of(), lazy, c.options.skip_lib_check && !c.record_observations,
     )
     let escaped = init.global_this_escaped || ch.global_this_escaped
-    for u in move ch.pending { init.pending.push(u) }
-    for s in move ch.shapes { init.shapes.push(s) }
-    for r in move ch.ns_refs { init.ns_refs.push(move r) }
-    push_implicit_library_uses(c, init.ns_all, init.ns_member_map, ch.has_yield, ch.has_using, ch.has_jsx, lazy, mut init.pending, mut init.shapes, mut init.ns_refs)
+    let has_yield = ch.has_yield
+    let has_using = ch.has_using
+    let has_jsx = ch.has_jsx
+    merge_user_demand_chunk(mut c, mut init, move ch)
+    push_implicit_library_uses(c, program, states, init.ns_all, init.ns_member_map, has_yield, has_using, has_jsx, lazy, mut init.pending, mut init.shapes, mut init.ns_refs)
     finish_select_declarations(mut c, program, mut states, move init, lazy, escaped)
 }
 

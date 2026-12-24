@@ -12,6 +12,7 @@ pub struct SourceFile {
     directives: Vec<ReferenceDirective> = []
     directive_errors: Vec<Diagnostic> = []
     pub library: bool = false
+    pub trusted_lib: bool = false
 }
 
 pub struct Program {
@@ -124,13 +125,16 @@ priv enum ProgramPass { Declare, Prepare, Publish, Check }
 
 priv fn program_pass(mut c: Checker, mut file: SourceFile, mut state: FileState, pass: ProgramPass) {
     if !state.ready && pass != .Declare { return }
+    if pass == .Publish && !state.block_info.functions { return }
+    if pass == .Prepare && !state.block_info.named && !state.block_info.variables && !state.block_info.functions && !state.block_info.import_equals { return }
+    if pass == .Check && !state.block_info.has_check { return }
     exchange_file(mut c, mut file.text, mut state)
     c.javascript = file.bindings.javascript
     c.module_file = file.bindings.module_file
     c.json_module = file.path.ends_with(".json")
     c.standard = file.library
     c.ambient = declaration_file(file.path)
-    c.skip_declaration_checks = c.ambient && c.options.skip_lib_check
+    c.skip_declaration_checks = file.trusted_lib || (c.ambient && c.options.skip_lib_check)
     let root = file.tree.root
     match pass {
         .Declare => {
@@ -167,7 +171,7 @@ pub fn check_program(mut program: Program, options: CheckOptions, trace_types: b
 }
 
 priv struct DeferredCheckDrop {
-    checkers: Vec<Checker> = []
+    frozen: Option<FrozenChecker> = .None
     states: Vec<FileState> = []
     worker_states: Vec<Vec<FileState>> = []
 }
@@ -187,7 +191,7 @@ priv fn check_program_with_facts(
     }
     // Never publish a partial result. The speculative checker is dropped
     // before replay and every borrowed file has already been exchanged back.
-    if options.skip_lib_check && program.libraries != 0 {
+    if has_prunable_libraries(program, options) {
         let attempt = check_pass(mut program, options, trace_types, true, collect_facts, defer_drop)
         if !attempt.retry { return (move attempt.results, move attempt.kept) }
     }
@@ -227,7 +231,7 @@ priv fn init_program_checker(
         else { user_symbols += count }
     }
     let arena_cap = if lazy { user_symbols / 3 + 768 } else { capacity / 3 + 128 }
-    let decl_cap = if lazy && options.skip_lib_check { capacity + 1024 } else { capacity }
+    let decl_cap = if lazy { capacity + 1024 } else { capacity }
     let c = new_checker("", decl_cap, options, if lazy { 0 } else { library_symbols }, arena_cap)
     c.record_observations = record_observations
     c.record_expression_types = record_expression_types
@@ -235,6 +239,15 @@ priv fn init_program_checker(
     if !c.real_lib { library(mut c) }
     c.linked = true
     move c
+}
+
+priv fn has_prunable_libraries(program: Program, options: CheckOptions) -> bool {
+    if program.libraries == 0 { return false }
+    if options.skip_lib_check { return true }
+    for f in program.files {
+        if f.trusted_lib { return true }
+    }
+    false
 }
 
 priv fn apply_library_selection(
@@ -248,7 +261,7 @@ priv fn apply_library_selection(
     let globals = std.mem.replace(mut c.globals, Map.new())
     let added_dep = false
     for i in 0..program.files.len() {
-        if splittable_library(program.files[i], true) {
+        if splittable_library(program.files[i], c.options.skip_lib_check) {
             let before = states[i].depends.len()
             c.file_index = i
             index_library_active(mut c, program.files[i], mut states[i], globals, namespaces, reserved, lazy)
@@ -260,33 +273,80 @@ priv fn apply_library_selection(
     added_dep
 }
 
-priv fn run_pre_check_passes(
+priv fn run_early_pass_subset(
+    mut c: Checker,
+    mut program: Program,
+    mut states: Vec<FileState>,
+    order: Vec<u64>,
+    pass: ProgramPass,
+    library_only: bool,
+    non_library_only: bool,
+    lazy: bool,
+) -> bool {
+    for i in order {
+        if library_only && !program.files[i].library { continue }
+        if non_library_only && program.files[i].library { continue }
+        c.file_index = i
+        program_pass(mut c, mut program.files[i], mut states[i], pass)
+        if lazy && demand_missed(c) {
+            restore_interfaces(mut c, mut program, mut states)
+            return false
+        }
+        if library_only && pass == .Check {
+            retain_interfaces(mut c, i, mut program.files[i], mut states[i])
+        }
+    }
+    if pass == .Prepare {
+        if !c.pending_inherits.is_empty() { flush_pending_inherits(mut c) }
+        if !c.pending_keys.is_empty() { refresh_keys(mut c) }
+        bump_cache_epoch(mut c)
+    } else if pass == .Publish {
+        bump_cache_epoch(mut c)
+    }
+    true
+}
+
+priv fn run_early_passes(
     mut c: Checker,
     mut program: Program,
     mut states: Vec<FileState>,
     order: Vec<u64>,
     lazy: bool,
-) -> bool {
-    // Reserve all named types before filling any members. Each file can
-    // then refer to declarations in later roots and mutually recursive files.
+) -> (bool, bool) {
+    if lazy && program.libraries != 0 {
+        if !run_early_pass_subset(mut c, mut program, mut states, order, .Declare, false, false, true) { return (false, false) }
+        for pass in [ProgramPass.Prepare, ProgramPass.Publish, ProgramPass.Check] {
+            if !run_early_pass_subset(mut c, mut program, mut states, order, pass, true, false, true) { return (false, false) }
+        }
+        c.libraries_ready = true
+        for pass in [ProgramPass.Prepare, ProgramPass.Publish] {
+            if !run_early_pass_subset(mut c, mut program, mut states, order, pass, false, true, true) { return (false, false) }
+        }
+        drain_settled_fn_queries(mut c)
+        return (true, true)
+    }
     for pass in [ProgramPass.Declare, ProgramPass.Prepare, ProgramPass.Publish] {
-        for i in order {
-            c.file_index = i
-            program_pass(mut c, mut program.files[i], mut states[i], pass)
-            if lazy && demand_missed(c) {
-                restore_interfaces(mut c, mut program, mut states)
-                return false
+        if !run_early_pass_subset(mut c, mut program, mut states, order, pass, false, false, lazy) { return (false, false) }
+    }
+    drain_settled_fn_queries(mut c)
+    (true, false)
+}
+
+priv fn drain_settled_fn_queries(mut c: Checker) {
+    if c.pending_fn_queries.is_empty() { return }
+    let pending = std.mem.take(mut c.pending_fn_queries)
+    let keep: Vec<(u64,u64)> = []
+    for q in pending {
+        if value_at(c, q.1) is .Some(target) && target != BAD && target != ANY {
+            let t = type_at(c, target)
+            if t.form == .Record || (t.form == .Function && type_flag(t, TF_ANNOTATED_RETURN)) {
+                with_type_mut(mut c, q.0) { mut pt => pt.base = target }
+                continue
             }
         }
-        if pass == .Prepare {
-            if !c.pending_inherits.is_empty() { flush_pending_inherits(mut c) }
-            if !c.pending_keys.is_empty() { refresh_keys(mut c) }
-            bump_cache_epoch(mut c)
-        } else if pass == .Publish {
-            bump_cache_epoch(mut c)
-        }
+        keep.push(q)
     }
-    true
+    c.pending_fn_queries = move keep
 }
 
 priv fn execute_program_passes(
@@ -296,8 +356,9 @@ priv fn execute_program_passes(
     order: Vec<u64>,
     lazy: bool,
 ) -> bool {
-    if !run_pre_check_passes(mut c, mut program, mut states, order, lazy) { return false }
-    if !run_check_pass_subset(mut c, mut program, mut states, order, [], lazy) { return false }
+    let (ok, libs_done) = run_early_passes(mut c, mut program, mut states, order, lazy)
+    if !ok { return false }
+    if !run_check_pass_subset(mut c, mut program, mut states, order, [], lazy, libs_done) { return false }
     if lazy { restore_interfaces(mut c, mut program, mut states) }
     true
 }
@@ -311,7 +372,7 @@ priv fn run_program_passes(
 ) -> Option<ProgramRun> {
     let c = init_program_checker(program, options, record_observations, record_expression_types, lazy)
     let (states, order, namespaces) = link_symbols(mut c, program)
-    if c.real_lib && options.skip_lib_check {
+    if c.real_lib && has_prunable_libraries(program, options) {
         let reserved = select_declarations(mut c, program, mut states, lazy)
         if apply_library_selection(mut c, program, mut states, namespaces, move reserved, lazy) {
             order = dependency_order(states)
@@ -891,13 +952,6 @@ priv fn finalize_one_file(
     move result
 }
 
-priv fn has_prunable_node_modules(program: Program, prune_nm: bool = true) -> bool {
-    for file in program.files {
-        if !file.library && is_prunable_dts(file, prune_nm) { return true }
-    }
-    false
-}
-
 priv fn check_program_parallel(
     mut program: Program,
     options: CheckOptions,
@@ -908,7 +962,7 @@ priv fn check_program_parallel(
     if program.files.len() < 16 {
         return check_program_with_facts(mut program, options, trace_types, collect_facts, defer_drop)
     }
-    if options.skip_lib_check && program.libraries != 0 && !has_prunable_node_modules(program, !trace_types) {
+    if has_prunable_libraries(program, options) {
         let attempt = check_pass_parallel(mut program, options, trace_types, true, collect_facts, defer_drop)
         if !attempt.retry { return (move attempt.results, move attempt.kept) }
     }
@@ -943,9 +997,11 @@ priv fn run_check_pass_subset(
     order: Vec<u64>,
     skip_mask: Vec<bool>,
     lazy: bool,
+    libs_done: bool = false,
 ) -> bool {
-    let remaining = program.libraries
+    let remaining = if libs_done { 0 } else { program.libraries }
     for i in order {
+        if libs_done && program.files[i].library { continue }
         if !skip_mask.is_empty() && skip_mask[i] { continue }
         c.file_index = i
         program_pass(mut c, mut program.files[i], mut states[i], .Check)
@@ -968,15 +1024,14 @@ priv fn finish_parallel_attempt(
     retry: bool,
     defer_drop: bool,
     move results: Vec<Checked> = [],
-    move extra_checkers: Vec<Checker> = [],
     move worker_states: Vec<Vec<FileState>> = [],
 ) -> CheckAttempt needs { std.tasks.Tasks } {
     if !retry && defer_drop {
-        extra_checkers.push(move c)
+        let frozen = freeze_checker(mut c)
         return CheckAttempt {
             results: move results,
             kept: DeferredCheckDrop {
-                checkers: move extra_checkers,
+                frozen: .Some(move frozen),
                 states: move states,
                 worker_states: move worker_states,
             },
@@ -1089,13 +1144,14 @@ priv fn check_pass_parallel(
 ) -> CheckAttempt needs { std.tasks.Tasks } {
     let c = init_program_checker(program, options, trace_types, false, lazy)
     let (states, order, namespaces) = link_symbols_parallel(mut c, program)
-    if c.real_lib && options.skip_lib_check {
+    if c.real_lib && has_prunable_libraries(program, options) {
         let reserved = select_declarations_parallel(mut c, program, mut states, lazy)
         if apply_library_selection(mut c, program, mut states, namespaces, move reserved, lazy) {
             order = dependency_order(states)
         }
     }
-    if !run_pre_check_passes(mut c, mut program, mut states, order, lazy) {
+    let (early_ok, libs_done) = run_early_passes(mut c, mut program, mut states, order, lazy)
+    if !early_ok {
         clear_states_parallel(mut states)
         return CheckAttempt { retry: true }
     }
@@ -1109,7 +1165,7 @@ priv fn check_pass_parallel(
         }
     }
     if leaf_order.len() < 4 || leaf_bytes < 8192 {
-        if !run_check_pass_subset(mut c, mut program, mut states, order, [], lazy) {
+        if !run_check_pass_subset(mut c, mut program, mut states, order, [], lazy, libs_done) {
             return finish_parallel_attempt(move c, move states, true, defer_drop)
         }
         if lazy { restore_interfaces(mut c, mut program, mut states) }
@@ -1127,7 +1183,7 @@ priv fn check_pass_parallel(
     }
     // Check all unsettled files sequentially so every remaining shared
     // declaration, exported value, inferred return type, and library is settled.
-    if !run_check_pass_subset(mut c, mut program, mut states, order, is_leaf, lazy) {
+    if !run_check_pass_subset(mut c, mut program, mut states, order, is_leaf, lazy, libs_done) {
         return finish_parallel_attempt(move c, move states, true, defer_drop)
     }
     check_casing_collisions(program, mut states, options)
@@ -1218,7 +1274,7 @@ priv fn check_pass_parallel(
         }
     }
     let missed = lazy && demand_missed(c)
-    finish_parallel_attempt(move c, move states, missed, defer_drop, move results, [], move worker_states)
+    finish_parallel_attempt(move c, move states, missed, defer_drop, move results, move worker_states)
 }
 
 priv fn check_pass(
@@ -1238,7 +1294,8 @@ priv fn check_pass(
     let results = finalize_check_results(mut c, mut program, mut states, options, trace_types, collect_facts)
     if lazy && demand_missed(c) { return CheckAttempt { retry: true } }
     let kept = if defer_drop {
-        DeferredCheckDrop { checkers: [move c], states: move states }
+        let frozen = freeze_checker(mut c)
+        DeferredCheckDrop { frozen: .Some(move frozen), states: move states }
     } else {
         DeferredCheckDrop {}
     }
