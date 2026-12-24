@@ -1,7 +1,8 @@
 BLOOD ?= $(if $(wildcard .cache/blood),.cache/blood,blood)
+BANDAGE ?= $(if $(wildcard .cache/bandage),.cache/bandage,bandage)
 export PATH := $(if $(wildcard .cache/go-sdk/go/bin),$(CURDIR)/.cache/go-sdk/go/bin:)$(PATH)
 
-.PHONY: test build scanner parser binder checker conformance oracle
+.PHONY: test build bandage bandage-bin hooks scanner parser binder checker conformance oracle
 
 test:
 	$(BLOOD) check
@@ -10,6 +11,29 @@ test:
 
 build:
 	$(BLOOD) build
+
+bandage-bin:
+	@if [ ! -x .cache/bandage ]; then \
+		mkdir -p .cache; \
+		if [ ! -d .cache/bandage-src ]; then \
+			git clone --depth 1 https://github.com/anveld-dev/bandage.git .cache/bandage-src; \
+		fi; \
+		BANDAGE_BLOOD_VER=$$(sed -n 's/.*toolchain:[[:space:]]*"\([^"]*\)".*/\1/p' .cache/bandage-src/package.blood); \
+		if [ ! -x .cache/blood-$$BANDAGE_BLOOD_VER/bin/blood ]; then \
+			curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v$$BANDAGE_BLOOD_VER/tools/install/install.sh" \
+				| sh -s -- --version "$$BANDAGE_BLOOD_VER" --root "$(CURDIR)/.cache/blood-$$BANDAGE_BLOOD_VER"; \
+		fi; \
+		(cd .cache/bandage-src && "$(CURDIR)/.cache/blood-$$BANDAGE_BLOOD_VER/bin/blood" pkg fetch && "$(CURDIR)/.cache/blood-$$BANDAGE_BLOOD_VER/bin/blood" build --release); \
+		cp .cache/bandage-src/bandage .cache/bandage; \
+		chmod +x .cache/bandage; \
+	fi
+
+bandage: bandage-bin
+	$(BANDAGE) --top 0 --fail-on warn
+
+hooks: bandage-bin
+	chmod +x .githooks/pre-commit
+	git config core.hooksPath .githooks
 
 conformance: build
 	node tests/conformance.mjs
