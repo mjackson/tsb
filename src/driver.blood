@@ -1517,15 +1517,41 @@ priv fn print_diagnostics_report(program: Program, outputs: Vec<Artifact>, exten
     std.sys.Stdio.write_out(out)?
 }
 
+priv struct ProjectRunEnv {
+    default_lib_dir: str = ""
+    exe_key: str = ""
+    shared_libs: Map<str,SharedLibEntry> = Map.new()
+    precomputed_redirects: Map<str,Vec<(str,str)>> = Map.new()
+}
+
+priv struct ProjectRunOptions {
+    precomputed_roots: Option<Vec<str>> = .None
+    t0: u64 = 0
+    force: bool = false
+    max_write_workers: u64 = 3
+    inner_par: bool = true
+    skip_unchanged: bool = false
+    shared_dts: Map<str,SharedDtsEntry> = Map.new()
+    collect_dts: bool = false
+    allow_defer_write: bool = false
+    fast_exit: bool = false
+}
+
+priv struct ProjectRunOutput {
+    status: u8 = 0
+    emitted_dts: Vec<(str, SharedDtsEntry)> = []
+    deferred_write: Option<PendingWrite> = .None
+}
+
 priv fn run_project(args: Vec<str>, mut watch: WatchState, force: bool = false, fast_exit: bool = false) -> u8
     needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError } {
     let default_lib_dir = library_directory()?
     let exe_key = resolve_exe_key()
     let t0 = std.perf.now_ns()
     let config = parse_project_args(args)?
-    let unused_dts: Vec<(str, SharedDtsEntry)> = []
-    let unused_pw: Option<PendingWrite> = .None
-    run_project_parsed(move config, Vec.new(), false, t0, mut watch, force, default_lib_dir, exe_key, Map.new(), Map.new(), 3, true, false, Map.new(), false, mut unused_dts, false, mut unused_pw, fast_exit)?
+    let env = ProjectRunEnv { default_lib_dir: move default_lib_dir, exe_key: move exe_key }
+    let opts = ProjectRunOptions { t0, force, fast_exit }
+    run_project_parsed(move config, env, move opts, mut watch)?.status
 }
 
 priv fn validate_project_roots(config: ProjectConfig, roots: [str]) -> u8 needs { std.sys.Stdio } {
@@ -1626,57 +1652,55 @@ priv fn should_defer_project_write(allow_defer_write: bool, checked: u8, config:
         !config.list_emitted_files && !config.diagnostics && config.generate_trace.is_empty() && prior_outputs.is_empty()
 }
 
-priv fn emit_and_finish_project(config: ProjectConfig, mut program: Program, mut results: Vec<Checked>, checked: u8,
-    want_summaries: bool, mut saved: SavedBuild, move key: str, move info: str, prior_outputs: Vec<(str,str)>,
-    dts_digests: Map<str,str>, shared_libs: Map<str,SharedLibEntry>, inner_par: bool,
-    watch_enabled: bool, fast_exit: bool, max_write_workers: u64,
-    collect_dts: bool, mut emitted_dts: Vec<(str, SharedDtsEntry)>,
-    allow_defer_write: bool, mut deferred_write: Option<PendingWrite>,
-    t0: u64, t_cfg_end: u64, t_load_end: u64, t_check_end: u64) -> u8
+priv fn emit_and_finish_project(config: ProjectConfig, env: ProjectRunEnv, opts: ProjectRunOptions,
+    mut program: Program, mut results: Vec<Checked>, checked: u8, want_summaries: bool, mut saved: SavedBuild,
+    move key: str, move info: str, prior_outputs: Vec<(str,str)>, dts_digests: Map<str,str>,
+    watch_enabled: bool, mut timings: ProjectTimings, t_check_end: u64) -> ProjectRunOutput
     needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError } {
     if !key.is_empty() && (program.paths.contains(info) || info == config.file) {
         std.sys.Stdio.eprintln("tsb: refusing to overwrite input '$info' with build metadata")
-        return 1
+        return ProjectRunOutput { status: 1 }
     }
     let outputs: Vec<Artifact> = []
     let source_digests: Vec<str> = if !config.no_emit && (!saved.outputs.is_empty() || (checked == 0 && !key.is_empty())) {
-        compute_source_digests(program, shared_libs, inner_par, dts_digests)
+        compute_source_digests(program, env.shared_libs, opts.inner_par, dts_digests)
     } else { [] }
     let summaries: Vec<ModuleSummary> = if checked == 0 && want_summaries {
         build_summaries(program, results)
     } else { [] }
-    let emit_error = if config.no_emit { "" } else { project_artifacts(program, config, saved, source_digests.view_of(), mut results, mut outputs, inner_par) }
+    let emit_error = if config.no_emit { "" } else { project_artifacts(program, config, saved, source_digests.view_of(), mut results, mut outputs, opts.inner_par) }
     let t_emit_end = std.perf.now_ns()
     if !emit_error.is_empty() {
         std.sys.Stdio.eprintln("tsb: $emit_error")
-        return 3
+        return ProjectRunOutput { status: 3 }
     }
     mark_verified_outputs(mut outputs, mut saved.outputs)
     let destination = emit_destination(config)
-    if should_defer_project_write(allow_defer_write, checked, config, prior_outputs.view_of()) {
-        if collect_dts { collect_emitted_dts(outputs, mut emitted_dts) }
-        deferred_write = .Some(make_pending_write(
+    let emitted_dts: Vec<(str, SharedDtsEntry)> = []
+    if should_defer_project_write(opts.allow_defer_write, checked, config, prior_outputs.view_of()) {
+        if opts.collect_dts { collect_emitted_dts(outputs, mut emitted_dts) }
+        let deferred = make_pending_write(
             move outputs, move destination, config.incremental || watch_enabled,
             move info, move key, program, move source_digests, move summaries,
-        ))
-        return 0
+        )
+        return ProjectRunOutput { status: 0, emitted_dts: move emitted_dts, deferred_write: .Some(move deferred) }
     }
     let write_status = write_project_outputs(
         config, program, outputs, destination, config.incremental || watch_enabled,
-        max_write_workers, checked, key, info, source_digests.view_of(), summaries,
-        inner_par, shared_libs, prior_outputs,
+        opts.max_write_workers, checked, key, info, source_digests.view_of(), summaries,
+        opts.inner_par, env.shared_libs, prior_outputs,
     )
-    if write_status != 0 { return write_status }
-    if collect_dts && checked == 0 { collect_emitted_dts(outputs, mut emitted_dts) }
+    if write_status != 0 { return ProjectRunOutput { status: write_status } }
+    if opts.collect_dts && checked == 0 { collect_emitted_dts(outputs, mut emitted_dts) }
     if config.list_emitted_files {
         for output in outputs { std.sys.Stdio.write_out("TSFILE: ${output.path}\n")? }
     }
     let t_end = std.perf.now_ns()
-    let timings = ProjectTimings {
-        config: t_cfg_end - t0, load: t_load_end - t_cfg_end, check: t_check_end - t_load_end,
-        emit: t_emit_end - t_check_end, write: t_end - t_emit_end, total: t_end - t0,
-    }
-    finish_project_run(config, watch_enabled, fast_exit, max_write_workers, checked, mut program, mut results, mut outputs, timings)?
+    timings.emit = t_emit_end - t_check_end
+    timings.write = t_end - t_emit_end
+    timings.total = t_end - opts.t0
+    let status = finish_project_run(config, watch_enabled, opts.fast_exit, opts.max_write_workers, checked, mut program, mut results, mut outputs, timings)?
+    ProjectRunOutput { status, emitted_dts: move emitted_dts }
 }
 
 priv fn try_reuse_saved_build(config: ProjectConfig, info: str, key: str, skip_unchanged: bool, force: bool, watch_enabled: bool, mut saved: SavedBuild) -> Option<u8>
@@ -1696,7 +1720,7 @@ priv fn report_project_file_lists(program: Program, config: ProjectConfig) needs
     if config.explain_files { print_explained_files(program)? }
 }
 
-priv fn prepare_project_roots(mut config: ProjectConfig, move precomputed_roots: Vec<str>, has_roots: bool,
+priv fn prepare_project_roots(mut config: ProjectConfig, move precomputed_roots: Option<Vec<str>>,
     precomputed_redirects: Map<str,Vec<(str,str)>>, mut watch: WatchState) -> (Vec<str>, Option<u8>)
     needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     if config.error.is_empty() && !config.show_config { reference_redirects(mut config, precomputed_redirects)? }
@@ -1705,7 +1729,10 @@ priv fn prepare_project_roots(mut config: ProjectConfig, move precomputed_roots:
         std.sys.Stdio.eprintln("tsb: ${config.error}")
         return ([], .Some(1))
     }
-    let roots = if has_roots { move precomputed_roots } else { project_roots(config)? }
+    let roots = match move precomputed_roots {
+        .Some(r) => move r,
+        .None => project_roots(config)?,
+    }
     if watch.enabled {
         watch.request = watch_request(config, roots)
         for path in roots { watch_path(mut watch, path) }
@@ -1720,17 +1747,20 @@ priv fn prepare_project_roots(mut config: ProjectConfig, move precomputed_roots:
     (move roots, .None)
 }
 
-priv fn run_project_parsed(move config: ProjectConfig, move precomputed_roots: Vec<str>, has_roots: bool, t0: u64, mut watch: WatchState, force: bool, default_lib_dir: str, exe_key: str, shared_libs: Map<str,SharedLibEntry>, precomputed_redirects: Map<str,Vec<(str,str)>>, max_write_workers: u64, inner_par: bool, skip_unchanged: bool, move shared_dts: Map<str,SharedDtsEntry>, collect_dts: bool, mut emitted_dts: Vec<(str, SharedDtsEntry)>, allow_defer_write: bool, mut deferred_write: Option<PendingWrite>, fast_exit: bool = false) -> u8
+priv fn run_project_parsed(move config: ProjectConfig, env: ProjectRunEnv, move opts: ProjectRunOptions, mut watch: WatchState) -> ProjectRunOutput
     needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError } {
-    let (roots, early_status) = prepare_project_roots(mut config, move precomputed_roots, has_roots, precomputed_redirects, mut watch)?
-    if early_status is .Some(code) { return code }
+    let precomputed_roots = std.mem.take(mut opts.precomputed_roots)
+    let (roots, early_status) = prepare_project_roots(mut config, move precomputed_roots, env.precomputed_redirects, mut watch)?
+    if early_status is .Some(code) { return ProjectRunOutput { status: code } }
     if !config.no_lib && !config.explicit_libs { config.libs.push(default_lib(config.target)) }
-    if config.library_dir.is_empty() && !config.no_lib { config.library_dir = default_lib_dir.clone() }
-    let key = build_key_with_exe(config, roots, exe_key)
+    if config.library_dir.is_empty() && !config.no_lib { config.library_dir = env.default_lib_dir.clone() }
+    let key = build_key_with_exe(config, roots, env.exe_key)
     let info = if key.is_empty() { "" } else { build_info_path(config) }
     let saved = SavedBuild {}
-    if try_reuse_saved_build(config, info, key, skip_unchanged, force, watch.enabled, mut saved)? is .Some(status) { return status }
-    let prior_outputs: Vec<(str,str)> = if !skip_unchanged && !key.is_empty() && !config.no_emit {
+    if try_reuse_saved_build(config, info, key, opts.skip_unchanged, opts.force, watch.enabled, mut saved)? is .Some(status) {
+        return ProjectRunOutput { status }
+    }
+    let prior_outputs: Vec<(str,str)> = if !opts.skip_unchanged && !key.is_empty() && !config.no_emit {
         if !saved.all_outputs.is_empty() { saved.all_outputs.clone() } else { read_prior_outputs(info) }
     } else { [] }
     let program = new_program(config.lookup.clone())
@@ -1740,32 +1770,31 @@ priv fn run_project_parsed(move config: ProjectConfig, move precomputed_roots: V
     if !pkg_error.is_empty() {
         if watch.enabled { watch_program(mut watch, program) }
         std.sys.Stdio.eprintln("tsb: $pkg_error")
-        return 1
+        return ProjectRunOutput { status: 1 }
     }
     let t_cfg_end = std.perf.now_ns()
     let override_anchor = if config.lib_replacement { project_path(config.directory, "tsconfig.json") } else { "" }
-    let (status, dts_digests) = load_program_dts(mut program, roots, config.library_dir, config.libs, config.skip_lib_check, config.no_lib, override_anchor, shared_libs, inner_par, move shared_dts, !collect_dts && shared_libs.is_empty())?
+    let shared_dts = std.mem.replace(mut opts.shared_dts, Map.new())
+    let (status, dts_digests) = load_program_dts(mut program, roots, config.library_dir, config.libs, config.skip_lib_check, config.no_lib, override_anchor, env.shared_libs, opts.inner_par, move shared_dts, !opts.collect_dts && env.shared_libs.is_empty())?
     let t_load_end = std.perf.now_ns()
     if watch.enabled { watch_program(mut watch, program) }
-    if status != 0 { return status }
+    if status != 0 { return ProjectRunOutput { status } }
     if config.trace_resolution { trace_resolution(program)? }
-    let (results, checked, want_summaries) = run_project_checks(mut program, config, key, inner_par)?
+    let (results, checked, want_summaries) = run_project_checks(mut program, config, key, opts.inner_par)?
     let t_check_end = std.perf.now_ns()
     report_project_file_lists(program, config)?
+    let timings = ProjectTimings {
+        config: t_cfg_end - opts.t0, load: t_load_end - t_cfg_end, check: t_check_end - t_load_end,
+    }
     if checked == 3 || (checked != 0 && (config.no_emit || config.no_emit_on_error)) {
-        let t_end = std.perf.now_ns()
-        let timings = ProjectTimings {
-            config: t_cfg_end - t0, load: t_load_end - t_cfg_end,
-            check: t_check_end - t_load_end, total: t_end - t0,
-        }
+        timings.total = std.perf.now_ns() - opts.t0
         let empty_outputs: Vec<Artifact> = []
-        return finish_project_run(config, watch.enabled, fast_exit, max_write_workers, checked, mut program, mut results, mut empty_outputs, timings)?
+        let code = finish_project_run(config, watch.enabled, opts.fast_exit, opts.max_write_workers, checked, mut program, mut results, mut empty_outputs, timings)?
+        return ProjectRunOutput { status: code }
     }
     emit_and_finish_project(
-        config, mut program, mut results, checked, want_summaries, mut saved,
-        move key, move info, prior_outputs, dts_digests, shared_libs, inner_par,
-        watch.enabled, fast_exit, max_write_workers, collect_dts, mut emitted_dts,
-        allow_defer_write, mut deferred_write, t0, t_cfg_end, t_load_end, t_check_end,
+        config, env, opts, mut program, mut results, checked, want_summaries, mut saved,
+        move key, move info, prior_outputs, dts_digests, watch.enabled, mut timings, t_check_end,
     )?
 }
 
