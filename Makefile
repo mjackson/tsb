@@ -1,5 +1,5 @@
 BLOOD ?= $(if $(wildcard .cache/blood),.cache/blood,blood)
-BANDAGE ?= $(if $(wildcard .cache/bandage),.cache/bandage,bandage)
+BANDAGE ?= $(if $(wildcard .cache/bandage),.cache/bandage,$(if $(shell command -v bandage 2>/dev/null),bandage,.cache/bandage))
 export PATH := $(if $(wildcard .cache/go-sdk/go/bin),$(CURDIR)/.cache/go-sdk/go/bin:)$(PATH)
 
 .PHONY: test build bandage bandage-bin hooks scanner parser binder checker conformance oracle diagnostics

@@ -1,7 +1,7 @@
 # Compiler design
 
 Start with one package, one `tsb` namespace and private functions across sibling
-files. Blood's [style guide](https://github.com/anomalyco/blood/blob/v0.0.19/docs/guide/style.md)
+files, with explicit capability bounds (`caps`) declared in `package.blood`. Blood's [style guide](https://github.com/anomalyco/blood/blob/v0.0.19/docs/guide/style.md)
 recommends subdirectories for related files and separate packages for capability,
 FFI or dependency boundaries. The [package guide](https://github.com/anomalyco/blood/blob/v0.0.19/docs/guide/packages.md)
 explains how sibling `*_tests.blood` files stay out of normal builds. The
@@ -26,7 +26,7 @@ uses explicit batches at a much larger scale. The default batches suffice here.
 | `syntax/declarations.blood`, `statements.blood` | Parse declarations, members, blocks, control flow and modules. |
 | `syntax/types.blood` | Parse references, generics, type operators, unions, intersections and signatures. |
 | `diagnostics.blood` | Keep unsupported syntax distinct from source diagnostics. Convert byte offsets to one-based lines and UTF-16 columns. |
-| `emitter.blood` | Print the supported single-file baseline syntax. |
+| `emit/baseline.blood` | Print the supported single-file baseline syntax. |
 | `emit/` | Transform modern JS, JSX and CommonJS, produce declarations and maps, and publish project artifacts. |
 | `binder.blood` | Collect symbols and lexical references, then resolve references. |
 | `binder/declarations.blood`, `binder/names.blood` | Choose declaration scopes and distinguish local, member and export names. |
@@ -37,7 +37,7 @@ uses explicit batches at a much larger scale. The default batches suffice here.
 | `checker.blood` | Check blocks, declarations and branches using binder symbol IDs. |
 | `program/libraries.blood` | Follow library reference directives and load standard declaration files. |
 | `program/namespaces.blood`, `checker/imports.blood` | Index namespace exports and resolve qualified imported types and module objects. |
-| `checker/model.blood`, `library.blood` | Store program types and supply a small intrinsic library. |
+| `checker/model.blood`, `library.blood`, `enum_values.blood` | Store program types, evaluate constant enum expressions and supply a small intrinsic library. |
 | `checker/annotations.blood`, `declarations.blood` | Read annotations, build signatures and check bodies. |
 | `checker/expressions.blood`, `calls.blood`, `patterns.blood` | Infer expression and argument types and bind destructured values. |
 | `checker/common_type.blood` | Reduce inferred alternatives using parameter bounds and structural compatibility. |
@@ -134,7 +134,8 @@ Malformed input records diagnostics and advances the cursor. EOF is stable.
 The ordinary token stream leaves `>` separate and treats `/` as punctuation.
 The parser can request a rescan when it recognizes a shift, a regular expression
 or a template continuation.
-Regex pattern validation, JSX modes and JSDoc-specific tokenization are pending.
+Regex pattern validation remains pending; JSX and JSDoc parsing are handled
+in dedicated parser modules (`syntax/jsx.blood` and `syntax/jsdoc.blood`).
 The Unicode 17.0 identifier tables can be regenerated with `node tools/unicode.mjs`
 using a Node build with Unicode 17.0 data.
 

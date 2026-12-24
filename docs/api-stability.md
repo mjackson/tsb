@@ -17,20 +17,28 @@ interface and public Blood compiler package APIs.
 The following entry points form the supported Blood embedding API for external
 tooling, build systems, and future editor/LSP integrations:
 
-1. **Single-file compilation (`src/compiler.blood`):**
+1. **Single-file compilation & front-end (`src/compiler.blood`, `src/emit/modern.blood`, `src/syntax/`, `src/binder.blood`):**
    - `compile(source: str) -> Output fails { Unsupported }`
-   - `transpile(source: str, options: EmitOptions) -> Emitted fails { Unsupported }`
-   - `scan`, `parse`, `bind_file`
-2. **Multi-file program checking (`src/program.blood`):**
-   - `new_program(resolution: ResolutionOptions) -> Program`
-   - `add_source(mut program: Program, path: str, move text: str) -> u64`
-   - `add_library(mut program: Program, path: str, move text: str) -> u64`
-   - `check_program(mut program: Program, options: CheckOptions, trace: bool) -> Vec<Checked>`
+   - `transpile(source: str, options: EmitOptions = EmitOptions {}) -> JavaScript fails { Unsupported }`
+   - `scan(mut s: Scanner, text: str) -> Token`
+   - `parse(source: str, options: ParseOptions = ParseOptions {}) -> Parsed fails { Unsupported }`
+   - `bind_file(text: str, file: Parsed, options: BindOptions = BindOptions {}) -> Bindings`
+2. **Multi-file program checking (`src/program.blood`, `src/program/packages.blood`):**
+   - `new_program(move resolution: ResolutionOptions = ResolutionOptions {}) -> Program`
+   - `add_source(mut program: Program, path: str, move text: str) -> u64 fails { Unsupported }`
+   - `add_library(mut program: Program, path: str, move text: str) -> u64 fails { Unsupported }`
+   - `add_package_json(mut program: Program, path: str, move json: str) fails { std.json.Bad }`
+   - `check_program(mut program: Program, options: CheckOptions, trace_types: bool) -> Vec<Checked>`
 3. **Read-only semantic query API (`src/semantic.blood`):**
-   - `SemanticSnapshot` / `semantic_snapshot` for inspecting resolved symbols,
-     inferred types at source spans, and diagnostics without mutating compiler
-     internals — designed as the foundation for external language servers,
-     linters, and documentation generators.
+   - `check_program_semantic(mut program: Program, options: CheckOptions = CheckOptions {}) -> SemanticProgram`
+   - Query helpers (`semantic_node_text`, `semantic_symbol_declarations`,
+     `semantic_scope_locals`, `semantic_reference_at`, `semantic_type_at`,
+     `semantic_type_of_node`, `semantic_symbol_type`, `semantic_widen_type`,
+     `semantic_type_name`) and intrinsic type constants (`TYPE_BAD`..`TYPE_OBJECT`)
+     for inspecting resolved symbols, inferred types at source spans, and
+     diagnostics without mutating compiler internals — designed as the
+     foundation for external language servers, linters, and documentation
+     generators.
 
 Internal modules (`src/checker/*`, `src/emit/*`, `src/project/*`) are private
 to the `tsb` namespace (`priv`) and may change without notice between releases.
