@@ -1,0 +1,82 @@
+# Appendix A: CLI & `tsconfig.json` Reference
+
+This appendix lists the CLI commands, supported `tsconfig.json` options, exit
+codes, and environment variables accepted by `tsb`.
+
+## CLI modes
+
+```sh
+tsb [options]                              # compile using ./tsconfig.json
+tsb -p, --project <path> [options]         # compile project at <path>
+tsb -b, --build [projects...] [options]    # build composite project references
+tsb --init                                 # create a starter tsconfig.json
+tsb @<file>                                # read CLI arguments from a response file
+tsb -v, --version                          # print version
+tsb -h, --help                             # print CLI help
+```
+
+Boolean CLI flags accept `--flag`, `--flag=true`, `--flag=false`,
+`--flag true`, or `--flag false`.
+
+## Supported `tsconfig.json` options
+
+### Modules & resolution
+- `module`: `esnext`, `es2022`, `es2020`, `es2015`, `commonjs`, `node16`, `node18`, `node20`, `nodenext`, `preserve`
+- `moduleResolution`: `bundler`, `node16`, `nodenext`, `node` / `node10`
+- `resolvePackageJsonExports`, `resolvePackageJsonImports`, `customConditions`, `typesVersions`, `paths`, `rootDirs`, `typeRoots`, `types`
+- `esModuleInterop`, `allowSyntheticDefaultImports`, `verbatimModuleSyntax`, `erasableSyntaxOnly`, `isolatedModules`, `moduleDetection` (`auto` | `legacy` | `force`)
+- `allowImportingTsExtensions`, `rewriteRelativeImportExtensions`, `resolveJsonModule`, `allowArbitraryExtensions`, `allowUmdGlobalAccess`, `preserveSymlinks`, `forceConsistentCasingInFileNames`
+
+### Targets & emit
+- `target`: `es2015` through `es2026`, `esnext`
+- `useDefineForClassFields` (`true` | `false`), class fields, `#private` fields and methods, static blocks, `using` / `await using`, TC39 Stage 3 and `experimentalDecorators`, `emitDecoratorMetadata`, `importHelpers` (`tslib`), `downlevelIteration`, `noEmitHelpers`
+- `jsx`: `preserve`, `react`, `react-native`, `react-jsx`, `react-jsxdev`, plus `jsxFactory`, `jsxFragmentFactory`, `jsxImportSource`, and per-file `@jsx`, `@jsxFrag`, `@jsxImportSource`, `@jsxRuntime` pragmas
+- `declaration` (`-d`), `declarationMap`, `emitDeclarationOnly`, `declarationDir`, `isolatedDeclarations`, `stripInternal`, `preserveConstEnums`
+- `outDir`, `rootDir`, `sourceMap`, `inlineSourceMap`, `inlineSources`, `sourceRoot`, `mapRoot`, `removeComments`, `newLine` (`lf` | `crlf`), `noEmit`, `noEmitOnError`
+
+### Type checking & strictness
+- `strict`, `strictNullChecks`, `strictFunctionTypes`, `strictBindCallApply`, `strictPropertyInitialization`, `noImplicitAny`, `noImplicitThis`, `useUnknownInCatchVariables`, `alwaysStrict`, `exactOptionalPropertyTypes`
+- `noUncheckedIndexedAccess`, `noImplicitReturns`, `noFallthroughCasesInSwitch`, `noUnusedLocals`, `noUnusedParameters`, `noImplicitOverride`, `noPropertyAccessFromIndexSignature`, `noUncheckedSideEffectImports`, `allowUnusedLabels`, `allowUnreachableCode`
+- `allowJs`, `checkJs`, `// @ts-check`, `// @ts-nocheck`, `// @ts-ignore`, `// @ts-expect-error` (`TS2578`)
+- `lib`, `noLib`, `libReplacement`, `skipLibCheck`, `skipDefaultLibCheck`
+
+### Diagnostics & inspection
+- `--pretty [true|false]` — ANSI colorized excerpts and squiggles (defaults to plain when piped)
+- `--diagnostics`, `--extendedDiagnostics` — performance counts and per-phase timings
+- `--explainFiles`, `--listFiles`, `--listEmittedFiles` — file inclusion and emit lists
+- `--generateTrace <dir>` — Chrome Trace Event JSON profiling output
+- `--showConfig` — resolved effective `tsconfig.json`
+- `--traceResolution` — step-by-step module resolution log
+- `--noErrorTruncation`, `--preserveWatchOutput`
+
+### Incremental, watch & solution builds
+- `incremental`, `composite`, `tsBuildInfoFile` (defaults to `.tsbbuildinfo`)
+- `-b` / `--build`: `--force`, `--verbose`, `--dry`, `--clean`, `--stopBuildOnErrors`, `-w` / `--watch`
+- `-w` / `--watch`: native OS file watching (macOS FSEvents, Linux `inotify` + `epoll`)
+
+## Options removed in TypeScript 7.0
+
+`tsb` reports a diagnostic for legacy options removed in TypeScript 7.0:
+`baseUrl`, `target: "es3"`, `moduleResolution: "classic"`, `outFile`, `out`,
+`charset`, `keyofStringsOnly`, `noImplicitUseStrict`,
+`suppressExcessPropertyErrors`, `suppressImplicitAnyIndexErrors`,
+`importsNotUsedAsValues`, `preserveValueImports`, and `prepend`.
+
+## Exit codes
+
+| Exit code | Meaning |
+| ---: | --- |
+| `0` | Compilation succeeded with no diagnostics |
+| `1` | CLI usage error, invalid configuration, or I/O failure |
+| `2` | TypeScript syntax or semantic diagnostics reported |
+| `3` | Safety nesting limit exceeded or unsupported construct encountered |
+
+## Environment variables & library path
+
+| Setting | Purpose |
+| --- | --- |
+| `TSB_LIB_DIR` / `--libDir <dir>` | Override the bundled standard library directory (defaults to `../lib/tsb` relative to the `tsb` binary) |
+
+---
+
+← Previous: [Chapter 4: How `tsb` Works](design.md) · [Table of Contents](../README.md#table-of-contents) · Next: [Appendix B: Blood API & Versioning](api-stability.md) →
