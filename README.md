@@ -30,12 +30,8 @@ Install via npm:
 npm install -D @mjackson/tsb
 ```
 
-Or install the standalone binary directly from GitHub Releases (`darwin-arm64`,
-`linux-x64`, `linux-arm64`):
-
-```sh
-curl -fsSL https://github.com/mjackson/tsb/releases/latest/download/install.sh | sh
-```
+Or download a standalone prebuilt archive for `darwin-arm64`, `linux-x64`, or
+`linux-arm64` directly from [GitHub Releases](https://github.com/mjackson/tsb/releases).
 
 Then initialize, type-check, or build a project:
 
@@ -58,3 +54,7 @@ tsb -b             # build a project-reference monorepo in parallel
 - **[Roadmap](roadmap.md)** — Compatibility scoreboard, benchmark baselines, and
   upcoming work.
 - **[Third-Party Notices](THIRD-PARTY-NOTICES.md)** — Licenses and attributions.
+
+## License
+
+[MIT](LICENSE)

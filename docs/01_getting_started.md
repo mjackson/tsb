@@ -6,14 +6,18 @@ Microsoft TypeScript 7.1.2 (`tsgo`) and runs without Node.js or Go.
 
 ## Installing `tsb`
 
-### Prebuilt release
-
-Prebuilt archives are available for macOS (`darwin-arm64`) and Linux
-(`linux-x64`, `linux-arm64`):
+### npm
 
 ```sh
-sh packaging/install.sh
+npm install -D @mjackson/tsb
 ```
+
+### Prebuilt release
+
+Standalone archives are available for macOS (`darwin-arm64`) and Linux
+(`linux-x64`, `linux-arm64`) on
+[GitHub Releases](https://github.com/mjackson/tsb/releases). Download and extract
+the archive for your platform, then add its `bin/` directory to your `PATH`.
 
 Each release archive bundles the `tsb` binary alongside pre-indexed TypeScript
 7.1.2 standard libraries in `../lib/tsb` relative to the executable, so no

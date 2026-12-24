@@ -102,9 +102,11 @@ All downloaded toolchains, fixtures, and build artifacts live under `.cache/`
 | `tools/` | Verification (`verify.mjs`), PGO (`pgo.mjs`), packaging (`package.mjs`), real-world runner (`realworld.mjs`), and Unicode table generator (`unicode.mjs`) |
 | `bench/` | In-memory (`run.mjs`) and native CLI (`build.mjs`) benchmark harnesses |
 | `docs/` | End-user and architecture documentation ([`docs/README.md`](docs/README.md)) |
-| `packaging/` | Standalone SHA-256 verified installer script (`install.sh`) |
+| `bin/` | npm CLI wrapper (`tsb.mjs`) and SHA-256 verified release downloader (`install.mjs`) |
+| `scripts/` | Release automation (`.changes/` validation, preview, versioning, release PR, and publish) |
+| `.changes/` | Pending user-facing release notes consumed by the Release PR workflow |
 | `.githooks/` | Pre-commit hook running `bandage` on staged Blood changes |
-| `.github/workflows/` | CI verification (`ci.yml`) and reproducible release (`release.yml`) workflows |
+| `.github/workflows/` | CI verification (`ci.yml`), Release PR (`release-pr.yml`), and release/npm publish (`publish.yml`) workflows |
 
 For a walkthrough of the six-stage compiler pipeline and module responsibilities,
 see [How `tsb` Works](docs/06_design.md). Keep host I/O confined to

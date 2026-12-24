@@ -23,4 +23,4 @@ npm run changes:preview    # preview the next version and CHANGELOG.md entry
 
 1. Pushing changes with files in `.changes/` automatically opens or updates the `Release vX.Y.Z` pull request (`release-pr/main` -> `main`).
 2. Merging that pull request bumps `package.json` and `package.blood`, updates `CHANGELOG.md`, and clears `.changes/*.md`.
-3. Once merged to `main`, the `Publish` workflow builds PGO release binaries for `darwin-arm64`, `linux-x64`, and `linux-arm64`, creates the `vX.Y.Z` GitHub Release with attached archives and `install.sh`, and publishes `@mjackson/tsb` to npm.
+3. Once merged to `main`, the `Publish` workflow builds PGO release binaries for `darwin-arm64`, `linux-x64`, and `linux-arm64`, creates the `vX.Y.Z` GitHub Release with attached archives, and publishes `@mjackson/tsb` to npm.
