@@ -2344,3 +2344,65 @@ test('Milestone 7: declaration maps, CJS JS declarations, JSDoc @implements/@thi
   assert.ok(!jsxErr.includes('app.tsx(14,'))
   assert.ok(!jsxErr.includes('app.tsx(15,'))
 })
+
+test('Milestone 8: drop-in CLI ergonomics (--help, --init, @rsp, boolean flags, --pretty, --explainFiles, --listEmittedFiles, --generateTrace)', t => {
+  const p = project(t, {})
+  const help = p.run(tsb, ['--help'], 0)
+  assert.match(help.stdout, /Usage:/)
+  assert.match(help.stdout, /--generateTrace/)
+  assert.match(p.run(tsb, ['-h'], 0).stdout, /--explainFiles/)
+  assert.match(p.run(tsb, ['-v'], 0).stdout, /tsb /)
+
+  // --init creates tsconfig.json and refuses to overwrite an existing one.
+  const initOk = p.run(tsb, ['--init'], 0)
+  assert.match(initOk.stdout, /Created a new tsconfig\.json/)
+  assert.ok(existsSync(join(p.cwd, 'tsconfig.json')))
+  assert.match(p.run(tsb, ['--init'], 1).stderr, /TS5054/)
+
+  // Full CLI flags on a multi-file project.
+  const proj = project(t, {
+    'tsconfig.json': {
+      compilerOptions: {
+        target: 'es2022', module: 'esnext', moduleResolution: 'bundler',
+        strict: true, lib: ['es2022'], skipLibCheck: true, outDir: 'dist', declaration: true
+      },
+      include: ['src/*.ts']
+    },
+    'src/dep.ts': 'export const value: number = 7;\n',
+    'src/main.ts': 'import { value } from "./dep.js";\nexport const doubled = value * 2;\n',
+    'args.rsp': '# response file\n-p .\n--explainFiles\n--listEmittedFiles\n--diagnostics\n--generateTrace trace-out\n'
+  })
+  const rspRes = proj.run(tsb, ['@args.rsp'], 0)
+  assert.match(rspRes.stdout, /src\/main\.ts\n  Root file specified for compilation/)
+  assert.match(rspRes.stdout, /TSFILE: dist\/src\/main\.js/)
+  assert.match(rspRes.stdout, /TSFILE: dist\/src\/main\.d\.ts/)
+  assert.match(rspRes.stdout, /Files:/)
+  const traceJson = JSON.parse(proj.read('trace-out/trace.json'))
+  assert.ok(Array.isArray(traceJson) && traceJson.some(e => e.name === 'checkProgram'))
+  assert.ok(existsSync(join(proj.cwd, 'trace-out/types.json')))
+
+  // Circular response file fails cleanly.
+  proj.write('a.rsp', '@b.rsp\n')
+  proj.write('b.rsp', '@a.rsp\n')
+  assert.match(proj.run(tsb, ['@a.rsp'], 1).stderr, /Circular response file/)
+
+  // Space-separated boolean flags and --pretty colorized excerpts with squiggles.
+  const bad = project(t, {
+    'tsconfig.json': {
+      compilerOptions: { strict: true, lib: ['es5'], skipLibCheck: true, noEmit: true },
+      files: ['bad.ts']
+    },
+    'bad.ts': 'function f(x) { return x; }\nconst n: number = "oops";\n'
+  })
+  // --noImplicitAny false silences TS7006, leaving only TS2322.
+  const plainErr = bad.run(tsb, ['-p', '.', '--noImplicitAny', 'false', '--pretty', 'false'], 2).stderr
+  assert.ok(!plainErr.includes('TS7006'))
+  assert.match(plainErr, /bad\.ts\(2,7\): error TS2322/)
+  assert.ok(!plainErr.includes('\u001b['))
+
+  const prettyErr = bad.run(tsb, ['-p', '.', '--noImplicitAny', 'false', '--pretty', 'true'], 2).stderr
+  assert.ok(prettyErr.includes('\u001b[91merror\u001b[0m'))
+  assert.ok(prettyErr.includes('const n: number = "oops";'))
+  assert.ok(prettyErr.includes('~'))
+  assert.match(prettyErr, /Found 1 error in 1 file\./)
+})

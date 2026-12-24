@@ -23,7 +23,10 @@ priv fn watch_stamp(path: str) -> WatchStamp needs { std.sys.Fs } {
         changed: info.changed.ns, modified: info.modified.ns }
 }
 
+// Bound tracked watch paths per project to keep long-running watch sessions
+// within predictable memory limits.
 priv fn watch_path(mut state: WatchState, path: str) needs { std.sys.Fs } {
+    if state.paths.len() >= 16384 { return }
     if !state.paths.contains(path) { state.paths.insert(path.clone(), watch_stamp(path)) }
 }
 
@@ -54,21 +57,229 @@ priv fn watch_changed(args: Vec<str>, state: WatchState) -> bool needs { std.sys
     watch_request(config, roots) != state.request
 }
 
+// Collect existing ancestor directories covering all watched paths.
+// Recursive backends (macOS FSEvents, Windows ReadDirectoryChangesW) collapse
+// subdirectories under already-watched roots; non-recursive backends (Linux
+// inotify) keep every unique existing directory up to a safe descriptor bound.
+priv fn collect_watch_dirs(paths: Vec<str>, collapse_subtrees: bool) -> Vec<str> needs { std.sys.Fs } {
+    let unique: Set<str> = Set.new()
+    for p in paths {
+        let dir = std.path.parent(p) ?? "."
+        if dir.is_empty() { dir = "." }
+        while !dir.is_empty() {
+            if (try std.sys.Fs.stat(dir)) is .Ok(info) && info.kind == .Dir {
+                let canon = std.sys.Fs.resolve(dir) ?? dir.clone()
+                unique.insert(move canon)
+                break
+            }
+            let up = std.path.parent(dir) ?? ""
+            if up.is_empty() || up == dir { break }
+            dir = move up
+        }
+    }
+    let list: Vec<str> = [d.clone() for d in unique.items_view()]
+    if list.is_empty() {
+        let fallback = std.sys.Fs.resolve(".") ?? "."
+        list.push(move fallback)
+        return move list
+    }
+    list.sort()
+    if !collapse_subtrees {
+        if list.len() > 256 { return list.slice(0, 256) }
+        return move list
+    }
+    let roots: Vec<str> = []
+    for d in list {
+        let covered = for r in roots {
+            if d == r || (d.starts_with(r) && d.len() > r.len() && (d.byte(r.len()) == 47 || d.byte(r.len()) == 92)) {
+                break true
+            }
+        } else { false }
+        if !covered && roots.len() < 32 { roots.push(d.clone()) }
+    }
+    move roots
+}
+
+priv fn debounce_wait() needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.millis(40))
+}
+
+// Wait for native OS filesystem events (macOS FSEvents, Linux inotify+epoll,
+// Windows IOCP+ReadDirectoryChangesW) with debouncing and periodic fallback
+// verification for symlink/external changes. Returns true when wait succeeded
+// via native OS events; returns false to fall back to adaptive polling.
+priv fn wait_native_watch(watch_dirs: Vec<str>, is_solution: bool, build_args: Vec<str>, state: WatchState,
+    roots: Vec<str>, key: str, states: Map<str,WatchState>) -> bool
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    if !std.sys.allows_native_watch() { return false }
+    if std.os.target() is .MacOs {
+        let h = try { std.sys.pal_watch_darwin_open()? } catch {
+            std.sys.IoError { .. } => { return false },
+        }
+        let streams: Vec<std.sys.DarwinWatchCtx> = []
+        for dir in watch_dirs {
+            if std.sys.pal_watch_darwin_stream_open(h, dir) is .Some(ctx) {
+                streams.push(move ctx)
+            }
+        }
+        if streams.is_empty() {
+            std.sys.pal_watch_darwin_close(move h)
+            return false
+        }
+        let ticks: u64 = 0
+        let changed = false
+        while !changed {
+            let woke = try { std.sys.pal_watch_darwin_wait(h, 400)? } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if woke {
+                debounce_wait()
+                let _ = try { std.sys.pal_watch_darwin_wait(h, 0)? } catch { std.sys.IoError { .. } => false }
+                changed = if is_solution { solution_changed(roots, key, states)? } else { watch_changed(build_args, state)? }
+            } else {
+                ticks += 1
+                if ticks >= 3 {
+                    ticks = 0
+                    changed = if is_solution { solution_changed(roots, key, states)? } else { watch_changed(build_args, state)? }
+                }
+            }
+        }
+        for i in 0..streams.len() { std.sys.pal_watch_darwin_stream_stop(h, streams[i]) }
+        std.sys.pal_watch_darwin_queue_barrier(h)
+        for ctx in move streams { std.sys.pal_watch_darwin_ctx_free(move ctx) }
+        std.sys.pal_watch_darwin_close(move h)
+        return true
+    }
+    if std.os.target() is .Linux {
+        let h = try { std.sys.pal_watch_linux_open()? } catch {
+            std.sys.IoError { .. } => { return false },
+        }
+        // IN_MODIFY | IN_ATTRIB | IN_CLOSE_WRITE | IN_MOVED_FROM | IN_MOVED_TO |
+        // IN_CREATE | IN_DELETE | IN_DELETE_SELF | IN_MOVE_SELF
+        let mask: u32 = 0x0000_0FC6u32
+        let armed: u64 = 0
+        for dir in watch_dirs {
+            let bytes: [u8] = dir
+            if std.sys.pal_watch_linux_add_watch(h.ifd, bytes, mask) >= 0i32 { armed += 1 }
+        }
+        if armed == 0 {
+            std.sys.pal_watch_linux_close(h.ifd, h.ep)
+            return false
+        }
+        let scratch: [u8; 4096] = [0u8; 4096]
+        let ticks: u64 = 0
+        let changed = false
+        while !changed {
+            let woke = try { std.sys.pal_watch_linux_wait(h.ep, 400)? } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if woke {
+                while std.sys.pal_watch_linux_read(h.ifd, mut scratch) > 0i64 {}
+                debounce_wait()
+                while std.sys.pal_watch_linux_read(h.ifd, mut scratch) > 0i64 {}
+                changed = if is_solution { solution_changed(roots, key, states)? } else { watch_changed(build_args, state)? }
+            } else {
+                ticks += 1
+                if ticks >= 3 {
+                    ticks = 0
+                    changed = if is_solution { solution_changed(roots, key, states)? } else { watch_changed(build_args, state)? }
+                }
+            }
+        }
+        std.sys.pal_watch_linux_close(h.ifd, h.ep)
+        return true
+    }
+    if std.os.target() is .Windows {
+        let port = try { std.sys.pal_watch_win_iocp_create()? } catch {
+            std.sys.IoError { .. } => { return false },
+        }
+        let dirs: Vec<std.sys.WinWatchDir> = []
+        let cells: Vec<std.sys.WinWatchCell> = []
+        for i in 0..watch_dirs.len() {
+            let .Some(d) = std.sys.pal_watch_win_open_dir(watch_dirs[i]) else { continue }
+            if !std.sys.pal_watch_win_iocp_associate(d, port, i + 1) {
+                std.sys.pal_watch_win_close_dir(move d)
+                continue
+            }
+            let .Some(cell) = std.sys.pal_watch_win_cell_alloc() else {
+                std.sys.pal_watch_win_close_dir(move d)
+                continue
+            }
+            let res = std.sys.pal_watch_win_arm(d, cell, std.sys.PAL_WATCH_WIN_BUF_CAP, .Basic)
+            if !res.armed {
+                std.sys.pal_watch_win_cell_free(move cell)
+                std.sys.pal_watch_win_close_dir(move d)
+                continue
+            }
+            dirs.push(move d)
+            cells.push(move cell)
+        }
+        if dirs.is_empty() {
+            std.sys.pal_watch_win_close_port(move port)
+            return false
+        }
+        let completions: Vec<std.sys.WinWatchCompletion> = []
+        let ticks: u64 = 0
+        let changed = false
+        while !changed {
+            let polled = std.sys.pal_watch_win_poll(port, 400u32, mut completions)
+            if polled.ok && !polled.timed_out && polled.count > 0u32 {
+                debounce_wait()
+                changed = if is_solution { solution_changed(roots, key, states)? } else { watch_changed(build_args, state)? }
+                if !changed {
+                    for comp in completions {
+                        if comp.key > 0 && comp.key <= dirs.len() {
+                            let idx = comp.key - 1
+                            let _ = std.sys.pal_watch_win_arm(dirs[idx], cells[idx], std.sys.PAL_WATCH_WIN_BUF_CAP, .Basic)
+                        }
+                    }
+                }
+            } else {
+                ticks += 1
+                if ticks >= 3 {
+                    ticks = 0
+                    changed = if is_solution { solution_changed(roots, key, states)? } else { watch_changed(build_args, state)? }
+                }
+            }
+        }
+        for i in 0..dirs.len() { let _ = std.sys.pal_watch_win_cancel(dirs[i], cells[i]) }
+        let _ = std.sys.pal_watch_win_poll(port, 50u32, mut completions)
+        for cell in move cells { std.sys.pal_watch_win_cell_free(move cell) }
+        for d in move dirs { std.sys.pal_watch_win_close_dir(move d) }
+        std.sys.pal_watch_win_close_port(move port)
+        return true
+    }
+    false
+}
+
+priv fn wait_until_changed(paths: Vec<str>, is_solution: bool, build_args: Vec<str>, state: WatchState,
+    roots: Vec<str>, key: str, states: Map<str,WatchState>)
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let collapse = !(std.os.target() is .Linux)
+    let dirs = collect_watch_dirs(paths, collapse)
+    if wait_native_watch(dirs, is_solution, build_args, state, roots, key, states)? { return }
+    let delay: i64 = 125
+    loop {
+        std.sys.Clock.sleep(std.time.millis(delay))
+        let changed = if is_solution { solution_changed(roots, key, states)? } else { watch_changed(build_args, state)? }
+        if changed { break }
+        if delay < 1000 { delay *= 2 }
+    }
+}
+
 priv fn watch_project(args: Vec<str>) -> u8
     needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
     let build_args = [arg.clone() for arg in args if arg != "--watch" && arg != "-w"]
     if build_args.contains("--showConfig") { return usage() }
+    let empty_roots: Vec<str> = []
+    let empty_states: Map<str,WatchState> = Map.new()
     loop {
         let state = WatchState { enabled: true }
         let status = run_project(build_args, mut state)?
         if state.request.is_empty() { return status }
         std.sys.Stdio.eprintln("tsb: build finished (exit $status). Watching for changes.")
-        let delay: i64 = 125
-        loop {
-            std.sys.Clock.sleep(std.time.millis(delay))
-            if watch_changed(build_args, state)? { break }
-            if delay < 1000 { delay *= 2 }
-        }
+        let watched: Vec<str> = [p.clone() for p in state.paths.keys_view()]
+        wait_until_changed(watched, false, build_args, state, empty_roots, "", empty_states)?
     }
 }
 
@@ -137,12 +348,16 @@ priv fn watch_solution(roots: Vec<str>, verbose: bool) -> u8
             }
         }
         std.sys.Stdio.eprintln("tsb: build finished (exit $status). Watching for changes.")
-        let delay: i64 = 125
-        loop {
-            std.sys.Clock.sleep(std.time.millis(delay))
-            if solution_changed(roots, key, states)? { break }
-            if delay < 1000 { delay *= 2 }
+        let watched: Vec<str> = [r.clone() for r in roots]
+        for path in states.keys_view() {
+            watched.push(path.clone())
+            if states.get_view(path) is .Some(st) {
+                for p in st.paths.keys_view() { watched.push(p.clone()) }
+            }
         }
+        let empty_args: Vec<str> = []
+        let empty_state = WatchState {}
+        wait_until_changed(watched, true, empty_args, empty_state, roots, key, states)?
         // A failed upstream build cannot be reused as a successful one.
         if status == 0 { previous = move states } else { previous = Map.new() }
     }
