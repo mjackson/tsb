@@ -13,11 +13,15 @@ priv fn js_extension(path: str) -> str {
     ".js"
 }
 
+priv fn project_root_dir(config: ProjectConfig) -> str {
+    if config.root_dir.is_empty() { config.directory.clone() } else { config.root_dir.clone() }
+}
+
 priv fn output_path(config: ProjectConfig, path: str, declaration: bool = false) -> Option<str> {
     if path.ends_with(".json") {
         if declaration || !config.lookup.resolve_json { return .None }
         if config.out_dir.is_empty() { return .Some(path.clone()) }
-        let root = if config.root_dir.is_empty() { config.directory.clone() } else { config.root_dir.clone() }
+        let root = project_root_dir(config)
         if !below(root,path) { return .None }
         return .Some(project_path(config.out_dir,std.path.relative(root,path)))
     }
@@ -31,7 +35,7 @@ priv fn output_path(config: ProjectConfig, path: str, declaration: bool = false)
     let dir = if declaration && !config.declaration_dir.is_empty() { config.declaration_dir.clone() }
         else { config.out_dir.clone() }
     if dir.is_empty() { return .Some(move output) }
-    let root = if config.root_dir.is_empty() { config.directory.clone() } else { config.root_dir.clone() }
+    let root = project_root_dir(config)
     if !below(root, path) { return .None }
     let relative = std.path.relative(root, output)
     let target = project_path(dir, relative)
@@ -147,13 +151,9 @@ priv struct EmittedPair {
     unsupported_at: Option<u64> = .None
 }
 
-priv fn emit_one_artifact(file: SourceFile, facts: EmitFacts, job: EmitJob, config: ProjectConfig, maps: bool, jsx: JsxEmit) -> EmittedPair {
-    let file_jsx = jsx.clone()
-    file_jsx.file_name = file.path.clone()
-    let emit_strict = config.always_strict ?? config.strict
-    let crlf = config.new_line == "crlf"
+priv fn project_downlevel_options(config: ProjectConfig) -> DownlevelOptions {
     let native_fields = native_class_target(config.target)
-    let downlevel = DownlevelOptions {
+    DownlevelOptions {
         define_fields: config.define_fields ?? native_fields,
         downlevel_private: !native_fields,
         downlevel_static_blocks: !native_fields,
@@ -164,12 +164,20 @@ priv fn emit_one_artifact(file: SourceFile, facts: EmitFacts, job: EmitJob, conf
         import_helpers: config.import_helpers,
         no_emit_helpers: config.no_emit_helpers,
     }
+}
+
+priv fn emit_one_artifact(file: SourceFile, facts: EmitFacts, job: EmitJob, config: ProjectConfig, maps: bool, jsx: JsxEmit) -> EmittedPair {
+    let file_jsx = jsx.clone()
+    file_jsx.file_name = file.path.clone()
+    let emit_strict = config.always_strict ?? config.strict
+    let crlf = config.new_line == "crlf"
+    let downlevel = project_downlevel_options(config)
     let result = try { emit_modern(file.text, file.tree, file.bindings, emit_strict, maps, file_jsx, job.commonjs, facts, config.remove_comments, config.rewrite_relative_import_extensions, crlf, downlevel)? } catch {
         Unsupported { at } => { return EmittedPair { unsupported_at: .Some(at) } },
     }
     let map_json = ""
     if maps {
-        let root_dir = if config.root_dir.is_empty() { config.directory.clone() } else { config.root_dir.clone() }
+        let root_dir = project_root_dir(config)
         let json = map_document(file, job.path, result.mappings, config.inline_sources, config.source_root, root_dir)
         result.js.push("//# sourceMappingURL=")
         if config.inline_map {
@@ -185,13 +193,87 @@ priv fn emit_one_artifact(file: SourceFile, facts: EmitFacts, job: EmitJob, conf
     EmittedPair { js: result.js, map_json: move map_json }
 }
 
+priv fn claim_output_path(program: Program, mut seen: Set<str>, path: str, label: str) -> str {
+    if program.paths.contains(path) || !seen.insert(path.clone()) {
+        return "Refusing to overwrite an input or duplicate $label at '$path'."
+    }
+    ""
+}
+
+priv fn plan_json_output(program: Program, config: ProjectConfig, file: SourceFile,
+    mut seen: Set<str>, mut outputs: Vec<Artifact>) -> str {
+    if config.declaration_only { return "" }
+    let path = output_path(config, file.path) ?? { return "Cannot emit JSON for '${file.path}'." }
+    if path == file.path { return "" }
+    let err = claim_output_path(program, mut seen, path, "JSON output")
+    if !err.is_empty() { return move err }
+    let text = json_output(file.text) ?? { return "Invalid JSON input '${file.path}'." }
+    outputs.push(Artifact { path: move path, text: move text })
+    ""
+}
+
+priv fn plan_declaration_output(program: Program, config: ProjectConfig, file: SourceFile,
+    root_dir: str, decl_out: str, mut result: Checked, mut seen: Set<str>, mut outputs: Vec<Artifact>) -> str {
+    let path = output_path(config, file.path, true) ?? {
+        return "Cannot emit declarations outside the configured source root for '${file.path}'."
+    }
+    let err = claim_output_path(program, mut seen, path, "declaration")
+    if !err.is_empty() { return move err }
+    let declaration = std.mem.take(mut result.declaration) ?? {
+        return "Cannot emit a declaration for '${file.path}'."
+    }
+    if config.declaration_map {
+        let map_path = "$path.map"
+        let map_err = claim_output_path(program, mut seen, map_path, "map")
+        if !map_err.is_empty() { return move map_err }
+        let json = map_document(file, path, declaration.mappings, false, config.source_root, root_dir)
+        declaration.text.push("//# sourceMappingURL=${map_url(map_path, config.map_root, decl_out)}")
+        outputs.push(Artifact { path: move map_path, text: move json })
+    }
+    if config.new_line == "crlf" { declaration.text = apply_crlf(declaration.text) }
+    outputs.push(Artifact { path: move path, text: declaration.text })
+    ""
+}
+
+priv fn plan_js_output(program: Program, config: ProjectConfig, saved: SavedBuild, source_digests: [str],
+    i: u64, mut result: Checked, mut seen: Set<str>, mut outputs: Vec<Artifact>, mut jobs: Vec<EmitJob>) -> str {
+    let file = program.files[i]
+    let commonjs = file_is_commonjs(file.path, config.module_kind, program.manifests)
+    let path = output_path(config, file.path) ?? {
+        return "Cannot emit '${file.path}' outside the configured source root."
+    }
+    let err = claim_output_path(program, mut seen, path, "output")
+    if !err.is_empty() { return move err }
+    if config.source_map {
+        let map_err = claim_output_path(program, mut seen, "$path.map", "map")
+        if !map_err.is_empty() { return move map_err }
+    }
+    result.facts.preserve_enums = config.preserve_const_enums
+    let linked = !result.facts.values.is_empty() || !result.facts.erased_exports.is_empty() ||
+        !result.facts.erased_aliases.is_empty()
+    if !linked && !saved.outputs.is_empty() {
+        let digest = if i < source_digests.len() { source_digests[i].clone() } else { fingerprint(file.text) }
+        if reuse_javascript(saved, file.path, digest, path, config.source_map, mut outputs) { return "" }
+    }
+    let slot_map: u64 = 0
+    let has_map = config.source_map && !config.inline_map
+    if has_map {
+        slot_map = outputs.len()
+        outputs.push(Artifact { path: "$path.map", text: "" })
+    }
+    let slot_js = outputs.len()
+    outputs.push(Artifact { path: path.clone(), text: "", linked })
+    jobs.push(EmitJob { file_index: i, path: move path, commonjs, linked, has_map, slot_js, slot_map })
+    ""
+}
+
 // Compute all outputs before creating directories or writing files. A later
 // unsupported transform cannot leave a partially emitted project behind.
 priv fn project_artifacts(program: Program, config: ProjectConfig, saved: SavedBuild, source_digests: [str], mut results: Vec<Checked>, mut outputs: Vec<Artifact>, parallel: bool = true) -> str
     needs { std.tasks.Tasks } {
     let seen: Set<str> = Set.new()
     let maps = config.source_map || config.inline_map
-    let root_dir = if config.root_dir.is_empty() { config.directory.clone() } else { config.root_dir.clone() }
+    let root_dir = project_root_dir(config)
     let decl_out = if config.declaration_dir.is_empty() { config.out_dir.clone() } else { config.declaration_dir.clone() }
     let jsx = JsxEmit { mode: config.jsx.clone(), import_source: config.jsx_import_source.clone(), factory: config.jsx_factory.clone(), fragment: config.jsx_fragment.clone() }
     let jobs: Vec<EmitJob> = []
@@ -199,68 +281,17 @@ priv fn project_artifacts(program: Program, config: ProjectConfig, saved: SavedB
         let file = program.files[i]
         if skip_output(file) { continue }
         if file.path.ends_with(".json") {
-            if config.declaration_only { continue }
-            let path = output_path(config,file.path) ?? { return "Cannot emit JSON for '${file.path}'." }
-            if path == file.path { continue }
-            if program.paths.contains(path) || !seen.insert(path.clone()) {
-                return "Refusing to overwrite an input or duplicate JSON output at '$path'."
-            }
-            let text = json_output(file.text) ?? { return "Invalid JSON input '${file.path}'." }
-            outputs.push(Artifact { path: move path, text: move text })
+            let err = plan_json_output(program, config, file, mut seen, mut outputs)
+            if !err.is_empty() { return move err }
             continue
         }
         if config.declaration {
-            let path = output_path(config, file.path, true) ?? {
-                return "Cannot emit declarations outside the configured source root for '${file.path}'."
-            }
-            if program.paths.contains(path) || !seen.insert(path.clone()) {
-                return "Refusing to overwrite an input or duplicate declaration at '$path'."
-            }
-            let declaration = std.mem.take(mut results[i].declaration) ?? {
-                return "Cannot emit a declaration for '${file.path}'."
-            }
-            if config.declaration_map {
-                let map_path = "$path.map"
-                if program.paths.contains(map_path) || !seen.insert(map_path.clone()) {
-                    return "Refusing to overwrite an input or duplicate map at '$map_path'."
-                }
-                let json = map_document(file, path, declaration.mappings, false, config.source_root, root_dir)
-                declaration.text.push("//# sourceMappingURL=${map_url(map_path, config.map_root, decl_out)}")
-                outputs.push(Artifact { path: move map_path, text: move json })
-            }
-            if config.new_line == "crlf" { declaration.text = apply_crlf(declaration.text) }
-            outputs.push(Artifact { path: move path, text: declaration.text })
+            let err = plan_declaration_output(program, config, file, root_dir, decl_out, mut results[i], mut seen, mut outputs)
+            if !err.is_empty() { return move err }
             if config.declaration_only { continue }
         }
-        let commonjs = file_is_commonjs(file.path, config.module_kind, program.manifests)
-        let path = output_path(config, file.path) ?? {
-            return "Cannot emit '${file.path}' outside the configured source root."
-        }
-        if program.paths.contains(path) || !seen.insert(path.clone()) {
-            return "Refusing to overwrite an input or duplicate output at '$path'."
-        }
-        if config.source_map {
-            let map_path = "$path.map"
-            if program.paths.contains(map_path) || !seen.insert(map_path.clone()) {
-                return "Refusing to overwrite an input or duplicate map at '$map_path'."
-            }
-        }
-        results[i].facts.preserve_enums = config.preserve_const_enums
-        let linked = !results[i].facts.values.is_empty() || !results[i].facts.erased_exports.is_empty() ||
-            !results[i].facts.erased_aliases.is_empty()
-        if !linked && !saved.outputs.is_empty() {
-            let digest = if i < source_digests.len() { source_digests[i].clone() } else { fingerprint(file.text) }
-            if reuse_javascript(saved, file.path, digest, path, config.source_map, mut outputs) { continue }
-        }
-        let slot_map: u64 = 0
-        let has_map = config.source_map && !config.inline_map
-        if has_map {
-            slot_map = outputs.len()
-            outputs.push(Artifact { path: "$path.map", text: "" })
-        }
-        let slot_js = outputs.len()
-        outputs.push(Artifact { path: path.clone(), text: "", linked })
-        jobs.push(EmitJob { file_index: i, path: move path, commonjs, linked, has_map, slot_js, slot_map })
+        let err = plan_js_output(program, config, saved, source_digests, i, mut results[i], mut seen, mut outputs, mut jobs)
+        if !err.is_empty() { return move err }
     }
     if jobs.is_empty() { return "" }
     let emitted = if parallel && jobs.len() >= 4 {

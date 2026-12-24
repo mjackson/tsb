@@ -59,6 +59,29 @@ priv fn collect_export_binding_names(source: str, n: Node, mut out: Vec<str>) fa
     }
 }
 
+priv fn bind_import_group(mut state: CommonJS, b: Bindings, source: str, group: Node,
+    name: str, interop_default: bool, plan: Transform, mut locals: str) -> bool {
+    if group.kind == .NamedImports {
+        let kept = false
+        for item in group.children {
+            if item.operator == .Type || item.children.is_empty() { continue }
+            let local = item.children[item.children.len() - 1]
+            let key = std.json.encode(spelling(source, item.children[0]))
+            if import_binding(mut state, b, source, local, "$name[$key]", plan, mut locals) { kept = true }
+        }
+        return kept
+    }
+    if group.kind == .NamespaceImport {
+        return import_binding(mut state, b, source, group.children[0], name.clone(), plan, mut locals)
+    }
+    if group.kind == .Identifier {
+        let access = if interop_default { "$name.default" }
+            else { "($name && $name.__esModule ? $name.default : $name)" }
+        return import_binding(mut state, b, source, group, move access, plan, mut locals)
+    }
+    false
+}
+
 priv fn require_import(mut state: CommonJS, mut plan: Transform, b: Bindings, source: str, n: Node,
     downlevel: DownlevelOptions, rewrite_extensions: bool) -> str fails { Unsupported } {
     if n.children.is_empty() { fail Unsupported { at: n.start } }
@@ -69,8 +92,6 @@ priv fn require_import(mut state: CommonJS, mut plan: Transform, b: Bindings, so
     if clause.kind == .StringLiteral { return "require($path);" }
     if clause.operator == .Type { return "" }
     let name = module_temp(mut state, source)
-    let keep = false
-    let locals = ""
     let has_default = false
     let has_namespace = false
     let has_named = false
@@ -81,21 +102,10 @@ priv fn require_import(mut state: CommonJS, mut plan: Transform, b: Bindings, so
     }
     let use_star = downlevel.es_module_interop && (has_namespace || (has_default && has_named))
     let use_default = downlevel.es_module_interop && has_default && !use_star
+    let keep = false
+    let locals = ""
     for group in clause.children {
-        if group.kind == .NamedImports {
-            for item in group.children {
-                if item.operator == .Type || item.children.is_empty() { continue }
-                let local = item.children[item.children.len()-1]
-                let key = std.json.encode(spelling(source,item.children[0]))
-                if import_binding(mut state, b, source, local, "$name[$key]", plan, mut locals) { keep = true }
-            }
-        } else if group.kind == .NamespaceImport {
-            if import_binding(mut state, b, source, group.children[0], name.clone(), plan, mut locals) { keep = true }
-        } else if group.kind == .Identifier {
-            let access = if use_star || use_default { "$name.default" }
-                else { "($name && $name.__esModule ? $name.default : $name)" }
-            if import_binding(mut state, b, source, group, move access, plan, mut locals) { keep = true }
-        }
+        if bind_import_group(mut state, b, source, group, name, use_star || use_default, plan, mut locals) { keep = true }
     }
     if !keep { return if b.javascript { "require($path);" } else { "" } }
     if use_star {
@@ -182,21 +192,52 @@ priv fn publish_declaration(mut state: CommonJS, source: str, n: Node, preserve_
     }
 }
 
-priv fn commonjs_edits(mut plan: Transform, source: str, root: Node, b: Bindings, facts: EmitFacts,
-    downlevel: DownlevelOptions = DownlevelOptions {}, rewrite_extensions: bool = false) fails { Unsupported } {
-    if !module_source(root) { return }
-    let state = CommonJS { used: runtime_uses(plan, source, b) }
+priv fn collect_commonjs_export_uses(mut state: CommonJS, source: str, root: Node, b: Bindings, facts: EmitFacts) -> bool {
     let assigned = false
     for n in root.children {
         if n.kind == .ExportAssignment && n.operator == .ExportEquals { assigned = true }
-        if n.kind != .ExportDeclaration || n.operator == .Type || has_child(n,.StringLiteral) { continue }
+        if n.kind != .ExportDeclaration || n.operator == .Type || has_child(n, .StringLiteral) { continue }
         for group in n.children {
             for item in group.children {
-                if item.operator != .Type && !item.children.is_empty() && !erased_enum_export(facts,source,item) { state.used.insert(runtime_symbol(b,source,item.children[0])) }
+                if item.operator != .Type && !item.children.is_empty() && !erased_enum_export(facts, source, item) {
+                    state.used.insert(runtime_symbol(b, source, item.children[0]))
+                }
             }
         }
     }
-    if !assigned { state.header.push("Object.defineProperty(exports, \"__esModule\", { value: true });\n") }
+    assigned
+}
+
+priv fn rewrite_commonjs_import_equals(mut state: CommonJS, source: str, n: Node, facts: EmitFacts, rewrite_extensions: bool) {
+    if facts.erased_aliases.contains(n.start) { return }
+    let local = spelling(source, n.children[name_index(n)])
+    let ref = n.children[n.children.len() - 1]
+    let rhs = if rewrite_extensions && ref.kind == .ExternalModuleReference && !ref.children.is_empty() && ref.children[0].kind == .StringLiteral {
+        "require(${commonjs_specifier(source, ref.children[0], true)})"
+    } else { source[ref.start..ref.span.end].clone() }
+    state.edits.push(Edit { start: n.start, end: n.span.end, replacement: "const $local = $rhs;" })
+    if has_child(n, .ExportKeyword) { expose(mut state, local, local) }
+}
+
+priv fn rewrite_commonjs_references(mut state: CommonJS, plan: Transform, source: str, b: Bindings) {
+    for r in b.references {
+        let start = r.span.start.to_u64()
+        let end = r.span.end.to_u64()
+        if r.meaning.to_u64() != VALUES || r.symbol == 0 || erased_at(plan.edits, start) { continue }
+        let .Some(access) = state.imports.get_view(r.symbol.to_u64()) else { continue }
+        // A bare imported call must not receive the exports object as this.
+        let prefix = if plan.shorthand.contains(start) { "${source[start..end]}: " } else { "" }
+        state.edits.push(Edit { start, end, replacement: "${prefix}(0, $access)" })
+    }
+}
+
+priv fn commonjs_edits(mut plan: Transform, source: str, root: Node, b: Bindings, facts: EmitFacts,
+    downlevel: DownlevelOptions = DownlevelOptions {}, rewrite_extensions: bool = false) fails { Unsupported } {
+    if !module_source(root) { return }
+    let state = CommonJS { used: runtime_uses(plan, b) }
+    if !collect_commonjs_export_uses(mut state, source, root, b, facts) {
+        state.header.push("Object.defineProperty(exports, \"__esModule\", { value: true });\n")
+    }
     for n in root.children {
         if n.kind != .ImportDeclaration { continue }
         let replacement = require_import(mut state, mut plan, b, source, n, downlevel, rewrite_extensions)?
@@ -210,28 +251,12 @@ priv fn commonjs_edits(mut plan: Transform, source: str, root: Node, b: Bindings
             let target = if n.operator == .ExportEquals { "module.exports" } else { "exports.default" }
             state.edits.push(Edit { start: n.start, end: n.children[0].start, replacement: "$target = " })
         } else if n.kind == .ImportEqualsDeclaration {
-            if facts.erased_aliases.contains(n.start) { continue }
-            let key = n.children[name_index(n)]
-            let local = spelling(source,key)
-            let ref = n.children[n.children.len()-1]
-            let rhs = if rewrite_extensions && ref.kind == .ExternalModuleReference && !ref.children.is_empty() && ref.children[0].kind == .StringLiteral {
-                "require(${commonjs_specifier(source, ref.children[0], true)})"
-            } else { source[ref.start..ref.span.end].clone() }
-            state.edits.push(Edit { start: n.start, end: n.span.end, replacement: "const $local = $rhs;" })
-            if has_child(n,.ExportKeyword) { expose(mut state,local,local) }
-        } else if n.kind != .EnumDeclaration || facts.preserve_enums || !has_child(n,.ConstKeyword) {
+            rewrite_commonjs_import_equals(mut state, source, n, facts, rewrite_extensions)
+        } else if n.kind != .EnumDeclaration || facts.preserve_enums || !has_child(n, .ConstKeyword) {
             publish_declaration(mut state, source, n, facts.preserve_enums)?
         }
     }
-    for r in b.references {
-        let start = r.span.start.to_u64()
-        let end = r.span.end.to_u64()
-        if r.meaning.to_u64() != VALUES || r.symbol == 0 || erased_at(plan.edits,start) { continue }
-        let .Some(access) = state.imports.get_view(r.symbol.to_u64()) else { continue }
-        // A bare imported call must not receive the exports object as this.
-        let prefix = if plan.shorthand.contains(start) { "${source[start..end]}: " } else { "" }
-        state.edits.push(Edit { start, end, replacement: "${prefix}(0, $access)" })
-    }
+    rewrite_commonjs_references(mut state, plan, source, b)
     plan.header = state.header
     for edit in move state.edits { plan.edits.push(move edit) }
     plan.has_module_syntax = true

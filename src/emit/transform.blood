@@ -30,6 +30,81 @@ priv fn erase(mut plan: Transform, start: u64, end: u64) {
     if end > start { plan.edits.push(Edit { start, end }) }
 }
 
+priv fn is_word_byte(b: u8) -> bool {
+    b >= 128 || ascii_start(b) || digit(b)
+}
+
+priv fn needs_erase_space(source: str, start: u64, end: u64, min_start: u64, max_end: u64) -> bool {
+    start > min_start && end < max_end && is_word_byte(source.byte(start - 1)) && is_word_byte(source.byte(end))
+}
+
+@derive(Copy)
+priv enum TypeNodeAction {
+    Continue,
+    Skip,
+    PushChild(u64),
+}
+
+priv fn erase_type_node(mut plan: Transform, source: str, n: Node) -> TypeNodeAction {
+    match n.kind {
+        .Parameter => if erase_parameter(mut plan, source, n) { .Skip } else { .Continue },
+        .NonNullExpression | .AsExpression | .SatisfiesExpression => {
+            erase(mut plan, n.children[0].span.end, n.span.end)
+            .PushChild(0)
+        },
+        .TypeAssertionExpression => {
+            erase(mut plan, n.start, n.children[1].span.start)
+            .PushChild(1)
+        },
+        .HeritageClause if n.operator == .Implements => {
+            erase(mut plan, n.start, n.span.end)
+            .Skip
+        },
+        .PublicKeyword | .PrivateKeyword | .ProtectedKeyword | .ReadonlyKeyword |
+        .OverrideKeyword | .AbstractKeyword => {
+            erase(mut plan, n.start, n.span.end)
+            .Skip
+        },
+        _ => .Continue,
+    }
+}
+
+priv fn erase_type_child(mut plan: Transform, source: str, parent: Node, mut i: u64,
+    lower_jsx: bool, strict_colon: bool) -> bool fails { Unsupported } {
+    let child = parent.children[i]
+    if child.kind == .TypeParameter {
+        while i < parent.children.len() && parent.children[i].kind == .TypeParameter { i += 1 }
+        erase_angles(mut plan, source, child, parent.children[i - 1])?
+        return true
+    }
+    if lower_jsx && parent.kind is .JsxOpeningElement | .JsxSelfClosingElement && annotation_node(child.kind) {
+        i += 1
+        return true
+    }
+    if annotation_node(child.kind) {
+        if parent.kind is .CallExpression | .NewExpression | .ExpressionWithTypeArguments |
+            .TaggedTemplateExpression | .JsxOpeningElement | .JsxSelfClosingElement {
+            while i < parent.children.len() && annotation_node(parent.children[i].kind) { i += 1 }
+            erase_angles(mut plan, source, child, parent.children[i - 1])?
+            return true
+        }
+        if child.span.start == 0 || peek(source, child.span.start - 1) != ':' {
+            if strict_colon { fail Unsupported { at: child.start } }
+        } else {
+            erase(mut plan, child.span.start - 1, child.span.end)
+        }
+        i += 1
+        return true
+    }
+    if child.kind is .QuestionToken | .ExclamationToken &&
+        parent.kind is .Parameter | .PropertyDeclaration | .VariableDeclaration | .MethodDeclaration {
+        erase(mut plan, child.start, child.span.end)
+        i += 1
+        return true
+    }
+    false
+}
+
 priv fn erase_angles(mut plan: Transform, source: str, first: Node, last: Node) fails { Unsupported } {
     let start = first.span.start
     if start == 0 || peek(source, start-1) != '<' { fail Unsupported { at: first.start } }
@@ -64,17 +139,83 @@ priv fn type_only_statement(n: Node, preserve_enums: bool = true) -> bool {
     false
 }
 
+priv fn namespace_import_alias(mut plan: Transform, source: str, owner: str, child: Node, exported: bool) fails { Unsupported } {
+    let idx = name_index(child)
+    if idx + 1 >= child.children.len() || child.children[idx + 1].kind == .ExternalModuleReference {
+        fail Unsupported { at: child.start }
+    }
+    let name = spelling(source, child.children[idx])
+    let target = child.children[idx + 1]
+    let prefix = if exported { "$owner.$name = " } else { "var $name = " }
+    plan.edits.push(Edit { start: child.start, end: target.start, replacement: move prefix })
+    if child.span.end == target.span.end {
+        plan.edits.push(Edit { start: child.span.end, end: child.span.end, replacement: ";" })
+    }
+}
+
+priv fn transform_block_child(mut plan: Transform, mut ns: NamespaceEmit, mut enums: EnumScope,
+    source: str, parent: Node, child: Node, owner: str, merges: bool, commonjs: bool) -> Option<Vec<view Node>> from { child } fails { Unsupported } {
+    let exported = has_child(child, .ExportKeyword)
+    if child.kind == .ModuleDeclaration {
+        let body = namespace_body(mut plan, mut ns, source, child, owner, mut enums, commonjs)?
+        let visit: Vec<view Node> = [body]
+        return .Some(move visit)
+    }
+    if child.kind == .EnumDeclaration {
+        let dynamic = enum_edits(mut plan, mut enums, source, child, owner, commonjs)?
+        let visit: Vec<view Node> = []
+        if !dynamic.is_empty() {
+            ns.receivers.insert(child.span.start, spelling(source, child.children[name_index(child)]))
+            for idx in dynamic {
+                let item: view Node = child.children[idx]
+                let rhs: view Node = item.children[1]
+                visit.push(rhs)
+            }
+        }
+        if exported && owner.is_empty() { plan.has_module_syntax = true }
+        return .Some(move visit)
+    }
+    if parent.kind == .SourceFile && exported { plan.has_module_syntax = true }
+    if merges && child.kind is .ClassDeclaration | .FunctionDeclaration {
+        let idx = name_index(child)
+        if idx < child.children.len() { enums.declared.insert(spelling(source, child.children[idx])) }
+        if !owner.is_empty() && exported { namespace_publish(mut plan, source, owner, child)? }
+    }
+    if !owner.is_empty() && exported && child.kind == .VariableStatement {
+        namespace_variables(mut plan, source, owner, child)?
+        let visit: Vec<view Node> = []
+        for k in 0..child.children.len() {
+            let list: view Node = child.children[k]
+            if list.kind != .VariableDeclarationList { continue }
+            for j in 0..list.children.len() {
+                let decl: view Node = list.children[j]
+                if decl.operator == .Equals { visit.push(decl) }
+            }
+        }
+        return .Some(move visit)
+    }
+    if !owner.is_empty() && child.kind == .ImportEqualsDeclaration {
+        namespace_import_alias(mut plan, source, owner, child, exported)?
+        return .Some([])
+    }
+    if !owner.is_empty() && child.kind is .ImportDeclaration | .ExportDeclaration {
+        fail Unsupported { at: child.start }
+    }
+    .None
+}
+
 priv fn transforms(source: str, root: Node, bindings: Bindings, jsx: JsxEmit, commonjs: bool, facts: EmitFacts,
     downlevel: DownlevelOptions = DownlevelOptions {}, rewrite_extensions: bool = false) -> Transform fails { Unsupported } {
     let plan = Transform {}
     let ns = NamespaceEmit {}
+    let lower_jsx = lowers_jsx(jsx.mode)
     let pending: Vec<view Node> = []
     let first: view Node = root
     pending.push(first)
     while !pending.is_empty() {
         let n = pending.pop() ?? { break }
         if plan.erased_nodes.contains(n.start) { continue }
-        if (jsx.mode == "react" || jsx.mode == "react-jsx" || jsx.mode == "react-jsxdev") && n.kind is .JsxElement | .JsxFragment | .JsxSelfClosingElement {
+        if lower_jsx && n.kind is .JsxElement | .JsxFragment | .JsxSelfClosingElement {
             jsx_edits(mut plan, source, n, jsx)?
         }
         if (commonjs || !ns.receivers.is_empty()) && n.kind == .ShorthandPropertyAssignment && !n.children.is_empty() {
@@ -110,7 +251,7 @@ priv fn transforms(source: str, root: Node, bindings: Bindings, jsx: JsxEmit, co
             .ClassDeclaration | .ClassExpression => {
                 skipped_children = class_downlevel_edits(mut plan, source, n, jsx, downlevel)?
             },
-            .ImportDeclaration | .ExportDeclaration => continue,
+            .ImportDeclaration | .ExportDeclaration | .Decorator => continue,
             .ImportEqualsDeclaration => {
                 if commonjs { continue }
                 let js = internal_alias(source, n)?
@@ -118,143 +259,45 @@ priv fn transforms(source: str, root: Node, bindings: Bindings, jsx: JsxEmit, co
                 plan.edits.push(Edit { start: n.start, end: n.span.end, replacement: move js })
                 continue
             },
-            .Decorator => continue,
-            .EnumDeclaration | .ModuleDeclaration |
-            .AccessorKeyword => fail Unsupported { at: n.start },
+            .EnumDeclaration | .ModuleDeclaration | .AccessorKeyword => fail Unsupported { at: n.start },
             .ExportAssignment => {
                 if !commonjs && n.operator == .ExportEquals { fail Unsupported { at: n.start } }
                 plan.has_module_syntax = true
             },
-            .VariableDeclarationList => {},
-            .Parameter => {
-                if erase_parameter(mut plan, source, n) { continue }
+            _ => match erase_type_node(mut plan, source, n) {
+                .Skip => continue,
+                .PushChild(idx) => {
+                    let inner: view Node = n.children[idx]
+                    pending.push(inner)
+                    continue
+                },
+                .Continue => {},
             },
-            .NonNullExpression | .AsExpression | .SatisfiesExpression => {
-                erase(mut plan, n.children[0].span.end, n.span.end)
-                let inner: view Node = n.children[0]
-                pending.push(inner)
-                continue
-            },
-            .TypeAssertionExpression => {
-                erase(mut plan, n.start, n.children[1].span.start)
-                let inner: view Node = n.children[1]
-                pending.push(inner)
-                continue
-            },
-            .HeritageClause if n.operator == .Implements => {
-                erase(mut plan, n.start, n.span.end)
-                continue
-            },
-            .PublicKeyword | .PrivateKeyword | .ProtectedKeyword | .ReadonlyKeyword |
-            .OverrideKeyword | .AbstractKeyword => {
-                erase(mut plan, n.start, n.span.end)
-                continue
-            },
-            _ => {},
         }
+        let is_block = n.kind is .SourceFile | .ModuleBlock
         let enums = EnumScope {}
         let merges = n.kind == .ModuleBlock || (n.kind == .SourceFile && has_child(n, .ModuleDeclaration))
         let owner = if n.kind == .ModuleBlock { ns.bodies.lookup(n.start) ?? "" } else { "" }
         let i: u64 = 0
         while i < n.children.len() {
-            if skipped_children.contains(i) {
-                i += 1
-                continue
-            }
+            if skipped_children.contains(i) { i += 1; continue }
             let child: view Node = n.children[i]
             if parameter_property(child) && n.kind != .Constructor { fail Unsupported { at: child.start } }
-            if child.kind == .ImportEqualsDeclaration && facts.erased_aliases.contains(child.start) {
-                erase(mut plan,child.start,child.span.end)
-                i += 1
-                continue
-            }
-            if child.kind == .EnumDeclaration && has_child(child,.ConstKeyword) && !facts.preserve_enums {
-                erase(mut plan,child.start,child.span.end)
-                i += 1
-                continue
-            }
-            if n.kind is .SourceFile | .ModuleBlock && !type_only_statement(child,facts.preserve_enums) {
-                let exported = has_child(child, .ExportKeyword)
-                if child.kind == .ModuleDeclaration {
-                    let body = namespace_body(mut plan, mut ns, source, child, owner, mut enums, commonjs)?
-                    pending.push(body)
-                    i += 1
-                    continue
-                }
-                if child.kind == .EnumDeclaration {
-                    let dynamic = enum_edits(mut plan, mut enums, source, child, owner, commonjs)?
-                    if !dynamic.is_empty() {
-                        ns.receivers.insert(child.span.start, spelling(source, child.children[name_index(child)]))
-                        for idx in dynamic {
-                            let item: view Node = child.children[idx]
-                            let rhs: view Node = item.children[1]
-                            pending.push(rhs)
-                        }
-                    }
-                    if exported && owner.is_empty() { plan.has_module_syntax = true }
-                    i += 1
-                    continue
-                }
-                if n.kind == .SourceFile && exported { plan.has_module_syntax = true }
-                if merges && child.kind is .ClassDeclaration | .FunctionDeclaration {
-                    let idx = name_index(child)
-                    if idx < child.children.len() { enums.declared.insert(spelling(source, child.children[idx])) }
-                    if !owner.is_empty() && exported { namespace_publish(mut plan, source, owner, child)? }
-                }
-                if !owner.is_empty() && exported && child.kind == .VariableStatement {
-                    namespace_variables(mut plan, source, owner, child)?
-                    for k in 0..child.children.len() {
-                        let list: view Node = child.children[k]
-                        if list.kind != .VariableDeclarationList { continue }
-                        for j in 0..list.children.len() {
-                            let decl: view Node = list.children[j]
-                            if decl.operator == .Equals { pending.push(decl) }
-                        }
-                    }
-                    i += 1
-                    continue
-                }
-                if !owner.is_empty() && child.kind == .ImportEqualsDeclaration {
-                    let idx = name_index(child)
-                    if idx+1 >= child.children.len() || child.children[idx+1].kind == .ExternalModuleReference {
-                        fail Unsupported { at: child.start }
-                    }
-                    let name = spelling(source,child.children[idx])
-                    let target = child.children[idx+1]
-                    let prefix = if exported { "$owner.$name = " } else { "var $name = " }
-                    plan.edits.push(Edit { start: child.start, end: target.start, replacement: move prefix })
-                    if child.span.end == target.span.end {
-                        plan.edits.push(Edit { start: child.span.end, end: child.span.end, replacement: ";" })
-                    }
-                    i += 1
-                    continue
-                }
-                if !owner.is_empty() && child.kind is .ImportDeclaration | .ExportDeclaration {
-                    fail Unsupported { at: child.start }
-                }
-            }
-            if child.kind == .TypeParameter {
-                while i < n.children.len() && n.children[i].kind == .TypeParameter { i += 1 }
-                erase_angles(mut plan, source, child, n.children[i-1])?
-                continue
-            }
-            if (jsx.mode == "react" || jsx.mode == "react-jsx" || jsx.mode == "react-jsxdev") && n.kind is .JsxOpeningElement | .JsxSelfClosingElement &&
-                annotation_node(child.kind) { i += 1; continue }
-            if annotation_node(child.kind) {
-                if n.kind is .CallExpression | .NewExpression | .ExpressionWithTypeArguments | .TaggedTemplateExpression |
-                    .JsxOpeningElement | .JsxSelfClosingElement {
-                    while i < n.children.len() && annotation_node(n.children[i].kind) { i += 1 }
-                    erase_angles(mut plan, source, child, n.children[i-1])?
-                    continue
-                }
-                if child.span.start == 0 || peek(source, child.span.start-1) != ':' {
-                    fail Unsupported { at: child.start }
-                }
-                erase(mut plan, child.span.start-1, child.span.end)
-            } else if child.kind is .QuestionToken | .ExclamationToken &&
-                n.kind is .Parameter | .PropertyDeclaration | .VariableDeclaration | .MethodDeclaration {
+            if (child.kind == .ImportEqualsDeclaration && facts.erased_aliases.contains(child.start)) ||
+                (child.kind == .EnumDeclaration && has_child(child, .ConstKeyword) && !facts.preserve_enums) {
                 erase(mut plan, child.start, child.span.end)
-            } else { pending.push(child) }
+                i += 1
+                continue
+            }
+            if is_block && !type_only_statement(child, facts.preserve_enums) {
+                if transform_block_child(mut plan, mut ns, mut enums, source, n, child, owner, merges, commonjs)? is .Some(visit) {
+                    for item in move visit { pending.push(move item) }
+                    i += 1
+                    continue
+                }
+            }
+            if erase_type_child(mut plan, source, n, mut i, lower_jsx, true)? { continue }
+            pending.push(child)
             i += 1
         }
     }
