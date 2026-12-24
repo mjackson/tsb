@@ -1,81 +1,104 @@
-# Migrating from `tsc` / `tsgo` to `tsb`
+# Chapter 5: Migrating from `tsc` and `tsgo`
 
-`tsb` is a native TypeScript compiler written in Blood targeting Microsoft
-TypeScript 7.1.2 (`tsgo`) compatibility. It is designed as a drop-in CLI
-compiler for projects, monorepos (`-b`), watch workflows (`-w`), and CI
-pipelines without requiring Node.js or Go at runtime.
+`tsb` is designed as a drop-in replacement for `tsc` and `tsgo`. Most modern
+TypeScript projects switch by replacing the executable name in `package.json`
+and CI scripts.
 
-## Quick start
+## Switching over
 
-Replace `tsc` or `tsgo` with `tsb` in `package.json` scripts or CI:
+Update your scripts from `tsc` or `tsgo` to `tsb`:
 
-```sh
-tsb --noEmit
-tsb -p tsconfig.json
-tsb -b
-tsb -w
+```json
+{
+  "scripts": {
+    "typecheck": "tsb --noEmit",
+    "build": "tsb",
+    "build:all": "tsb -b",
+    "dev": "tsb -w --noEmit"
+  }
+}
 ```
 
-Run `tsb --init` to scaffold a modern `tsconfig.json`, or `tsb --help` to list
-all supported CLI flags.
+Existing `tsconfig.json` features — including `extends` (with package presets
+and `${configDir}`), `paths`, `rootDirs`, `package.json` `exports`/`imports`,
+JSX pragmas, JSDoc checking (`allowJs`/`checkJs`), and strict flags — work with
+no changes.
 
-## Supported `tsconfig.json` and CLI options
+## Options removed in TypeScript 7.0
 
-### Module & resolution
-- `module`: `esnext`, `es2022`, `es2020`, `es2015`, `commonjs`, `node16`, `node18`, `node20`, `nodenext`, `preserve`
-- `moduleResolution`: `bundler`, `node16`, `nodenext`, `node` / `node10`
-- `resolvePackageJsonExports`, `resolvePackageJsonImports`, `customConditions`, `typesVersions`, `paths`, `rootDirs`, `typeRoots`, `types`
-- `esModuleInterop`, `allowSyntheticDefaultImports`, `verbatimModuleSyntax`, `erasableSyntaxOnly`, `isolatedModules`, `moduleDetection` (`auto` | `legacy` | `force`)
-- `allowImportingTsExtensions`, `rewriteRelativeImportExtensions`, `resolveJsonModule`, `allowArbitraryExtensions`, `allowUmdGlobalAccess`, `preserveSymlinks`, `forceConsistentCasingInFileNames`
+Because `tsb` targets TypeScript 7.1.2 compatibility, it diagnoses legacy
+options that were removed in TypeScript 7.0. If you are migrating from
+TypeScript 5.x, update these settings:
 
-### Targets & emit
-- `target`: `es2015`, `es2016`, `es2017`, `es2018`, `es2019`, `es2020`, `es2021`, `es2022`, `es2023`, `es2024`, `es2025`, `es2026`, `esnext`
-- `useDefineForClassFields` (`true` and `false`), class fields, `#private` fields/methods, static blocks, `using`/`await using`, TC39 Stage 3 & `experimentalDecorators`, `emitDecoratorMetadata`, `importHelpers` (`tslib`), `noEmitHelpers`
-- `jsx`: `preserve`, `react`, `react-native`, `react-jsx`, `react-jsxdev`, plus `jsxFactory`, `jsxFragmentFactory`, `jsxImportSource`, and per-file `@jsx`, `@jsxFrag`, `@jsxImportSource`, `@jsxRuntime` pragmas
-- `declaration`, `declarationMap`, `emitDeclarationOnly`, `declarationDir`, `isolatedDeclarations`, `stripInternal`, `preserveConstEnums`
-- `sourceMap`, `inlineSourceMap`, `inlineSources`, `sourceRoot`, `mapRoot`, `removeComments`, `newLine` (`lf` | `crlf`), `noEmit`, `noEmitOnError`
+### Replace `baseUrl` with relative `paths`
 
-### Type checking & strictness
-- `strict`, `strictNullChecks`, `strictFunctionTypes`, `strictBindCallApply`, `strictPropertyInitialization`, `noImplicitAny`, `noImplicitThis`, `useUnknownInCatchVariables`, `alwaysStrict`, `exactOptionalPropertyTypes`
-- `noUncheckedIndexedAccess`, `noImplicitReturns`, `noFallthroughCasesInSwitch`, `noUnusedLocals`, `noUnusedParameters`, `noImplicitOverride`, `noPropertyAccessFromIndexSignature`, `noUncheckedSideEffectImports`, `allowUnusedLabels`, `allowUnreachableCode`
-- `allowJs`, `checkJs`, `// @ts-check`, `// @ts-nocheck`, `// @ts-ignore`, `// @ts-expect-error` (`TS2578`)
-- `lib`, `noLib`, `libReplacement`, `skipLibCheck`, `skipDefaultLibCheck`
+`baseUrl` is removed in TypeScript 7. Express path aliases relative to the
+`tsconfig.json` file instead:
 
-### Ergonomics & diagnostics
-- `-h` / `--help`, `-v` / `--version`, `--init`
-- `@response-file` argument files and space-separated boolean flags (`--strict false`, `--pretty false`)
-- `--pretty` (ANSI colorized source excerpts and squiggles) / `--pretty false` (CI-friendly plain output)
-- `--diagnostics`, `--extendedDiagnostics`, `--explainFiles`, `--listFiles`, `--listEmittedFiles`, `--generateTrace <dir>`, `--showConfig`, `--traceResolution`, `--noErrorTruncation`, `--preserveWatchOutput`
+```json
+// Before
+{
+  "compilerOptions": {
+    "baseUrl": ".",
+    "paths": { "@/*": ["src/*"] }
+  }
+}
 
-### Incremental, watch & solution builds
-- `--incremental`, `composite`, `tsBuildInfoFile` (`.tsbbuildinfo` or `.tsbuildinfo`)
-- `-b` / `--build` with topological wave parallelism, `--force`, `--verbose`, `--dry`, `--clean`, `--stopBuildOnErrors`, `--watch`
-- `-w` / `--watch` powered by native OS notifications (macOS FSEvents, Linux `inotify`+`epoll`) with debounced rebuilds
-
-## TypeScript 7.0 removed options
-
-Matching TypeScript 7 (`tsgo`), `tsb` diagnoses options removed in TS 7.0:
-- `baseUrl` — replace with relative entries in `paths`
-- `target: "es3"` — use `es2015` or newer
-- `moduleResolution: "classic"` — use `bundler`, `nodenext`, or `node16`
-- `outFile`, `out`, `charset`, `keyofStringsOnly`, `noImplicitUseStrict`, `suppressExcessPropertyErrors`, `suppressImplicitAnyIndexErrors`, `importsNotUsedAsValues`, `preserveValueImports`, `prepend`
-
-## Intentional differences & exit codes
-
-- **Exit codes:**
-  - `0` — compilation succeeded with no diagnostics
-  - `1` — CLI usage error, invalid configuration, or I/O failure
-  - `2` — TypeScript syntax or type diagnostics reported
-  - `3` — nesting limit exceeded or unsupported construct encountered
-- **Build info format:** `tsb` uses its own versioned `tsb-build-3` incremental cache format. If a repository runs both `tsc` and `tsb` in the same directory, configure separate `tsBuildInfoFile` paths or keep `tsb`'s default `.tsbbuildinfo` file.
-- **Plain vs pretty output:** `tsb` emits plain diagnostics by default when piped for deterministic log parsing; pass `--pretty` (or `"pretty": true`) to enable colorized excerpts and squiggles.
-- **Standard library discovery:** Packaged binaries automatically locate bundled libraries in `../lib/tsb` relative to the `tsb` executable. Override with `--libDir` or `TSB_LIB_DIR`.
-
-## CI usage
-
-```yaml
-- name: Type-check & build
-  run: tsb -b --pretty false --diagnostics
+// After
+{
+  "compilerOptions": {
+    "paths": { "@/*": ["./src/*"] }
+  }
+}
 ```
 
-For large monorepos, `tsb -b` automatically builds independent project-reference DAG branches in parallel with atomic `.lock` files around build metadata.
+### Update legacy `target` and `moduleResolution`
+
+- Replace `"target": "es3"` with `"es2015"` or newer (`es2022` is a good
+  default).
+- Replace `"moduleResolution": "classic"` with `"bundler"` (for apps built by a
+  bundler) or `"nodenext"` / `"node16"` (for Node.js ESM/CJS packages).
+
+### Other removed options
+
+`outFile`, `out`, `charset`, `keyofStringsOnly`, `noImplicitUseStrict`,
+`suppressExcessPropertyErrors`, `suppressImplicitAnyIndexErrors`,
+`importsNotUsedAsValues` (use `verbatimModuleSyntax`), `preserveValueImports`,
+and `prepend` are no longer accepted.
+
+## Intentional differences
+
+A few behaviors differ intentionally from `tsc`:
+
+- **Incremental cache format:** `tsb` writes its own versioned `tsb-build-3`
+  cache file, defaulting to `.tsbbuildinfo` (or the path set in
+  `tsBuildInfoFile`). If a repository runs both `tsc` and `tsb` side by side in
+  the same directory, give them separate `tsBuildInfoFile` paths or keep
+  `tsb`'s default.
+- **Plain output when piped:** When stdout/stderr is piped (for example in CI
+  or editor log parsers), `tsb` emits plain diagnostics by default for
+  deterministic parsing. Pass `--pretty` (or `"pretty": true`) to force
+  colorized source excerpts and squiggles.
+- **Bundled standard libraries:** Packaged `tsb` binaries automatically load
+  bundled TypeScript 7.1.2 declarations from `../lib/tsb` relative to the
+  binary. Override this location with `--libDir <path>` or the `TSB_LIB_DIR`
+  environment variable if you manage custom library files.
+
+## Exit codes
+
+Scripts and CI jobs can distinguish between configuration problems, TypeScript
+errors, and compiler limits using `tsb`'s exit codes:
+
+| Code | Meaning |
+| ---: | --- |
+| `0` | Compilation succeeded with no diagnostics. |
+| `1` | CLI usage error, invalid `tsconfig.json`, or I/O failure. |
+| `2` | One or more TypeScript syntax or type diagnostics were reported. |
+| `3` | A parser/checker safety limit was hit or an unsupported construct was encountered. |
+
+See [Appendix A: CLI & `tsconfig.json` Reference](reference.md) for the
+complete list of supported options.
+
+---
+
+← Previous: [Chapter 4: Projects, Monorepos & CI](projects.md) · [Table of Contents](../README.md#table-of-contents) · Next: [Chapter 6: How `tsb` Works](design.md) →
