@@ -507,6 +507,15 @@ priv fn compare_types(c: Checker, mut path: Vec<(u64,u64)>, target: u64, source:
         }
         if b.form == .Parameter && b.base == BAD && c.options.strict_nulls { return false }
         if ae.generic_origin != BAD && ae.generic_origin == be.generic_origin && ae.arguments == be.arguments { return true }
+        if a.fields.is_empty() && ae.generic_origin != BAD && ae.generic_origin == be.generic_origin &&
+            ae.arguments.len() == be.arguments.len() && !c.arena[ae.generic_origin].fields.is_empty() {
+            for i in 0..ae.arguments.len() {
+                let aa = ae.arguments[i]
+                if c.arena[aa].form == .Parameter || extra_of(c, underlying(c, aa)).generic_origin == ae.generic_origin { continue }
+                if !compatible(c, mut path, aa, be.arguments[i], next_depth) { return false }
+            }
+            return true
+        }
         if ae.generic_origin != BAD && ae.generic_origin == be.generic_origin && ae.arguments.len() == 1 && be.arguments.len() == 1 &&
             (c.arena[ae.generic_origin].name == "Promise" || c.arena[ae.generic_origin].name == "PromiseLike") {
             return compatible(c, mut path, ae.arguments[0], be.arguments[0], next_depth)
@@ -678,11 +687,12 @@ priv fn current_record(mut c: Checker, id: u64) -> u64 {
 // Instantiate a type without modifying the declaration shared by other calls.
 priv fn substitute(mut c: Checker, id: u64, args: Map<u64,u64>, depth: u64) -> u64 {
     if id <= OBJECT || args.is_empty() { return id }
-    if args.lookup(id) is .Some(actual) { return actual }
+    let form = c.arena[id].form
+    if form is .Parameter | .SelfType { return args.lookup(id) ?? id }
     let memo: Map<u64,u64> = Map.new()
     // Cache only complete outer substitutions. Nested substitutions depend
     // on the recursion path in memo.
-    if depth == 0 && c.arena[id].form == .Record {
+    if depth == 0 && (form == .Record || (form == .Alias && c.arena[id].base != BAD && !c.saw_uncompleted_alias)) {
         let te = extra_of(c, id)
         if args.len() == 1 {
             let param = if te.generics.len() == 1 { te.generics[0] }
@@ -690,10 +700,13 @@ priv fn substitute(mut c: Checker, id: u64, args: Map<u64,u64>, depth: u64) -> u
             if param != BAD && args.lookup(param) is .Some(value) {
                 if c.instances.lookup((id,value)) is .Some(prior) { return prior }
                 let result = instantiate(mut c, id, args, mut memo, depth)
-                c.instances.insert((id,value), result)
+                if !c.instantiation_overflow && !c.saw_uncompleted_alias &&
+                    (form != .Record || !c.arena[id].fields.is_empty()) {
+                    cache_instance(mut c, id, value, result)
+                }
                 return result
             }
-        } else if args.len() > 1 && !c.arena[id].fields.is_empty() {
+        } else if args.len() > 1 && (form == .Alias || !c.arena[id].fields.is_empty()) {
             let params = if !te.generics.is_empty() { te.generics.clone() } else { te.arguments.clone() }
             if !params.is_empty() && params.len() == args.len() {
                 let all_present = for p in params { if !args.contains(p) { break false } } else { true }
@@ -703,7 +716,9 @@ priv fn substitute(mut c: Checker, id: u64, args: Map<u64,u64>, depth: u64) -> u
                     for p in params { key.push(args.lookup(p) ?? p) }
                     if c.multi_instances.lookup(key.clone()) is .Some(prior) { return prior }
                     let result = instantiate(mut c, id, args, mut memo, depth)
-                    c.multi_instances.insert(move key, result)
+                    if !c.instantiation_overflow && !c.saw_uncompleted_alias {
+                        cache_multi_instance(mut c, id, move key, result)
+                    }
                     return result
                 }
             }
@@ -713,33 +728,109 @@ priv fn substitute(mut c: Checker, id: u64, args: Map<u64,u64>, depth: u64) -> u
 }
 
 priv fn instantiate(mut c: Checker, id: u64, args: Map<u64,u64>, mut memo: Map<u64,u64>, depth: u64) -> u64 {
-    if args.lookup(id) is .Some(actual) { return actual }
     if id <= OBJECT || args.len() == 0 { return id }
-    if depth > 12 { return id }
     let tag = c.arena[id].form
+    if tag is .Parameter | .SelfType {
+        if args.lookup(id) is .Some(actual) { return actual }
+        if memo.lookup(id) is .Some(prior) { return prior }
+        return id
+    }
+    if tag is .Literal | .Enum | .ClassValue | .Namespace { return id }
+    if depth > 12 { return id }
     if memo.lookup(id) is .Some(prior) { return prior }
-    if tag is .SelfType | .Parameter | .Literal | .Enum | .ClassValue | .Namespace { return id }
+    if tag == .Array {
+        let base = c.arena[id].base
+        let nb = instantiate(mut c, base, args, mut memo, depth + 1)
+        if nb == base {
+            memo.insert(id, id)
+            return id
+        }
+        let ro = c.arena[id].readonly_collection
+        let out = add_type(mut c, Type { form: .Array, base: nb, readonly_collection: ro })
+        memo.insert(id, out)
+        return out
+    }
+    if tag is .Union | .Intersection {
+        let count = c.arena[id].parts.len()
+        let new_parts: Vec<u64> = Vec.with_capacity(count)
+        let changed = false
+        for i in 0..count {
+            let p = c.arena[id].parts[i]
+            let np = instantiate(mut c, p, args, mut memo, depth + 1)
+            if np != p { changed = true }
+            new_parts.push(np)
+        }
+        if !changed {
+            memo.insert(id, id)
+            return id
+        }
+        let out: u64 = if tag == .Union {
+            union_of(mut c, new_parts)
+        } else {
+            simplify_intersection(c, mut new_parts)
+            if new_parts.len() == 1 {
+                new_parts[0]
+            } else if new_parts.len() == 2 && (same_type(c, new_parts[0], new_parts[1]) || (new_parts[1] == STRING && accepts(c, new_parts[1], new_parts[0]))) {
+                new_parts[0]
+            } else if new_parts.len() == 2 && new_parts[0] == STRING && accepts(c, new_parts[0], new_parts[1]) {
+                new_parts[1]
+            } else {
+                add_type(mut c, Type { form: .Intersection, parts: move new_parts })
+            }
+        }
+        memo.insert(id, out)
+        return out
+    }
     let te0 = extra_of(c, id)
     if tag == .Record && te0.generics.is_empty() &&
         te0.generic_origin == 0 && !c.arena[id].name.is_empty() { return id }
     if (te0.generic_origin != BAD ||
-        tag is .Array | .Tuple | .Function | .Union ||
+        tag is .Tuple | .Function | .Alias ||
         (tag == .Record && te0.self_id == BAD && te0.generics.is_empty() && te0.bases.is_empty())) &&
-        unchanged_argument(c, id, args, memo, 0) { return id }
+        unchanged_argument(c, id, args, memo, 0) {
+        memo.insert(id, id)
+        return id
+    }
     let rec_origin: u64 = if tag == .Record {
         if te0.generic_origin != BAD { te0.generic_origin }
         else if !te0.generics.is_empty() && !c.arena[id].name.is_empty() { id }
         else { BAD }
     } else { BAD }
-    if rec_origin != BAD && depth >= 1 && !c.instantiating_origins.is_empty() && c.arena[rec_origin].fields.len() >= 10 {
-        let src_args = if te0.generic_origin != BAD { te0.arguments.clone() } else { te0.generics.clone() }
-        let new_args: Vec<u64> = []
-        for a in src_args { new_args.push(instantiate(mut c, a, args, mut memo, depth + 1)) }
-        let shell_name = c.arena[rec_origin].name.clone()
-        let shell = add_type_extra(mut c, Type { form: .Record, name: move shell_name },
-            TypeExtra { generic_origin: rec_origin, arguments: move new_args })
-        memo.insert(id, shell)
-        return shell
+    let allow_rec_cache = rec_origin != BAD && !c.arena[rec_origin].captures_outer &&
+        !c.arena[rec_origin].fields.is_empty() && (te0.self_id == BAD || !args.contains(te0.self_id))
+    if rec_origin != BAD {
+        let recursive_origin = c.instantiating_origins.contains(rec_origin)
+        let should_shell = recursive_origin ||
+            c.instantiating_origins.len() >= 2 ||
+            (!c.instantiating_origins.is_empty() && (c.arena[rec_origin].fields.len() >= 10 || extra_of(c, rec_origin).bases.len() >= 2))
+        if should_shell || allow_rec_cache {
+            let src_args = if te0.generic_origin != BAD { te0.arguments.clone() } else { te0.generics.clone() }
+            let new_args: Vec<u64> = Vec.with_capacity(src_args.len())
+            for a in src_args { new_args.push(instantiate(mut c, a, args, mut memo, depth + 1)) }
+            if allow_rec_cache {
+                if new_args.len() == 1 {
+                    if c.instances.lookup((rec_origin, new_args[0])) is .Some(prior) {
+                        memo.insert(id, prior)
+                        return prior
+                    }
+                } else if new_args.len() > 1 {
+                    let key: Vec<u64> = Vec.with_capacity(new_args.len() + 1)
+                    key.push(rec_origin)
+                    for na in new_args { key.push(na) }
+                    if c.multi_instances.lookup(key) is .Some(prior) {
+                        memo.insert(id, prior)
+                        return prior
+                    }
+                }
+            }
+            if should_shell {
+                let shell_name = c.arena[rec_origin].name.clone()
+                let shell = add_type_extra(mut c, Type { form: .Record, name: move shell_name },
+                    TypeExtra { generic_origin: rec_origin, arguments: move new_args })
+                memo.insert(id, shell)
+                return shell
+            }
+        }
     }
     if is_mapping(tag) || tag is .Awaited | .Template | .Conditional | .KeySet | .Mapped | .Indexed | .Extract | .Exclude {
         memo.insert(id, id)
@@ -791,25 +882,6 @@ priv fn instantiate(mut c: Checker, id: u64, args: Map<u64,u64>, mut memo: Map<u
         for g in te.generics { te.arguments.push(args.lookup(g) ?? g) }
     }
     if rec_origin != BAD { let _ = c.instantiating_origins.pop() ?? 0 }
-    if tag == .Intersection {
-        simplify_intersection(c, mut t.parts)
-        if t.parts.len() == 1 {
-            memo.insert(id, t.parts[0])
-            return t.parts[0]
-        }
-    }
-    if tag == .Intersection && t.parts.len() == 2 {
-        let a = t.parts[0]
-        let b = t.parts[1]
-        if same_type(c, a, b) || (b == STRING && accepts(c, b, a)) {
-            memo.insert(id, a)
-            return a
-        }
-        if a == STRING && accepts(c, a, b) {
-            memo.insert(id, b)
-            return b
-        }
-    }
     if tag == .Tuple && !t.parts.is_empty() && t.parts.len() == te.tuple_slots.len() {
         let expanded_parts: Vec<u64> = []
         let expanded_slots: Vec<TupleSlot> = []
@@ -845,11 +917,6 @@ priv fn instantiate(mut c: Checker, id: u64, args: Map<u64,u64>, mut memo: Map<u
             }
         }
     }
-    if tag == .Union {
-        let combined = union_of(mut c, t.parts)
-        memo.insert(id, combined)
-        return combined
-    }
     if tag == .Alias && (t.name.is_empty() || (t.name.starts_with("NoInfer<") && !deferred(c, t.base)) ||
         (t.base > BAD && t.base <= OBJECT) || c.arena[t.base].form == .Literal ||
         c.arena[c.arena[id].base].form is .Template | .KeySet | .Indexed ||
@@ -872,6 +939,19 @@ priv fn instantiate(mut c: Checker, id: u64, args: Map<u64,u64>, mut memo: Map<u
     }
     c.arena[result] = move t
     copy_field_displays(mut c, id, result)
+    if allow_rec_cache && c.instantiating_origins.is_empty() &&
+        !c.instantiation_overflow && !c.saw_uncompleted_alias &&
+        c.arena[result].fields.len() >= c.arena[rec_origin].fields.len() {
+        let res_args = extra_of(c, result).arguments.clone()
+        if res_args.len() == 1 && extra_of(c, rec_origin).generics.len() == 1 {
+            cache_instance(mut c, rec_origin, res_args[0], result)
+        } else if res_args.len() > 1 && res_args.len() == extra_of(c, rec_origin).generics.len() {
+            let key: Vec<u64> = Vec.with_capacity(res_args.len() + 1)
+            key.push(rec_origin)
+            for na in res_args { key.push(na) }
+            cache_multi_instance(mut c, rec_origin, move key, result)
+        }
+    }
     result
 }
 
@@ -1287,12 +1367,17 @@ priv fn check_property(mut c: Checker, target: u64, actual: u64, key: Node, valu
 // share the whole instance. Local declarations may also close over type
 // parameters of the containing function, so take the full path for those.
 priv fn unchanged_argument(c: Checker, id: u64, args: Map<u64,u64>, memo: Map<u64,u64>, depth: u64) -> bool {
+    if id <= OBJECT { return true }
     if depth > 8 { return false }
-    if args.lookup(id) is .Some(replacement) { return replacement == id }
-    if memo.lookup(id) is .Some(prior) { return prior == id }
     let t = c.arena[id]
+    if t.form is .Parameter | .SelfType {
+        if args.lookup(id) is .Some(replacement) { return replacement == id }
+        if memo.lookup(id) is .Some(prior) { return prior == id }
+        return true
+    }
+    if t.form is .Intrinsic | .Literal | .Enum | .ClassValue | .Namespace { return true }
+    if memo.lookup(id) is .Some(prior) { return prior == id }
     let te = type_extra(c, t)
-    if t.form is .Intrinsic | .Parameter | .Literal | .SelfType | .Enum { return true }
     if te.generic_origin != BAD {
         if c.arena[te.generic_origin].captures_outer || te.arguments.is_empty() { return false }
         if te.self_id != BAD && args.contains(te.self_id) { return false }
@@ -1300,6 +1385,9 @@ priv fn unchanged_argument(c: Checker, id: u64, args: Map<u64,u64>, memo: Map<u6
             if !unchanged_argument(c, part, args, memo, depth+1) { return false }
         }
         return true
+    }
+    if t.form == .Alias && te.generics.is_empty() && t.base != BAD {
+        return unchanged_argument(c, t.base, args, memo, depth + 1)
     }
     if t.form == .Array { return unchanged_argument(c, t.base, args, memo, depth+1) }
     if t.form is .Union | .Intersection | .Tuple {
