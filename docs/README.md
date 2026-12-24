@@ -15,3 +15,7 @@ targeting Microsoft TypeScript 7.1.2 (`tsgo`) compatibility.
 8. [CLI & `tsconfig.json` Reference](08_reference.md) — Supported compiler options, CLI flags, exit codes, and environment variables.
 9. [Blood API & Versioning](09_api_stability.md) — Semantic versioning policy and public Blood embedding APIs.
 10. [Verification & Compatibility](10_testing.md) — Differential testing against TypeScript 7.1.2 and verification targets.
+
+---
+
+See also: [Project Overview](../README.md) · [Development Guide](../DEVELOPMENT.md) · [Benchmarks](../bench/README.md) · [Roadmap](../roadmap.md)
