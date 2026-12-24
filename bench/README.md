@@ -97,4 +97,4 @@ the timer, verify updated source maps and runtime output, and confirm
 
 ---
 
-← Previous: [Chapter 4: Verification & Compatibility](../docs/testing.md) · [Table of Contents](../README.md#table-of-contents) · Next: [Chapter 6: Roadmap & Status](../roadmap.md) →
+← Previous: [Chapter 4: Verification & Compatibility](../docs/testing.md) · [Table of Contents](../README.md#table-of-contents) · Appendix: [Third-Party Notices](../THIRD-PARTY-NOTICES.md)

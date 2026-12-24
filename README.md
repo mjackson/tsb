@@ -12,7 +12,6 @@ maps as a standalone native binary with no Node.js or Go runtime dependencies.
 3. [Chapter 3: API Stability & Embedding](docs/api-stability.md) — Semantic versioning guarantees and public Blood compiler and semantic query APIs.
 4. [Chapter 4: Verification & Compatibility](docs/testing.md) — Differential testing against TypeScript 7.1.2 across front-end, semantic, emit, and real-world suites.
 5. [Chapter 5: Benchmarks](bench/README.md) — In-memory and native CLI benchmark harnesses, equivalence guarantees, and workload catalog.
-6. [Chapter 6: Roadmap & Status](roadmap.md) — Verification coverage, benchmark results, real-world repository scoreboard, and open compatibility goals.
 
 - **Appendix:** [Third-Party Notices](THIRD-PARTY-NOTICES.md)
 
