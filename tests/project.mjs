@@ -1939,3 +1939,54 @@ test('solution build continues independent siblings after errors, skips dependen
   p.run(tsb, ['-b', '--stopBuildOnErrors', '.'], 2)
   assert.ok(!existsSync(join(p.cwd, 'good/dist/index.js')))
 })
+
+test('strict checker flags, comment directives, using declarations, and stage 3 decorators work via tsconfig and CLI', t => {
+  const p = project(t, {
+    'tsconfig.json': {
+      compilerOptions: {
+        noEmit: true,
+        strict: true,
+        lib: ['es5'],
+        skipLibCheck: true,
+        noUncheckedIndexedAccess: true,
+        noImplicitReturns: true,
+        noFallthroughCasesInSwitch: true,
+        noUnusedLocals: true,
+        noUnusedParameters: true,
+        noImplicitOverride: true,
+        noPropertyAccessFromIndexSignature: true,
+        noUncheckedSideEffectImports: true,
+        allowUnusedLabels: false
+      },
+      files: ['app.ts']
+    },
+    'app.ts': [
+      "import './missing-side-effect.js';",
+      '// @ts-ignore',
+      'const ignored: number = "ok";',
+      '// @ts-expect-error',
+      'const expected: number = "ok";',
+      '// @ts-expect-error',
+      'export const unusedExpect: number = 1;',
+      'declare const nums: number[];',
+      'export const first: number = nums[0];',
+      'export function maybe(ok: boolean) { if (ok) return 1; }',
+      'export function sw(x: number) { switch (x) { case 1: x = 2; case 2: break; } }',
+      'export function lbl() { dead: { return 1; } }',
+      'export function params(used: number, unused: string) { const deadLocal = 1; return used; }',
+      'class Base { go() {} }',
+      'export class Sub extends Base { go() {} }',
+      'interface Dict { [k: string]: number }',
+      'declare const dict: Dict;',
+      'export const fromIdx = dict.dynamicProp;',
+      'const notADec = 42;',
+      '@notADec export class Decorated {}'
+    ].join('\n')
+  })
+  const out = p.run(tsb, ['-p', '.'], 2).stderr
+  for (const code of ['TS2882', 'TS2578', 'TS2322', 'TS7030', 'TS7029', 'TS7028', 'TS6133', 'TS4114', 'TS4111', 'TS1238']) {
+    assert.ok(out.includes(code), 'missing ' + code + ' in:\n' + out)
+  }
+  assert.ok(!out.includes('app.ts(3,'), '@ts-ignore failed to suppress line 3:\n' + out)
+  assert.ok(!out.includes('app.ts(5,'), '@ts-expect-error failed to suppress line 5:\n' + out)
+})
