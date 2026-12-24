@@ -4,7 +4,7 @@ set -eu
 
 VERSION="${TSB_VERSION:-0.1.0}"
 ROOT="${TSB_ROOT:-$HOME/.tsb}"
-REPO="${TSB_REPO:-anomalyco/tsb}"
+REPO="${TSB_REPO:-mjackson/tsb}"
 
 OS="$(uname -s)"
 ARCH="$(uname -m)"
@@ -20,6 +20,11 @@ case "$ARCH" in
   x86_64|amd64)  arch="x64" ;;
   *) echo "tsb installer: unsupported architecture '$ARCH'" >&2; exit 1 ;;
 esac
+
+if [ "$platform" = "darwin" ] && [ "$arch" = "x64" ]; then
+  echo "tsb installer: darwin-x64 binaries are not currently published" >&2
+  exit 1
+fi
 
 ARCHIVE="tsb-${VERSION}-${platform}-${arch}.tar.gz"
 BASE_URL="https://github.com/${REPO}/releases/download/v${VERSION}"
