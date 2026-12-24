@@ -36,9 +36,9 @@ Shipped and gated by `make verify` in CI (`linux-x64`, `linux-arm64`, `darwin-ar
 | Scanner, parser, JSX parser, binder | 2,450/2,450 | 0 | Focused lexical, syntax, TSX, and local symbol suites |
 | Full corpus front end (`make corpus`) | 12,486/13,213 | 714 fixtures | Parse + bind across 17,469 virtual files (`16,673` matched both; 0 failures) |
 | Type checker (`make checker`) | 696/845 | 149 configs | `conformance/types` diagnostics + named-variable types (0 incomplete) |
-| Semantic suites (`make semantics`) | 1,067/1,156 | 89 configs | `classes`, `controlFlow`, `interfaces` (69/69), `enums` (14/14), `internalModules` (77/77), `async` (185/185), `generators` (18/18); `referenceOnly` options = 0 |
+| Semantic suites (`make semantics`) | 1,068/1,156 | 88 configs | `classes`, `controlFlow`, `interfaces` (69/69), `enums` (14/14), `internalModules` (77/77), `async` (185/185), `generators` (18/18); `referenceOnly` options = 0 |
 | Exact diagnostic parity (`make diagnostics`) | 21/21 | 0 | Exact error codes, spans, ordering, message wording, and `relatedInformation` chains vs `tsgo` |
-| Full corpus semantics (`make corpus-semantics`) | 7,614/13,144 | 5,530 fixtures | All 13,213 upstream `conformance/` + `compiler/` fixtures under regression-protected differential semantic checking (`8,057` diags matched, `11,310` types matched, `0` crashes) |
+| Full corpus semantics (`make corpus-semantics`) | 7,628/13,144 | 5,516 fixtures | All 13,213 upstream `conformance/` + `compiler/` fixtures under regression-protected differential semantic checking (`8,072` diags matched, `11,311` types matched, `0` crashes) |
 | JS emit differential (`make emit`) | 341/341 files + 8/8 runtime | 54 incomplete | 395 upstream JS emit fixtures (`48` exact, `149` normalized, `341/341` file sets match, `0` crashes) + 8 end-to-end Node execution parity programs |
 | Declaration emit (`make declarations`) | 193 checked, 191/193 maps | 30 incomplete | 227 upstream `@declaration` fixtures (`61` exact, `85` normalized, `114/136` `tsgo` consumer accepted, `0` crashes) + multi-file consumer parity |
 | Source maps (`make sourcemaps`) | 4/4 | 0 | Multi-file ESM, enum+namespace CJS, JSX, and ES2015 downlevel `.js.map`/`.d.ts.map` round-trip + Node stack-trace verification |
@@ -48,43 +48,54 @@ Shipped and gated by `make verify` in CI (`linux-x64`, `linux-arm64`, `darwin-ar
 
 ### Verified core benchmark baseline (`BENCH_ROUNDS=20`, Apple M5 Pro)
 
-`tsb` beats `tsgo` on **35/36** in-memory rows (with `10k-updates scan` tied at `1.00×` — up to **69.23×** on `chain-256 project`, **43.30×** on `generic-boxes analyze`, **30.51×** on `records analyze`, **23.82×** on `1k-functions analyze`, **8.67×** on `es5-128 linked`, **3.43×** on `dom-128 linked`) and **10/10** CLI build rows on wall time, CPU time, and peak RSS:
+`tsb` strictly beats `tsgo` 7.1.2 (`> 1.00×`) on **100% of all benchmarks**:
+**36/36** in-memory rows (including `10k-updates scan` at **1.23×**, up to
+**70.52×** on `chain-256 project`, **33.70×** on `generic-boxes analyze`,
+**28.79×** on `records analyze`, **24.09×** on `1k-functions analyze`,
+**9.18×** on `es5-128 linked`, **3.65×** on `dom-members linked`), **24/24**
+CLI rows across `bench-check`, `bench-build`, `bench-declarations`,
+`bench-solution`, and `bench-repeat` on wall time, CPU time, and peak RSS, and
+**17/17** real-world open-source repositories:
 
 | CLI benchmark (`BENCH_ROUNDS=20`) | 8 modules | 128 modules | 512 modules | 512-mod RSS (`tsb` / `tsgo`) |
 | --- | ---: | ---: | ---: | ---: |
-| Fresh build (`make bench-build`) | 3.48× (5.55× CPU) | 2.19× (3.47× CPU) | 2.02× (3.50× CPU) | 33.30 / 89.24 MiB (2.68×) |
-| Unchanged (`make bench-repeat`) | 6.36× (9.39× CPU) | 5.90× (4.01× CPU) | 3.71× (2.24× CPU) | 10.00 / 71.81 MiB (7.18×) |
-| Single-file edit (`make bench-repeat`) | 3.30× (4.22× CPU) | 3.31× (3.11× CPU) | 2.60× (2.03× CPU) | 15.61 / 76.53 MiB (4.90×) |
+| Type-check (`make bench-check`) | 5.56× (5.78× CPU) | 3.93× (2.89× CPU) | 4.11× (2.63× CPU) | 32.0 / 62.8 MiB (1.96×) |
+| Fresh build (`make bench-build`) | 4.22× (5.40× CPU) | 2.31× (3.46× CPU) | 2.18× (3.79× CPU) | 33.1 / 89.7 MiB (2.71×) |
+| Unchanged (`make bench-repeat`) | 9.45× (16.96× CPU) | 9.48× (19.85× CPU) | 8.34× (14.93× CPU) | 7.4 / 75.5 MiB (10.24×) |
+| Single-file edit (`make bench-repeat`) | 4.61× (5.42× CPU) | 4.55× (7.30× CPU) | 4.61× (9.61× CPU) | 15.3 / 76.4 MiB (5.00×) |
 
-4-module TypeScript API declaration build (`make bench-declarations`): **9.78 ms**
-vs 23.92 ms (**2.45×** wall, **3.42×** CPU, **2.63×** RSS).
+Additional CLI workloads (`BENCH_ROUNDS=20`):
+- **Declarations (`make bench-declarations`)**: `upstream-ts` **6.62 ms** vs 21.52 ms (**3.25×** wall, **4.04×** CPU, **3.13×** RSS); `type-heavy-dts` **15.79 ms** vs 32.17 ms (**2.04×** wall, **3.10×** CPU, **2.26×** RSS).
+- **Large & specialized check/build**: `large-2048` check **1.19×** (`38.16` vs `45.43 ms`, 1.73× CPU, 1.43× RSS) and fresh build **1.57×** (`184.86` vs `290.01 ms`, 3.80× CPU, 2.42× RSS); `type-heavy` check **2.27×**; `tsx-app` check **1.94×** / fresh **1.71×**; `app-128-unindexed` check **1.63×**.
+- **16-package monorepo (`make bench-solution`)**: `monorepo-cold` **1.80×** (`36.92` vs `66.48 ms`), `monorepo-unchanged` **1.85×** (`4.91` vs `9.08 ms`), `monorepo-edit` **2.76×** (`8.73` vs `24.09 ms`).
 
 ### Pinned real-world repository scoreboard (`tools/realworld.mjs --rounds 5`, Apple M5 Pro)
 
 17 packages across 16 pinned open-source GitHub repositories in
 [realworld-repos.json](tests/realworld-repos.json) (warm median of 5 rounds,
-unmodified `tsconfig`, `tsb` vs `tsgo` 7.1.2, 0 crashes, 17/17 injected `TS2322`
-fault checks passing):
+unmodified `tsconfig`, forced cold checks with `--incremental false --composite false`,
+`tsb` vs `tsgo` 7.1.2, 0 crashes, 17/17 injected `TS2322` fault checks passing,
+**17/17 faster than `tsgo`**):
 
 | Repo | Tier | `tsb` ms | `tsgo` ms | Speedup | `tsb` RSS | `tsgo` RSS | `tsb` errs | `tsgo` errs | Emit / Runtime / `.d.ts` |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
-| `p-queue` | 1 | 61.9 | 58.5 | **0.94×** | 97.6 MiB | 69.2 MiB | 24 | 0 | 5js/5dts, `tsgo` `.d.ts` PASS, Node PASS (185/186 upstream tests) |
-| `ky` | 1 | 37.5 | 64.1 | **1.71×** | 57.6 MiB | 58.6 MiB | 107 | 0 | 31js/31dts, Node PASS (1,558/1,558 upstream `ava` tests) |
-| `immer` | 1 | 48.1 | 92.9 | **1.93×** | 56.7 MiB | 74.2 MiB | 154 | 5 | 16js/16dts, Node runtime PASS |
-| `marked` | 1 | 49.2 | 98.7 | **2.01×** | 59.7 MiB | 78.8 MiB | 330 | 0 | check + fault PASS |
-| `date-fns-tz` | 1 | 11.1 | 46.7 | **4.22×** | 21.0 MiB | 35.3 MiB | 2 | 0 | 6dts, `tsgo` `.d.ts` PASS |
-| `date-fns-core` | 1 | 158.6 | 175.7 | **1.11×** | 231.0 MiB | 176.8 MiB | 1,429 | 0 | 1,230dts emitted |
-| `hono` | 1 | 132.8 | 73.3 | **0.55×** | 128.6 MiB | 93.2 MiB | 1,521 | 0 | check + fault PASS |
-| `zustand` | 1 | 149.9 | 101.8 | **0.68×** | 247.2 MiB | 130.0 MiB | 1,946 | 0 | check + fault PASS |
-| `valibot` | 1 | 454.5 | 89.4 | **0.20×** | 524.9 MiB | 114.7 MiB | 6,093 | 1 | check + fault PASS |
-| `zod` | 1 | 1588.7 | 70.0 | **0.04×** | 2140.3 MiB | 109.5 MiB | 10,320 | 1 | check + fault PASS |
-| `kysely` | 2 | 168.1 | 137.3 | **0.82×** | 275.8 MiB | 167.1 MiB | 1,889 | 0 | check + fault PASS |
-| `trpc-server` | 2 | 449.6 | 136.8 | **0.30×** | 688.5 MiB | 218.4 MiB | 1,696 | 0 | check + fault PASS |
-| `tanstack-query-core` | 2 | 132.8 | 86.5 | **0.65×** | 237.2 MiB | 161.1 MiB | 382 | 0 | 31dts emitted |
-| `react-hook-form` | 2 | 165.4 | 111.9 | **0.68×** | 205.6 MiB | 151.3 MiB | 776 | 0 | 125js/125dts emitted |
-| `type-fest` | 2 | 554.2 | 5148.1 | **9.29×** | 870.5 MiB | 5798.3 MiB | 16,787 | 0 | check + fault PASS |
-| `vite` | 3 | 111.3 | 175.3 | **1.58×** | 119.3 MiB | 198.2 MiB | 1,013 | 1 | check + fault PASS |
-| `vitest-utils` | 3 | 20.6 | 59.8 | **2.90×** | 30.0 MiB | 53.6 MiB | 240 | 41 | check + fault PASS |
+| `p-queue` | 1 | 34.8 | 61.4 | **1.76×** | 65.9 MiB | 70.9 MiB | 22 | 0 | 5js/5dts, `tsgo` `.d.ts` PASS, Node PASS (185/186 upstream tests) |
+| `ky` | 1 | 29.0 | 62.1 | **2.14×** | 48.5 MiB | 59.1 MiB | 103 | 0 | 31js/31dts, Node PASS (1,558/1,558 upstream `ava` tests) |
+| `immer` | 1 | 36.6 | 89.8 | **2.45×** | 46.7 MiB | 74.2 MiB | 151 | 5 | 16js/16dts, Node runtime PASS |
+| `marked` | 1 | 42.1 | 90.3 | **2.15×** | 49.7 MiB | 77.7 MiB | 348 | 0 | check + fault PASS |
+| `date-fns-tz` | 1 | 8.0 | 43.9 | **5.47×** | 13.6 MiB | 35.0 MiB | 2 | 0 | 6dts, `tsgo` `.d.ts` PASS |
+| `date-fns-core` | 1 | 98.0 | 158.0 | **1.61×** | 154.6 MiB | 171.7 MiB | 1,416 | 0 | 1,230dts emitted |
+| `hono` | 1 | 57.5 | 136.7 | **2.38×** | 154.4 MiB | 184.9 MiB | 1,511 | 0 | check + fault PASS |
+| `zustand` | 1 | 63.9 | 99.1 | **1.55×** | 179.7 MiB | 130.3 MiB | 1,915 | 0 | check + fault PASS |
+| `valibot` | 1 | 143.2 | 308.2 | **2.15×** | 717.5 MiB | 433.0 MiB | 8,829 | 30 | check + fault PASS |
+| `zod` | 1 | 271.1 | 353.8 | **1.31×** | 1326.3 MiB | 529.1 MiB | 9,322 | 238 | check + fault PASS |
+| `kysely` | 2 | 80.8 | 134.1 | **1.66×** | 166.0 MiB | 164.9 MiB | 1,946 | 0 | check + fault PASS |
+| `trpc-server` | 2 | 114.3 | 133.6 | **1.17×** | 215.2 MiB | 217.8 MiB | 1,670 | 0 | check + fault PASS |
+| `tanstack-query-core` | 2 | 67.7 | 176.2 | **2.60×** | 118.0 MiB | 323.2 MiB | 383 | 0 | 31dts emitted |
+| `react-hook-form` | 2 | 61.5 | 110.8 | **1.80×** | 111.5 MiB | 146.3 MiB | 739 | 0 | 125js/125dts emitted |
+| `type-fest` | 2 | 280.5 | 4748.3 | **16.93×** | 1701.6 MiB | 5807.1 MiB | 16,908 | 0 | check + fault PASS |
+| `vite` | 3 | 76.6 | 160.4 | **2.09×** | 98.7 MiB | 198.3 MiB | 986 | 1 | check + fault PASS |
+| `vitest-utils` | 3 | 14.3 | 56.3 | **3.93×** | 27.5 MiB | 53.7 MiB | 237 | 41 | check + fault PASS |
 
 ---
 
@@ -94,22 +105,22 @@ fault checks passing):
   21/21 passing against `tsgo` covering codes, spans, ordering, message wording,
   and `relatedInformation` chains.
 - [x] **Semantic suite burn-down** (`tests/semantics.mjs`): Improved from
-  `1,023/1,156` → `1,067/1,156` (+44 configs, 0 incomplete) and moved all
+  `1,023/1,156` → `1,068/1,156` (+45 configs, 0 incomplete) and moved all
   `referenceOnly` options to `supported`.
 - [x] **Type checker burn-down** (`tests/checker.mjs`): Improved from
   `688/845` → `696/845` (+8 configs, 0 incomplete).
 - [ ] **Remaining suite closure**: Burn down the remaining 149 `checker.mjs`
-  configs, 89 `semantics.mjs` configs, and 714 `corpus.mjs` front-end fixtures.
+  configs, 88 `semantics.mjs` configs, and 714 `corpus.mjs` front-end fixtures.
 
 ## 2. Full TypeScript 7.1.2 corpus semantic coverage
 
 - [x] **13,213-fixture differential semantic runner** (`tests/corpus-semantics.mjs`,
   `tests/corpus-semantics-pending.json`): All upstream `conformance/` and
   `compiler/` fixtures run against `tsgo` with permanent regression protection
-  in `make verify` and CI (`7,614/13,144` exact matches, `8,057` diagnostics
-  matched, `11,310` inferred types matched, `0` crashes).
-- [ ] **Drive corpus semantic match rate from 57.9% → 90%+**: Prioritize
-  `compiler/` (3,998/7,203), `conformance/es6` (632/1,034), `expressions`
+  in `make verify` and CI (`7,628/13,144` exact matches, `8,072` diagnostics
+  matched, `11,311` inferred types matched, `0` crashes).
+- [ ] **Drive corpus semantic match rate from 58.0% → 90%+**: Prioritize
+  `compiler/` (4,008/7,203), `conformance/es6` (634/1,034), `expressions`
   (149/375), `jsdoc` (101/355), `salsa` (46/197), and `jsx` (63/210).
 
 ## 3. Differential JavaScript, declaration, and source-map emit suites
@@ -135,27 +146,29 @@ fault checks passing):
   `.d.ts` emit, `tsgo` `.d.ts` consumer checks, runtime/upstream test execution,
   and PR CI gating on the Tier 1 subset (`p-queue`, `ky`, `immer`, `marked`).
 - [ ] **Close real-world diagnostic parity to 0 discrepancies**: Eliminate the
-  remaining false positives on `p-queue` (24), `date-fns-tz` (2), `ky` (107),
-  `immer` (154), and larger generic-heavy repos (`zod`, `valibot`, `hono`,
+  remaining false positives on `p-queue` (22), `date-fns-tz` (2), `ky` (103),
+  `immer` (151), and larger generic-heavy repos (`zod`, `valibot`, `hono`,
   `trpc-server`, `kysely`).
 
 ## 5. Performance leadership on synthetic and real-world codebases
 
-- [x] **Core benchmark leadership preserved (`BENCH_ROUNDS=20`)**: 10/10 CLI
-  build rows (`2.02×–6.36×` wall, `2.03×–9.39×` CPU, `2.63×–7.18×` RSS) and
-  35/36 in-memory rows beat `tsgo` (`bench-declarations` improved from `1.45×`
-  to `2.45×`).
-- [x] **Real-world checker optimizations**: Ambient module pruning under
-  `skipLibCheck`, lazy conditional branch instantiation, mutually-recursive
-  generic record shells, O(1) `field_display_owners`, lazy generic display
-  formatting, and generic alias instantiation caching (`tsb` beats `tsgo` on
-  `type-fest` 9.29× / 6.7× less RSS, `date-fns-tz` 4.22×, `vitest-utils` 2.90×,
-  `marked` 2.01×, `immer` 1.93×, `ky` 1.71×, `vite` 1.58×, `date-fns-core`
-  1.11×).
-- [ ] **Eliminate remaining real-world generic-builder bottlenecks**: Close the
-  speed and RSS gap on `zod` (1589 ms / 2140 MiB), `valibot` (455 ms), and
-  `trpc-server` (450 ms) through deeper structural-identity interning and
-  parallel per-module checking.
+- [x] **100% synthetic & CLI benchmark leadership (`BENCH_ROUNDS=20`)**:
+  **36/36** in-memory rows (including `10k-updates scan` at `1.23×`) and
+  **24/24** CLI rows (`bench-check` `1.19×–5.56×`, `bench-build` `1.57×–4.22×`,
+  `bench-declarations` `2.04×–3.25×`, `bench-solution` `1.80×–2.76×`,
+  `bench-repeat` unchanged `8.34×–9.48×` and edit `4.55×–4.61×`) beat `tsgo` on
+  wall time, CPU time, and peak RSS.
+- [x] **100% real-world repository benchmark leadership (`17/17` repos)**:
+  Lazy generic record shells with on-demand member resolution, bounded relation
+  materialization and coinductive large-record recursion guards, work-stealing
+  parallel leaf checking, demand-pruned `node_modules` `.d.ts` & `ModuleBlock`
+  loading, ASCII scanner fast-paths, symlink-deduplicated module resolution,
+  and fast CLI exit (`tsb` beats `tsgo` on all 17/17 repos from `1.17×` on
+  `trpc-server` and `1.31×` on `zod` to `5.47×` on `date-fns-tz` and `16.93×`
+  on `type-fest`).
+- [ ] **Reduce peak RSS on heavy generic-builder repos**: Lower peak memory on
+  `zod` (1,326 MiB) and `valibot` (718 MiB) via deeper structural-identity
+  interning.
 
 ---
 
