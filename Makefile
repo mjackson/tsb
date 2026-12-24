@@ -98,12 +98,21 @@ bench-repeat: oracle-bin libraries
 	BLOOD="$(BLOOD)" BUILD_PHASE=unchanged node bench/build.mjs
 	BLOOD="$(BLOOD)" BUILD_PHASE=edit node bench/build.mjs
 
-.PHONY: verify-blood verify-bench verify corpus corpus-semantics ecosystem fuzz
+.PHONY: verify-blood verify-bench verify corpus corpus-semantics emit declarations sourcemaps ecosystem fuzz
 corpus:
 	BLOOD="$(BLOOD)" node tests/corpus.mjs
 
 corpus-semantics: libraries
 	BLOOD="$(BLOOD)" node tests/corpus-semantics.mjs
+
+emit: build oracle-bin libraries
+	node tests/emit.mjs
+
+declarations: build oracle-bin libraries
+	node tests/declarations.mjs
+
+sourcemaps: build oracle-bin libraries
+	node tests/sourcemaps.mjs
 
 ecosystem: build oracle-bin libraries
 	node tests/ecosystem.mjs
@@ -118,4 +127,4 @@ verify-bench: oracle-bin libraries
 	BLOOD="$(BLOOD)" node bench/run.mjs --smoke
 	BLOOD="$(BLOOD)" BUILD_PHASE=declarations node bench/build.mjs --smoke
 
-verify: test verify-blood corpus corpus-semantics scanner parser binder checker semantics diagnostics project program conformance oracle ecosystem fuzz package verify-bench
+verify: test verify-blood corpus corpus-semantics scanner parser binder checker semantics diagnostics project program conformance emit declarations sourcemaps oracle ecosystem fuzz package verify-bench
