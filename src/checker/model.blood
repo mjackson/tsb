@@ -316,6 +316,8 @@ priv struct Checker {
     array_interface: u64 = BAD
     defaults: Map<u64,u64> = Map.new()
     pending_keys: Vec<(u64,u64)> = []
+    completed_records: Set<u64> = Set.new()
+    pending_inherits: Vec<(u64,u64)> = []
     constraints: Vec<DeferredConstraint> = []
     key_sets: Map<u64,(u64,u64)> = Map.new()
     this_type: u64 = ANY
@@ -507,6 +509,32 @@ priv fn demand_missed(c: Checker) -> bool { c.demand_miss.load(.Relaxed) }
 @inline(always)
 priv fn set_demand_miss(c: Checker, value: bool) { c.demand_miss.store(value, .Relaxed) }
 
+priv fn clear_checker_parallel(mut c: Checker) needs { std.tasks.Tasks } {
+    if c.arena.len() >= 16384 {
+        let chunk = std.num.max(c.arena.len() / 16, 1024)
+        std.tasks.par_for_chunks_mut(mut c.arena, chunk) { _, mut slice =>
+            for item in mut slice {
+                item.name = ""
+                item.parts = []
+                item.fields = []
+                item.parameters = []
+            }
+        }
+    }
+    if c.extras.len() >= 8192 {
+        let chunk = std.num.max(c.extras.len() / 16, 512)
+        std.tasks.par_for_chunks_mut(mut c.extras, chunk) { _, mut slice =>
+            for item in mut slice {
+                item.self_fn_name = ""
+                item.tuple_slots = []
+                item.bases = []
+                item.generics = []
+                item.arguments = []
+            }
+        }
+    }
+}
+
 priv fn clone_checker_for_leaf(c: Checker) -> Checker {
     Checker {
         jsx_namespace: c.jsx_namespace,
@@ -538,15 +566,10 @@ priv fn clone_checker_for_leaf(c: Checker) -> Checker {
         computed_members: c.computed_members.clone(),
         merged_namespaces: c.merged_namespaces.clone(),
         namespace_types: c.namespace_types.clone(),
-        interface_properties: c.interface_properties.clone(),
-        interface_own_members: c.interface_own_members.clone(),
         checked_merged_bases: c.checked_merged_bases.clone(),
         globals: c.globals.clone(),
         global_object: c.global_object,
         ambient_modules: c.ambient_modules.clone(),
-        ambient_module_files: c.ambient_module_files.clone(),
-        used_ambient_modules: c.used_ambient_modules.clone(),
-        prune_ambient_files: c.prune_ambient_files.clone(),
         ambient: c.ambient,
         options: c.options,
         arena: c.arena.clone(),
@@ -555,11 +578,7 @@ priv fn clone_checker_for_leaf(c: Checker) -> Checker {
         literals: c.literals.clone(),
         instances: c.instances.clone(),
         multi_instances: c.multi_instances.clone(),
-        inferred_calls: c.inferred_calls.clone(),
-        type_suggestions: c.type_suggestions.clone(),
-        global_suggestions: c.global_suggestions.clone(),
         has_const_params: c.has_const_params,
-        template_sites: c.template_sites.clone(),
         values: c.values.clone(),
         forward: c.forward.clone(),
         guards: c.guards.clone(),
@@ -567,18 +586,15 @@ priv fn clone_checker_for_leaf(c: Checker) -> Checker {
         wrappers: c.wrappers.clone(),
         property_slots: c.property_slots.clone(),
         declarations: c.declarations.clone(),
-        unassigned: c.unassigned.clone(),
         record_observations: c.record_observations,
         record_expression_types: c.record_expression_types,
         field_displays: c.field_displays.clone(),
         field_display_owners: c.field_display_owners.clone(),
         static_owner: c.static_owner,
-        enclosing_classes: c.enclosing_classes.clone(),
         constructor_owners: c.constructor_owners.clone(),
         super_context: c.super_context,
         private_names: c.private_names.clone(),
         initializing_field: c.initializing_field,
-        static_names: c.static_names.clone(),
         array_interface: c.array_interface,
         defaults: c.defaults.clone(),
         key_sets: c.key_sets.clone(),
@@ -899,72 +915,110 @@ priv fn array_of(mut c: Checker, element: u64) -> u64 {
     add_type(mut c, Type { form: .Array, base: element })
 }
 
+priv const DESCRIBE_BUDGET: u64 = 640
+
+priv fn spend_budget(mut budget: u64, amount: u64) -> bool {
+    if amount >= budget { budget = 0; return false }
+    budget -= amount
+    true
+}
+
 // The standard iterable interfaces abbreviate trailing any arguments.
 // Other generic instances retain their full argument lists, including
 // IteratorObject, Generator and user-defined types with defaults.
 priv fn generic_display(c: Checker, origin: u64, args: Vec<u64>) -> str {
-    generic_display_at(c, origin, args, 0)
+    let budget = DESCRIBE_BUDGET
+    generic_display_budgeted(c, origin, args, 0, mut budget)
 }
 
-priv fn generic_display_at(c: Checker, origin: u64, args: Vec<u64>, depth: u64) -> str {
+priv fn generic_display_budgeted(c: Checker, origin: u64, args: Vec<u64>, depth: u64, mut budget: u64) -> str {
     let name = c.arena[origin].name
     let count = args.len()
     if (name == "Iterable" || name == "IterableIterator" || name == "AsyncIterable" ||
         name == "AsyncIterableIterator") && c.intrinsic.lookup(name) == .Some(origin) {
         while count > 1 && args[count-1] == ANY { count -= 1 }
     }
-    let names = [describe_type(c, args[i], depth + 1) for i in 0..count]
+    let _ = spend_budget(mut budget, name.len() + 2)
+    let names: Vec<str> = Vec.with_capacity(count)
+    for i in 0..count {
+        if budget == 0 { names.push("..."); break }
+        let part = describe_type_budgeted(c, args[i], depth + 1, false, false, BAD, mut budget)
+        names.push(move part)
+    }
     "$name<${std.text.join(names,", ")}>"
 }
 
-priv fn type_name(c: Checker, id: u64) -> str { describe_type(c, id, 0) }
+priv fn type_name(c: Checker, id: u64) -> str {
+    let budget = DESCRIBE_BUDGET
+    describe_type_budgeted(c, id, 0, false, false, BAD, mut budget)
+}
 
 priv fn describe_type(c: Checker, id: u64, depth: u64, method: bool = false, structural: bool = false, visiting: u64 = BAD) -> str {
-    if id == BAD { return "any" }
+    let budget = DESCRIBE_BUDGET
+    describe_type_budgeted(c, id, depth, method, structural, visiting, mut budget)
+}
+
+priv fn describe_type_budgeted(c: Checker, id: u64, depth: u64, method: bool, structural: bool, visiting: u64, mut budget: u64) -> str {
+    if id == BAD { let _ = spend_budget(mut budget, 3); return "any" }
     let t = c.arena[id]
     if !structural {
         let te = type_extra(c, t)
         if te.generic_origin != BAD && !te.arguments.is_empty() && !t.name.is_empty() &&
             t.name == c.arena[te.generic_origin].name {
-            if depth > 12 || (visiting != BAD && id == visiting) { return "..." }
-            return generic_display_at(c, te.generic_origin, te.arguments, depth)
+            if depth > 12 || budget == 0 || (visiting != BAD && id == visiting) { return "..." }
+            return generic_display_budgeted(c, te.generic_origin, te.arguments, depth, mut budget)
         }
-        if !t.name.is_empty() { return t.name.clone() }
+        if !t.name.is_empty() {
+            let _ = spend_budget(mut budget, t.name.len())
+            return t.name.clone()
+        }
     }
     if visiting != BAD && id == visiting && t.form == .Function {
         let self_name = type_extra(c, t).self_fn_name
-        if !self_name.is_empty() { return "typeof $self_name" }
-    }
-    if depth > 12 || (visiting != BAD && id == visiting) { return "..." }
-    if t.form == .Alias { return describe_type(c, t.base, depth+1) }
-    if t.form == .Awaited { return "Awaited<${describe_type(c,t.base,depth+1)}>" }
-    if t.form == .KeySet { return "keyof ${describe_type(c, t.base, depth + 1)}" }
-    if t.form == .Indexed {
-        let base_str = describe_type(c, t.parts[0], depth + 1)
-        if c.arena[t.parts[0]].form == .Array && c.arena[t.parts[0]].readonly_collection {
-            return "($base_str)[${describe_type(c, t.parts[1], depth + 1)}]"
+        if !self_name.is_empty() {
+            let _ = spend_budget(mut budget, self_name.len() + 7)
+            return "typeof $self_name"
         }
-        return "$base_str[${describe_type(c, t.parts[1], depth + 1)}]"
+    }
+    if depth > 12 || budget == 0 || (visiting != BAD && id == visiting) { return "..." }
+    if t.form == .Alias { return describe_type_budgeted(c, t.base, depth+1, false, false, BAD, mut budget) }
+    if t.form == .Awaited {
+        let _ = spend_budget(mut budget, 9)
+        return "Awaited<${describe_type_budgeted(c,t.base,depth+1,false,false,BAD,mut budget)}>"
+    }
+    if t.form == .KeySet {
+        let _ = spend_budget(mut budget, 6)
+        return "keyof ${describe_type_budgeted(c, t.base, depth + 1, false, false, BAD, mut budget)}"
+    }
+    if t.form == .Indexed {
+        let base_str = describe_type_budgeted(c, t.parts[0], depth + 1, false, false, BAD, mut budget)
+        let idx_str = describe_type_budgeted(c, t.parts[1], depth + 1, false, false, BAD, mut budget)
+        if c.arena[t.parts[0]].form == .Array && c.arena[t.parts[0]].readonly_collection {
+            return "($base_str)[$idx_str]"
+        }
+        return "$base_str[$idx_str]"
     }
     match t.form {
         .Conditional => {
-            let p0 = describe_type(c, t.parts[0], depth + 1)
-            let pattern = describe_type(c, t.parts[1], depth + 1)
+            let p0 = describe_type_budgeted(c, t.parts[0], depth + 1, false, false, BAD, mut budget)
+            let pattern = describe_type_budgeted(c, t.parts[1], depth + 1, false, false, BAD, mut budget)
             if type_extra(c, t).generics.contains(t.parts[1]) {
                 let constraint = c.arena[t.parts[1]].base
                 pattern = "infer $pattern"
-                if constraint != BAD { pattern.push(" extends ${describe_type(c,constraint,depth+1)}") }
+                if constraint != BAD { pattern.push(" extends ${describe_type_budgeted(c,constraint,depth+1,false,false,BAD,mut budget)}") }
             }
-            let p2 = describe_type(c, t.parts[2], depth + 1)
-            let p3 = describe_type(c, t.parts[3], depth + 1)
+            let p2 = describe_type_budgeted(c, t.parts[2], depth + 1, false, false, BAD, mut budget)
+            let p3 = describe_type_budgeted(c, t.parts[3], depth + 1, false, false, BAD, mut budget)
             "$p0 extends $pattern ? $p2 : $p3"
         },
         .Union | .Intersection => {
             let items: Vec<str> = Vec.with_capacity(t.parts.len())
             let nested = if t.form == .Union { Form.Intersection } else { Form.Union }
             for i in 0..t.parts.len() {
+                if budget == 0 { items.push("..."); break }
                 let part = c.arena[t.parts[i]]
-                let text = describe_type(c, t.parts[i], depth + 1)
+                let text = describe_type_budgeted(c, t.parts[i], depth + 1, false, false, BAD, mut budget)
+                let _ = spend_budget(mut budget, 3)
                 if (part.form == .Function || part.form == .Conditional || part.form == nested) && part.name.is_empty() {
                     items.push("($text)")
                 } else { items.push(move text) }
@@ -975,7 +1029,9 @@ priv fn describe_type(c: Checker, id: u64, depth: u64, method: bool = false, str
             let items: Vec<str> = Vec.with_capacity(t.parts.len())
             let slots = type_extra(c, t).tuple_slots
             for i in 0..t.parts.len() {
-                let base_item = describe_type(c, t.parts[i], depth + 1)
+                if budget == 0 { items.push("..."); break }
+                let base_item = describe_type_budgeted(c, t.parts[i], depth + 1, false, false, BAD, mut budget)
+                let _ = spend_budget(mut budget, 2)
                 if i < slots.len() {
                     let slot = slots[i]
                     let prefix = if slot.rest { "..." } else { "" }
@@ -995,7 +1051,7 @@ priv fn describe_type(c: Checker, id: u64, depth: u64, method: bool = false, str
             "$prefix[${std.text.join(items, ", ")}]"
         },
         .Array => {
-            let item = describe_type(c, t.base, depth + 1)
+            let item = describe_type_budgeted(c, t.base, depth + 1, false, false, BAD, mut budget)
             let prefix = if t.readonly_collection { "readonly " } else { "" }
             if c.arena[t.base].form is .Union | .Intersection | .Function | .ClassValue { return "$prefix($item)[]" }
             "$prefix$item[]"
@@ -1007,13 +1063,14 @@ priv fn describe_type(c: Checker, id: u64, depth: u64, method: bool = false, str
             if !te.generics.is_empty() {
                 let names: Vec<str> = []
                 for g in te.generics {
-                    let display = describe_type(c, g, depth + 1)
+                    if budget == 0 { names.push("..."); break }
+                    let display = describe_type_budgeted(c, g, depth + 1, false, false, BAD, mut budget)
                     if c.arena[g].base != BAD {
                         display.push(" extends ")
                         let constraint = c.arena[g].base
                         if c.arena[g].constraint_array && c.arena[constraint].form == .Array {
-                            display.push("Array<${describe_type(c, c.arena[constraint].base, depth + 1)}>")
-                        } else { display.push(describe_type(c, constraint, depth + 1)) }
+                            display.push("Array<${describe_type_budgeted(c, c.arena[constraint].base, depth + 1, false, false, BAD, mut budget)}>")
+                        } else { display.push(describe_type_budgeted(c, constraint, depth + 1, false, false, BAD, mut budget)) }
                     }
                     names.push(move display)
                 }
@@ -1021,10 +1078,12 @@ priv fn describe_type(c: Checker, id: u64, depth: u64, method: bool = false, str
                 prefix.push(std.text.join(names, ", "))
                 prefix.push(">")
             }
-            if te.receiver != BAD { items.push("this: ${describe_type(c, te.receiver, depth + 1)}") }
+            if te.receiver != BAD { items.push("this: ${describe_type_budgeted(c, te.receiver, depth + 1, false, false, BAD, mut budget)}") }
             for param in t.parameters {
+                if budget == 0 { items.push("..."); break }
                 let mark = if param.optional { "?" } else { "" }
-                let display = describe_type(c, param.ty, depth + 1)
+                let _ = spend_budget(mut budget, param.name.len() + 2)
+                let display = describe_type_budgeted(c, param.ty, depth + 1, false, false, BAD, mut budget)
                 if param.optional && c.options.strict_nulls && !accepts(c, param.ty, UNDEFINED) { display.push(" | undefined") }
                 items.push("${param.name}$mark: $display")
             }
@@ -1032,17 +1091,17 @@ priv fn describe_type(c: Checker, id: u64, depth: u64, method: bool = false, str
             let separator = if method { ": " } else { " => " }
             let next_visiting = if visiting == BAD { id } else { visiting }
             let result = if te.predicate != BAD || t.asserts_predicate { predicate_text(c,t,depth) }
-                else { describe_type(c,t.base,depth+1,false,false,next_visiting) }
+                else { describe_type_budgeted(c,t.base,depth+1,false,false,next_visiting,mut budget) }
             "$prefix($args)$separator$result"
         },
         .Mapped => {
             if t.parts.len() >= 2 {
                 let ro = if t.readonly_mode == 1 { "readonly " } else if t.readonly_mode == 2 { "-readonly " } else { "" }
                 let opt = if t.optional_mode == 1 { "?" } else if t.optional_mode == 2 { "-?" } else { "" }
-                let param = describe_type(c, t.parts[0], depth + 1)
-                let keys = describe_type(c, t.base, depth + 1)
-                let as_part = if t.parts.len() == 3 { " as ${describe_type(c, t.parts[1], depth + 1)}" } else { "" }
-                let body = describe_type(c, t.parts[t.parts.len() - 1], depth + 1)
+                let param = describe_type_budgeted(c, t.parts[0], depth + 1, false, false, BAD, mut budget)
+                let keys = describe_type_budgeted(c, t.base, depth + 1, false, false, BAD, mut budget)
+                let as_part = if t.parts.len() == 3 { " as ${describe_type_budgeted(c, t.parts[1], depth + 1, false, false, BAD, mut budget)}" } else { "" }
+                let body = describe_type_budgeted(c, t.parts[t.parts.len() - 1], depth + 1, false, false, BAD, mut budget)
                 return "{ $ro[$param in $keys$as_part]$opt: $body; }"
             }
             "{}"
@@ -1052,6 +1111,7 @@ priv fn describe_type(c: Checker, id: u64, depth: u64, method: bool = false, str
             let result = "{ "
             let has_displays = c.field_display_owners.contains(id)
             for f in t.fields {
+                if budget == 0 { result.push("... "); break }
                 if f.readonly { result.push("readonly ") }
                 let custom: Option<str> = if has_displays { c.field_displays.lookup((id, f.name.clone())) } else { .None }
                 if custom is .Some(display) && !display.is_empty() { result.push(display) }
@@ -1059,7 +1119,8 @@ priv fn describe_type(c: Checker, id: u64, depth: u64, method: bool = false, str
                 else if f.name.contains(" ") { result.push(std.json.encode(f.name)) }
                 else { result.push(f.name) }
                 if f.optional { result.push("?") }
-                let value = describe_type(c, f.ty, depth + 1, f.method)
+                let _ = spend_budget(mut budget, f.name.len() + 4)
+                let value = describe_type_budgeted(c, f.ty, depth + 1, f.method, false, BAD, mut budget)
                 if f.method && c.arena[f.ty].form == .Function {
                     result.push(value)
                 } else {
