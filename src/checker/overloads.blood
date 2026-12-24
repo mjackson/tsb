@@ -132,6 +132,78 @@ priv fn maybe_predicate_callback(arg: Node) -> bool {
     false
 }
 
+priv fn overload_arg_hints(mut c: Checker, n: Node, first: u64) -> Vec<u64> {
+    let known: Vec<u64> = []
+    for i in first..n.children.len() {
+        let arg = n.children[i]
+        let hint = if arg.kind == .Identifier {
+            c.values[symbol_at(c, arg)] ?? BAD
+        } else if arg.kind == .PropertyAccessExpression && arg.children[0].kind == .Identifier {
+            let receiver = c.values[symbol_at(c, arg.children[0])] ?? BAD
+            let key = spelling(c.text, arg.children[arg.children.len() - 1])
+            if field_of(c, receiver, key) is .Some(f) { f.ty } else { BAD }
+        } else if arg.kind == .ArrayLiteralExpression {
+            overload_array(mut c, arg)
+        } else if arg.kind is .TypeAssertionExpression | .AsExpression {
+            let index: u64 = if arg.kind == .TypeAssertionExpression { 0 } else { 1 }
+            let expr = arg.children[1 - index]
+            if expr.kind == .ArrayLiteralExpression && spelling(c.text, arg.children[index]) == "const" {
+                overload_array(mut c, expr)
+            } else { primitive_keyword(arg.children[index].kind) }
+        } else if arg.kind == .CallExpression {
+            call_result_hint(mut c, arg)
+        } else { constant_tag(mut c, arg) }
+        known.push(hint)
+    }
+    move known
+}
+
+priv fn candidate_matches_args(mut c: Checker, id: u64, n: Node, first: u64,
+    known: Vec<u64>, mut failing: u64) -> Option<bool> {
+    let sig = c.arena[id].clone()
+    let sig_generics = extra_of(c, id).generics.clone()
+    let needs_any = false
+    let env: Map<u64,u64> = Map.new()
+    for i in 0..known.len() {
+        let .Some(slot) = argument_slot(c, sig, i) else { return .None }
+        if known[i] == ANY && slot.ty != ANY && slot.ty != UNKNOWN { needs_any = true }
+        if known[i] == UNDEFINED && slot.optional { continue }
+        let value = if slot.optional { optional_argument(mut c, known[i]) } else { known[i] }
+        if !sig_generics.is_empty() {
+            if sig_generics.contains(slot.ty) {
+                let bound = c.arena[slot.ty].base
+                if bound != BAD && !deferred(c, bound) {
+                    if c.libraries_ready { request_for_relation(mut c, bound, value) }
+                    materialize_for_relation(mut c, bound, value)
+                    if !accepts(c, bound, value) {
+                        failing = i
+                        return .None
+                    }
+                }
+            } else {
+                let po = extra_of(c, underlying(c, slot.ty)).generic_origin
+                let ao = extra_of(c, underlying(c, value)).generic_origin
+                if po == BAD || po != ao { ensure_shell_bases(mut c, value) }
+            }
+            infer_arguments(c, slot.ty, value, sig_generics, mut env, true, 0)
+        }
+        let want = substitute(mut c, slot.ty, env, 0)
+        let arg_node = n.children[first + i]
+        if arg_node.kind is .ArrowFunction | .FunctionExpression {
+            let want_u = underlying(c, want)
+            if c.arena[want_u].form == .Function && extra_of(c, want_u).predicate != BAD && !maybe_predicate_callback(arg_node) {
+                failing = i
+                return .None
+            }
+        }
+        if !signature_fits(mut c, want, value) {
+            failing = i
+            return .None
+        }
+    }
+    .Some(needs_any)
+}
+
 // Select the candidate before checking context-sensitive expressions. Avoid
 // evaluating an argument twice or reporting errors from rejected candidates.
 priv fn select_signature(mut c: Checker, group: u64, n: Node, first: u64, explicit: u64) -> u64 {
@@ -139,27 +211,7 @@ priv fn select_signature(mut c: Checker, group: u64, n: Node, first: u64, explic
     let choices = [f.ty for f in c.arena[group].fields if f.name.is_empty() && c.arena[f.ty].form == .Function]
     if choices.len() <= 1 { return c.arena[group].base }
     let count = n.children.len() - first
-    let known: Vec<u64> = []
-    for i in first..n.children.len() {
-        let arg = n.children[i]
-        if arg.kind == .Identifier {
-            known.push(c.values[symbol_at(c, arg)] ?? BAD)
-        } else if arg.kind == .PropertyAccessExpression && arg.children[0].kind == .Identifier {
-            let receiver = c.values[symbol_at(c, arg.children[0])] ?? BAD
-            let key = spelling(c.text, arg.children[arg.children.len() - 1])
-            if field_of(c, receiver, key) is .Some(f) { known.push(f.ty) } else { known.push(BAD) }
-        } else if arg.kind == .ArrayLiteralExpression {
-            known.push(overload_array(mut c,arg))
-        } else if arg.kind is .TypeAssertionExpression | .AsExpression {
-            let index: u64 = if arg.kind == .TypeAssertionExpression { 0 } else { 1 }
-            let expr = arg.children[1-index]
-            if expr.kind == .ArrayLiteralExpression && spelling(c.text,arg.children[index]) == "const" {
-                known.push(overload_array(mut c,expr))
-            } else { known.push(primitive_keyword(arg.children[index].kind)) }
-        } else if arg.kind == .CallExpression {
-            known.push(call_result_hint(mut c,arg))
-        } else { known.push(constant_tag(mut c, arg)) }
-    }
+    let known = overload_arg_hints(mut c, n, first)
     // Literal overloads precede the general signatures, retaining source
     // order within each group.
     let specialized: Vec<u64> = []
@@ -174,54 +226,15 @@ priv fn select_signature(mut c: Checker, group: u64, n: Node, first: u64, explic
     let viable: u64 = 0
     let failing: u64 = 0
     for id in specialized {
-        let sig = c.arena[id].clone()
-        let sig_generics = extra_of(c, id).generics.clone()
-        if sig.construct != construct || (explicit != 0 && explicit != sig_generics.len()) { continue }
+        let sig = c.arena[id]
+        if sig.construct != construct || (explicit != 0 && explicit != extra_of(c, id).generics.len()) { continue }
         if count < required_args(sig) || (!sig.rest && count > sig.parameters.len()) { continue }
         fallback = id
         viable += 1
-        let needs_any = false
-        let env: Map<u64,u64> = Map.new()
-        let valid = for i in 0..known.len() {
-            let .Some(slot) = argument_slot(c, sig, i) else { break false }
-            if known[i] == ANY && slot.ty != ANY && slot.ty != UNKNOWN { needs_any = true }
-            if known[i] == UNDEFINED && slot.optional { continue }
-            let value = if slot.optional { optional_argument(mut c,known[i]) } else { known[i] }
-            if !sig_generics.is_empty() {
-                if sig_generics.contains(slot.ty) {
-                    let bound = c.arena[slot.ty].base
-                    if bound != BAD && !deferred(c, bound) {
-                        if c.libraries_ready { request_for_relation(mut c, bound, value) }
-                        materialize_for_relation(mut c, bound, value)
-                        if !accepts(c, bound, value) {
-                            failing = i
-                            break false
-                        }
-                    }
-                }
-                if !sig_generics.contains(slot.ty) {
-                    let po = extra_of(c, underlying(c, slot.ty)).generic_origin
-                    let ao = extra_of(c, underlying(c, value)).generic_origin
-                    if po == BAD || po != ao { ensure_shell_bases(mut c, value) }
-                }
-                infer_arguments(c, slot.ty, value, sig_generics, mut env, true, 0)
-            }
-            let want = substitute(mut c, slot.ty, env, 0)
-            let arg_node = n.children[first + i]
-            if arg_node.kind is .ArrowFunction | .FunctionExpression {
-                let want_u = underlying(c, want)
-                if c.arena[want_u].form == .Function && extra_of(c, want_u).predicate != BAD && !maybe_predicate_callback(arg_node) {
-                    failing = i
-                    break false
-                }
-            }
-            if !signature_fits(mut c, want, value) {
-                failing = i
-                break false
-            }
-        } else { true }
-        if valid && !needs_any { return id }
-        if valid && loose == BAD { loose = id }
+        if candidate_matches_args(mut c, id, n, first, known, mut failing) is .Some(needs_any) {
+            if !needs_any { return id }
+            if loose == BAD { loose = id }
+        }
     }
     if loose != BAD { return loose }
     if viable > 1 && failing < count {
