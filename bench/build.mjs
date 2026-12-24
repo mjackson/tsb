@@ -918,7 +918,13 @@ try {
   const timer = join(dir, 'timer')
   const tsb = join(dir, 'tsb')
   run('cc', ['-O2', '-Wall', '-Werror', 'bench/process.c', '-o', timer])
-  run(compiler, ['build', '--release', '--lto', 'thin', '--opt', '3', '-o', tsb])
+  if (process.env.TSB_PGO_PROFILE) {
+    run(compiler, ['build', '--release', '--lto', 'thin', '--opt', '3', '--pgo', 'use=' + resolve(process.env.TSB_PGO_PROFILE), '-o', tsb])
+  } else if (process.env.TSB_PGO === '1') {
+    run(process.execPath, [resolve('tools/pgo.mjs'), '--out', tsb], process.cwd(), 0, { ...baseEnv, BLOOD: compiler })
+  } else {
+    run(compiler, ['build', '--release', '--lto', 'thin', '--opt', '3', '-o', tsb])
+  }
 
   const engines = makeEngines(tsb)
   const unindexedLib = createUnindexedLibDir(dir)

@@ -2,7 +2,7 @@ BLOOD ?= $(if $(wildcard .cache/blood),.cache/blood,blood)
 BANDAGE ?= $(if $(wildcard .cache/bandage),.cache/bandage,$(if $(shell command -v bandage 2>/dev/null),bandage,.cache/bandage))
 export PATH := $(if $(wildcard .cache/go-sdk/go/bin),$(CURDIR)/.cache/go-sdk/go/bin:)$(PATH)
 
-.PHONY: test build bandage bandage-bin hooks scanner parser binder checker conformance oracle diagnostics
+.PHONY: test build build-pgo bandage bandage-bin hooks scanner parser binder checker conformance oracle diagnostics
 
 test:
 	$(BLOOD) check
@@ -11,6 +11,9 @@ test:
 
 build:
 	$(BLOOD) build
+
+build-pgo:
+	BLOOD="$(BLOOD)" node tools/pgo.mjs --out tsb
 
 bandage-bin:
 	@if [ ! -x .cache/bandage ]; then \

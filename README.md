@@ -13,10 +13,11 @@ Install a prebuilt archive on `darwin-arm64`, `linux-x64`, or `linux-arm64`:
 sh packaging/install.sh
 ```
 
-Or build from source with [Blood 0.0.19](https://github.com/anomalyco/blood/releases/tag/v0.0.19):
+Or build from source with [Blood 0.0.22](https://github.com/anomalyco/blood/releases/tag/v0.0.22):
 
 ```sh
 make build         # builds native ./tsb binary
+make build-pgo     # builds PGO-optimized native ./tsb binary
 make libraries     # extracts and indexes bundled TypeScript 7.1.2 libraries
 ```
 

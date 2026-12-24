@@ -12,7 +12,7 @@
 
 ## 2. Blood Language Runtime and Standard Library
 
-- **Project:** Blood Programming Language Toolchain (`0.0.19`)
+- **Project:** Blood Programming Language Toolchain (`0.0.22`)
 - **Source:** https://github.com/anomalyco/blood
 - **Usage:** `tsb` is compiled with the Blood toolchain and links against Blood's runtime and standard library (`std`). Blood's `LICENSE` and `THIRD-PARTY-NOTICES.md` are copied into `share/doc/tsb/blood/` inside every packaged archive built by `tools/package.mjs`.
 

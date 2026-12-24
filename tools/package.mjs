@@ -78,8 +78,16 @@ try {
   mkdirSync(build)
   copyFileSync('package.blood',join(build,'package.blood'))
   cpSync('src',join(build,'src'),{recursive:true})
-  execFileSync(realpathSync(tool),['build','--release','--lto','thin','--opt','3','-o',bin],
-    {...options,cwd:build,stdio:'inherit'})
+  if (process.env.TSB_PGO_PROFILE) {
+    execFileSync(realpathSync(tool),['build','--release','--lto','thin','--opt','3','--pgo','use='+resolve(process.env.TSB_PGO_PROFILE),'-o',bin],
+      {...options,cwd:build,stdio:'inherit'})
+  } else if (process.env.TSB_PGO === '1') {
+    execFileSync(process.execPath,[resolve('tools/pgo.mjs'),'--source-dir',build,'--out',bin],
+      {...options,env:{...process.env,BLOOD:realpathSync(tool)},stdio:'inherit'})
+  } else {
+    execFileSync(realpathSync(tool),['build','--release','--lto','thin','--opt','3','-o',bin],
+      {...options,cwd:build,stdio:'inherit'})
+  }
   const libs = 'tsc/internal/bundled/libs'
   const paths = git('ls-tree','-r','--name-only',revision,libs).trim().split('\n')
     .filter(path => /^lib.*\.d\.ts$/.test(basename(path)))

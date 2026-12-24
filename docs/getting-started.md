@@ -21,12 +21,13 @@ extra setup is needed.
 
 ### Building from source
 
-Building from source requires [Blood 0.0.19](https://github.com/anomalyco/blood/releases/tag/v0.0.19)
+Building from source requires [Blood 0.0.22](https://github.com/anomalyco/blood/releases/tag/v0.0.22)
 with its matching `std-store`. The Makefile checks `.cache/blood` first, then
 `blood` on `PATH` (override with `make BLOOD=/path/to/blood ...`):
 
 ```sh
 make build          # compile ./tsb
+make build-pgo      # compile PGO-optimized ./tsb (requires llvm-profdata)
 make libraries      # extract and index bundled TypeScript 7.1.2 libraries
 make test           # run Blood check, lint, and unit tests
 ```
