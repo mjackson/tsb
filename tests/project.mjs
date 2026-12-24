@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
 import { once } from 'node:events'
 import { createInterface } from 'node:readline'
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join, normalize, relative, resolve } from 'node:path'
 import test from 'node:test'
@@ -1989,4 +1989,113 @@ test('strict checker flags, comment directives, using declarations, and stage 3 
   }
   assert.ok(!out.includes('app.ts(3,'), '@ts-ignore failed to suppress line 3:\n' + out)
   assert.ok(!out.includes('app.ts(5,'), '@ts-expect-error failed to suppress line 5:\n' + out)
+})
+
+test('Milestone 5 tsconfig options: verbatimModuleSyntax, erasableSyntaxOnly, isolatedModules, rewriteRelativeImportExtensions, crlf, exports/imports, arbitraryExtensions, symlinks, TS7 deprecations', t => {
+  // 1. verbatimModuleSyntax (TS1484) + isolatedModules (TS1205, TS1208) + erasableSyntaxOnly (TS1294)
+  const p = project(t, {
+    'tsconfig.json': {
+      compilerOptions: {
+        noEmit: true, strict: true, lib: ['es5'], skipLibCheck: true,
+        verbatimModuleSyntax: true, erasableSyntaxOnly: true, isolatedModules: true
+      },
+      files: ['types.ts', 'app.ts', 'script.ts']
+    },
+    'types.ts': 'export interface Item { id: number }\nexport const val = 1;\n',
+    'app.ts': [
+      'import { Item, val } from "./types.js";',
+      'export { Item };',
+      'export enum Kind { A = 1 }',
+      'export class Box { constructor(public x: number) {} }',
+      'export const v = val;'
+    ].join('\n'),
+    'script.ts': 'const globalOnly = 1;\n'
+  })
+  const err = p.run(tsb, ['-p', '.'], 2).stderr
+  for (const code of ['TS1484', 'TS1205', 'TS1294', 'TS1208']) {
+    assert.ok(err.includes(code), 'missing ' + code + ' in:\n' + err)
+  }
+
+  // 2. rewriteRelativeImportExtensions + newLine: crlf + alwaysStrict: false
+  const rw = project(t, {
+    'package.json': { type: 'module' },
+    'tsconfig.json': {
+      compilerOptions: {
+        module: 'esnext', target: 'esnext', rootDir: 'src', outDir: 'dist',
+        strict: true, skipLibCheck: true, alwaysStrict: false, newLine: 'crlf',
+        rewriteRelativeImportExtensions: true
+      },
+      files: ['src/index.ts']
+    },
+    'src/dep.ts': 'export const answer = 42;\n',
+    'src/index.ts': 'import { answer } from "./dep.ts";\nconsole.log(answer);\n'
+  })
+  rw.run(tsb, ['-p', '.'])
+  const emitted = rw.read('dist/index.js')
+  assert.ok(emitted.includes('"./dep.js"'), 'expected rewritten .js extension in:\n' + emitted)
+  assert.ok(emitted.includes('\r\n'), 'expected CRLF newlines')
+  assert.equal(rw.run(process.execPath, ['dist/index.js']).stdout, '42\n')
+
+  // 3. exports null blocking, #imports -> bare package, allowArbitraryExtensions, resolvePackageJsonExports: false
+  const res = project(t, {
+    'package.json': {
+      type: 'module',
+      imports: { '#dep': 'bare-lib' }
+    },
+    'node_modules/bare-lib/package.json': {
+      name: 'bare-lib',
+      exports: {
+        '.': { types: './index.d.ts', default: './index.js' },
+        './secret': null
+      }
+    },
+    'node_modules/bare-lib/index.d.ts': 'export declare const ok: number;\n',
+    'node_modules/bare-lib/secret.d.ts': 'export declare const hidden: number;\n',
+    'tsconfig.json': {
+      compilerOptions: {
+        noEmit: true, strict: true, lib: ['es5'], skipLibCheck: true,
+        module: 'nodenext', moduleResolution: 'nodenext',
+        allowArbitraryExtensions: true
+      },
+      files: ['app.ts']
+    },
+    'style.d.css.ts': 'export declare const cls: string;\n',
+    'app.ts': [
+      'import { ok } from "#dep";',
+      'import { cls } from "./style.css";',
+      'export const out: string = cls + ok;'
+    ].join('\n')
+  })
+  res.run(tsb, ['-p', '.'])
+  res.write('app.ts', 'import { hidden } from "bare-lib/secret";\nexport const h = hidden;\n')
+  assert.match(res.run(tsb, ['-p', '.'], 2).stderr, /TS2307/)
+  // Turning off resolvePackageJsonExports lets bare-lib/secret resolve directly.
+  res.run(tsb, ['-p', '.', '--resolvePackageJsonExports=false'])
+
+  // 4. Symlinked pnpm-style workspace package resolution
+  const ws = project(t, {
+    'packages/shared/package.json': { name: '@ws/shared', types: './index.d.ts' },
+    'packages/shared/index.d.ts': 'export declare function greet(): string;\n',
+    'app/tsconfig.json': {
+      compilerOptions: { noEmit: true, strict: true, lib: ['es5'], skipLibCheck: true },
+      files: ['index.ts']
+    },
+    'app/index.ts': 'import { greet } from "@ws/shared";\nexport const msg: string = greet();\n'
+  })
+  const nmScope = join(ws.cwd, 'app/node_modules/@ws')
+  mkdirSync(nmScope, { recursive: true })
+  symlinkSync(join(ws.cwd, 'packages/shared'), join(nmScope, 'shared'), 'dir')
+  ws.run(tsb, ['-p', 'app'])
+  ws.run(tsb, ['-p', 'app', '--preserveSymlinks'])
+
+  // 5. TypeScript 7.0 removed option diagnostics
+  const dep = project(t, {
+    'tsconfig.json': { compilerOptions: { baseUrl: '.', noEmit: true }, files: ['a.ts'] },
+    'a.ts': 'export const x = 1;\n'
+  })
+  assert.match(dep.run(tsb, ['-p', '.'], 1).stderr, /baseUrl.*removed in TypeScript 7\.0/)
+  dep.write('tsconfig.json', { compilerOptions: { outFile: 'bundle.js', noEmit: true }, files: ['a.ts'] })
+  assert.match(dep.run(tsb, ['-p', '.'], 1).stderr, /outFile.*removed in TypeScript 7\.0/)
+  dep.write('tsconfig.json', { compilerOptions: { moduleResolution: 'classic', noEmit: true }, files: ['a.ts'] })
+  assert.match(dep.run(tsb, ['-p', '.'], 1).stderr, /classic.*removed in TypeScript 7\.0/)
 })
