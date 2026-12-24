@@ -7,26 +7,39 @@ priv struct TypeofGuard {
     equal: bool
 }
 
-// A const can preserve the result of a typeof test. Retain binder identities
-// only, so an assignment or a shadowing declaration cannot reuse the test.
-priv fn typeof_guard(c: Checker, expr: Node) -> Option<TypeofGuard> {
-    if expr.kind == .ParenthesizedExpression { return typeof_guard(c,expr.children[0]) }
-    if expr.kind == .Identifier { return c.guards.lookup(symbol_at(c,expr)) }
+@derive(Copy)
+priv struct TypeofComparison {
+    reversed: bool
+    target: u64
+    equal: bool
+}
+
+priv fn parse_typeof_comparison(c: Checker, expr: Node) -> Option<TypeofComparison> {
     if expr.kind != .BinaryExpression { return .None }
     let op = expr.children[1].kind
     let equal = op is .EqualsEqualsToken | .EqualsEqualsEqualsToken
     if !equal && !(op is .ExclamationEqualsToken | .ExclamationEqualsEqualsToken) { return .None }
     let reversed = expr.children[0].kind is .StringLiteral | .NoSubstitutionTemplateLiteral
-    let test_node = if reversed { expr.children[2] } else { expr.children[0] }
-    let tag = if reversed { expr.children[0] } else { expr.children[2] }
+    let test_node: view Node = if reversed { expr.children[2] } else { expr.children[0] }
+    let tag: view Node = if reversed { expr.children[0] } else { expr.children[2] }
     if test_node.kind != .TypeOfExpression || !(tag.kind is .StringLiteral | .NoSubstitutionTemplateLiteral) { return .None }
-    let subject_node = unwrap_target(test_node.children[0])
-    if subject_node.kind != .Identifier { return .None }
-    let subject = symbol_at(c,subject_node)
-    if subject == 0 { return .None }
     let target = typeof_tag_type(c, spelling(c.text, tag))
     if target == BAD { return .None }
-    .Some(TypeofGuard { subject, target, equal })
+    .Some(TypeofComparison { reversed, target, equal })
+}
+
+// A const can preserve the result of a typeof test. Retain binder identities
+// only, so an assignment or a shadowing declaration cannot reuse the test.
+priv fn typeof_guard(c: Checker, expr: Node) -> Option<TypeofGuard> {
+    if expr.kind == .ParenthesizedExpression { return typeof_guard(c, expr.children[0]) }
+    if expr.kind == .Identifier { return c.guards.lookup(symbol_at(c, expr)) }
+    let .Some(cmp) = parse_typeof_comparison(c, expr) else { return .None }
+    let test_node: view Node = if cmp.reversed { expr.children[2] } else { expr.children[0] }
+    let subject_node = unwrap_target(test_node.children[0])
+    if subject_node.kind != .Identifier { return .None }
+    let subject = symbol_at(c, subject_node)
+    if subject == 0 { return .None }
+    .Some(TypeofGuard { subject, target: cmp.target, equal: cmp.equal })
 }
 
 priv fn typeof_tag_type(c: Checker, label: str) -> u64 {
@@ -44,21 +57,13 @@ priv fn typeof_tag_type(c: Checker, label: str) -> u64 {
 }
 
 priv fn apply_access_typeof(mut c: Checker, expr: Node, truth: bool) -> bool {
-    if expr.kind != .BinaryExpression { return false }
-    let op = expr.children[1].kind
-    let equal = op is .EqualsEqualsToken | .EqualsEqualsEqualsToken
-    if !equal && !(op is .ExclamationEqualsToken | .ExclamationEqualsEqualsToken) { return false }
-    let reversed = expr.children[0].kind is .StringLiteral | .NoSubstitutionTemplateLiteral
-    let test_node = if reversed { expr.children[2] } else { expr.children[0] }
-    let tag = if reversed { expr.children[0] } else { expr.children[2] }
-    if test_node.kind != .TypeOfExpression || !(tag.kind is .StringLiteral | .NoSubstitutionTemplateLiteral) { return false }
-    let subject = test_node.children[0]
+    let .Some(cmp) = parse_typeof_comparison(c, expr) else { return false }
+    let test_node: view Node = if cmp.reversed { expr.children[2] } else { expr.children[0] }
+    let subject: view Node = test_node.children[0]
     if !(subject.kind is .PropertyAccessExpression | .ElementAccessExpression) { return false }
-    let target = typeof_tag_type(c, spelling(c.text, tag))
-    if target == BAD { return false }
     let .Some((slot, ty)) = current_access_type(mut c, subject) else { return false }
     let memo: Map<u64,u64> = Map.new()
-    let result = typeof_branch(mut c, ty, target, equal == truth, mut memo)
+    let result = typeof_branch(mut c, ty, cmp.target, cmp.equal == truth, mut memo)
     set_value(mut c, slot, result)
     true
 }
@@ -206,9 +211,9 @@ priv fn current_access_type(mut c: Checker, expr: Node) -> Option<(u64, u64)> {
         ty = index_type(mut c, owner, key_ty, 0)
     } else {
         let name = spelling(c.text, key)
-        if member_type(mut c, owner, name) is .Some(f) {
-            ty = if c.options.strict_nulls && f.optional { union_of(mut c, [f.ty, UNDEFINED]) } else { f.ty }
-        } else if field_of(c, owner, "[string]") is .Some(f) {
+        let found = member_type(mut c, owner, name)
+        if found is .None { found = field_of(c, owner, "[string]") }
+        if found is .Some(f) {
             ty = if c.options.strict_nulls && f.optional { union_of(mut c, [f.ty, UNDEFINED]) } else { f.ty }
         }
     }
@@ -254,59 +259,64 @@ priv fn join_branch_values(mut c: Checker, yes_vals: Map<u64,u64>, yes_touched: 
     }
 }
 
+priv fn destructured_slot_type(c: Checker, part: u64, slot: DestructuredSlot) -> u64 {
+    let p = underlying(c, part)
+    if slot.tuple_index >= 0 && c.arena[p].form == .Tuple {
+        let ti = slot.tuple_index.to_u64()
+        return if ti < c.arena[p].parts.len() { c.arena[p].parts[ti] } else { BAD }
+    }
+    if field_of(c, p, slot.prop) is .Some(f) { f.ty } else { BAD }
+}
+
+priv fn propagate_destructured_narrowing(mut c: Checker, gi: u64, mi: u64, narrowed: u64) {
+    let group = c.destructured_groups[gi]
+    let source = underlying(c, group.source)
+    if c.arena[source].form != .Union { return }
+    let slot_me = group.members[mi]
+    let src_parts = c.arena[source].parts.clone()
+    let kept: Vec<u64> = []
+    for part in src_parts {
+        let member_ty = destructured_slot_type(c, part, slot_me)
+        if member_ty == BAD || overlaps(c, member_ty, narrowed, 0) { kept.push(part) }
+    }
+    if kept.len() >= src_parts.len() || kept.is_empty() { return }
+    for j in 0..group.members.len() {
+        if j == mi { continue }
+        let sib = group.members[j]
+        let sib_tys: Vec<u64> = []
+        for part in kept {
+            let st = destructured_slot_type(c, part, sib)
+            if st != BAD { sib_tys.push(st) }
+        }
+        if !sib_tys.is_empty() {
+            set_value(mut c, sib.symbol, union_of(mut c, sib_tys))
+        }
+    }
+}
+
+priv fn propagate_discriminant_alias(mut c: Checker, owner_sym: u64, prop: str, narrowed: u64) {
+    if owner_sym == 0 || c.declarations[owner_sym].assigned { return }
+    let owner = underlying(c, c.values[owner_sym] ?? BAD)
+    if c.arena[owner].form != .Union { return }
+    let parts = c.arena[owner].parts.clone()
+    let kept: Vec<u64> = []
+    for part in parts {
+        if field_of(c, part, prop) is .Some(f) {
+            if overlaps(c, f.ty, narrowed, 0) { kept.push(part) }
+        } else { kept.push(part) }
+    }
+    if !kept.is_empty() && kept.len() < parts.len() {
+        set_value(mut c, owner_sym, union_of(mut c, kept))
+    }
+}
+
 priv fn propagate_dependent_narrowing(mut c: Checker, sym: u64, narrowed: u64) {
     if sym == 0 || narrowed == BAD { return }
     if !c.destructured_member.is_empty() && c.destructured_member.lookup(sym) is .Some((gi, mi)) {
-        let group = c.destructured_groups[gi]
-        let source = underlying(c, group.source)
-        if c.arena[source].form == .Union {
-            let slot_me = group.members[mi]
-            let src_parts = c.arena[source].parts.clone()
-            let kept: Vec<u64> = []
-            for part in src_parts {
-                let p = underlying(c, part)
-                let member_ty = if slot_me.tuple_index >= 0 && c.arena[p].form == .Tuple {
-                    let ti = slot_me.tuple_index.to_u64()
-                    if ti < c.arena[p].parts.len() { c.arena[p].parts[ti] } else { BAD }
-                } else if field_of(c, p, slot_me.prop) is .Some(f) { f.ty } else { BAD }
-                if member_ty == BAD || overlaps(c, member_ty, narrowed, 0) { kept.push(part) }
-            }
-            if kept.len() < src_parts.len() && !kept.is_empty() {
-                for j in 0..group.members.len() {
-                    if j == mi { continue }
-                    let sib = group.members[j]
-                    let sib_tys: Vec<u64> = []
-                    for part in kept {
-                        let p = underlying(c, part)
-                        let st = if sib.tuple_index >= 0 && c.arena[p].form == .Tuple {
-                            let ti = sib.tuple_index.to_u64()
-                            if ti < c.arena[p].parts.len() { c.arena[p].parts[ti] } else { BAD }
-                        } else if field_of(c, p, sib.prop) is .Some(f) { f.ty } else { BAD }
-                        if st != BAD { sib_tys.push(st) }
-                    }
-                    if !sib_tys.is_empty() {
-                        set_value(mut c, sib.symbol, union_of(mut c, sib_tys))
-                    }
-                }
-            }
-        }
+        propagate_destructured_narrowing(mut c, gi, mi, narrowed)
     }
     if !c.discriminant_aliases.is_empty() && c.discriminant_aliases.lookup(sym) is .Some((owner_sym, prop)) {
-        if owner_sym != 0 && !c.declarations[owner_sym].assigned {
-            let owner = underlying(c, c.values[owner_sym] ?? BAD)
-            if c.arena[owner].form == .Union {
-                let parts = c.arena[owner].parts.clone()
-                let kept: Vec<u64> = []
-                for part in parts {
-                    if field_of(c, part, prop) is .Some(f) {
-                        if overlaps(c, f.ty, narrowed, 0) { kept.push(part) }
-                    } else { kept.push(part) }
-                }
-                if !kept.is_empty() && kept.len() < parts.len() {
-                    set_value(mut c, owner_sym, union_of(mut c, kept))
-                }
-            }
-        }
+        propagate_discriminant_alias(mut c, owner_sym, prop, narrowed)
     }
 }
 
@@ -350,19 +360,24 @@ priv fn collect_written_target(c: Checker, target: Node, mut out: Vec<u64>) {
     }
 }
 
-priv fn record_loop_break(mut c: Checker) {
-    if c.loops.is_empty() { return }
-    let idx = c.loops.len() - 1
+priv fn record_loop_edge_values(mut c: Checker, idx: u64, is_break: bool) {
     let tracked = c.loops[idx].tracked.clone()
-    let has_break = c.loops[idx].has_break
-    c.loops[idx].has_break = true
     for sym in tracked {
         let cur = c.values[sym] ?? BAD
         if cur == BAD { continue }
-        let prev = c.loops[idx].break_values.lookup(sym)
+        let prev = if is_break { c.loops[idx].break_values.lookup(sym) } else { c.loops[idx].continue_values.lookup(sym) }
         let merged = if prev is .Some(p) && p != cur { union_of(mut c, [p, cur]) } else { cur }
-        c.loops[idx].break_values.insert(sym, merged)
+        if is_break { c.loops[idx].break_values.insert(sym, merged) }
+        else { c.loops[idx].continue_values.insert(sym, merged) }
     }
+}
+
+priv fn record_loop_break(mut c: Checker) {
+    if c.loops.is_empty() { return }
+    let idx = c.loops.len() - 1
+    let has_break = c.loops[idx].has_break
+    c.loops[idx].has_break = true
+    record_loop_edge_values(mut c, idx, true)
     if !has_break {
         c.loops[idx].break_unassigned = c.unassigned.clone()
         c.loops[idx].has_break_unassigned = true
@@ -376,15 +391,8 @@ priv fn record_loop_break(mut c: Checker) {
 priv fn record_loop_continue(mut c: Checker) {
     if c.loops.is_empty() { return }
     let idx = c.loops.len() - 1
-    let tracked = c.loops[idx].tracked.clone()
     c.loops[idx].has_continue = true
-    for sym in tracked {
-        let cur = c.values[sym] ?? BAD
-        if cur == BAD { continue }
-        let prev = c.loops[idx].continue_values.lookup(sym)
-        let merged = if prev is .Some(p) && p != cur { union_of(mut c, [p, cur]) } else { cur }
-        c.loops[idx].continue_values.insert(sym, merged)
-    }
+    record_loop_edge_values(mut c, idx, false)
 }
 
 priv fn snapshot_tracked(c: Checker, tracked: Vec<u64>) -> Map<u64,u64> {
@@ -479,6 +487,25 @@ priv fn begin_loop_fixed_point(c: Checker, tracked: Vec<u64>) -> LoopFixedPoint 
     }
 }
 
+priv fn evaluate_loop_cond_pass(mut c: Checker, cond: Node, tracked: Vec<u64>, discard: bool) -> (Map<u64,u64>, Set<u64>, u64) {
+    if discard { discard_expression(mut c, cond) } else { infer(mut c, cond, BAD) }
+    let post_cond_u = c.unassigned.clone()
+    let fm = mark_values(mut c)
+    narrow(mut c, cond, false)
+    let cond_false = snapshot_tracked(c, tracked)
+    let cond_false_u = std.mem.replace(mut c.unassigned, post_cond_u)
+    restore_values(mut c, fm)
+    let bm = mark_values(mut c)
+    narrow(mut c, cond, true)
+    (move cond_false, move cond_false_u, bm)
+}
+
+priv fn finalize_loop_unassigned(mut c: Checker, cond_is_true: bool, move cond_false_u: Set<u64>, move loop_state: LoopFlow) {
+    c.unassigned = if cond_is_true && loop_state.has_break_unassigned { loop_state.break_unassigned }
+        else if loop_state.has_break_unassigned { Set.union(move cond_false_u, move loop_state.break_unassigned) }
+        else { move cond_false_u }
+}
+
 priv fn check_while(mut c: Checker, n: Node) {
     let cond = n.children[0]
     let body = n.children[1]
@@ -504,15 +531,8 @@ priv fn check_while(mut c: Checker, n: Node) {
     for pass in 0..4 {
         c.loops.push(LoopFlow { tracked: tracked.clone() })
         apply_tracked_values(mut c, tracked, fp.header_vals)
-        infer(mut c, cond, BAD)
-        let post_cond_u = c.unassigned.clone()
-        let fm = mark_values(mut c)
-        narrow(mut c, cond, false)
-        fp.cond_false = snapshot_tracked(c, tracked)
-        let cond_false_u = std.mem.replace(mut c.unassigned, post_cond_u)
-        restore_values(mut c, fm)
-        let bm = mark_values(mut c)
-        narrow(mut c, cond, true)
+        let (cond_false, cond_false_u, bm) = evaluate_loop_cond_pass(mut c, cond, tracked, false)
+        fp.cond_false = move cond_false
         c.loop_depth += 1
         check_statement_type(mut c, body)
         c.loop_depth -= 1
@@ -520,14 +540,12 @@ priv fn check_while(mut c: Checker, n: Node) {
         restore_values(mut c, bm)
         let loop_state = c.loops.pop() ?? LoopFlow {}
         let back_edge = loop_back_edge(mut c, body, fall_vals, loop_state, tracked)
-        fp.final_break = loop_state.break_values
+        fp.final_break = loop_state.break_values.clone()
         fp.has_break = loop_state.has_break
         c.super_context.before_call = fp.before
         let next_header = if pass < 3 { merge_tracked_maps(mut c, fp.entry_vals, back_edge, tracked) } else { Map.new() }
         if pass == 3 || !tracked_values_changed(c, tracked, fp.header_vals, next_header) {
-            c.unassigned = if cond.kind == .TrueKeyword && loop_state.has_break_unassigned { loop_state.break_unassigned }
-                else if loop_state.has_break_unassigned { Set.union(move cond_false_u, move loop_state.break_unassigned) }
-                else { cond_false_u }
+            finalize_loop_unassigned(mut c, cond.kind == .TrueKeyword, move cond_false_u, move loop_state)
             break
         }
         fp.header_vals = move next_header
@@ -657,16 +675,10 @@ priv fn check_for(mut c: Checker, n: Node) {
         let cond_false_u: Set<u64> = Set.new()
         let bm: u64 = 0
         if has_cond {
-            let cond = n.children[cond_idx.to_u64()]
-            discard_expression(mut c, cond)
-            let post_cond_u = c.unassigned.clone()
-            let fm = mark_values(mut c)
-            narrow(mut c, cond, false)
-            fp.cond_false = snapshot_tracked(c, tracked)
-            cond_false_u = std.mem.replace(mut c.unassigned, post_cond_u)
-            restore_values(mut c, fm)
-            bm = mark_values(mut c)
-            narrow(mut c, cond, true)
+            let (cond_false, false_u, body_mark) = evaluate_loop_cond_pass(mut c, n.children[cond_idx.to_u64()], tracked, true)
+            fp.cond_false = move cond_false
+            cond_false_u = move false_u
+            bm = body_mark
         }
         c.loop_depth += 1
         check_statement_type(mut c, body)
@@ -682,16 +694,13 @@ priv fn check_for(mut c: Checker, n: Node) {
             back_edge = snapshot_tracked(c, tracked)
             restore_values(mut c, im)
         }
-        fp.final_break = loop_state.break_values
+        fp.final_break = loop_state.break_values.clone()
         fp.has_break = loop_state.has_break
         c.super_context.before_call = fp.before
         let next_header = if pass < 3 { merge_tracked_maps(mut c, fp.entry_vals, back_edge, tracked) } else { Map.new() }
         if pass == 3 || !tracked_values_changed(c, tracked, fp.header_vals, next_header) {
             if has_cond {
-                let cond = n.children[cond_idx.to_u64()]
-                c.unassigned = if cond.kind == .TrueKeyword && loop_state.has_break_unassigned { loop_state.break_unassigned }
-                    else if loop_state.has_break_unassigned { Set.union(move cond_false_u, move loop_state.break_unassigned) }
-                    else { cond_false_u }
+                finalize_loop_unassigned(mut c, n.children[cond_idx.to_u64()].kind == .TrueKeyword, move cond_false_u, move loop_state)
             }
             break
         }
