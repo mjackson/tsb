@@ -116,4 +116,4 @@ For fast pull-request feedback on large repositories:
 
 ---
 
-← Previous: [Chapter 3: Emitting JavaScript, JSX & Declarations](emitting.md) · [Table of Contents](../README.md#table-of-contents) · Next: [Chapter 5: Migrating from `tsc` and `tsgo`](migration.md) →
+← Previous: [Chapter 3: Emitting JavaScript, JSX & Declarations](emitting.md) · [Table of Contents](README.md) · Next: [Chapter 5: Migrating from `tsc` and `tsgo`](migration.md) →

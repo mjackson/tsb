@@ -88,4 +88,4 @@ Several architectural choices keep both cold and incremental builds quick:
 
 ---
 
-← Previous: [Chapter 5: Migrating from `tsc` and `tsgo`](migration.md) · [Table of Contents](../README.md#table-of-contents) · Next: [Chapter 7: Security & Safety](security.md) →
+← Previous: [Chapter 5: Migrating from `tsc` and `tsgo`](migration.md) · [Table of Contents](README.md) · Next: [Chapter 7: Security & Safety](security.md) →

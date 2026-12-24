@@ -101,4 +101,4 @@ complete list of supported options.
 
 ---
 
-← Previous: [Chapter 4: Projects, Monorepos & CI](projects.md) · [Table of Contents](../README.md#table-of-contents) · Next: [Chapter 6: How `tsb` Works](design.md) →
+← Previous: [Chapter 4: Projects, Monorepos & CI](projects.md) · [Table of Contents](README.md) · Next: [Chapter 6: How `tsb` Works](design.md) →

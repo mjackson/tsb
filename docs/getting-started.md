@@ -131,4 +131,4 @@ For the full list of supported CLI flags and `tsconfig.json` options, see
 
 ---
 
-[Table of Contents](../README.md#table-of-contents) · Next: [Chapter 2: Configuring Projects & Modules](configuration.md) →
+[Table of Contents](README.md) · Next: [Chapter 2: Configuring Projects & Modules](configuration.md) →

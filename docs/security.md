@@ -68,4 +68,4 @@ property tests (`make verify-blood`).
 
 ---
 
-← Previous: [Chapter 6: How `tsb` Works](design.md) · [Table of Contents](../README.md#table-of-contents) · Next: [Appendix A: CLI & `tsconfig.json` Reference](reference.md) →
+← Previous: [Chapter 6: How `tsb` Works](design.md) · [Table of Contents](README.md) · Next: [Appendix A: CLI & `tsconfig.json` Reference](reference.md) →

@@ -100,4 +100,4 @@ files are left untouched.
 
 ---
 
-← Previous: [Chapter 2: Configuring Projects & Modules](configuration.md) · [Table of Contents](../README.md#table-of-contents) · Next: [Chapter 4: Projects, Monorepos & CI](projects.md) →
+← Previous: [Chapter 2: Configuring Projects & Modules](configuration.md) · [Table of Contents](README.md) · Next: [Chapter 4: Projects, Monorepos & CI](projects.md) →

@@ -139,4 +139,4 @@ tsb --traceResolution    # log every candidate path tried for each import
 
 ---
 
-← Previous: [Chapter 1: Getting Started](getting-started.md) · [Table of Contents](../README.md#table-of-contents) · Next: [Chapter 3: Emitting JavaScript, JSX & Declarations](emitting.md) →
+← Previous: [Chapter 1: Getting Started](getting-started.md) · [Table of Contents](README.md) · Next: [Chapter 3: Emitting JavaScript, JSX & Declarations](emitting.md) →

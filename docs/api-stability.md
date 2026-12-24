@@ -54,4 +54,4 @@ the `tsb` namespace (`priv`) and may change between releases without notice.
 
 ---
 
-← Previous: [Appendix A: CLI & `tsconfig.json` Reference](reference.md) · [Table of Contents](../README.md#table-of-contents) · Next: [Appendix C: Verification & Compatibility](testing.md) →
+← Previous: [Appendix A: CLI & `tsconfig.json` Reference](reference.md) · [Table of Contents](README.md) · Next: [Appendix C: Verification & Compatibility](testing.md) →
