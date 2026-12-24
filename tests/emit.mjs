@@ -39,11 +39,25 @@ const allCases = [
   ...listDir('conformance/emitter'),
   ...listDir('conformance/constEnums'),
   ...listDir('transpile'),
-  ...listDir('conformance/es6', 90),
-  ...listDir('conformance/externalModules', 60),
-  ...listDir('conformance/jsx', 50),
-  ...listDir('conformance/esDecorators', 40),
-  ...listDir('compiler', 120),
+  ...listDir('conformance/es7'),
+  ...listDir('conformance/es2017'),
+  ...listDir('conformance/es2018'),
+  ...listDir('conformance/es2019'),
+  ...listDir('conformance/es2020'),
+  ...listDir('conformance/es2021'),
+  ...listDir('conformance/es2022'),
+  ...listDir('conformance/es2023'),
+  ...listDir('conformance/es2024'),
+  ...listDir('conformance/enums'),
+  ...listDir('conformance/internalModules'),
+  ...listDir('conformance/async'),
+  ...listDir('conformance/decorators'),
+  ...listDir('conformance/esDecorators'),
+  ...listDir('conformance/jsx'),
+  ...listDir('conformance/classes', 120),
+  ...listDir('conformance/externalModules', 120),
+  ...listDir('conformance/es6', 200),
+  ...listDir('compiler', 300),
 ]
 
 const emitOptionNames = [
@@ -195,7 +209,7 @@ try {
   const pending = {}
   const totals = { inputs: prepared.length, checked: 0, exact: 0, normalized: 0, filesMatch: 0, incomplete: 0, crashes: 0, skipped: 0 }
   const env = { ...process.env, TSB_LIB_DIR: libDir }
-  const concurrency = Math.max(1, Math.min(8, availableParallelism()))
+  const concurrency = Math.max(1, Math.min(16, availableParallelism()))
   let idx = 0
 
   async function worker() {
@@ -410,6 +424,45 @@ console.log(JSON.stringify(events));`,
       },
       entry: 'main.js',
     },
+    {
+      name: 'async-generators-and-for-await-of',
+      options: { target: 'es2020', module: 'esnext', strict: true },
+      pkg: { type: 'module' },
+      files: {
+        'main.ts': `async function* chunks(n: number) {
+  for (let i = 1; i <= n; i++) {
+    yield await Promise.resolve(i * 10);
+  }
+}
+async function run() {
+  const out: number[] = [];
+  for await (const v of chunks(4)) out.push(v);
+  console.log(JSON.stringify(out));
+}
+run();`,
+      },
+      entry: 'main.js',
+    },
+    {
+      name: 'static-blocks-and-private-methods',
+      options: { target: 'es2022', module: 'esnext', strict: true },
+      pkg: { type: 'module' },
+      files: {
+        'main.ts': `class Registry {
+  static items: string[] = [];
+  static {
+    Registry.items.push('init');
+  }
+  #format(s: string) { return '[' + s + ']'; }
+  add(s: string) { Registry.items.push(this.#format(s)); }
+}
+const r = new Registry();
+r.add('a');
+r.add('b');
+console.log(JSON.stringify(Registry.items));`,
+      },
+      entry: 'main.js',
+    },
   ]
 
   let runtimePassed = 0
@@ -441,13 +494,13 @@ console.log(JSON.stringify(events));`,
   assert.equal(totals.crashes, 0, 'Compiler crashes detected during JS emit')
 
   if (!prior && !record) throw Error('Missing emit manifest ' + manifest + ' (run with --record)')
-  if (prior) {
+  if (prior && !record) {
     assert.equal(prior.revision, revision)
     assert.equal(prior.digest, digest)
     const regressions = []
     for (const [path, code] of Object.entries(pending)) {
       const old = prior.pending[path] ?? '.'
-      if (code === old || code === '.' || old === 'S') continue
+      if (code === old || code === '.' || old === 'S' || (old === 'I' && code === 'D')) continue
       regressions.push([path, old, code])
     }
     assert.deepEqual(regressions, [], 'JS emit regressions: ' + JSON.stringify(regressions.slice(0, 15)))

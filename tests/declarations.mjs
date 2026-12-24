@@ -29,21 +29,19 @@ function listDir(sub) {
   }) : []
 }
 
-function sample(items, limit) {
-  if (items.length <= limit) return items
-  const out = []
-  for (let i = 0; i < limit; i++) out.push(items[Math.floor((i * items.length) / limit)])
-  return out
-}
-
 const declGrep = git('grep', '-l', '-i', '@declaration:\\s*true', revision, '--',
   root + 'conformance', root + 'compiler').trim().split('\n').filter(Boolean)
 const declSet = new Set(declGrep.map(l => l.split(':').slice(1).join(':')))
+const seenDecl = new Set()
 const allDeclCases = [
   ...listDir('conformance/declarationEmit'),
-  ...sample(listDir('conformance').filter(c => declSet.has(root + c.path) && !c.path.startsWith('conformance/declarationEmit/')), 120),
-  ...sample(listDir('compiler').filter(c => declSet.has(root + c.path)), 160),
-]
+  ...listDir('conformance').filter(c => declSet.has(root + c.path)),
+  ...listDir('compiler').filter(c => declSet.has(root + c.path)),
+].filter(c => {
+  if (seenDecl.has(c.path)) return false
+  seenDecl.add(c.path)
+  return true
+})
 
 function normalizeDts(text) {
   return text
@@ -196,7 +194,7 @@ try {
     tsgoAccepted: 0, tsgoChecked: 0, mapsValid: 0, incomplete: 0, crashes: 0, skipped: 0,
   }
   const env = { ...process.env, TSB_LIB_DIR: libDir }
-  const concurrency = Math.max(1, Math.min(8, availableParallelism()))
+  const concurrency = Math.max(1, Math.min(16, availableParallelism()))
   let idx = 0
 
   async function worker() {
@@ -355,7 +353,7 @@ export { wrong };
   assert.equal(totals.crashes, 0, 'Compiler crashes detected during declaration emit')
 
   if (!prior && !record) throw Error('Missing declarations manifest ' + manifest + ' (run with --record)')
-  if (prior) {
+  if (prior && !record) {
     assert.equal(prior.revision, revision)
     assert.equal(prior.digest, digest)
     const regressions = []
