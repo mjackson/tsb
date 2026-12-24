@@ -1,31 +1,45 @@
 # tsb
 
-A native TypeScript compiler written in [Blood](https://github.com/anomalyco/blood),
+`tsb` is a native TypeScript compiler written in [Blood](https://github.com/anomalyco/blood),
 targeting compatibility with [Microsoft TypeScript 7.1.2 (`tsgo`)](https://github.com/microsoft/TypeScript/tree/715a8bf8d11b6ffac48be74167ea8caefa09e7a7).
-`tsb` runs natively with no Node.js or Go runtime dependencies.
+It compiles TypeScript projects to JavaScript, declaration files, and source
+maps as a standalone native binary with no Node.js or Go runtime dependencies.
 
-See [roadmap.md](roadmap.md) for current verification coverage, benchmark
-results, and active compatibility goals, and [docs/migration.md](docs/migration.md)
-for CLI and `tsconfig.json` details.
+## Table of Contents
 
-## Build from source
+1. [Chapter 1: Migration & CLI Reference](docs/migration.md) — Replacing `tsc` or `tsgo`, supported `tsconfig.json` and CLI options, TypeScript 7.0 changes, exit codes, and CI setup.
+2. [Chapter 2: Compiler Architecture](docs/design.md) — Package layout and compilation pipeline from scanning and parsing through type checking, emission, and incremental builds.
+3. [Chapter 3: API Stability & Embedding](docs/api-stability.md) — Semantic versioning guarantees and public Blood compiler and semantic query APIs.
+4. [Chapter 4: Verification & Compatibility](docs/testing.md) — Differential testing against TypeScript 7.1.2 across front-end, semantic, emit, and real-world suites.
+5. [Chapter 5: Benchmarks](bench/README.md) — In-memory and native CLI benchmark harnesses, equivalence guarantees, and workload catalog.
+6. [Chapter 6: Roadmap & Status](roadmap.md) — Verification coverage, benchmark results, real-world repository scoreboard, and open compatibility goals.
 
-Requires [Blood 0.0.19](https://github.com/anomalyco/blood/releases/tag/v0.0.19)
-with its matching `std-store` (`linux-x64`, `linux-arm64`, or `darwin-arm64`).
-The Makefile checks `.cache/blood` first, then `blood` on `PATH` (override with
-`make BLOOD=/path/to/blood ...`).
+- **Appendix:** [Third-Party Notices](THIRD-PARTY-NOTICES.md)
+
+## Quick Start
+
+### Install
+
+Install a prebuilt archive on `darwin-arm64`, `linux-x64`, or `linux-arm64`:
 
 ```sh
-make test          # Blood check, lint (0 findings), and unit/property tests
-make build         # builds native ./tsb binary
-make libraries     # extracts and indexes bundled TypeScript standard libraries
-make package       # builds & smoke-tests a reproducible archive in .cache/dist
+sh packaging/install.sh
 ```
 
-Prebuilt release archives can also be installed on `darwin-arm64`, `linux-x64`,
-and `linux-arm64` via `sh packaging/install.sh`.
+### Build from source
 
-## Usage
+Building requires [Blood 0.0.19](https://github.com/anomalyco/blood/releases/tag/v0.0.19)
+with its matching `std-store`. The Makefile checks `.cache/blood` first, then
+`blood` on `PATH` (override with `make BLOOD=/path/to/blood ...`).
+
+```sh
+make test          # check, lint, and unit/property tests
+make build         # build native ./tsb binary
+make libraries     # extract and index bundled TypeScript 7.1.2 libraries
+make package       # build and smoke-test a reproducible archive in .cache/dist
+```
+
+### Usage
 
 ```sh
 tsb --init                               # scaffold a tsconfig.json
@@ -33,31 +47,18 @@ tsb                                      # build using ./tsconfig.json
 tsb -p path/to/tsconfig.json --noEmit    # type-check a project
 tsb -b                                   # parallel DAG build for project references
 tsb -w                                   # native OS watch mode (FSEvents / inotify)
+tsb @args.rsp                            # read CLI flags from a response file
 tsb --help                               # list supported options
-tsb @args.rsp                            # read CLI flags from response file
 ```
 
-## Verification & benchmarks
+### Verification & benchmarks
 
 ```sh
-make verify                               # full verification suite
-make bench BENCH_ROUNDS=20                # in-memory front-end & checker vs tsgo
-make bench-all BENCH_ROUNDS=10            # all 6 CLI phases vs tsgo, tsrs, tsrs-fast
-make bench-check BENCH_ROUNDS=20          # --noEmit type-checking (8 workloads)
-make bench-build BENCH_ROUNDS=20          # fresh JS + source-map builds (5 workloads)
-make bench-declarations BENCH_ROUNDS=20   # --emitDeclarationOnly + 4x4 consumer parity
-make bench-solution BENCH_ROUNDS=20       # -b 16-package composite monorepo
-make bench-repeat BENCH_ROUNDS=20         # incremental unchanged & single-file edit
+make verify                              # full verification suite
+make bench BENCH_ROUNDS=20               # in-memory front-end & checker vs tsgo
+make bench-all BENCH_ROUNDS=10           # all CLI phases vs tsgo, tsrs, tsrs-fast
 ```
 
-See [bench/README.md](bench/README.md) for benchmark methodology and equivalence
-guarantees.
-
-## Documentation
-
-- [Roadmap & evidence](roadmap.md)
-- [Migration guide (`tsc`/`tsgo` -> `tsb`)](docs/migration.md)
-- [API stability & versioning policy](docs/api-stability.md)
-- [Compiler design notes](docs/design.md)
-- [Testing guide & corpus inventory](docs/testing.md)
-- [Third-party notices](THIRD-PARTY-NOTICES.md)
+See [Chapter 4: Verification & Compatibility](docs/testing.md) and
+[Chapter 5: Benchmarks](bench/README.md) for individual suite and benchmark
+targets.

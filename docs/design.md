@@ -1,318 +1,155 @@
-# Compiler design
+# Chapter 2: Compiler Architecture
 
-Start with one package, one `tsb` namespace and private functions across sibling
-files, with explicit capability bounds (`caps`) declared in `package.blood`. Blood's [style guide](https://github.com/anomalyco/blood/blob/v0.0.19/docs/guide/style.md)
-recommends subdirectories for related files and separate packages for capability,
-FFI or dependency boundaries. The [package guide](https://github.com/anomalyco/blood/blob/v0.0.19/docs/guide/packages.md)
-explains how sibling `*_tests.blood` files stay out of normal builds. The
-[Blood compiler](https://github.com/anomalyco/blood/blob/v0.0.19/compiler/package.blood)
-uses explicit batches at a much larger scale. The default batches suffice here.
+`tsb` is organized as a single Blood package (`tsb`) with explicit capability
+bounds declared in [`package.blood`](../package.blood) (`.Fs`, `.Env`, `.Stdio`,
+`.Clock`, `.Process`, `.Scheduler`). The compiler core is pure and
+side-effect-free; all filesystem, environment, clock, and process interactions
+sit at the CLI boundary in `main.blood` and `driver.blood`.
 
-## Current path
+## Compilation pipeline
 
-| File under `src/` | Responsibility |
+```text
+Source text ─▶ Scanner ─▶ Parser ─▶ Binder ─▶ Program & Linker ─▶ Type Checker ─▶ Emitter
+                                                     ▲
+                                          Bundled .d.ts & .tsb-index
+```
+
+| Module under `src/` | Responsibility |
 | --- | --- |
-| `main.blood` | Select the CLI mode and provide host services. The benchmark replaces only this entry point. |
-| `driver.blood` | Load source files and libraries, drive project builds and report diagnostics. |
-| `project/` | Parse settings, enumerate roots, order solution builds, monitor inputs and validate incremental records. |
-| `compiler.blood` | Expose a pure `compile(source)` entry point usable in tests. |
-| `syntax/scanner.blood` | Advance through trivia, classify tokens and retain comments, byte spans and line breaks. |
-| `syntax/names.blood`, `unicode.blood` | Classify keywords, private names and Unicode identifiers, including escapes. |
-| `syntax/numbers.blood`, `strings.blood` | Decode literals and recover from bad digits and escapes. |
-| `syntax/rescan.blood` | Let a parser reinterpret a slash, template substitution or closing angle bracket in context. |
-| `syntax/ast.blood` | Define syntax kinds, half-open byte spans and ordered child nodes. |
-| `syntax/parser.blood` | Drive parsing, lookahead and recovery through EOF. |
-| `syntax/expressions.blood`, `operators.blood` | Parse unary, postfix, binary, conditional and assignment expressions by precedence. |
-| `syntax/declarations.blood`, `statements.blood` | Parse declarations, members, blocks, control flow and modules. |
-| `syntax/types.blood` | Parse references, generics, type operators, unions, intersections and signatures. |
-| `diagnostics.blood` | Keep unsupported syntax distinct from source diagnostics. Convert byte offsets to one-based lines and UTF-16 columns. |
-| `emit/baseline.blood` | Print the supported single-file baseline syntax. |
-| `emit/` | Transform modern JS, JSX and CommonJS, produce declarations and maps, and publish project artifacts. |
-| `binder.blood` | Collect symbols and lexical references, then resolve references. |
-| `binder/declarations.blood`, `binder/names.blood` | Choose declaration scopes and distinguish local, member and export names. |
-| `binder/symbols.blood` | Assign symbol IDs, merge declarations, track property writes and look up names. |
-| `binder/commonjs.blood`, `binder/trace.blood` | Model CommonJS assignments and print binding tables. |
-| `program/resolution.blood`, `program/modules.blood` | Locate relative modules and follow import and re-export aliases. |
-| `program.blood`, `program/symbols.blood` | Own parsed files and link their symbols in a shared checker. |
-| `checker.blood` | Check blocks, declarations and branches using binder symbol IDs. |
-| `program/libraries.blood` | Follow library reference directives and load standard declaration files. |
-| `program/namespaces.blood`, `checker/imports.blood` | Index namespace exports and resolve qualified imported types and module objects. |
-| `checker/model.blood`, `library.blood`, `enum_values.blood` | Store program types, evaluate constant enum expressions and supply a small intrinsic library. |
-| `checker/annotations.blood`, `declarations.blood` | Read annotations, build signatures and check bodies. |
-| `checker/expressions.blood`, `calls.blood`, `patterns.blood` | Infer expression and argument types and bind destructured values. |
-| `checker/common_type.blood` | Reduce inferred alternatives using parameter bounds and structural compatibility. |
-| `checker/narrowing.blood` | Preserve annotated literal types and refine values after truth, equality and predicate checks. |
-| `checker/tuples.blood` | Read tuple slots and determine lengths, element types and rest parameter types. |
-| `checker/spread.blood` | Merge object spread properties across union alternatives. |
-| `checker/heritage.blood` | Instantiate base types and check inherited members and interface implementations. |
-| `checker/overloads.blood` | Publish overload signatures, check implementations and combine callable unions. |
-| `checker/templates.blood` | Expand template literal types, match placeholders and apply string casing intrinsics. |
-| `checker/type_operators.blood` | Evaluate or defer mapped types, conditional types, indexed access and key queries. |
-| `checker/relations.blood`, `unions.blood` | Check structural compatibility, instantiate generics and narrow unions. |
+| `main.blood`, `driver.blood`, `compiler.blood` | CLI entry point, host I/O, project orchestration, and the pure single-file `compile()` API. |
+| `syntax/` | Lexer, Unicode 17.0 identifier tables, literal decoding, contextual rescans, AST, recursive-descent TS/TSX/JSDoc parser. |
+| `binder.blood`, `binder/` | Lexical scopes, symbol creation, declaration merging, CommonJS assignments, and local reference resolution. |
+| `program.blood`, `program/` | Multi-file ownership, module/package resolution, export linking, standard library loading, `.tsb-index`, and demand analysis. |
+| `checker.blood`, `checker/` | Arena-allocated type model, control-flow narrowing, generics, mapped/conditional/template types, overloads, JSX, and relations. |
+| `emit/` | Modern JS, JSX, CommonJS, ES2015–ES2021 downlevel transforms, `.d.ts` emission, Source Map v3 generation, and atomic output publishing. |
+| `project/` | `tsconfig.json` loading (`extends`, `${configDir}`), root discovery, `-b` DAG scheduling, OS watch mode, and `tsb-build-3` incremental state. |
+| `semantic.blood`, `diagnostics.blood` | Read-only semantic query API and byte-to-UTF-16 diagnostic location formatting. |
 
-Keep the CLI as the [effect boundary](https://github.com/anomalyco/blood/blob/v0.0.19/docs/guide/effects.md).
-The parser borrows the source during parsing. The returned tree stores byte
-ranges into the original input. A `Program` owns each source, tree and binding
-table. `add_source` returns a stable file ID for a normalized path. Repeated
-paths reuse the first source. `check_program` returns one result per file in
-insertion order. It creates a fresh checker on each invocation, so adding
-a file after a check cannot leave stale errors or inferred types.
+## Front end
 
-Each file maps binder IDs to program-wide symbol IDs. Script globals merge
-across files. A dependency walk orders the declaration, signature and body
-passes, including when files form a cycle. Position-based lookups and
-diagnostics stay local to a file. Switching files exchanges this state with
-the checker without cloning trees or adding file offsets to source ranges.
+### Scanner
+`scan(mut scanner, source)` reads one token at a time over a borrowed UTF-8
+buffer, recording byte spans, comments, and preceding line breaks. String code
+units are stored in a reusable buffer on the scanner so unpaired UTF-16
+surrogates survive intact. Numeric values are decoded on demand from token
+spans. The base token stream keeps `>` separate and treats `/` as punctuation;
+the parser requests contextual rescans for shifts, regular expressions, and
+template continuations. Identifier classification uses generated Unicode 17.0
+tables (`src/syntax/unicode.blood`).
 
-The CLI discovers files from static imports and re-exports. Candidate paths
-are computed in the same order for disk and in-memory sources. The linker
-indexes explicit exports first, then propagates star exports in dependency
-order until the names stabilize. Alias resolution follows symbol IDs and
-detects cycles separately from module cycles. This lets two modules refer
-to each other's interfaces while a pair of circular re-exports produces
-a diagnostic. Namespace members refer to the same program symbols as named
-imports. String-literal `import()` types and dynamic imports also participate
-in discovery. Ambient modules can supply type exports without disk access.
-The resolver consults package manifests for exports, imports, self-references
-and type entry points, with an `@types` fallback. The in-memory host supplies
-manifests through `add_package_json`. The CLI reads manifests from disk.
-Project discovery resolves inherited paths relative to the defining JSONC
-file and applies root filters before following imports.
+### Parser
+`parse(source)` produces an owned syntax tree, comment spans, and syntax
+diagnostics without copying source text. Every node stores a half-open byte
+span from leading trivia through its final token, plus a `start` offset at the
+first token for slicing. Missing nodes have zero-width spans and an explicit
+EOF node owns trailing trivia.
 
-With `--lib`, the loader walks references in leading comments, deduplicates
-library names and loads dependencies before their dependents. Applications
-can supply equivalent in-memory declarations with `add_library`. These files
-share the program's type and value tables. Primitive wrappers and generic
-array methods then resolve through the declared interfaces. The checker
-reuses parameter IDs for reopened interfaces and resolves forward `keyof`
-constraints once the target members are present.
+Statements, declarations, types, JSX, and JSDoc annotations (`@typedef`,
+`@property`, `@template`, `@extends`, `@import`, `@callback`, `@param`) are
+parsed via recursive descent with speculative lookahead scanners that never
+leak tentative errors. Recovery advances past malformed constructs with a
+progress check to prevent stalls. To guard against adversarial inputs, parsing
+enforces hard bounds of 96 nested productions, 8,192 binary-chain steps, and
+512 other left-nested steps.
 
-For `skipLibCheck`, [library indexes](../src/program/library_index.blood) let
-CLI builds defer parsing large libraries. Each entry stores a declaration's
-name hash, byte range and referenced name hashes. The loader walks all
-matching declarations across indexed files, then parses selected statements
-at their original positions. The ordinary binder and checker still resolve
-each reference. A name hash collision includes extra declarations.
+### Binder
+`bind_file(text, parsed)` traverses the syntax tree read-only to produce
+file-local scopes, symbols, lexical references, and binding diagnostics. Each
+scope tracks its lexical parent and enclosing function scope (`var` vs. `let`).
+Function declarations are collected before other statements; compatible
+declarations merge into a single symbol with ordered sites, while incompatible
+ones emit diagnostics at both locations. Class instance members, class statics,
+reopened namespaces, and CommonJS property assignments are tracked in dedicated
+tables.
 
-`make libraries` runs `tsb --index-lib` for declarations of at least 64 KiB.
-Indexing requires a successful full parse. Each build checks the index format,
-source and data checksums and range bounds. Missing, outdated or invalid
-indexes trigger normal parsing. Global queries and augmentations can also
-require all declarations. Full library checking always parses the entire file.
+## Program linking & standard libraries
 
-### Library interface checks
+A `Program` owns each parsed file's text, syntax tree, and binding table under
+a stable file ID. `check_program` constructs a fresh checker per invocation so
+subsequent file additions cannot observe stale errors or inferred types. During
+linking, per-file binder IDs map to program-wide symbol IDs, script globals
+merge across files, and a topological walk orders declaration, signature, and
+body passes even in the presence of module cycles.
 
-Under `skipLibCheck`, both the in-memory host and the CLI compute
-[declaration dependencies](../src/program/demand.blood) after linking.
-Public names, overloads, bases and key queries seed the work list. An
-interface mentioned in a signature can supply its identity and generic
-constraints without building a table of all its members.
+Module discovery follows static imports, re-exports, dynamic `import()`, and
+string-literal `import()` types using the same candidate order for disk and
+in-memory hosts. Resolution supports `package.json` `exports`, `imports`,
+self-references, `typesVersions`, `@types` fallback, `paths` (exact match, then
+longest wildcard prefix), `rootDirs`, and `--traceResolution` logging.
 
-After checking the standard library files, the checker retains their text,
-statements and binding tables for [on-demand lookups](../src/program/interface_bodies.blood).
-Reading a property or checking an assignment can load a non-generic interface
-and its bases in the original file contexts. Reopened interfaces keep their
-declaration order. A read-only query that needs a still-deferred shape sets
-a flag through Blood's `std.cell.Cell`. The checker restores the program
-buffers and drops the partial results before repeating the check with every
-reachable interface prepared. This also handles specialized records and
-queries that occur before all library files have been visited.
+Standard libraries (`--lib` or `add_library`) follow triple-slash reference
+directives in dependency order. Under `skipLibCheck`, two layers avoid paying
+for unused declarations:
 
-`make semantics` compares application traces from both strategies before
-checking for upstream agreement. The two DOM benchmarks exercise overload
-selection alone and with subsequent access to inherited and merged members.
+1. **Precomputed library indexes ([`src/program/library_index.blood`](../src/program/library_index.blood)):**
+   Bundled `.d.ts` files of 64 KiB or more ship with `.tsb-index` files storing
+   each top-level declaration's name hash, byte span, and referenced hashes.
+   Validated by format and checksum checks, indexes allow `tsb` to parse only
+   reachable declarations at their original byte offsets.
+2. **On-demand interface bodies ([`src/program/demand.blood`](../src/program/demand.blood), [`src/program/interface_bodies.blood`](../src/program/interface_bodies.blood)):**
+   Referenced library interfaces initially contribute only their identity and
+   generic constraints; their member tables are materialized lazily when a
+   property lookup or relation check needs them. If a read-only query encounters
+   a still-deferred shape, a `std.cell.Cell` flag triggers a clean retry with
+   reachable interfaces eagerly prepared.
 
-## Scanner contract
+## Type checker
 
-`scan(mut scanner, source)` reads one token, with byte offsets into the same
-borrowed UTF-8 source throughout a scan. A token's value holds its decoded
-identifier, keyword or punctuation. String code units live in a reusable buffer
-on the scanner so unpaired UTF-16 surrogates survive. Read them before scanning
-the next string. Numeric values are computed from the token span on demand.
-Malformed input records diagnostics and advances the cursor. EOF is stable.
+Each `check_program` run allocates a shared type arena with reserved slots for
+intrinsic types and a dedicated error type to suppress cascading diagnostics.
 
-The ordinary token stream leaves `>` separate and treats `/` as punctuation.
-The parser can request a rescan when it recognizes a shift, a regular expression
-or a template continuation.
-Regex pattern validation remains pending; JSX and JSDoc parsing are handled
-in dedicated parser modules (`syntax/jsx.blood` and `syntax/jsdoc.blood`).
-The Unicode 17.0 identifier tables can be regenerated with `node tools/unicode.mjs`
-using a Node build with Unicode 17.0 data.
+- **Declarations & generics:** Named type identities are created before member
+  tables so forward references resolve cleanly. Generic calls infer type
+  arguments with memoized recursive substitution, lazy generic record shells,
+  polymorphic `this` types, and heritage instantiation.
+- **Control-flow analysis:** Tracks declared versus narrowed types across
+  branches, early exits, truthiness/equality/`typeof`/`instanceof`/predicate
+  checks, dependent destructuring, two-pass loop fixpoints, and definite
+  assignment.
+- **Type-level computation:** Evaluates or defers conditional types (with union
+  distribution and `infer`), mapped types (including `as` key remapping),
+  indexed access, `keyof`, tuple slots, object spreads (bounded at 128 union
+  combinations), and template literal types (bounded at 100,000 alternatives).
+- **Overloads & structural relations:** Overload resolution filters by arity,
+  explicit type arguments, and known argument types before checking contextually
+  typed expressions. Structural assignability memoizes active recursive type
+  pairs so cyclic graphs terminate cleanly.
 
-## Parser contract
+## Emission & declarations
 
-`parse(source)` returns an owned tree, comment spans and syntax diagnostics.
-Each node spans its leading trivia through the last token consumed. The
-`start` field points at the first token for source slicing. Missing nodes have
-zero-width spans. An explicit EOF node owns trailing trivia. Ordinary syntax
-errors allow the parser to continue to the next statement or list element.
-A progress check consumes an unexpected token if recovery stalls.
+The emitter ([`src/emit/modern.blood`](../src/emit/modern.blood)) reuses each
+checked file's syntax tree and bindings. It records source edits for erased
+annotations and unused imports, runs configured JSX, CommonJS, and ES2015–ES2021
+downlevel transforms, and maps output back to original UTF-16 positions for
+Source Map v3 generation.
 
-Nodes store operator tags alongside the syntax kind. The parser reserves
-child slots by node kind and estimates longer lists after the first 16
-children. A delimiter inside a string or comment can skew the estimate,
-which only affects the initial capacity of the vector.
+Declaration emission ([`src/emit/declarations.blood`](../src/emit/declarations.blood))
+serializes explicit annotations and inferred signatures into `.d.ts` and
+`.d.ts.map` outputs before releasing the type arena, reparsing generated files
+to reject invalid output before touching disk.
 
-Recursive descent handles statements, declarations and types. Expression
-precedence separates comma expressions from argument and initializer lists.
-Separate lookahead scanners resolve ambiguous prefixes without adding
-speculative errors to the result. Parsing is guarded at 96 recursive production
-levels, 8,192 steps in binary expression chains and 512 in other left-nested
-chains. The parser reports a limit instead
-of returning a truncated tree.
+Before writing anything, the output planner ([`src/emit/project.blood`](../src/emit/project.blood))
+validates destination containment and checks for path collisions across JS,
+declarations, and source maps. New output directories are written to a sibling
+staging tree and published via a single rename; existing directories replace
+outputs atomically per file while preserving unrelated files.
 
-JavaScript inspection reads a subset of JSDoc types, including `@typedef`,
-`@property`, `@template`, `@extends`, `@import`, `@callback` and `@param`.
-JSX elements, fragments, attributes, spreads and expressions are parsed and
-checked across `.tsx`/`.jsx` inputs.
-The compiler performs empty declaration list and trailing comma checks
-after parsing. Emit rejects syntax outside its supported subset.
+## Incremental & solution builds
 
-## Binder contract
+Incremental builds use the versioned `tsb-build-3` record format
+([`src/project/incremental.blood`](../src/project/incremental.blood)). Before
+reusing a prior build, `tsb` verifies content digests for the compiler binary,
+effective configuration, source files, resolved dependencies, package manifests,
+and failed resolution probes (so newly created files invalidate stale misses).
+Generated outputs use a stat fast-path (device, inode, size, `mtime`, `ctime`)
+with content-digest verification on any change or coarse-timestamp filesystem.
+Selective builds reuse cached public declaration summaries for isolated edits
+and prune verified stale outputs after deletions or renames.
 
-`bind(source, root)` walks the borrowed syntax tree without mutating it.
-The result owns scopes, symbols, references and diagnostics for that file.
-Scope zero is the file. Symbol zero marks unresolved references. IDs are
-indices into this result and have no meaning across files or subsequent runs.
+Solution builds (`tsb -b`, [`src/project/build.blood`](../src/project/build.blood))
+order project references into topological waves, executing independent packages
+in parallel with atomic `.lock` coordination around build metadata.
 
-Each scope has a lexical parent and a target for function-scoped declarations.
-A nested block can shadow a name with `let` while a `var` declaration targets
-the enclosing function. A function body shares its parameter scope. Class
-instance members and statics live in separate member and export tables.
-Reopened namespaces share exports while keeping private locals separate.
+---
 
-The binder visits function declarations first, then collects the rest of
-each statement list. Compatible declarations share a symbol with combined
-flags and ordered declaration sites. Incompatible declarations produce
-diagnostics at both sites and leave the existing binding in place. After
-collection, the binder resolves deferred function property assignments and
-lexical references with separate type, value and namespace meanings. Walking
-the left side of long binary expressions uses an explicit stack.
-
-Binding leaves unresolved names for later stages. It does not load modules,
-consult standard libraries, infer expression types or build a control-flow
-graph. Lookup of properties on arbitrary expressions needs the checker.
-
-## Checker contract
-
-The checker indexes declaration and reference spans by binder symbol ID.
-Each program check uses a shared type arena. Type IDs are private to that arena and separate
-from symbol IDs. The first slots hold intrinsic types. A failed lookup
-uses a separate error type to limit cascading diagnostics.
-
-The declaration pass creates named type identities before filling members.
-Simple forward declarations and signatures are available when checking
-calls. Signatures that depend on earlier values are evaluated in source
-order. Generic calls infer substitutions for the current call. Substitution
-memoizes recursive edges and preserves the original declaration. A generic
-base stores its type arguments so an outer substitution can specialize
-inherited fields and method constraints. A method returning `this` uses
-the receiver at the access site, allowing a chain to retain its derived type.
-
-Literal initializers can widen when assigned to mutable variables. A literal
-from a type annotation or guard keeps its specific type. Enum members carry
-both the declaring enum and the underlying literal value. A mapped type can
-therefore group members with the same property key while retaining the
-distinct types needed to evaluate `Extract` and `Exclude`.
-
-Tuple labels, optional markers and rest positions are stored alongside the
-element types. The same slot lookup serves expressions like `pair[0]` and
-indexed access types like `Pair[0]`. Object spread copies own properties,
-merges optional overrides and distributes across alternatives. The checker
-reports an incomplete check if a spread would exceed 128 combinations.
-
-A conditional expression or array can retain its more general type when
-one constituent is a subtype of another. Written unions keep their alternatives
-for later narrowing. A generic parameter narrowed by `instanceof` can retain
-its own type identity through its class constraint.
-
-A mapped or conditional type that depends on a parameter can be held in
-the arena and reduced when that parameter is supplied. For example,
-`T extends string ? T : never` distributes over a union supplied for `T`.
-The checker can also infer an element type from an array and a return
-type from a function. Mapped types can rename or filter keys with `as`.
-Property lookup uses the original keys, including when multiple inputs
-produce a single output key.
-
-A template type alternates cooked literal text with placeholder types.
-Finite inputs expand into a union. Open patterns retain their placeholders
-for assignment checks and inference. The checker rejects a product of
-100,000 or more alternatives before materializing it. String casing currently
-uses Unicode scalar mappings. Multi-character casing, complex template
-inference, recursive key remapping and variadic tuples remain incomplete.
-
-For overloaded functions the implementation signature is checked separately
-from the signatures callers can see. Candidate selection uses arity,
-explicit type arguments and known argument types before checking contextually
-typed expressions. For a union of functions, the checker checks the arguments
-against each alternative and combines result types. This is a partial model
-of TypeScript's overload and inference rules.
-
-Assignment compares the required properties of the target with those on the
-source. A repeated pair on the active path terminates recursive comparison
-while leaving other properties to check. Control-flow analysis tracks declared
-versus narrowed types across branches, early exits, two-pass loop fixpoints,
-property/element slots, dependent destructuring and definite assignment.
-
-The emitter erases supported variable annotations. For example,
-`const x: number = "";` produces TS2322 at column 7 and emits
-`const x = "";` after the strict-mode prologue. Use `--check` when the
-source has syntax outside the emitter's subset.
-
-## Project emission
-
-The [modern emitter](../src/emit/modern.blood) implements `transpile` and
-reuses each checked file's syntax tree and bindings in project builds.
-It records source edits for erased syntax and unused imports, then copies
-the surviving JavaScript and tracks its original positions in UTF-16 units.
-The [output planner](../src/emit/project.blood) checks every destination
-and prepares all JavaScript and source maps before writing the first file.
-For a new output directory, tsb writes the full tree into a sibling staging
-directory and publishes it with one rename. For an existing tree, it replaces
-each output atomically and preserves unrelated files. An I/O failure in this
-case can leave a mix of old and new files.
-
-## Declarations
-
-`check_program` can produce a `DeclarationOutput` on each `Checked` result.
-It serializes signatures and inferred values before releasing the type
-arena. Explicit annotations come from the original syntax. The emitter
-reparses each generated file and refuses unsupported output before the
-project writes any files. The CLI applies the same collision checks to
-declarations, JavaScript and both types of maps. A declaration-only build
-can omit runtime transforms.
-
-See the [roadmap](../roadmap.md) for remaining work.
-
-## Project lookup
-
-A Blood host can pass `ResolutionOptions` to `new_program`. Exact `paths`
-patterns win over wildcards. For wildcard matches the longest prefix wins
-and substitutions run in configuration order. Relative lookup tries the
-physical location before equivalent locations under other `rootDirs`.
-Mappings affect resolution only. Import specifiers survive in the output
-and the runtime or bundler needs the same mapping.
-
-A CLI build caches package hits and misses by directory, import mode and
-specifier. Its `--traceResolution` output lists each request and the chosen
-path or an unresolved result. In-memory programs can still gain new sources
-or manifests between checks. The CLI can load a preset by package name,
-its `tsconfig` field or a JSON subpath and accepts an explicit `types` list
-with optional `typeRoots`.
-
-## Incremental project checks
-
-The CLI repeats config parsing and root discovery before consulting a
-successful build record. An unchanged build verifies content hashes for
-the native binary, effective settings, roots, dependencies and manifests.
-For generated outputs it checks the device, inode, size, modification time
-and change time recorded after verifying the file contents. Changes to any
-of them trigger content checks. Filesystems without sub-millisecond change
-times always use the content check. It also checks failed resolution probes, since a newly created
-file can take priority over the previous dependency. An unreadable or
-invalid record triggers a clean check. The compiler publishes new metadata
-only after a successful build and all requested writes. It never deletes
-files based on metadata without verifying their recorded content digest first.
-Selective incremental builds (`tsb-build-3`) reuse cached public declaration
-summaries for isolated edits and prune verified stale outputs after deletions
-or renames.
+← Previous: [Chapter 1: Migration & CLI Reference](migration.md) · [Table of Contents](../README.md#table-of-contents) · Next: [Chapter 3: API Stability & Embedding](api-stability.md) →
