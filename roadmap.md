@@ -13,9 +13,10 @@ incremental builds and project references. They also check that a type
 error preserves previous output with `noEmitOnError`.
 
 **Next milestone** — close the remaining discrepancies in the selected
-type fixtures, expand the upstream project corpus, and measure
-larger real projects. Full TypeScript compatibility and the 10× performance
-target remain open.
+type fixtures, expand the upstream project corpus, implement drop-in
+`tsconfig.json`/CLI parity and real-world project validation, and harden
+cross-platform distribution for production use (milestones 1–11). Full
+TypeScript compatibility and the 10× performance target remain open.
 
 Checked boxes describe delivered capabilities within the stated scope. Open
 boxes describe remaining work. Each milestone has an acceptance check.
@@ -28,6 +29,9 @@ boxes describe remaining work. Each milestone has an acceptance check.
    work. Expand language coverage and declaration emit in milestones 6–7.
 3. **Make repeat builds reliable.** Complete milestone 8 once clean builds
    produce stable outputs. Run milestones 9–10 throughout development.
+4. **Harden for production adoption.** Complete milestone 11 — real-world
+   ecosystem validation, cross-platform CI, signed distribution packages,
+   security hardening, and migration documentation — before cutting a 1.0 release.
 
 The release target is the command-line compiler and its Blood API. Editor
 services such as completion and rename can build on the compiler separately.
@@ -199,6 +203,17 @@ progress to EOF or a controlled limit without crashes or silent truncation.
   native execution and a declaration-only consumer.
 - [ ] Finish class initialization, polymorphic `this`, accessibility,
   overrides, abstract members, iteration, generators and async functions.
+- [ ] Support `// @ts-expect-error` (including unused-directive `TS2578`) and
+  `// @ts-ignore` suppression directives, TC39 Stage 3 decorators (`accessor`
+  auto-accessors and decorator context typing), and `using` / `await using`
+  explicit resource management (`Disposable` / `AsyncDisposable`).
+- [ ] Implement remaining strict and lint-adjacent type-check flags used in
+  production configs: `strictFunctionTypes`, `noUncheckedIndexedAccess`,
+  `noImplicitReturns`, `noFallthroughCasesInSwitch`, `noUnusedLocals`,
+  `noUnusedParameters`, `noImplicitOverride`, `noPropertyAccessFromIndexSignature`,
+  `noUncheckedSideEffectImports`, `allowUnusedLabels`, and `alwaysStrict`.
+- [ ] Add instantiation-depth and union-complexity guards (`TS2589`, `TS2590`)
+  and structured `relatedInformation` diagnostic chains.
 - [ ] Match diagnostic codes, spans, wording, ordering and related information
   under each compiler option. Add focused Blood tests for every fix.
 
@@ -292,6 +307,19 @@ diagnostics, syntax errors and incomplete-check reporting.
   and module augmentation merged exports.
 - [ ] Handle remaining `package.json` exports/imports edge cases, symlinks,
   case sensitivity, and resolution caching across wider real-world graphs.
+- [ ] Support remaining real-world `tsconfig.json` module and compatibility
+  options instead of failing with `Unsupported compiler option`:
+  `esModuleInterop`, `allowSyntheticDefaultImports`, `verbatimModuleSyntax`,
+  `erasableSyntaxOnly`, `isolatedModules`, `rewriteRelativeImportExtensions`,
+  `resolvePackageJsonExports`, `resolvePackageJsonImports`, `moduleDetection`
+  (`auto` | `legacy` | `force`), `forceConsistentCasingInFileNames`,
+  `preserveSymlinks`, `allowArbitraryExtensions`, `allowUmdGlobalAccess`, and
+  clear TypeScript 7 deprecation diagnostics for removed options (such as
+  `baseUrl` and `outFile`).
+- [ ] Validate resolution across pnpm, Yarn and npm workspaces (symlinked
+  `node_modules`, hoisted vs non-hoisted trees) and enforce consistent file
+  casing across case-insensitive (macOS/Windows) and case-sensitive (Linux)
+  filesystems.
 - [ ] Complete cross-file merging, module augmentation, import elision
   decisions, missing-export diagnostics and circular initialization checks.
 
@@ -346,6 +374,16 @@ and diagnostics. Test resolution both on disk and in a virtual filesystem.
 - [ ] Complete module emit and interop, remaining JSX modes, target-specific
   downlevel transforms and helper management. Preserve evaluation order,
   receiver binding and side effects.
+- [ ] Support emit for targets below ES2022 (`es2015`–`es2021`) and
+  `useDefineForClassFields: false` (currently rejected in project emit),
+  including downlevel transforms for class fields, private fields/methods,
+  static blocks, `using`/`await using`, TC39/experimental decorators,
+  `emitDecoratorMetadata`, and `importHelpers` / `tslib` helper emission.
+- [ ] Complete CommonJS interop (`esModuleInterop` `__importDefault` /
+  `__importStar`, dynamic `import()` preservation under `node16`/`nodenext`,
+  destructured/default/anonymous exports, and circular live bindings), per-file
+  JSX pragmas (`@jsx`, `@jsxFrag`, `@jsxImportSource`), complex JSX keys, and
+  `newLine` output formatting.
 - [ ] Produce external and inline source maps with correct source locations,
   paths and source content. Support output and comment options.
 
@@ -427,6 +465,19 @@ and declaration maps with tsgo across ESM, CommonJS and JSX examples.
   continuation in solution builds) and verified stale output cleanup.
 - [ ] Handle edits, deletions, renames, changed configuration and dependency
   updates, including previously unresolved imports that become available.
+- [ ] Replace polling in [watch mode](src/project/watch.blood) with native OS
+  filesystem notifications (`FSEvents`/`kqueue` on macOS, `inotify` on Linux,
+  `ReadDirectoryChangesW` on Windows), debounced rebuilds, and bounded memory
+  retention across long-running watch sessions.
+- [ ] Parallelize type checking across independent modules and parallelize
+  solution builds (`tsb -b`) across independent project-reference DAG branches,
+  with safe atomic locking for concurrent `.tsbuildinfo` and output writes.
+- [ ] Reach drop-in `tsc` CLI ergonomics: `--help`/`-h`, `--init`, `--pretty`
+  colorized source excerpts and squiggles (`--pretty false` for CI),
+  `--diagnostics` / `--extendedDiagnostics`, `--explainFiles`,
+  `--listEmittedFiles`, `--generateTrace`, `--noErrorTruncation`,
+  `--preserveWatchOutput`, `@response-file` arguments, space-separated boolean
+  flags (`--flag false`), and exact `tsc` exit codes (`0`, `1`, `2`).
 - [x] [Package the host binary](tools/package.mjs) with version reporting,
   declarations, indexes and notices. Extract the archive outside the source
   tree and run the compiler without developer tools on the search path.
@@ -644,6 +695,49 @@ The 4-module real TypeScript API declaration-only build (`make bench-declaration
 Demonstrate at least 10× on each agreed comparison with equivalent outputs
 and reproducible measurements, including complete project builds. Keep
 correctness gates in force throughout optimization.
+
+## 11. Production hardening, ecosystem validation and release
+
+- [ ] **Real-world ecosystem validation.** Compile and run test suites across
+  representative open-source TypeScript repositories (large monorepos with
+  project references, React/TSX applications, Node ESM/CJS libraries, and
+  type-heavy packages such as TypeScript itself, Vite, Zod, and Drizzle).
+  Verify diagnostic parity, emitted JS, generated `.d.ts`, source maps, and
+  end-to-end runtime tests against `tsgo` and `tsc`, tracking peak RSS and
+  wall/CPU time on 10k–100k+ file codebases.
+- [ ] **Cross-platform CI matrix.** Expand [pull-request CI](.github/workflows/ci.yml)
+  beyond `ubuntu-latest` to run `make verify` and relocated package tests on
+  `linux-x64`, `linux-arm64`, `darwin-arm64`, `darwin-x64`, and `windows-x64`.
+  Verify Windows drive letters, backslashes, CRLF line endings, long paths,
+  symlinks, and case-insensitive vs case-sensitive filesystem behavior.
+- [ ] **Reproducible, signed and attested releases.** Automate tagged release
+  builds that produce byte-for-byte reproducible archives across independent
+  machines, macOS codesigning/notarization, Windows Authenticode signing,
+  SHA-256 checksums, SBOM generation, and SLSA build provenance attestations.
+- [ ] **Package manager distribution.** Ship drop-in distribution channels so
+  teams can adopt `tsb` without compiling from source: an npm wrapper package
+  with platform-specific optional dependencies (`npx tsb` / `pnpm exec tsb` /
+  `package.json` scripts), a Homebrew formula, GitHub Release archives, and
+  standalone shell/PowerShell installers.
+- [ ] **Security, adversarial fuzzing and resource bounds.** Fuzz untrusted
+  inputs across the full CLI pipeline (malformed UTF-8, BOM/CRLF, corrupt
+  `.tsbuildinfo` and `.tsb-index` files, hostile `tsconfig.json`/`package.json`,
+  pathological regexes, deeply nested types, and symlink loops). Enforce
+  bounded stack/memory limits without panics or OOMs, and guarantee output
+  writers never traverse or overwrite paths outside configured output roots.
+- [ ] **Licensing, stability and migration documentation.** Complete a
+  third-party license and notice audit (TypeScript declarations, Blood runtime,
+  test fixtures), publish a `tsc`/`tsgo` → `tsb` migration guide (option
+  compatibility matrix, intentional differences, exit codes, CI usage, and
+  troubleshooting), define a semantic versioning and deprecation policy, and
+  stabilize the public Blood compiler and [read-only semantic API](src/semantic.blood)
+  for external tooling and future editor/LSP integrations.
+
+**Acceptance check.** Tagged releases build and pass the full verification
+matrix across all supported OS/architecture targets, install cleanly via npm
+and standalone archives, compile the agreed real-world open-source benchmark
+suite with parity against `tsgo`, and ship with signed checksums, complete
+license notices, and migration documentation.
 
 ## Verification commands
 
