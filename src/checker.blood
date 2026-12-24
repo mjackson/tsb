@@ -214,7 +214,11 @@ priv fn resolve_function_signature(mut c: Checker, n: Node) -> u64 {
     if ty == BAD {
         ty = c.signatures.lookup(n.start) ?? {
             let late = signature_type(mut c, n, BAD)
-            publish_value(mut c, sym, late)
+            // Do not overwrite an already-published overload set with a
+            // late-checked implementation signature (e.g. default parameters).
+            if !(sym != 0 && has_child(n, .Block) && c.published_overloads.contains(sym)) {
+                publish_value(mut c, sym, late)
+            }
             late
         }
     }
@@ -412,6 +416,16 @@ priv fn complete_block_types(mut c: Checker, block_node: Node, info: BlockDeclar
     move var_query_aliases
 }
 
+priv fn explicit_fn_expr_signature(c: Checker, rhs: Node) -> bool {
+    if !(rhs.kind is .ArrowFunction | .FunctionExpression) { return false }
+    if !annotated_member(rhs) && !has_child(rhs, .TypePredicate) { return false }
+    for child in rhs.children {
+        if child.kind != .Parameter { continue }
+        if !annotated_member(child) { return false }
+    }
+    !signature_needs_values(c, rhs, rhs)
+}
+
 priv fn register_annotated_forward_values(mut c: Checker, block_node: Node, has_named: bool, var_query_aliases: Vec<u64>) {
     let added_forward = false
     for n in block_node.children {
@@ -421,7 +435,6 @@ priv fn register_annotated_forward_values(mut c: Checker, block_node: Node, has_
         for list in n.children {
             if list.kind != .VariableDeclarationList { continue }
             let allow_all = is_ambient || list.operator == .Var
-            if !allow_all && !has_named && !is_exported { continue }
             for decl in list.children {
                 if decl.children.is_empty() || decl.children[0].kind != .Identifier { continue }
                 let sym = symbol_at(c, decl.children[0])
@@ -429,7 +442,29 @@ priv fn register_annotated_forward_values(mut c: Checker, block_node: Node, has_
                 let index: u64 = if has_child(decl, .ExclamationToken) { 2 } else { 1 }
                 let has_ann = (decl.operator == .Equals && decl.children.len() > index + 1) ||
                     (decl.operator != .Equals && decl.children.len() > index)
-                if !has_ann || !annotation_node(decl.children[index].kind) { continue }
+                if !has_ann {
+                    if !is_ambient && list.operator == .Const && decl.operator == .Equals && decl.children.len() > index {
+                        let rhs = decl.children[decl.children.len() - 1]
+                        if explicit_fn_expr_signature(c, rhs) {
+                            let before_err = c.errors.len()
+                            let before_miss = demand_missed(c)
+                            let before_unsupported = c.unsupported
+                            let ty = signature_type(mut c, rhs, BAD, true)
+                            let clean = c.errors.len() == before_err && c.unsupported.is_none()
+                            truncate_errors(mut c, before_err)
+                            if clean && ty != BAD {
+                                c.forward.insert(sym, ForwardValue { ty, declaration: decl.children[0].start, depth: c.function_depth, file: c.file_index, fn_sig: true, clean: true })
+                                added_forward = true
+                            } else {
+                                set_demand_miss(c, before_miss)
+                                c.unsupported = before_unsupported
+                            }
+                        }
+                    }
+                    continue
+                }
+                if !allow_all && !has_named && !is_exported { continue }
+                if !annotation_node(decl.children[index].kind) { continue }
                 let (ty, clean) = speculative_read_type(mut c, decl.children[index], allow_all)
                 if ty != BAD && (allow_all || clean) {
                     c.forward.insert(sym, ForwardValue { ty, declaration: decl.children[0].start, depth: c.function_depth, file: c.file_index, ambient: is_ambient, clean })
@@ -700,6 +735,9 @@ priv fn infer_variable_initializer(mut c: Checker, key: Node, sym: u64, rhs: Nod
             set_value(mut c, sym, signature)
             check_body(mut c, rhs, signature)
             signature
+        } else if type_at(c, future.ty).form == .Literal && type_at(c, future.ty).base == SYMBOL {
+            let _ = infer(mut c, rhs, ty)
+            future.ty
         } else { future.ty }
     } else if !annotated && rhs.kind is .ArrowFunction | .FunctionExpression && annotated_member(rhs) {
         // An explicit return type already fixes the signature. A
@@ -821,6 +859,8 @@ priv fn check_variables(mut c: Checker, list: Node, ambient: bool) {
         }
         if constant && ty == SYMBOL && (unique_annotation(decl) || (!annotated && creates_symbol(c, decl))) {
             if type_at(c, previous).form == .Literal && type_at(c, previous).base == SYMBOL { ty = previous }
+            else if lookup_forward(c, sym) is .Some(fv) && fv.declaration == key.start &&
+                type_at(c, fv.ty).form == .Literal && type_at(c, fv.ty).base == SYMBOL { ty = fv.ty }
             else { ty = add_type(mut c, Type { form: .Literal, name: "unique symbol", base: SYMBOL }) }
             flow_ty = ty
         }
@@ -935,6 +975,9 @@ priv fn register_forward_values(mut c: Checker, stmt: Node, has_named: bool) {
                 (!has_named || !annotation_has_uncompleted(c, value)) {
                 let (read, clean) = speculative_read_type(mut c, value, false)
                 if clean && read != BAD { ty = read }
+            }
+            if ty == BAD && list.operator == .Const && decl.operator == .Equals && !has_ann && creates_symbol(c, decl) {
+                ty = add_type(mut c, Type { form: .Literal, name: "unique symbol", base: SYMBOL })
             }
             if ty == BAD && list.operator == .Const && decl.operator == .Equals && !has_ann &&
                 value.kind is .AsExpression | .TypeAssertionExpression && value.children.len() == 2 {
@@ -1440,6 +1483,28 @@ priv fn check_switch(mut c: Checker, n: Node) {
                     let merged = union_of(mut c, gathered)
                     set_value(mut c, sym, merged)
                     propagate_dependent_narrowing(mut c, sym, merged)
+                }
+            } else if n.children[0].kind == .PropertyAccessExpression {
+                let recv = unwrap_target(n.children[0].children[0])
+                let target_sym = if recv.kind == .Identifier { symbol_at(c, recv) } else { 0 }
+                let slot_opt: Option<(u64,u64)> = if target_sym == 0 || !(type_at(c, underlying(c, value_at(c, target_sym) ?? BAD)).form is .Union | .Intersection) {
+                    current_access_type(mut c, n.children[0])
+                } else { .None }
+                let merge_sym = if slot_opt is .Some((slot, _)) { slot } else { target_sym }
+                if merge_sym != 0 {
+                    let gathered: Vec<u64> = []
+                    for lbl in fallthrough_labels.clone() {
+                        let probe = mark_values(mut c)
+                        narrow_tag(mut c, n.children[0], lbl, true)
+                        let narrowed = value_at(c, merge_sym) ?? BAD
+                        restore_values(mut c, probe)
+                        if narrowed != BAD && narrowed != NEVER { gathered.push(narrowed) }
+                    }
+                    if !gathered.is_empty() {
+                        let merged = union_of(mut c, gathered)
+                        set_value(mut c, merge_sym, merged)
+                        if slot_opt.is_none() { propagate_dependent_narrowing(mut c, merge_sym, merged) }
+                    }
                 }
             }
             start = 1
