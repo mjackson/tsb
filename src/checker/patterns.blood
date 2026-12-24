@@ -1,5 +1,32 @@
 namespace tsb
 
+priv fn valid_pattern_index(c: Checker, id: u64, depth: u64 = 0) -> bool {
+    if depth > 12 { return false }
+    let u = underlying(c, id)
+    if u == ANY || u == STRING || u == NUMBER || u == SYMBOL { return true }
+    let t = c.arena[u]
+    if t.form is .Literal | .Template | .KeySet || is_mapping(t.form) { return true }
+    if t.form == .Parameter { return t.base != BAD && valid_pattern_index(c, t.base, depth + 1) }
+    if t.form == .Union {
+        return !t.parts.is_empty() && for part in t.parts {
+            if !valid_pattern_index(c, part, depth + 1) { break false }
+        } else { true }
+    }
+    false
+}
+
+priv fn iterable_intersection_part(c: Checker, id: u64, asynchronous: bool) -> u64 {
+    let parts = c.arena[id].parts.clone()
+    for part in parts {
+        let p = underlying(c, part)
+        if p == ANY || p == BAD || p == STRING || (c.arena[p].form is .Tuple | .Array) ||
+            extra_of(c, p).array_element != BAD || iterator_parts(c, p, asynchronous).is_some() {
+            return p
+        }
+    }
+    BAD
+}
+
 // Resolve each binding element against its source type. Rest bindings create
 // a new mutable container, even when the original fields were readonly.
 priv fn bind_pattern(mut c: Checker, pattern: Node, input: u64, constant: bool = false, inferred_parameter: bool = false) {
@@ -8,6 +35,10 @@ priv fn bind_pattern(mut c: Checker, pattern: Node, input: u64, constant: bool =
     let array = pattern.kind == .ArrayBindingPattern
     if array && c.arena[id].form == .Parameter && c.arena[id].base != BAD {
         id = underlying(c, c.arena[id].base)
+    }
+    if array && c.arena[id].form == .Intersection {
+        let iter_part = iterable_intersection_part(c, id, false)
+        if iter_part != BAD { id = iter_part }
     }
     if array && c.arena[id].form == .Record {
         if iterator_parts(c, id, false) is .Some(info) {
@@ -20,6 +51,10 @@ priv fn bind_pattern(mut c: Checker, pattern: Node, input: u64, constant: bool =
     if array && c.arena[id].form == .Union {
         let all_iter = for part in c.arena[id].parts {
             let p = underlying(c, part)
+            if c.arena[p].form == .Intersection {
+                let ip = iterable_intersection_part(c, p, false)
+                if ip != BAD { p = ip }
+            }
             if p == ANY || p == BAD || p == STRING || (c.arena[p].form is .Tuple | .Array) ||
                 extra_of(c, p).array_element != BAD || iterator_parts(c, p, false).is_some() { continue }
             break false
@@ -35,6 +70,7 @@ priv fn bind_pattern(mut c: Checker, pattern: Node, input: u64, constant: bool =
     let group_slots: Vec<DestructuredSlot> = []
     let track_group = !inferred_parameter && c.arena[id].form == .Union
     let consumed: Set<str> = Set.new()
+    let consumed_list: Vec<str> = []
     for i in 0..pattern.children.len() {
         let item = pattern.children[i]
         let key_index = name_index(item)
@@ -66,6 +102,10 @@ priv fn bind_pattern(mut c: Checker, pattern: Node, input: u64, constant: bool =
                 let elems: Vec<u64> = []
                 for part in union_parts {
                     let p = underlying(c, part)
+                    if c.arena[p].form == .Intersection {
+                        let ip = iterable_intersection_part(c, p, false)
+                        if ip != BAD { p = ip }
+                    }
                     if c.arena[p].form == .Tuple {
                         let pslots = extra_of(c, p).tuple_slots
                         if rest && i < pslots.len() && pslots[i].rest {
@@ -97,15 +137,25 @@ priv fn bind_pattern(mut c: Checker, pattern: Node, input: u64, constant: bool =
                 ty = if rest { id } else { c.arena[id].base }
             } else if id == STRING { ty = STRING }
         } else if rest {
-            let result = Type { form: .Record }
-            for field in c.arena[id].fields {
-                if !consumed.contains(field.name) {
-                    let copy = field.clone()
-                    copy.readonly = false
-                    result.fields.push(move copy)
+            if id == ANY { ty = ANY }
+            else if deferred(c, id) {
+                let omitted: Vec<u64> = []
+                for ck in consumed_list {
+                    omitted.push(literal_type(mut c, STRING, std.json.encode(ck)))
                 }
+                let omit_keys = union_of(mut c, omitted)
+                ty = select_keys(mut c, "Omit", id, omit_keys)
+            } else {
+                let result = Type { form: .Record }
+                let fields = record_fields(c, id)
+                for field in move fields {
+                    if !consumed.contains(field.name) {
+                        field.readonly = false
+                        result.fields.push(move field)
+                    }
+                }
+                ty = add_type(mut c, move result)
             }
-            ty = if id == ANY { ANY } else { add_type(mut c, move result) }
         } else {
             let prop = item.children[0]
             if prop.kind == .PrivateIdentifier {
@@ -118,8 +168,10 @@ priv fn bind_pattern(mut c: Checker, pattern: Node, input: u64, constant: bool =
                 let expression = prop.children[0]
                 let index = infer(mut c,expression,BAD)
                 let domain = underlying(c,index)
-                if c.arena[domain].form == .Literal { name = literal_text(c,domain) }
-                else if domain == BAD || (domain != ANY && domain != STRING && domain != NUMBER && domain != SYMBOL) {
+                if c.arena[domain].form == .Literal {
+                    name = if c.arena[domain].base == SYMBOL { "[${spelling(c.text, expression)}]" }
+                        else { literal_text(c,domain) }
+                } else if domain == BAD || !valid_pattern_index(c, domain) {
                     problem(mut c,expression,2538,"Type '${type_name(c,index)}' cannot be used as an index type.")
                 } else if inferred_parameter && c.options.implicit_any {
                     problem(mut c,prop,2537,"Type '{}' has no matching index signature for type '${type_name(c,index)}'.")
@@ -128,7 +180,7 @@ priv fn bind_pattern(mut c: Checker, pattern: Node, input: u64, constant: bool =
                 }
             }
             if !dynamic || !name.is_empty() {
-                consumed.insert(name.clone())
+                if consumed.insert(name.clone()) { consumed_list.push(name.clone()) }
                 let mf = member_type(mut c, id, name)
                 if mf.is_none() && numeric_key(name) { mf = member_type(mut c, id, "[number]") }
                 if mf.is_none() { mf = member_type(mut c, id, "[string]") }
@@ -136,7 +188,7 @@ priv fn bind_pattern(mut c: Checker, pattern: Node, input: u64, constant: bool =
                     if f.private_owner != 0 && !class_access(c, f.private_owner.to_u64(), false) {
                         problem(mut c, prop, 2341, "Property '$name' is private and only accessible within class '${type_name(c, f.private_owner.to_u64())}'.")
                     } else if f.protected_owner != 0 && !class_access(c, f.protected_owner.to_u64(), true) {
-                        problem(mut c, prop, 2445, "Property '$name' is protected and only accessible within its class and subclasses.")
+                        problem(mut c, prop, 2445, "Property '$name' is protected and only accessible within class '${type_name(c, f.protected_owner.to_u64())}' and its subclasses.")
                     }
                     ty = f.ty
                     if f.optional && c.options.strict_nulls && key_index + 1 == item.children.len() {
@@ -150,8 +202,13 @@ priv fn bind_pattern(mut c: Checker, pattern: Node, input: u64, constant: bool =
         if key_index + 1 < item.children.len() {
             if inferred_parameter { ty = optional_argument(mut c,ty) }
             else {
-                let init = infer(mut c, item.children[key_index + 1], ty)
+                let expected_init = if contains_undefined(c, ty) { without_undefined(mut c, ty) } else { ty }
+                let init = infer(mut c, item.children[key_index + 1], expected_init)
                 if ty == UNDEFINED || ty == BAD { ty = widen(c, init) }
+                else if contains_undefined(c, ty) {
+                    let base = without_undefined(mut c, ty)
+                    ty = if accepts(c, base, init) { base } else { union_of(mut c, [base, widen(c, init)]) }
+                }
             }
         }
         if key.kind == .Identifier {
@@ -449,22 +506,50 @@ priv fn check_iteration(mut c: Checker, n: Node) {
     }
 }
 
+priv fn try_iteration_value(mut c: Checker, iterable: Node, source: u64, asynchronous: bool, depth: u64 = 0) -> Option<u64> {
+    if depth > 6 { return .Some(ANY) }
+    let id = underlying(c, source)
+    if c.arena[id].form == .Array { return .Some(c.arena[id].base) }
+    if c.arena[id].form == .Tuple { return .Some(tuple_index(mut c, id, NUMBER, "")) }
+    if id == ANY || id == BAD { return .Some(ANY) }
+    if widen(c, id) == STRING { return .Some(STRING) }
+    if iterator_parts(c, id, asynchronous) is .Some(info) {
+        validate_iteration(mut c, iterable, info, 2764)
+        return .Some(info.element)
+    }
+    require_shape(c, id)
+    if extra_of(c, id).array_element != BAD { return .Some(extra_of(c, id).array_element) }
+    if c.arena[id].form == .Parameter && c.arena[id].base != BAD {
+        let constraint = underlying(c, c.arena[id].base)
+        if c.arena[constraint].form == .Array { return .Some(c.arena[constraint].base) }
+        if c.arena[constraint].form == .Tuple { return .Some(tuple_index(mut c, constraint, NUMBER, "")) }
+    }
+    if c.arena[id].form == .Intersection {
+        let parts = c.arena[id].parts.clone()
+        for part in parts {
+            if try_iteration_value(mut c, iterable, part, asynchronous, depth + 1) is .Some(el) {
+                return .Some(el)
+            }
+        }
+        return .None
+    }
+    if c.arena[id].form == .Union && !c.arena[id].parts.is_empty() {
+        let parts = c.arena[id].parts.clone()
+        let elems: Vec<u64> = []
+        for part in parts {
+            if try_iteration_value(mut c, iterable, part, asynchronous, depth + 1) is .Some(el) {
+                elems.push(el)
+            } else {
+                return .None
+            }
+        }
+        return .Some(union_of(mut c, elems))
+    }
+    .None
+}
+
 priv fn iteration_value(mut c: Checker, iterable: Node, source: u64, asynchronous: bool = false) -> u64 {
-    if c.arena[source].form == .Array { return c.arena[source].base }
-    if c.arena[source].form == .Tuple { return tuple_index(mut c, source, NUMBER, "") }
-    if source == ANY || source == BAD { return ANY }
-    if widen(c, source) == STRING { return STRING }
-    if iterator_parts(c,source,asynchronous) is .Some(info) {
-        validate_iteration(mut c,iterable,info,2764)
-        return info.element
-    }
-    require_shape(c,source)
-    if extra_of(c, source).array_element != BAD { return extra_of(c, source).array_element }
-    if c.arena[source].form == .Parameter && c.arena[source].base != BAD {
-        let constraint = underlying(c,c.arena[source].base)
-        if c.arena[constraint].form == .Array { return c.arena[constraint].base }
-        if c.arena[constraint].form == .Tuple { return tuple_index(mut c, constraint, NUMBER, "") }
-    }
+    if try_iteration_value(mut c, iterable, source, asynchronous) is .Some(el) { return el }
     if asynchronous {
         if c.globals.contains("AsyncIterable") || c.intrinsic.lookup("AsyncIterable").is_some() {
             problem(mut c, iterable, 2504, "Type '${type_name(c, source)}' must have a '[Symbol.asyncIterator]()' method that returns an async iterator.")

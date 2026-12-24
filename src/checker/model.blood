@@ -37,6 +37,7 @@ pub struct Field {
     pub abstract_member: bool = false
     pub class_member: bool = false
     pub setter_only: bool = false
+    pub getter: bool = false
     pub index_signature: bool = false
     pub inherited: bool = false
 }
@@ -55,6 +56,7 @@ priv struct TypeExtra {
     receiver: u64 = BAD
     self_id: u64 = BAD
     contextual_return: u64 = BAD
+    self_fn_name: str = ""
     tuple_slots: Vec<TupleSlot> = []
     bases: Vec<u64> = []
     generics: Vec<u64> = []
@@ -131,6 +133,7 @@ pub struct CheckOptions {
     pub verbatim_module_syntax: bool = false
     pub erasable_syntax_only: bool = false
     pub isolated_modules: bool = false
+    pub esm_module: bool = false
     pub allow_umd_global_access: bool = false
     pub force_consistent_casing: bool = true
 }
@@ -216,6 +219,8 @@ priv struct Checker {
     demand_miss: std.cell.Cell<bool> = std.cell.Cell.new(false)
     export_value: u64 = 0
     module_members: Map<u64,Map<str,u64>> = Map.new()
+    member_spans: Map<(u64,str),Span> = Map.new()
+    param_spans: Map<(u64,u64),Span> = Map.new()
     file_index: u64 = 0
     runtime_owners: Map<u64,RuntimeOwner> = Map.new()
     builtin_promise: u64 = BAD
@@ -232,6 +237,9 @@ priv struct Checker {
     globals: Map<str,GlobalBinding> = Map.new()
     global_object: u64 = BAD
     ambient_modules: Map<str,u64> = Map.new()
+    ambient_module_files: Map<u64,Vec<u64>> = Map.new()
+    used_ambient_modules: Set<str> = Set.new()
+    prune_ambient_files: Set<u64> = Set.new()
     import_types: Map<u64,u64> = Map.new()
     ambient: bool = false
     options: CheckOptions
@@ -242,6 +250,8 @@ priv struct Checker {
     // from an annotation and a named enum member have different widening rules.
     literals: Map<str,u64> = Map.new()
     instances: Map<(u64,u64),u64> = Map.new()
+    multi_instances: Map<Vec<u64>,u64> = Map.new()
+    instantiating_origins: Vec<u64> = []
     inferred_calls: Map<(u64,u64),u64> = Map.new()
     template_sites: Map<u64,Span> = Map.new()
     // The binder owns symbol identity. Names in separate scopes must not alias.
@@ -257,6 +267,9 @@ priv struct Checker {
     function_depth: u64 = 0
     static_block_depth: u64 = 0
     loop_depth: u64 = 0
+    const_context: bool = false
+    last_access_getter: bool = false
+    param_init_name: str = ""
     in_computed_property_name: bool = false
     switch_depth: u64 = 0
     outer_loop_depth: u64 = 0
@@ -283,6 +296,7 @@ priv struct Checker {
     record_expression_types: bool = false
     expression_types: Map<(u64,u64),u64> = Map.new()
     field_displays: Map<(u64,str),str> = Map.new()
+    field_display_owners: Set<u64> = Set.new()
     static_owner: u64 = BAD
     enclosing_classes: Vec<u64> = []
     constructor_owners: Map<u64,u64> = Map.new()
@@ -374,19 +388,21 @@ priv fn record_observation(mut c: Checker, span: Span, inferred: bool, ty: u64) 
 
 priv fn set_field_display(mut c: Checker, owner: u64, name: str, move display: str) {
     if display.is_empty() { return }
+    c.field_display_owners.insert(owner)
     c.field_displays.insert((owner, name.clone()), move display)
 }
 
 priv fn clear_field_display(mut c: Checker, owner: u64, name: str) {
-    if c.field_displays.is_empty() { return }
+    if !c.field_display_owners.contains(owner) { return }
     let _ = c.field_displays.remove((owner, name.clone()))
 }
 
 priv fn copy_field_displays(mut c: Checker, from: u64, to: u64) {
-    if c.field_displays.is_empty() { return }
+    if !c.field_display_owners.contains(from) { return }
     let names = [f.name.clone() for f in c.arena[to].fields]
     for name in move names {
         if c.field_displays.lookup((from, name.clone())) is .Some(d) {
+            c.field_display_owners.insert(to)
             c.field_displays.insert((to, move name), d.clone())
         }
     }
@@ -460,6 +476,7 @@ priv fn start_checker(text: str, b: Bindings, options: CheckOptions) -> Checker 
 priv fn symbol_at(c: Checker, n: Node) -> u64 { lookup_position(c.symbols, n.start) ?? 0 }
 
 priv fn unsupported(mut c: Checker, n: Node) {
+    if c.skip_declaration_checks { return }
     if c.unsupported.is_none() { c.unsupported = .Some(n.start) }
 }
 
@@ -715,13 +732,17 @@ priv fn array_of(mut c: Checker, element: u64) -> u64 {
 // Other generic instances retain their full argument lists, including
 // IteratorObject, Generator and user-defined types with defaults.
 priv fn generic_display(c: Checker, origin: u64, args: Vec<u64>) -> str {
+    generic_display_at(c, origin, args, 0)
+}
+
+priv fn generic_display_at(c: Checker, origin: u64, args: Vec<u64>, depth: u64) -> str {
     let name = c.arena[origin].name
     let count = args.len()
     if (name == "Iterable" || name == "IterableIterator" || name == "AsyncIterable" ||
         name == "AsyncIterableIterator") && c.intrinsic.lookup(name) == .Some(origin) {
         while count > 1 && args[count-1] == ANY { count -= 1 }
     }
-    let names = [type_name(c,args[i]) for i in 0..count]
+    let names = [describe_type(c, args[i], depth + 1) for i in 0..count]
     "$name<${std.text.join(names,", ")}>"
 }
 
@@ -730,7 +751,19 @@ priv fn type_name(c: Checker, id: u64) -> str { describe_type(c, id, 0) }
 priv fn describe_type(c: Checker, id: u64, depth: u64, method: bool = false, structural: bool = false, visiting: u64 = BAD) -> str {
     if id == BAD { return "any" }
     let t = c.arena[id]
-    if !structural && !t.name.is_empty() { return t.name.clone() }
+    if !structural {
+        let te = type_extra(c, t)
+        if te.generic_origin != BAD && !te.arguments.is_empty() && !t.name.is_empty() &&
+            t.name == c.arena[te.generic_origin].name {
+            if depth > 12 || (visiting != BAD && id == visiting) { return "..." }
+            return generic_display_at(c, te.generic_origin, te.arguments, depth)
+        }
+        if !t.name.is_empty() { return t.name.clone() }
+    }
+    if visiting != BAD && id == visiting && t.form == .Function {
+        let self_name = type_extra(c, t).self_fn_name
+        if !self_name.is_empty() { return "typeof $self_name" }
+    }
     if depth > 12 || (visiting != BAD && id == visiting) { return "..." }
     if t.form == .Alias { return describe_type(c, t.base, depth+1) }
     if t.form == .Awaited { return "Awaited<${describe_type(c,t.base,depth+1)}>" }

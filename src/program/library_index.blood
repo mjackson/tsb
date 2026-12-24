@@ -81,6 +81,7 @@ priv fn valid_library_index(data: [u8], text: str) -> bool {
 priv struct IndexedLibrary {
     id: u64
     data: std.bytes.Bytes
+    shared_path: str = ""
 }
 
 @derive(Copy)
@@ -89,19 +90,56 @@ priv struct IndexSite {
     offset: u64
     previous: u64
     live: bool = false
+    parsed: bool = false
+}
+
+priv fn index_bytes_view(idx: IndexedLibrary, shared_libs: Map<str,SharedLibEntry>) -> [u8] from { idx, shared_libs } {
+    if !idx.shared_path.is_empty() {
+        if shared_libs.get_view(idx.shared_path) is .Some(hit) && hit.has_index {
+            return hit.index_bytes.view_of()
+        }
+    }
+    idx.data.view_of()
+}
+
+priv fn push_file_ref_hashes(file: SourceFile, first: u64, end: u64, mut pending: Vec<u64>) -> bool {
+    let refs = file.bindings.references.view_of()
+    let limit = std.num.min(end, refs.len())
+    for ri in first..limit {
+        let r = refs[ri]
+        if r.symbol != 0 { continue }
+        let name = file.text[r.span.start.to_u64()..r.span.end.to_u64()]
+        if name.contains("\\") { return false }
+        if name == "globalThis" {
+            if !file.library { return false }
+            if r.meaning.to_u64() != VALUES {
+                let scanner = Scanner { pos: r.span.end.to_u64() }
+                if scan(mut scanner, file.text).value != "." { return false }
+                let key = scan(mut scanner, file.text)
+                if !word_token(key) { return false }
+                pending.push(std.hash.xxh64(identifier_value(file.text, key), 0))
+            }
+        }
+        pending.push(std.hash.xxh64(name, 0))
+    }
+    true
 }
 
 // Every declaration with the same name participates, including merged
 // declarations in other libraries. A hash collision adds work only.
-priv fn library_selections(program: Program, indexes: Vec<IndexedLibrary>) -> Option<Vec<Vec<Span>>> {
+priv fn library_selections(program: Program, indexes: Vec<IndexedLibrary>, shared_libs: Map<str,SharedLibEntry> = Map.new()) -> Option<Vec<Vec<Span>>> {
     let est_sites: u64 = 0
-    for idx in indexes { est_sites += idx.data.len() / 48 }
+    for idx in indexes { est_sites += index_bytes_view(idx, shared_libs).len() / 48 }
+    for file in program.files {
+        if splittable_library(file, true) { est_sites += file.bindings.ranges.len() }
+    }
     let heads: Map<u64,u64> = Map.with_capacity(est_sites)
     let sites: Vec<IndexSite> = Vec.with_capacity(est_sites)
     let selected: Vec<Vec<Span>> = Vec.with_capacity(indexes.len())
     for i in 0..indexes.len() {
         selected.push([])
-        let data = indexes[i].data.view_of()
+        let data = index_bytes_view(indexes[i], shared_libs)
+        if data.len() < 24 { return .None }
         let at: u64 = 24
         while at < data.len() {
             let key = std.bytes.load_u64_le(data, at)
@@ -111,26 +149,36 @@ priv fn library_selections(program: Program, indexes: Vec<IndexedLibrary>) -> Op
             at += 32 + 8 * std.bytes.load_u64_le(data, at+24)
         }
     }
-    let pending: Vec<u64> = Vec.with_capacity(est_sites / 2 + 32)
-    for name in ["Object", "Function", "Array", "ReadonlyArray", "String", "Number", "Boolean", "BigInt",
-        "Symbol", "RegExp", "Promise", "PromiseLike"] { pending.push(std.hash.xxh64(name, 0)) }
-    for file in program.files {
+    let pending: Vec<u64> = Vec.with_capacity(256)
+    for name in ["Object", "Function", "Array", "ReadonlyArray", "ArrayLike", "Iterable", "String", "Number", "Boolean", "BigInt",
+        "Symbol", "RegExp", "Promise", "PromiseLike", "Awaited", "TemplateStringsArray", "ImportMeta", "IArguments"] {
+        pending.push(std.hash.xxh64(name, 0))
+    }
+    let has_yield = false
+    let has_using = false
+    for fi in 0..program.files.len() {
+        let file = program.files[fi]
         let b = file.bindings
-        for r in b.references {
-            let name = file.text[r.span.start.to_u64()..r.span.end.to_u64()]
-            if name.contains("\\") { return .None }
-            if name == "globalThis" {
-                if !file.library { return .None }
-                if r.meaning.to_u64() != VALUES {
-                    let scanner = Scanner { pos: r.span.end.to_u64() }
-                    if scan(mut scanner, file.text).value != "." { return .None }
-                    let key = scan(mut scanner, file.text)
-                    if !word_token(key) { return .None }
-                    pending.push(std.hash.xxh64(identifier_value(file.text, key), 0))
+        if splittable_library(file, true) {
+            let stmts = file.tree.root.children.view_of()
+            for ri in 0..b.ranges.len() {
+                let range = b.ranges[ri]
+                let stmt = stmts[range.index.to_u64()]
+                if indexed_name(file.text, stmt) is .Some(key) {
+                    let previous = heads.lookup(key) ?? 0
+                    sites.push(IndexSite { library: fi, offset: ri, previous, parsed: true })
+                    heads.insert(key, sites.len())
+                } else {
+                    if !push_file_ref_hashes(file, range.first.to_u64(), range.end.to_u64(), mut pending) { return .None }
                 }
             }
-            if r.symbol == 0 { pending.push(std.hash.xxh64(name, 0)) }
+            continue
         }
+        if !file.library {
+            if !has_yield && file.text.contains("yield") { has_yield = true }
+            if !has_using && file.text.contains("using ") { has_using = true }
+        }
+        if !push_file_ref_hashes(file, 0, b.references.len(), mut pending) { return .None }
         for id in symbol_ids(b, b.scopes[0].locals) {
             let name = b.symbols[id.to_u64()].name
             if name == "@global" {
@@ -143,21 +191,37 @@ priv fn library_selections(program: Program, indexes: Vec<IndexedLibrary>) -> Op
             if !b.module_file { pending.push(std.hash.xxh64(name, 0)) }
         }
     }
+    if has_yield {
+        for name in ["Generator", "AsyncGenerator", "Iterator", "AsyncIterator", "AsyncIterable", "IterableIterator", "AsyncIterableIterator"] {
+            pending.push(std.hash.xxh64(name, 0))
+        }
+    }
+    if has_using {
+        for name in ["Disposable", "AsyncDisposable"] {
+            pending.push(std.hash.xxh64(name, 0))
+        }
+    }
     while !pending.is_empty() {
         let name = pending.pop() ?? { break }
         let link = heads.remove(name) ?? { continue }
         while link != 0 {
             let site = sites[link-1]
             sites[link-1].live = true
-            let data = indexes[site.library].data.view_of()
-            let count = std.bytes.load_u64_le(data, site.offset+24)
-            for i in 0..count { pending.push(std.bytes.load_u64_le(data, site.offset+32+8*i)) }
+            if site.parsed {
+                let file = program.files[site.library]
+                let range = file.bindings.ranges[site.offset]
+                if !push_file_ref_hashes(file, range.first.to_u64(), range.end.to_u64(), mut pending) { return .None }
+            } else {
+                let data = index_bytes_view(indexes[site.library], shared_libs)
+                let count = std.bytes.load_u64_le(data, site.offset+24)
+                for i in 0..count { pending.push(std.bytes.load_u64_le(data, site.offset+32+8*i)) }
+            }
             link = site.previous
         }
     }
     for site in sites {
-        if !site.live { continue }
-        let data = indexes[site.library].data.view_of()
+        if !site.live || site.parsed { continue }
+        let data = index_bytes_view(indexes[site.library], shared_libs)
         selected[site.library].push(Span { start: std.bytes.load_u64_le(data, site.offset+8),
             end: std.bytes.load_u64_le(data, site.offset+16) })
     }
@@ -195,11 +259,23 @@ priv fn finish_one_library(text: str, spans: [Span], has_selected: bool) -> Fini
     FinishedLibrary { tree: .Some(move tree), bindings: .Some(move bindings) }
 }
 
-priv fn finish_libraries(mut program: Program, indexes: Vec<IndexedLibrary>) needs { std.tasks.Tasks } fails { Unsupported } {
+priv fn finish_libraries(mut program: Program, indexes: Vec<IndexedLibrary>, shared_libs: Map<str,SharedLibEntry> = Map.new(), parallel: bool = true) needs { std.tasks.Tasks } fails { Unsupported } {
     if indexes.is_empty() { return }
-    let selected = library_selections(program, indexes) ?? []
+    let selected = library_selections(program, indexes, shared_libs) ?? []
     let has_selected = !selected.is_empty()
-    let finished = if indexes.len() >= 2 {
+    // Materialize shared library text only when declarations are actually
+    // selected (or when falling back to a full parse). Unused indexed
+    // libraries like lib.dom.d.ts keep an empty text buffer and avoid
+    // cloning megabytes per package in solution builds.
+    for i in 0..indexes.len() {
+        let idx = indexes[i]
+        if idx.shared_path.is_empty() { continue }
+        if has_selected && selected[i].is_empty() { continue }
+        if shared_libs.get_view(idx.shared_path) is .Some(hit) {
+            program.files[idx.id].text = hit.text.clone()
+        }
+    }
+    let finished = if parallel && indexes.len() >= 2 {
         let slots: Vec<u64> = []
         for i in 0..indexes.len() { slots.push(i) }
         std.tasks.par_map(slots.view_of()) { i =>

@@ -13,6 +13,10 @@ priv struct BuildVisit {
 // Traverse with an explicit stack. Validate the complete graph before the
 // first write. A shared dependency is built once, ahead of every consumer.
 priv fn build_order(roots: Vec<str>) -> Solution needs { std.sys.Fs } fails { std.sys.IoError } {
+    build_order_with_cache(roots, Map.new())?
+}
+
+priv fn build_order_with_cache(roots: Vec<str>, parsed: Map<str, (ProjectConfig, str)>) -> Solution needs { std.sys.Fs } fails { std.sys.IoError } {
     let pending: Vec<BuildVisit> = []
     let active: Map<str,ProjectConfig> = Map.new()
     let finished: Set<str> = Set.new()
@@ -28,12 +32,19 @@ priv fn build_order(roots: Vec<str>) -> Solution needs { std.sys.Fs } fails { st
             result.projects.push(move config)
             continue
         }
-        let config = parse_project_args(["-p", visit.path.clone()])?
+        let pair = if parsed.get_view(visit.path) is .Some(hit) {
+            (hit.0.clone(), hit.1.clone())
+        } else {
+            let cfg = parse_project_args(["-p", visit.path.clone()])?
+            let cid = if cfg.error.is_empty() { std.sys.Fs.resolve(cfg.file) ?? cfg.file.clone() } else { "" }
+            (move cfg, move cid)
+        }
+        let config = pair.0
         if !config.error.is_empty() {
             result.error = config.error
             break
         }
-        let id = std.sys.Fs.resolve(config.file) ?? config.file.clone()
+        let id = pair.1
         if finished.contains(id) { continue }
         if active.contains(id) {
             result.error = "Circular project reference involving '${config.file}'."
@@ -49,14 +60,71 @@ priv fn build_order(roots: Vec<str>) -> Solution needs { std.sys.Fs } fails { st
     move result
 }
 
+priv struct ParsedProjectEntry {
+    path: str
+    config: ProjectConfig = ProjectConfig {}
+    id: str = ""
+    error: Option<std.sys.IoError> = .None
+}
+
+priv fn parse_one_project(move path: str) -> ParsedProjectEntry needs { std.sys.Fs } {
+    let config = try { parse_project_args(["-p", path.clone()])? } catch {
+        std.sys.IoError { kind, path: ep } => {
+            return ParsedProjectEntry { path, error: .Some(std.sys.IoError { kind, path: move ep }) }
+        },
+    }
+    let id = if config.error.is_empty() {
+        std.sys.Fs.resolve(config.file) ?? config.file.clone()
+    } else { "" }
+    ParsedProjectEntry { path, config: move config, id: move id }
+}
+
+priv fn build_order_parallel(roots: Vec<str>) -> Solution needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    // Pre-parse the reference graph in parallel waves, then emit in exact
+    // deterministic DFS postorder (identical to build_order).
+    let parsed: Map<str, (ProjectConfig, str)> = Map.new()
+    let seen_req: Set<str> = Set.new()
+    let frontier: Vec<str> = []
+    for r in roots {
+        if seen_req.insert(r.clone()) { frontier.push(r.clone()) }
+    }
+    while !frontier.is_empty() {
+        let batch = std.mem.take(mut frontier)
+        let items = if batch.len() >= 2 {
+            std.tasks.par_map(batch.view_of()) { p => parse_one_project(p.clone()) }
+        } else {
+            [parse_one_project(p.clone()) for p in batch]
+        }
+        for item in move items {
+            if item.error is .Some(err) { fail move err }
+            if item.config.error.is_empty() {
+                for r in item.config.references {
+                    if seen_req.insert(r.clone()) { frontier.push(r.clone()) }
+                }
+            }
+            parsed.insert(item.path, (item.config, item.id))
+        }
+    }
+    build_order_with_cache(roots, parsed)?
+}
+
 priv fn solution_only(config: ProjectConfig) -> bool {
     if config.references.is_empty() { return false }
     if config.files is .Some(files) && files.is_empty() && config.include.is_none() { return true }
     false
 }
 
-priv fn reference_redirects(mut config: ProjectConfig) needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn reference_redirects(mut config: ProjectConfig, precomputed: Map<str,Vec<(str,str)>> = Map.new()) needs { std.sys.Fs } fails { std.sys.IoError } {
     for path in config.references {
+        if !precomputed.is_empty() {
+            let cid = canonical_config_path(path)
+            if precomputed.get_view(cid) is .Some(pairs) {
+                for pair in pairs.view_of() {
+                    config.lookup.redirects.insert(pair.0.clone(), pair.1.clone())
+                }
+                continue
+            }
+        }
         let dependency = parse_project_args(["-p", path.clone()])?
         if !dependency.error.is_empty() { config.error = dependency.error; return }
         if solution_only(dependency) { continue }
@@ -73,6 +141,70 @@ priv fn reference_redirects(mut config: ProjectConfig) needs { std.sys.Fs } fail
             config.lookup.redirects.insert(input.clone(), move declaration)
         }
     }
+}
+
+priv struct ProjectMeta {
+    canon: str = ""
+    roots: Vec<str> = []
+    pairs: Vec<(str,str)> = []
+    has_pairs: bool = false
+    error: Option<std.sys.IoError> = .None
+}
+
+priv fn compute_one_project_meta(config: ProjectConfig) -> ProjectMeta needs { std.sys.Fs } {
+    if solution_only(config) { return ProjectMeta { canon: canonical_config_path(config.file) } }
+    let roots = try { project_roots(config)? } catch {
+        std.sys.IoError { kind, path } => { return ProjectMeta { error: .Some(std.sys.IoError { kind, path: move path }) } },
+    }
+    let canon = canonical_config_path(config.file)
+    let pairs: Vec<(str,str)> = []
+    let has_pairs = false
+    if config.composite && !config.no_emit {
+        let ok = for input in roots {
+            if declaration_file(input) || input.ends_with(".json") { continue }
+            let .Some(declaration) = output_path(config, input, true) else { break false }
+            pairs.push((input.clone(), move declaration))
+        } else { true }
+        has_pairs = ok
+    }
+    ProjectMeta { canon: move canon, roots: move roots, pairs: move pairs, has_pairs }
+}
+
+priv fn precompute_solution_meta(projects: Vec<ProjectConfig>) -> (Map<str,Vec<(str,str)>>, Vec<Vec<str>>, Vec<str>) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let items = if projects.len() >= 2 {
+        std.tasks.par_map(projects.view_of()) { config => compute_one_project_meta(config) }
+    } else {
+        [compute_one_project_meta(config) for config in projects]
+    }
+    let out: Map<str,Vec<(str,str)>> = Map.new()
+    let roots_list: Vec<Vec<str>> = Vec.with_capacity(items.len())
+    let canons: Vec<str> = Vec.with_capacity(items.len())
+    for item in move items {
+        if item.error is .Some(err) { fail move err }
+        if item.has_pairs { out.insert(item.canon.clone(), item.pairs) }
+        canons.push(item.canon)
+        roots_list.push(item.roots)
+    }
+    (move out, move roots_list, move canons)
+}
+
+priv fn preload_solution_libraries(projects: Vec<ProjectConfig>, default_lib_dir: str, now_ns: i64) -> Map<str,SharedLibEntry>
+    needs { std.sys.Fs, std.tasks.Tasks } {
+    let names: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for config in projects {
+        if solution_only(config) || config.no_lib || config.lib_replacement { continue }
+        if !config.library_dir.is_empty() && config.library_dir != default_lib_dir { continue }
+        if config.explicit_libs {
+            for lib in config.libs {
+                if seen.insert(lib.clone()) { names.push(lib.clone()) }
+            }
+        } else {
+            let def = default_lib(config.target)
+            if !def.is_empty() && seen.insert(def.clone()) { names.push(move def) }
+        }
+    }
+    preload_library_cache(default_lib_dir, names, true, now_ns)
 }
 
 priv fn canonical_config_path(path: str) -> str needs { std.sys.Fs } {
@@ -95,54 +227,231 @@ priv struct ParallelProjectRun {
     status: u8
     stdout: str
     stderr: str
+    emitted_dts: Vec<(str, SharedDtsEntry)> = []
+    pending_write: Option<PendingWrite> = .None
 }
 
-priv fn run_solution_project_captured(file: str, force: bool, default_lib_dir: str, exe_key: str) -> ParallelProjectRun
-    needs { std.sys.Fs, std.tasks.Tasks } {
+priv fn run_solution_project_captured(config: ProjectConfig, roots: Vec<str>, force: bool, default_lib_dir: str, exe_key: str, shared_libs: Map<str,SharedLibEntry>, redirects: Map<str,Vec<(str,str)>>, skip_unchanged: bool, move shared_dts: Map<str,SharedDtsEntry>, collect_dts: bool, allow_defer_write: bool) -> ParallelProjectRun
+    needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     provide { std.sys.Stdio.Capture } {
+        let t0 = std.perf.now_ns()
         let state = WatchState {}
-        let project: Vec<str> = ["-p", file.clone(), "--incremental"]
-        let status: u8 = try { run_project_with_env(project, mut state, force, default_lib_dir, exe_key)? } catch {
+        let cfg = config.clone()
+        cfg.incremental = true
+        let emitted_dts: Vec<(str, SharedDtsEntry)> = []
+        let pending_write: Option<PendingWrite> = .None
+        let status: u8 = try { run_project_parsed(move cfg, roots.clone(), true, t0, mut state, force, default_lib_dir, exe_key, shared_libs, redirects, 1, false, skip_unchanged, move shared_dts, collect_dts, mut emitted_dts, allow_defer_write, mut pending_write)? } catch {
             std.sys.IoError { .. } => 1,
         }
         let out = std.sys.Stdio.Capture.stdout_text() ?? ""
         let err = std.sys.Stdio.Capture.stderr_text() ?? ""
-        ParallelProjectRun { status, stdout: move out, stderr: move err }
+        ParallelProjectRun { status, stdout: move out, stderr: move err, emitted_dts: move emitted_dts, pending_write: move pending_write }
     }
 }
 
-priv fn run_solution_project(file: str, force: bool, default_lib_dir: str, exe_key: str) -> u8
-    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+priv fn run_solution_project(config: ProjectConfig, roots: Vec<str>, force: bool, default_lib_dir: str, exe_key: str, shared_libs: Map<str,SharedLibEntry>, redirects: Map<str,Vec<(str,str)>>, skip_unchanged: bool = false) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
+    let t0 = std.perf.now_ns()
     let state = WatchState {}
-    let project: Vec<str> = ["-p", file.clone(), "--incremental"]
-    try { run_project_with_env(project, mut state, force, default_lib_dir, exe_key)? } catch {
+    let cfg = config.clone()
+    cfg.incremental = true
+    let unused_dts: Vec<(str, SharedDtsEntry)> = []
+    let unused_pw: Option<PendingWrite> = .None
+    try { run_project_parsed(move cfg, roots.clone(), true, t0, mut state, force, default_lib_dir, exe_key, shared_libs, redirects, 3, true, skip_unchanged, Map.new(), false, mut unused_dts, false, mut unused_pw)? } catch {
         std.sys.IoError { .. } => 1,
     }
 }
 
-priv fn build_solution_waves(projects: Vec<ProjectConfig>) -> Vec<Vec<u64>> needs { std.sys.Fs } {
-    let n = projects.len()
-    let ids: Vec<str> = [canonical_config_path(p.file) for p in projects]
-    let id_to_idx: Map<str,u64> = Map.new()
-    for i in 0..n { id_to_idx.insert(ids[i].clone(), i) }
-    let level: Vec<u64> = Vec.filled(n, 0)
-    let max_level: u64 = 0
-    for i in 0..n {
-        let lv: u64 = 0
-        for ref_path in projects[i].references {
-            let rid = canonical_config_path(ref_path)
-            if id_to_idx.lookup(rid) is .Some(dep) && dep < i {
-                let candidate = level[dep] + 1
-                if candidate > lv { lv = candidate }
+priv struct SolutionDagState {
+    ready: Vec<u64> = []
+    in_degree: Vec<u64> = []
+    dependents: Vec<Vec<u64>> = []
+    all_deps: Vec<Vec<u64>> = []
+    dts_by_pkg: Vec<Vec<(str, SharedDtsEntry)>> = []
+    write_queue: Vec<PendingWrite> = []
+    write_head: u64 = 0
+    artifacts_written: Vec<bool> = []
+    cpu_done: bool = false
+    write_failed: bool = false
+    failed: Vec<bool> = []
+    skipped: Vec<bool> = []
+    is_solution_only: Vec<bool> = []
+    in_flight: u64 = 0
+}
+
+priv fn mark_dag_done(mut st: SolutionDagState, idx: u64, did_fail: bool) {
+    if did_fail { st.failed[idx] = true }
+    let deps = st.dependents[idx].clone()
+    for next in deps {
+        if did_fail { st.failed[next] = true }
+        if st.in_degree[next] > 0 { st.in_degree[next] -= 1 }
+        if st.in_degree[next] == 0 {
+            if st.is_solution_only[next] {
+                mark_dag_done(mut st, next, st.failed[next])
+            } else if st.failed[next] {
+                st.skipped[next] = true
+                mark_dag_done(mut st, next, true)
+            } else {
+                st.ready.push(next)
             }
         }
-        level[i] = lv
-        if lv > max_level { max_level = lv }
     }
-    let waves: Vec<Vec<u64>> = []
-    for _ in 0..(max_level + 1) { waves.push([]) }
-    for i in 0..n { waves[level[i]].push(i) }
-    move waves
+}
+
+priv fn run_solution_dag_worker(
+    work: view std.sync.Shared<std.sync.Mutex<SolutionDagState>>,
+    projects: [ProjectConfig],
+    roots_list: [Vec<str>],
+    force: bool,
+    default_lib_dir: str,
+    exe_key: str,
+    shared_libs: Map<str,SharedLibEntry>,
+    redirects: Map<str,Vec<(str,str)>>,
+    cold_all: bool,
+) -> Vec<(u64, ParallelProjectRun)> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let local: Vec<(u64, ParallelProjectRun)> = []
+    let prev_idx: Option<u64> = .None
+    let prev_failed = false
+    let prev_dts: Vec<(str, SharedDtsEntry)> = []
+    let prev_pw: Option<PendingWrite> = .None
+    loop {
+        let local_dts: Map<str, SharedDtsEntry> = Map.new()
+        let need_collect = false
+        let next_idx: Option<u64> = std.sync.Shared.with_mutex(work) { mut st =>
+            if prev_idx is .Some(done_i) {
+                if !prev_dts.is_empty() { st.dts_by_pkg[done_i] = std.mem.take(mut prev_dts) }
+                if std.mem.take(mut prev_pw) is .Some(pw) {
+                    st.write_queue.push(move pw)
+                } else {
+                    st.artifacts_written[done_i] = true
+                }
+                st.in_flight -= 1
+                mark_dag_done(mut st, done_i, prev_failed)
+                prev_idx = .None
+                prev_failed = false
+            }
+            if (try st.ready.pop()) is .Ok(idx) {
+                st.in_flight += 1
+                need_collect = !st.dependents[idx].is_empty()
+                for dep in st.all_deps[idx] {
+                    for pair in st.dts_by_pkg[dep] {
+                        local_dts.insert(pair.0.clone(), pair.1.clone())
+                    }
+                }
+                .Some(idx)
+            } else if st.in_flight == 0 {
+                st.cpu_done = true
+                .None
+            } else {
+                .Some(u64.MAX)
+            }
+        }
+        let .Some(idx) = next_idx else { break }
+        if idx == u64.MAX {
+            std.sys.Clock.sleep(std.time.Duration { ns: 50000 })
+            continue
+        }
+        let config = projects[idx]
+        let lock = acquire_build_lock(build_lock_path(config))
+        let run = run_solution_project_captured(config, roots_list[idx], force, default_lib_dir, exe_key, shared_libs, redirects, cold_all, move local_dts, need_collect, cold_all)
+        if std.mem.take(mut run.pending_write) is .Some(pw) {
+            pw.pkg_idx = idx
+            pw.lock = move lock
+            prev_pw = .Some(move pw)
+        } else {
+            let _ = release_build_lock(lock)
+        }
+        prev_idx = .Some(idx)
+        prev_failed = run.status != 0
+        prev_dts = std.mem.take(mut run.emitted_dts)
+        local.push((idx, move run))
+    }
+    move local
+}
+
+priv fn run_solution_write_worker(
+    work: view std.sync.Shared<std.sync.Mutex<SolutionDagState>>,
+    shared_libs: Map<str,SharedLibEntry>,
+) -> Vec<(u64, ParallelProjectRun)> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    loop {
+        let next_job: Option<PendingWrite> = .None
+        let done = std.sync.Shared.with_mutex(work) { mut st =>
+            if st.write_head < st.write_queue.len() {
+                let job = std.mem.replace(mut st.write_queue[st.write_head], PendingWrite {})
+                st.write_head += 1
+                next_job = .Some(move job)
+                false
+            } else {
+                st.cpu_done
+            }
+        }
+        let .Some(job) = next_job else {
+            if done { break }
+            std.sys.Clock.sleep(std.time.Duration { ns: 50000 })
+            continue
+        }
+        let write_ok = try {
+            write_artifacts(job.outputs, job.destination, job.incremental, 1)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        let deps = std.sync.Shared.with_mutex(work) { mut st =>
+            st.artifacts_written[job.pkg_idx] = true
+            if !write_ok { st.write_failed = true }
+            st.all_deps[job.pkg_idx].clone()
+        }
+        if write_ok {
+            loop {
+                let ready = std.sync.Shared.with_mutex(work) { st =>
+                    if st.write_failed { return true }
+                    for dep in deps {
+                        if !st.artifacts_written[dep] { return false }
+                    }
+                    true
+                }
+                if ready { break }
+                std.sys.Clock.sleep(std.time.Duration { ns: 50000 })
+            }
+            let now_ns = std.sys.Clock.wall().ns
+            let save_ok = try {
+                save_pending_build_record(job, now_ns, shared_libs)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if !save_ok {
+                std.sync.Shared.with_mutex(work) { mut st => st.write_failed = true }
+            }
+        }
+        let _ = release_build_lock(job.lock)
+    }
+    []
+}
+
+priv struct SolutionPeek {
+    key: str = ""
+    fields: Vec<str> = []
+    extra: str = ""
+    valid: bool = false
+}
+
+priv fn peek_solution_project(config: ProjectConfig, roots: Vec<str>, default_lib_dir: str, exe_key: str, redirects: Map<str,Vec<(str,str)>>) -> SolutionPeek
+    needs { std.sys.Fs } {
+    if solution_only(config) || roots.is_empty() { return SolutionPeek {} }
+    let info = build_info_path(config)
+    if !(std.sys.Fs.exists(info) ?? false) { return SolutionPeek {} }
+    let cfg = config.clone()
+    cfg.incremental = true
+    let ok = try { reference_redirects(mut cfg, redirects)?; true } catch { std.sys.IoError { .. } => false }
+    if !ok || !cfg.error.is_empty() { return SolutionPeek {} }
+    if !cfg.no_lib && !cfg.explicit_libs { cfg.libs.push(default_lib(cfg.target)) }
+    if cfg.library_dir.is_empty() && !cfg.no_lib { cfg.library_dir = default_lib_dir.clone() }
+    let key = build_key_with_exe(cfg, roots, exe_key)
+    if key.is_empty() { return SolutionPeek {} }
+    let .Some((fields, extra)) = read_build_sections(info) else { return SolutionPeek {} }
+    if fields.is_empty() || fields[0] != key { return SolutionPeek {} }
+    SolutionPeek { key: move key, fields: move fields, extra: move extra, valid: true }
 }
 
 priv fn build_solution(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
@@ -175,7 +484,7 @@ priv fn build_solution(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, st
         if clean || force || dry { return usage() }
         return watch_solution(roots, verbose)?
     }
-    let solution = build_order(roots)?
+    let solution = build_order_parallel(roots)?
     if !solution.error.is_empty() {
         std.sys.Stdio.eprintln("tsb: ${solution.error}")
         return 1
@@ -212,47 +521,244 @@ priv fn build_solution(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, st
     }
     let default_lib_dir = library_directory()?
     let exe_key = resolve_exe_key()
-    let waves = build_solution_waves(solution.projects)
-    for wave in waves {
-        let ready: Vec<u64> = []
-        for idx in wave {
-            let config = solution.projects[idx]
-            if solution_only(config) { continue }
-            let id = canonical_config_path(config.file)
-            if has_failed_reference(config, failed) {
-                failed.insert(move id)
-                if verbose { std.sys.Stdio.write_out("Skipping ${config.file} due to upstream errors\n")? }
-                continue
-            }
+    let (redirects, roots_list, canons) = precompute_solution_meta(solution.projects)?
+    let n = solution.projects.len()
+    let runnable: u64 = 0
+    let is_sol: Vec<bool> = Vec.with_capacity(n)
+    for i in 0..n {
+        let sol = solution_only(solution.projects[i])
+        is_sol.push(sol)
+        if !sol { runnable += 1 }
+    }
+    if runnable == 0 { return 0 }
+    if runnable == 1 {
+        for i in 0..n {
+            if is_sol[i] { continue }
+            let config = solution.projects[i]
             if verbose { std.sys.Stdio.write_out("${config.file}\n")? }
-            ready.push(idx)
-        }
-        if ready.is_empty() { continue }
-        if ready.len() == 1 {
-            let config = solution.projects[ready[0]]
-            let lock = acquire_build_lock(build_info_path(config))
-            let status = run_solution_project(config.file, force, default_lib_dir, exe_key)
+            let lock = acquire_build_lock(build_lock_path(config))
+            let status = run_solution_project(config, roots_list[i], force, default_lib_dir, exe_key, Map.new(), redirects)
             let _ = release_build_lock(lock)
-            if status != 0 {
-                if overall_status == 0 { overall_status = status }
-                failed.insert(canonical_config_path(config.file))
+            return status
+        }
+        return 0
+    }
+    let id_to_idx: Map<str,u64> = Map.with_capacity(n)
+    for i in 0..n { id_to_idx.insert(canons[i].clone(), i) }
+    let ref_canon: Map<str,str> = Map.new()
+    let deps_of: Vec<Vec<u64>> = [Vec.new() for _ in 0..n]
+    for i in 0..n {
+        let seen_dep: Set<u64> = Set.new()
+        for ref_path in solution.projects[i].references {
+            let rid = if ref_canon.lookup(ref_path) is .Some(c) { c } else {
+                let c = canonical_config_path(ref_path)
+                ref_canon.insert(ref_path.clone(), c.clone())
+                move c
             }
+            if id_to_idx.lookup(rid) is .Some(dep) && dep < i && seen_dep.insert(dep) {
+                deps_of[i].push(dep)
+            }
+        }
+    }
+    // Pre-check build records with deduplicated input hashing across the whole
+    // solution so shared standard library files are hashed once, not N times,
+    // and up-to-date builds skip library preloading completely.
+    let dirty: Vec<bool> = Vec.filled(n, false)
+    let cold_all = false
+    if force {
+        for i in 0..n { dirty[i] = !is_sol[i] }
+    } else {
+        let indices: Vec<u64> = [i for i in 0..n]
+        let peeks = std.tasks.par_map(indices.view_of()) { i =>
+            peek_solution_project(solution.projects[i], roots_list[i], default_lib_dir, exe_key, redirects)
+        }
+        let any_valid = for pk in peeks { if pk.valid { break true } } else { false }
+        if !any_valid {
+            cold_all = true
+            for i in 0..n { dirty[i] = !is_sol[i] }
         } else {
-            let locks: Vec<str> = [acquire_build_lock(build_info_path(solution.projects[idx])) for idx in ready]
-            let runs = std.tasks.par_map(ready.view_of()) { idx =>
-                let config = solution.projects[idx]
-                run_solution_project_captured(config.file, force, default_lib_dir, exe_key)
-            }
-            for lock in locks { let _ = release_build_lock(lock) }
-            for i in 0..ready.len() {
-                let run = runs[i]
-                if !run.stdout.is_empty() { std.sys.Stdio.write_out(run.stdout)? }
-                if !run.stderr.is_empty() { std.sys.Stdio.write_err_bytes(run.stderr)? }
-                if run.status != 0 {
-                    if overall_status == 0 { overall_status = run.status }
-                    failed.insert(canonical_config_path(solution.projects[ready[i]].file))
+            let unique_inputs: Vec<(str, str)> = []
+            let seen_inputs: Set<str> = Set.new()
+            let unique_absent: Vec<str> = []
+            let seen_absent: Set<str> = Set.new()
+            for pk in peeks {
+                if !pk.valid { continue }
+                let j: u64 = 1
+                while j + 1 < pk.fields.len() && !pk.fields[j].is_empty() {
+                    if pk.fields[j+1].is_empty() {
+                        if seen_absent.insert(pk.fields[j].clone()) {
+                            unique_absent.push(pk.fields[j].clone())
+                        }
+                    } else if seen_inputs.insert(pk.fields[j].clone()) {
+                        unique_inputs.push((pk.fields[j].clone(), pk.fields[j+1].clone()))
+                    }
+                    j += 2
                 }
             }
+            let digests_vec = if unique_inputs.len() >= 8 {
+                std.tasks.par_map(unique_inputs.view_of()) { pair => check_unique_input(pair.0, pair.1) }
+            } else {
+                [check_unique_input(pair.0, pair.1) for pair in unique_inputs]
+            }
+            let absent_vec = if unique_absent.len() >= 8 {
+                std.tasks.par_map(unique_absent.view_of()) { p => if std.sys.Fs.exists(p) ?? true { "!" } else { "" } }
+            } else {
+                [if std.sys.Fs.exists(p) ?? true { "!" } else { "" } for p in unique_absent]
+            }
+            let known_digests: Map<str,str> = Map.with_capacity(unique_inputs.len() + unique_absent.len())
+            for k in 0..unique_absent.len() {
+                known_digests.insert(unique_absent[k].clone(), absent_vec[k].clone())
+            }
+            for k in 0..unique_inputs.len() {
+                known_digests.insert(unique_inputs[k].0.clone(), digests_vec[k].clone())
+            }
+            let local_unchanged = std.tasks.par_map(indices.view_of()) { i =>
+                if is_sol[i] || !peeks[i].valid { false } else {
+                    let saved = SavedBuild {}
+                    build_unchanged_from_sections(peeks[i].fields, peeks[i].extra, peeks[i].key, mut saved, known_digests, false)
+                }
+            }
+            for i in 0..n {
+                if is_sol[i] { continue }
+                let dep_dirty = for dep in deps_of[i] {
+                    if dirty[dep] { break true }
+                } else { false }
+                if dep_dirty || !local_unchanged[i] { dirty[i] = true }
+            }
+        }
+    }
+    let dirty_count: u64 = 0
+    let single_dirty: u64 = 0
+    for i in 0..n {
+        if dirty[i] {
+            dirty_count += 1
+            single_dirty = i
+        }
+    }
+    if dirty_count == 0 {
+        if verbose {
+            for i in 0..n {
+                if !is_sol[i] { std.sys.Stdio.write_out("${solution.projects[i].file}\n")? }
+            }
+        }
+        return 0
+    }
+    if dirty_count == 1 {
+        if verbose {
+            for i in 0..n {
+                if !is_sol[i] { std.sys.Stdio.write_out("${solution.projects[i].file}\n")? }
+            }
+        }
+        let config = solution.projects[single_dirty]
+        let lock = acquire_build_lock(build_lock_path(config))
+        let status = run_solution_project(config, roots_list[single_dirty], force, default_lib_dir, exe_key, Map.new(), redirects)
+        let _ = release_build_lock(lock)
+        return status
+    }
+    let dirty_projects: Vec<ProjectConfig> = [solution.projects[i].clone() for i in 0..n if dirty[i]]
+    let preload_now = std.sys.Clock.wall().ns
+    let shared_libs = preload_solution_libraries(dirty_projects, default_lib_dir, preload_now)
+    let skip_node: Vec<bool> = [is_sol[i] || !dirty[i] for i in 0..n]
+    let all_deps: Vec<Vec<u64>> = [Vec.new() for _ in 0..n]
+    for i in 0..n {
+        let seen_td: Set<u64> = Set.new()
+        let cur: Vec<u64> = []
+        for dep in deps_of[i] {
+            if seen_td.insert(dep) { cur.push(dep) }
+            for tdep in all_deps[dep] {
+                if seen_td.insert(tdep) { cur.push(tdep) }
+            }
+        }
+        all_deps[i] = move cur
+    }
+    let dag = SolutionDagState {
+        in_degree: Vec.filled(n, 0),
+        dependents: [Vec.new() for _ in 0..n],
+        all_deps: move all_deps,
+        dts_by_pkg: [Vec.new() for _ in 0..n],
+        artifacts_written: [is_sol[i] || !dirty[i] for i in 0..n],
+        failed: Vec.filled(n, false),
+        skipped: Vec.filled(n, false),
+        is_solution_only: move skip_node,
+    }
+    let level: Vec<u64> = Vec.filled(n, 0)
+    let max_level: u64 = 0
+    for i in 0..n {
+        let lv: u64 = 0
+        for dep in deps_of[i] {
+            dag.dependents[dep].push(i)
+            dag.in_degree[i] += 1
+            if level[dep] + 1 > lv { lv = level[dep] + 1 }
+        }
+        level[i] = lv
+        if lv > max_level { max_level = lv }
+    }
+    let wave_counts: Vec<u64> = Vec.filled(max_level + 1, 0)
+    for i in 0..n {
+        if dirty[i] { wave_counts[level[i]] += 1 }
+    }
+    let max_width: u64 = 1
+    for c in wave_counts { if c > max_width { max_width = c } }
+    let initial_skip: Vec<u64> = []
+    for i in 0..n {
+        if dag.in_degree[i] == 0 {
+            if dag.is_solution_only[i] { initial_skip.push(i) }
+            else { dag.ready.push(i) }
+        }
+    }
+    for i in initial_skip { mark_dag_done(mut dag, i, false) }
+    // Reverse ready so lower indices pop first from the LIFO Vec.
+    let rlen = dag.ready.len()
+    for i in 0..(rlen / 2) {
+        let tmp = dag.ready[i]
+        dag.ready[i] = dag.ready[rlen - 1 - i]
+        dag.ready[rlen - 1 - i] = tmp
+    }
+    let cpu_workers = std.num.min(std.tasks.Tasks.width(), std.num.min(max_width, 6))
+    let write_workers: u64 = if cold_all && std.tasks.Tasks.width() >= cpu_workers + 2 {
+        std.num.min(3, std.tasks.Tasks.width() - cpu_workers)
+    } else { 0 }
+    let total_workers = cpu_workers + write_workers
+    let work = std.sync.Shared.new_mutex(move dag)
+    let chunks = std.tasks.run_workers(total_workers) { wid =>
+        if wid < cpu_workers {
+            run_solution_dag_worker(work, solution.projects.view_of(), roots_list.view_of(), force, default_lib_dir, exe_key, shared_libs, redirects, cold_all && write_workers > 0)
+        } else {
+            run_solution_write_worker(work, shared_libs)
+        }
+    }
+    let write_failed = false
+    let skipped_flags = match std.sync.Shared.try_unwrap_mutex(move work) {
+        .Ok(done) => {
+            write_failed = done.write_failed
+            done.skipped
+        },
+        .Err(s) => {
+            std.sync.Shared.release_mutex(move s)
+            Vec.filled(n, false)
+        },
+    }
+    if write_failed {
+        std.sys.Stdio.eprintln("tsb: could not write project output")
+        overall_status = 1
+    }
+    let results: Vec<Option<ParallelProjectRun>> = [Option.None for _ in 0..n]
+    for chunk in move chunks {
+        for pair in move chunk {
+            results[pair.0] = .Some(pair.1)
+        }
+    }
+    for i in 0..n {
+        if is_sol[i] { continue }
+        if skipped_flags[i] {
+            if verbose { std.sys.Stdio.write_out("Skipping ${solution.projects[i].file} due to upstream errors\n")? }
+            continue
+        }
+        if verbose { std.sys.Stdio.write_out("${solution.projects[i].file}\n")? }
+        if results[i] is .Some(run) {
+            if !run.stdout.is_empty() { std.sys.Stdio.write_out(run.stdout)? }
+            if !run.stderr.is_empty() { std.sys.Stdio.write_err_bytes(run.stderr)? }
+            if run.status != 0 && overall_status == 0 { overall_status = run.status }
         }
     }
     overall_status

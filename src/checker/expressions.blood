@@ -32,9 +32,14 @@ priv fn value_of(mut c: Checker, n: Node, read: bool) -> u64 {
     }
     let name = spelling(c.text, n)
     if c.forward.lookup(symbol) is .Some(future) {
-        if !future.ambient && future.depth == c.function_depth {
+        if !future.ambient && future.depth == c.function_depth && n.start < future.declaration {
             if (c.declarations[symbol].flags & BLOCK_VAR) != 0 {
-                problem(mut c, n, 2448, "Block-scoped variable '$name' used before its declaration.")
+                let related: Vec<RelatedInformation> = [RelatedInformation {
+                    span: Span { start: future.declaration, end: future.declaration + name.len() },
+                    message: "'$name' is declared here.",
+                }]
+                c.errors.push(Diagnostic { code: 2448, span: Span { start: n.start, end: n.span.end },
+                    message: "Block-scoped variable '$name' used before its declaration.", related: move related })
             }
             if read && c.options.strict_nulls && !accepts(c, future.ty, UNDEFINED) {
                 problem(mut c, n, 2454, "Variable '$name' is used before being assigned.")
@@ -49,6 +54,9 @@ priv fn value_of(mut c: Checker, n: Node, read: bool) -> u64 {
     } else if symbol != 0 && (c.declarations[symbol].flags & FUNCTION) != 0 {
         return ANY
     } else if symbol != 0 && (c.declarations[symbol].flags & VAR) != 0 {
+        if !c.param_init_name.is_empty() && !c.options.native_fields {
+            problem(mut c, n, 2373, "Parameter '${c.param_init_name}' cannot reference identifier '$name' declared after it.")
+        }
         return ANY
     } else if symbol != 0 && (c.declarations[symbol].flags & BLOCK_VAR) != 0 {
         problem(mut c, n, 2448, "Block-scoped variable '$name' used before its declaration.")
@@ -228,15 +236,22 @@ priv fn infer_node(mut c: Checker, n: Node, expected: u64) -> u64 {
             let ty = n.children[i]
             let expr = n.children[1 - i]
             if ty.kind == .TypeReference && spelling(c.text, ty) == "const" {
-                if expr.kind == .TemplateExpression { return read_template(mut c, expr, true) }
-                if expr.kind == .ArrayLiteralExpression {
-                    return infer_tuple_literal(mut c,expr,true)
-                }
-                let literal = infer(mut c, expr, BAD)
-                return regular_literal(mut c, literal)
+                let prev_const = c.const_context
+                c.const_context = true
+                let result = if expr.kind == .TemplateExpression { read_template(mut c, expr, true) }
+                    else if expr.kind == .ArrayLiteralExpression { infer_tuple_literal(mut c, expr, true, !tuple_context(c, expected)) }
+                    else {
+                        let literal = infer(mut c, expr, BAD)
+                        regular_literal(mut c, literal)
+                    }
+                c.const_context = prev_const
+                return result
             }
+            let prev_const = c.const_context
+            c.const_context = false
             let to = read_type(mut c, ty)
             let actual = infer(mut c, expr, to)
+            c.const_context = prev_const
             if n.kind == .SatisfiesExpression {
                 assignment(mut c, to, actual, ty, 1360)
                 return actual
@@ -247,8 +262,15 @@ priv fn infer_node(mut c: Checker, n: Node, expected: u64) -> u64 {
             to
         },
         .PropertyAccessExpression | .ElementAccessExpression => access_type(mut c, n, false),
-        .CallExpression | .NewExpression => call_type(mut c, n, expected),
+        .CallExpression | .NewExpression => {
+            let prev_const = c.const_context
+            c.const_context = false
+            let r = call_type(mut c, n, expected)
+            c.const_context = prev_const
+            r
+        },
         .ArrayLiteralExpression => {
+            if c.const_context { return infer_tuple_literal(mut c, n, true, !tuple_context(c, expected)) }
             if tuple_context(c,expected) { return infer_tuple_literal(mut c,n,false) }
             let entries: Vec<u64> = []
             let target = underlying(c, expected)
@@ -318,7 +340,7 @@ priv fn infer_node(mut c: Checker, n: Node, expected: u64) -> u64 {
         .ObjectLiteralExpression => object_type(mut c, n, expected),
         .ClassExpression => class_expression_type(mut c, n, expected),
         .ArrowFunction | .FunctionExpression => signature_type(mut c, n, expected),
-        .TemplateExpression => template_value(mut c, n, expected),
+        .TemplateExpression => if c.const_context { read_template(mut c, n, true) } else { template_value(mut c, n, expected) },
         .TaggedTemplateExpression => {
             let tag = infer(mut c, n.children[0], BAD)
             infer(mut c, n.children[1], BAD)
@@ -351,6 +373,7 @@ priv fn without_null(mut c: Checker, id: u64) -> u64 {
 }
 
 priv fn property_value(mut c: Checker, want: u64, actual: u64, value: Node) -> u64 {
+    if c.const_context { return regular_literal(mut c, actual) }
     if c.arena[want].form is .Literal | .Union || value.kind is .AsExpression | .TypeAssertionExpression { return actual }
     if !c.options.strict_nulls && nullable(actual) {
         // A reference with an explicit nullish type retains that annotation.
@@ -419,10 +442,20 @@ priv fn object_type(mut c: Checker, n: Node, expected: u64) -> u64 {
         let name = property_key(mut c, key)
         let want = contextual_member(mut c, underlying(c, expected), name)
         let last = p.children[p.children.len()-1]
-        let mut_type = if !spread_object && (p.kind == .MethodDeclaration ||
+        let mut_type = if !spread_object && (p.kind is .MethodDeclaration | .GetAccessor | .SetAccessor ||
             (p.kind == .PropertyAssignment && last.kind == .FunctionExpression)) {
-            let fn_node: view Node = if p.kind == .MethodDeclaration { p } else { last }
-            let signature = signature_type(mut c, fn_node, want, true)
+            let fn_node: view Node = if p.kind is .MethodDeclaration | .GetAccessor | .SetAccessor { p } else { last }
+            let member_want = want
+            if p.kind == .SetAccessor && member_want == BAD {
+                if seen.lookup(name) is .Some(index) && n.children[index].kind == .GetAccessor {
+                    let getter_ty = for f in objects[0].fields {
+                        if f.name == name { break f.ty }
+                    } else { BAD }
+                    let param_ty = if getter_ty != BAD && getter_ty != VOID { getter_ty } else { ANY }
+                    member_want = add_type(mut c, Type { form: .Function, base: VOID, parameters: [Field { name: "v", ty: param_ty }] })
+                }
+            }
+            let signature = signature_type(mut c, fn_node, member_want, true)
             bodies.push((position,signature))
             signature
         } else if function_like(p.kind) { signature_type(mut c, p, want) }
@@ -481,7 +514,7 @@ priv fn object_type(mut c: Checker, n: Node, expected: u64) -> u64 {
                 for f in move old { if f.name != name { obj.fields.push(move f) } }
             }
             obj.fields.push(Field { name: name.clone(), ty, optional: p.kind == .MethodDeclaration && has_child(p, .QuestionToken), method: p.kind == .MethodDeclaration,
-                readonly: p.kind == .GetAccessor && !accessor_pair, setter_only: p.kind == .SetAccessor, index_signature: dynamic })
+                readonly: c.const_context || (p.kind == .GetAccessor && !accessor_pair), setter_only: p.kind == .SetAccessor, getter: p.kind == .GetAccessor, index_signature: dynamic })
         }
     }
     if invalid { return ANY }
@@ -529,6 +562,12 @@ priv fn class_expression_type(mut c: Checker, n: Node, expected: u64, binding_sy
     if !c.pending_abstract.is_empty() && c.pending_abstract.contains(instance) {
         let anchor = if named { n.children[i].span } else { Span { start: n.start, end: std.num.min(n.start + 5, n.span.end) } }
         check_abstract_members_for(mut c, n, instance, anchor, !named)
+    }
+    let mixin_bases = [b for b in extra_of(c, value).bases if c.arena[b].form == .Parameter]
+    if !mixin_bases.is_empty() {
+        let parts: Vec<u64> = [value]
+        for mb in mixin_bases { parts.push(mb) }
+        return intersection_of(mut c, parts)
     }
     value
 }
@@ -690,16 +729,21 @@ priv fn binary_type(mut c: Checker, n: Node, expected: u64) -> u64 {
                 return b
             }
             if op == .AmpersandAmpersandToken && lhs.kind == .Identifier && c.truthy.contains(symbol_at(c, lhs)) { return b }
-            if op == .QuestionQuestionToken {
-                let left = without_null(mut c, a)
-                return union_of(mut c, [left,b])
+            let left = if op == .QuestionQuestionToken {
+                without_null(mut c, a)
+            } else {
+                let keep = op == .BarBarToken
+                let lval = truth_filter(mut c, a, keep)
+                if c.options.strict_nulls && truth_filter(mut c, a, !keep) == NEVER { return lval }
+                lval
             }
-            let keep = op == .BarBarToken
-            let left = truth_filter(mut c, a, keep)
-            if c.options.strict_nulls && truth_filter(mut c, a, !keep) == NEVER { return left }
-            if c.arena[left].form == .Record && c.arena[b].form == .Record {
+            let lu = underlying(c, left)
+            let bu = underlying(c, b)
+            if (c.arena[lu].form is .Record | .Intersection) && c.arena[bu].form == .Record {
                 if accepts(c, b, left) && !accepts(c, left, b) { return b }
                 if accepts(c, left, b) && !accepts(c, b, left) { return left }
+                let lu_non_empty = c.arena[lu].form == .Intersection || !c.arena[lu].fields.is_empty()
+                if c.arena[bu].fields.is_empty() && lu_non_empty && accepts(c, left, b) { return left }
             }
             union_of(mut c, [left,b])
         },

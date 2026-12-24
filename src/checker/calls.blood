@@ -22,6 +22,14 @@ priv fn protected_this_access(c: Checker, base: u64, owner: u64) -> bool {
     origin != BAD && derived_from(c, origin, owner, 0)
 }
 
+priv fn narrowed_access_slot(c: Checker, n: Node, writing: bool) -> u64 {
+    if writing || c.property_slots.is_empty() { return BAD }
+    if access_slot_key(c, n) is .Some(slot_key) && c.property_slots.lookup(slot_key) is .Some(slot) {
+        if c.values[slot] is .Some(known) && known != BAD { return known }
+    }
+    BAD
+}
+
 priv fn key_spelling(text: str, n: Node) -> str {
     if n.kind == .ParenthesizedExpression && !n.children.is_empty() {
         return key_spelling(text, n.children[0])
@@ -35,6 +43,7 @@ priv fn access_type(mut c: Checker, n: Node, writing: bool) -> u64 {
     let optional = has_child(n, .QuestionDotToken)
     let key = n.children[n.children.len() - 1]
     let indexed = n.kind == .ElementAccessExpression
+    if !indexed && key.start >= key.span.end { return ANY }
     let name = if indexed { key_spelling(c.text, key) } else { spelling(c.text, key) }
     if indexed && !(key.kind is .StringLiteral | .NoSubstitutionTemplateLiteral) {
         load_all_members(mut c, id)
@@ -43,6 +52,12 @@ priv fn access_type(mut c: Checker, n: Node, writing: bool) -> u64 {
     }
     let base = if optional { without_null(mut c, id) } else { underlying(c, id) }
     let idx = if indexed { infer(mut c, key, BAD) } else { BAD }
+    if indexed && idx != BAD && key.kind == .Identifier {
+        let idx_u = underlying(c, idx)
+        if c.arena[idx_u].form == .Literal && c.arena[idx_u].base == SYMBOL {
+            name = "[$name]"
+        }
+    }
     if c.arena[base].constant_enum && indexed && !(key.kind is .StringLiteral | .NoSubstitutionTemplateLiteral) {
         problem(mut c,key,2476,"A const enum member can only be accessed using a string literal.")
         return BAD
@@ -162,16 +177,19 @@ priv fn access_type(mut c: Checker, n: Node, writing: bool) -> u64 {
         if field.is_some() { from_index_sig = true }
     }
     if field.is_none() && c.arena[base].lazy_members { load_all_members(mut c, base) }
+    if field.is_none() && indexed && idx != BAD && deferred(c, idx) && deferred(c, id) {
+        let narrowed = narrowed_access_slot(c, n, writing)
+        if narrowed != BAD { return narrowed }
+        let indexed_ty = index_type(mut c, id, idx, 0)
+        if indexed_ty != BAD { return indexed_ty }
+    }
     if field.is_none() {
         field = field_of(c, base, "[string]")
         if field.is_some() { from_index_sig = true }
     }
     if field.is_none() && indexed && idx != BAD && (deferred(c, idx) || c.arena[underlying(c, idx)].form == .Union) {
-        if !writing && !c.property_slots.is_empty() {
-            if access_slot_key(c, n) is .Some(slot_key) && c.property_slots.lookup(slot_key) is .Some(slot) {
-                if c.values[slot] is .Some(known) && known != BAD { return known }
-            }
-        }
+        let narrowed = narrowed_access_slot(c, n, writing)
+        if narrowed != BAD { return narrowed }
         let u_idx = underlying(c, idx)
         if writing && c.arena[u_idx].form == .Union {
             let parts = c.arena[u_idx].parts.clone()
@@ -219,7 +237,7 @@ priv fn access_type(mut c: Checker, n: Node, writing: bool) -> u64 {
         if !indexed && f.protected_owner != 0 {
             let this_ok = obj.kind == .ThisKeyword && protected_this_access(c, base, f.protected_owner.to_u64())
             if !class_access(c, f.protected_owner.to_u64(), true) && !this_ok {
-                problem(mut c, key, 2445, "Property '$name' is protected and only accessible within its class and subclasses.")
+                problem(mut c, key, 2445, "Property '$name' is protected and only accessible within class '${type_name(c, f.protected_owner.to_u64())}' and its subclasses.")
             } else if !this_ok && obj.kind != .SuperKeyword && c.arena[base].form != .ClassValue {
                 let receiver_class = if c.arena[base].form == .SelfType { c.arena[base].base } else { base }
                 let ok = for enclosing in c.enclosing_classes {
@@ -262,6 +280,7 @@ priv fn access_type(mut c: Checker, n: Node, writing: bool) -> u64 {
             }
         }
         c.call_receiver = if optional { base } else { id }
+        c.last_access_getter = f.getter
         if c.options.strict_nulls && ((f.optional && (!writing || !c.options.exact_optional)) ||
             (optional && base != id)) { return union_of(mut c, [f.ty, UNDEFINED]) }
         if extra_of(c, f.ty).enum_owner != BAD {
@@ -419,10 +438,14 @@ priv fn check_call(mut c: Checker, n: Node, super_call: bool, expected: u64) -> 
         return BAD
     }
     let prev_receiver = c.call_receiver
+    let prev_getter = c.last_access_getter
     c.call_receiver = BAD
+    c.last_access_getter = false
     let actual = if super_call { super_reference(mut c,n,true) } else { infer(mut c, callee, context) }
     let actual_receiver = c.call_receiver
+    let was_getter = c.last_access_getter
     c.call_receiver = prev_receiver
+    c.last_access_getter = prev_getter
     load_all_members(mut c, actual)
     let id = underlying(c, actual)
     let construct = n.kind == .NewExpression || super_call
@@ -466,20 +489,53 @@ priv fn check_call(mut c: Checker, n: Node, super_call: bool, expected: u64) -> 
         return BAD
     }
     if c.arena[id].form == .Union { return union_call(mut c, n, id, first, explicit) }
+    let mixin_result = BAD
     if c.arena[id].form == .Intersection {
         let callables: Vec<u64> = []
-        for part in c.arena[id].parts {
+        let ctor_returns: Vec<u64> = []
+        let all_abstract = true
+        let concrete_ctors: Vec<u64> = []
+        for part in c.arena[id].parts.clone() {
             let p = underlying(c, part)
-            if c.arena[p].form == .Function { callables.push(p) }
-            else if c.arena[p].form == .Record && c.arena[p].base != 0 {
+            if construct && c.arena[p].form == .ClassValue {
+                ctor_returns.push(c.arena[p].base)
+                if !c.arena[p].abstract_constructor { all_abstract = false }
+                if !c.arena[p].parts.is_empty() {
+                    for sig in c.arena[p].parts {
+                        callables.push(sig)
+                        if !c.arena[p].abstract_constructor { concrete_ctors.push(sig) }
+                    }
+                } else {
+                    let def_ctor = add_type(mut c, Type { form: .Function, construct: true, base: c.arena[p].base, abstract_constructor: c.arena[p].abstract_constructor })
+                    callables.push(def_ctor)
+                    if !c.arena[p].abstract_constructor { concrete_ctors.push(def_ctor) }
+                }
+            } else if c.arena[p].form == .Function {
+                if construct && c.arena[p].construct {
+                    ctor_returns.push(c.arena[p].base)
+                    if !c.arena[p].abstract_constructor { all_abstract = false }
+                }
+                callables.push(p)
+            } else if c.arena[p].form == .Record && c.arena[p].base != 0 {
+                if construct && c.arena[c.arena[p].base].construct {
+                    ctor_returns.push(c.arena[c.arena[p].base].base)
+                    if !c.arena[c.arena[p].base].abstract_constructor { all_abstract = false }
+                }
                 if !c.arena[p].parts.is_empty() {
                     for sig in c.arena[p].parts { callables.push(sig) }
                 } else { callables.push(c.arena[p].base) }
             }
         }
-        if !callables.is_empty() { id = callable_set(mut c, callables) }
+        if construct && !ctor_returns.is_empty() && all_abstract && !super_call {
+            problem(mut c, n, 2511, "Cannot create an instance of an abstract class.")
+            for i in first..n.children.len() { infer(mut c, n.children[i], BAD) }
+            return intersection_of(mut c, ctor_returns)
+        }
+        if construct && ctor_returns.len() > 1 { mixin_result = intersection_of(mut c, ctor_returns) }
+        if construct && !concrete_ctors.is_empty() { id = callable_set(mut c, concrete_ctors) }
+        else if !callables.is_empty() { id = callable_set(mut c, callables) }
     }
-    let result: u64 = BAD
+    let result: u64 = mixin_result
     let is_class = c.arena[id].form == .ClassValue
     if construct && !super_call && c.arena[id].abstract_constructor {
         problem(mut c,n,2511,"Cannot create an instance of an abstract class.")
@@ -495,7 +551,7 @@ priv fn check_call(mut c: Checker, n: Node, super_call: bool, expected: u64) -> 
             let access = if private_ctor { "private" } else { "protected" }
             let owner = c.constructor_owners.lookup(result) ?? result
             problem(mut c,n,code,"Constructor of class '${type_name(c,owner)}' is $access and only accessible within the class declaration.")
-            return result
+            return if !extra_of(c, result).generics.is_empty() { ANY } else { result }
         }
         if !construct {
             let name = spelling(c.text, callee)
@@ -523,7 +579,9 @@ priv fn check_call(mut c: Checker, n: Node, super_call: bool, expected: u64) -> 
             problem(mut c, n, 2347, "Untyped function calls may not accept type arguments.")
         } else if id != BAD && id != ANY {
             if construct { problem(mut c, callee, 2351, "This expression is not constructable.") }
-            else { problem(mut c, callee, 2349, "This expression is not callable.") }
+            else if was_getter && callee.kind == .PropertyAccessExpression && callee.children.len() >= 2 {
+                problem(mut c, callee.children[1], 6234, "This expression is not callable because it is a 'get' accessor. Did you mean to use it without '()'?")
+            } else { problem(mut c, callee, 2349, "This expression is not callable.") }
         }
         return if id == ANY { ANY } else { BAD }
     }
@@ -716,7 +774,13 @@ priv fn check_call(mut c: Checker, n: Node, super_call: bool, expected: u64) -> 
                 c.arena[rty].form != .Tuple || c.arena[rty].rest
             }
             let code: u64 = if unbounded_rest { 2555 } else { 2554 }
-            problem(mut c, anchor, code, "Expected $required arguments, but got $count.")
+            let related: Vec<RelatedInformation> = []
+            if count < parameters && c.param_spans.lookup((id, count)) is .Some(pspan) {
+                let pname = c.arena[id].parameters[count].name
+                related.push(RelatedInformation { span: pspan, message: "An argument for '$pname' was not provided." })
+            }
+            c.errors.push(Diagnostic { code, span: Span { start: anchor.start, end: anchor.span.end },
+                message: "Expected $required arguments, but got $count.", related: move related })
         }
     }
     if count > parameters && !rest_parameter {
@@ -900,7 +964,7 @@ priv fn check_call(mut c: Checker, n: Node, super_call: bool, expected: u64) -> 
 }
 
 priv fn similar_member(c: Checker, base: u64, name: str) -> str {
-    if name.len() < 3 { return "" }
+    if c.skip_declaration_checks || c.standard || name.len() < 3 { return "" }
     if c.arena[base].form == .Namespace && c.module_members.get_view(base) is .Some(exports) {
         let best = ""
         let limit = name.len()*4/10*10 + 9
@@ -1052,6 +1116,8 @@ priv fn infer_pair(c: Checker, mut seen: Map<(u64,u64),u64>, param: u64, actual:
                 }
                 if !bare.is_empty() {
                     infer_pair(c, mut seen, ap, bare[0], generics, mut env, widening, depth + 1)
+                } else if c.options.strict_nulls && b_parts.len() == 1 && underlying(c, b_parts[0]) == UNDEFINED && !a.parts.contains(UNDEFINED) {
+                    infer_pair(c, mut seen, ap, UNDEFINED, generics, mut env, widening, depth + 1)
                 }
             }
         }
@@ -1071,6 +1137,17 @@ priv fn infer_pair(c: Checker, mut seen: Map<(u64,u64),u64>, param: u64, actual:
         }
     } else if a.form == .Array && b.form == .Array {
         infer_pair(c, mut seen, a.base, b.base, generics, mut env, true, depth + 1)
+    } else if a.form == .Array && b.form == .Tuple && !b.parts.is_empty() {
+        let uniform = BAD
+        let ok = for part in b.parts {
+            if part == BAD { continue }
+            let w = widen(c, part)
+            if uniform == BAD { uniform = w }
+            else if uniform != w { break false }
+        } else { true }
+        if ok && uniform != BAD {
+            infer_pair(c, mut seen, a.base, uniform, generics, mut env, true, depth + 1)
+        }
     } else if a.form == .Function && b.form == .Function {
         if !a.rest && !be.generics.is_empty() && required_args(b) > a.parameters.len() && !b.construct { return }
         if ae.receiver != BAD && be.receiver != BAD {
@@ -1079,13 +1156,35 @@ priv fn infer_pair(c: Checker, mut seen: Map<(u64,u64),u64>, param: u64, actual:
         for i in 0..std.num.min(a.parameters.len(), b.parameters.len()) {
             infer_pair(c, mut seen, a.parameters[i].ty, b.parameters[i].ty, generics, mut env, false, depth + 1)
         }
+        if ae.predicate != BAD && be.predicate != BAD {
+            infer_pair(c, mut seen, ae.predicate, be.predicate, generics, mut env, true, depth + 1)
+        }
         infer_pair(c, mut seen, a.base, b.base, generics, mut env, true, depth + 1)
-    } else if a.form == .Record && b.form == .Record {
+    } else if a.form == .Mapped && ae.mapped_source != BAD {
+        infer_pair(c, mut seen, ae.mapped_source, actual, generics, mut env, widening, depth + 1)
+    } else if a.form == .Record && b.form is .Record | .Intersection {
         // Shared and recursive members can lead to the same comparison many
         // times. Revisit only when a shorter path leaves more depth available.
         if (seen.lookup((param,actual)) ?? 13) <= depth { return }
         seen.insert((param,actual), depth)
         for f in a.fields {
+            if b.form == .Intersection {
+                let domains: u64 = 0xffff
+                let found_ty = BAD
+                let count: u64 = 0
+                for part in b.parts {
+                    if field_of(c, part, f.name) is .Some(pf) {
+                        domains = domains & possible_domains(c, pf.ty)
+                        if count == 0 { found_ty = pf.ty }
+                        count += 1
+                    }
+                }
+                if count > 0 {
+                    let inferred_ty = if count > 1 && domains == 0 { NEVER } else { found_ty }
+                    infer_pair(c, mut seen, f.ty, inferred_ty, generics, mut env, true, depth + 1)
+                }
+                continue
+            }
             let field = field_of(c, actual, f.name)
             if field.is_none() && f.name == "[number]" { field = field_of(c, actual, "[string]") }
             if field is .Some(other) {

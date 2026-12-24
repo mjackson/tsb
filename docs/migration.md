@@ -50,7 +50,7 @@ all supported CLI flags.
 ### Incremental, watch & solution builds
 - `--incremental`, `composite`, `tsBuildInfoFile` (`.tsbbuildinfo` or `.tsbuildinfo`)
 - `-b` / `--build` with topological wave parallelism, `--force`, `--verbose`, `--dry`, `--clean`, `--stopBuildOnErrors`, `--watch`
-- `-w` / `--watch` powered by native OS notifications (macOS FSEvents, Linux `inotify`+`epoll`, Windows IOCP `ReadDirectoryChangesW`) with debounced rebuilds
+- `-w` / `--watch` powered by native OS notifications (macOS FSEvents, Linux `inotify`+`epoll`) with debounced rebuilds
 
 ## TypeScript 7.0 removed options
 

@@ -1,8 +1,8 @@
-# Comparing tsb with tsgo
+# Comparing tsb with tsgo and tsrs
 
-Run from the repository root with the Blood, Go, Node, Git and tar prerequisites
-in the [project README](../README.md). The first run can download the pinned
-TypeScript checkout, Go toolchain and modules.
+Run from the repository root with the Blood, Go, Node, Git and tar
+prerequisites in the [project README](../README.md). The first run can download
+the pinned TypeScript checkout, Go toolchain, `tsgo`, and `tsrs` (`v7.1.0`).
 
 ```sh
 make bench
@@ -11,8 +11,9 @@ make bench COMPARE=before
 make bench COMPARE=before SAVE=after BENCH_ROUNDS=20
 ```
 
-`make verify-bench` checks a scan sample and a declaration build without
-updating saved measurements. It runs as part of `make verify`.
+`make verify-bench` smoke-tests a scan sample, a 4-engine declaration build,
+and a 4-engine type-check pass without updating saved measurements. It runs as
+part of `make verify`.
 
 Each row reports median milliseconds per pass, tsb time divided by tsgo time,
 the inverse ratio (speedup), and cumulative KiB allocated per pass.
@@ -103,77 +104,87 @@ bindings. The protocol hash intentionally prevents comparing those runs
 with the corrected timers. For an optimization comparison, run both
 compiler versions with the same drivers.
 
-## Complete native builds
+## Complete native CLI builds (`tsb` vs `tsgo`, `tsrs`, `tsrs-fast`)
 
-On macOS or Linux with npm and a C compiler, run the separate build benchmark.
+On macOS or Linux with npm and a C compiler, run the native CLI
+benchmark suite across all four engines: `tsb` (Blood), `tsgo` (TypeScript
+7.1.2 Go), `tsrs` (Rust `tsrs@7.1.0`, built against the same pinned TypeScript
+7.1.2 libraries), and `tsrs-fast` (`TSRS_FAST=1`).
 
 ```sh
-make bench-build BENCH_ROUNDS=20 SAVE=before
+make bench-all BENCH_ROUNDS=10
+make bench-check BENCH_ROUNDS=20 SAVE=before
 make bench-build BENCH_ROUNDS=20 COMPARE=before SAVE=after
+make bench-declarations BENCH_ROUNDS=20
+make bench-solution BENCH_ROUNDS=20
+make bench-repeat BENCH_ROUNDS=20
 ```
 
-[The build driver](build.mjs) uses the release Blood CLI and the native
-binary from the pinned TypeScript npm package. Both run with their default
-parallelism. Each application contains an entry point, an installed package
-and 8, 128 or 512 local modules. Both compilers check the same ES2015 and DOM
-libraries with `skipLibCheck` and emit ES modules with maps and embedded source.
-As in a regular installation, tsb can read the dependency indexes prepared by
-`make libraries`. Both compilers start each build without project caches.
-Before timing, the driver compares file lists and hashes, checks every map's
-sources, runs both outputs against a known answer and checks an intentional
-cross-file error. Whitespace and exact map segments can differ.
+Set `BENCH_FILTER=<substring>` (for example `BENCH_FILTER=monorepo`) to run a
+subset of workloads during iteration.
 
-[The timer](process.c) uses a monotonic clock around process creation through
-exit and collects CPU time and peak RSS with `wait4`. This includes startup,
-file reads, resolution, checking and output writes. The driver deletes output
-before each launch, discards two warmups per engine and alternates launch
-order. OS caches stay warm. No incremental compiler state carries over.
+[The build driver](build.mjs) builds an isolated release `tsb` binary and runs
+the native `tsgo` and `tsrs` binaries with their default parallelism.
+[The timer](process.c) uses a monotonic clock around `posix_spawn` through
+process exit and collects combined user+system CPU time and peak RSS via
+`wait4`, including startup, file I/O, resolution, checking, and output writes.
+Each workload discards 3 warmups per engine, then measures `BENCH_ROUNDS`
+rounds with rotated engine launch order so no engine has a systematic cache or
+thermal advantage. Reports print `p50`, `mean`, sample `±sd`, nearest-rank
+`p95`, median combined `CPU`, median peak `RSS`, and output size (`out KiB`),
+plus `tsgo/tsb`, `tsrs/tsb`, and `tsrs-fast/tsb` ratios (ratios above 1 favor
+`tsb`). A warning is emitted if host 1-minute load average exceeds half the CPU
+core count.
 
-Each row shows median and nearest-rank p95 wall time, median combined CPU time,
-median peak RSS and output size. Ratios above one favor tsb. The latest JSON
-and named runs live in `.cache/bench/builds/`, including raw resource samples,
-input hashes and binary fingerprints. Compare on the same idle host. Block
-counts describe OS-reported operations and can be zero on cached filesystems.
+### Methodology & equivalence guarantees
 
-## Declaration builds
+Before any timed sample is recorded, [build.mjs](build.mjs) enforces strict
+4-way equivalence across `tsb`, `tsgo`, `tsrs`, and `tsrs-fast`:
 
-`make bench-declarations BENCH_ROUNDS=20 SAVE=before` runs fresh declaration
-builds on four unmodified source modules from the pinned TypeScript tree.
-These are the WTF-8 codec, API timing collector, generated user preferences and
-generated VS Code protocol. They share one strict ES2022 project with DOM,
-`skipLibCheck`, `noEmitOnError` and `emitDeclarationOnly`. This measures a
-subset of a real codebase. It does not build the whole TypeScript package.
+- **Input parity**: Every engine runs `--listFiles` and must read the exact
+  same set of source and library files (same canonical paths and SHA-256 bytes).
+- **Diagnostic parity**: Every workload injects a deliberate cross-file or
+  cross-package type error (or type mismatch) and verifies all four engines
+  reject it with the expected TypeScript diagnostic code (`TS2322` / `TS2345`)
+  and non-zero exit status, then clean-checks after restoration.
+- **Runtime & source-map parity**: Emitted JavaScript (`fresh`, `unchanged`,
+  `edit`, `solution`) is executed under Node.js and must compute the exact
+  expected value. Every `.js.map` is verified as valid Source Map v3 with
+  embedded `sourcesContent` matching the original source files.
+- **Cross-compiler `.d.ts` parity**: In `declarations`, every engine's emitted
+  `.d.ts` files are consumed and type-checked by all four engines (a 4×4
+  cross-compiler matrix), both on a clean consumer and on an injected consumer
+  type error; `upstream-ts` also verifies declaration token parity against
+  `tsgo`.
+- **Honesty control (`app-128-unindexed`)**: `tsb` ships pre-indexed standard
+  libraries (prepared by `make libraries`) for on-demand `skipLibCheck`
+  loading. `bench-check` also includes `app-128-unindexed`, which strips `tsb`'s
+  library indexes (`--libDir` with raw `.d.ts` only) so the impact of library
+  indexing is measured transparently alongside the default configuration.
 
-Before timing, both compilers must read the same source and library bytes and
-produce the same output paths. The driver compares the source bytes of each
-declaration token, ignoring comments and whitespace. In particular, tsb omits
-some documentation comments, so output sizes differ. Both compilers then
-check a separate consumer against each set of declarations and must agree
-on a deliberately invalid method call. Each measured build starts with no
-output and must reproduce that compiler's preflight file hashes. These checks
-run outside the timed interval. Reports live in `.cache/bench/declarations/`.
-Use `COMPARE=before` with the same benchmark revision for a paired comparison.
+### Phases & workloads
 
-## Repeat builds
+| Target | Phase | Workloads | Cache directory |
+| --- | --- | --- | --- |
+| `make bench-check` | `check` (`--noEmit`) | `app-8`, `app-128`, `app-128-unindexed`, `app-512`, `type-heavy` (130 modules: generics, conditional, mapped, template-literal, `const` type params), `tsx-app` (257 TSX modules, `react-jsx`, `nodenext`), `upstream-ts` (4 unmodified TypeScript 7.1.2 modules), `large-2048` (2,049-module DAG) | `.cache/bench/check/` |
+| `make bench-build` | `fresh` (cold JS + source maps) | `app-8`, `app-128`, `app-512`, `tsx-app`, `large-2048` | `.cache/bench/builds/` |
+| `make bench-declarations` | `declarations` (`--emitDeclarationOnly`) | `upstream-ts`, `type-heavy-dts` (130 modules) | `.cache/bench/declarations/` |
+| `make bench-solution` | `solution` (`-b` composite monorepo) | `monorepo-cold`, `monorepo-unchanged`, `monorepo-edit` (16-package, 4-layer DAG, 272 modules) | `.cache/bench/solution/` |
+| `make bench-repeat` | `unchanged` + `edit` (incremental) | `app-8`, `app-128`, `app-512` (each compiler uses its own isolated copy and build info) | `.cache/bench/unchanged/`, `.cache/bench/edit/` |
 
-`make bench-repeat BENCH_ROUNDS=20 SAVE=before` measures unchanged incremental
-builds and builds after editing a dependency. It accepts the same sampling
-and comparison flags as `bench-build`. Reports and snapshots for the two
-phases live separately under `.cache/bench/unchanged` and `.cache/bench/edit`.
+### Incremental & solution build details
 
-Each compiler has its own copy of the project and its own build record.
-Before timing, both must catch a changed argument, preserve the prior entry
-point under `noEmitOnError` and recover after the fix. The runner requires
-identical diagnostic text and checks each compiler's exit code. tsgo uses
-1 for skipped emission in this case. tsb reports code 2 for type errors.
+In `unchanged` and `edit`, each compiler has its own copy of the project and
+its own build record. Before timing, all four engines must catch a changed
+argument, preserve the prior entry point under `noEmitOnError`, and recover
+after the fix with matching diagnostic text. The `unchanged` phase keeps all
+inputs and outputs intact between launches. The `edit` phase alternates a
+numeric expression in one leaf module without changing its exported type,
+verifies the edited source embedded in the generated source map after every
+build, and runs the generated program after warmups and the final sample.
+Edits and verification occur outside the timer.
 
-The unchanged phase keeps all inputs and outputs intact between launches.
-The edit phase alternates a numeric expression in one leaf module without
-changing its exported type. It checks the edited source embedded in the
-generated map after every build, and runs the generated program after both
-warmups and the last sample. Edits and verification occur outside the
-timer. Each measurement starts a fresh native process and includes reading
-and updating build information. Isolated edits use selective incremental
-checking (`tsb-build-3`) with cached public declaration summaries, reuse
-verified JavaScript and maps from unchanged sources, and skip writes for
-identical outputs.
+In `solution`, `monorepo-cold` deletes all package `dist/` outputs and build
+info before each timed `-b .` launch, `monorepo-unchanged` runs `-b .` on the
+clean built monorepo, and `monorepo-edit` alternates a leaf module in layer 3
+and verifies the updated runtime result outside the timer.
