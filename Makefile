@@ -148,4 +148,11 @@ verify-bench: oracle-bin tsrs-bin libraries
 	BLOOD="$(BLOOD)" BUILD_PHASE=declarations node bench/build.mjs --smoke
 	BLOOD="$(BLOOD)" BUILD_PHASE=check node bench/build.mjs --smoke
 
+.PHONY: changes-validate changes-preview
+changes-validate:
+	node scripts/changes-validate.mjs
+
+changes-preview:
+	node scripts/changes-preview.mjs
+
 verify: test verify-blood corpus corpus-semantics scanner parser binder checker semantics diagnostics project program conformance emit declarations sourcemaps oracle ecosystem fuzz package verify-bench

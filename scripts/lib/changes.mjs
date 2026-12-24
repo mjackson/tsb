@@ -46,7 +46,7 @@ export function incSemver(version, bump) {
 }
 
 export function readPackageJson(rootDir = getRootDir()) {
-  return JSON.parse(readFileSync(join(rootDir, 'package.json'), 'utf8'))
+  return JSON.parse(readFileSync(join(rootDir, 'npm', 'package.json'), 'utf8'))
 }
 
 export function readPackageBloodVersion(rootDir = getRootDir()) {
@@ -73,7 +73,7 @@ export function getCurrentVersion(rootDir = getRootDir()) {
   const sourceVersion = readSourceVersion(rootDir)
   if (pkgVersion !== bloodVersion || pkgVersion !== sourceVersion) {
     throw new Error(
-      `Version mismatch between package.json (${pkgVersion}), package.blood (${bloodVersion}), and src/version.blood (${sourceVersion})`,
+      `Version mismatch between npm/package.json (${pkgVersion}), package.blood (${bloodVersion}), and src/version.blood (${sourceVersion})`,
     )
   }
   parseSemver(pkgVersion)
@@ -107,7 +107,7 @@ export function parseChangeFiles(rootDir = getRootDir()) {
   } catch (error) {
     return {
       valid: false,
-      errors: [{ file: 'package.json / package.blood', error: error.message }],
+      errors: [{ file: 'npm/package.json / package.blood', error: error.message }],
     }
   }
 
@@ -364,7 +364,7 @@ export function generatePrBody(release, rootDir = getRootDir()) {
 }
 
 export function updatePackageJsonVersion(nextVersion, rootDir = getRootDir()) {
-  const pkgPath = join(rootDir, 'package.json')
+  const pkgPath = join(rootDir, 'npm', 'package.json')
   const pkg = JSON.parse(readFileSync(pkgPath, 'utf8'))
   pkg.version = nextVersion
   writeFileSync(pkgPath, JSON.stringify(pkg, null, 2) + '\n')
@@ -460,18 +460,21 @@ export function getChangelogEntry(version, rootDir = getRootDir()) {
 }
 
 function getPackageVersionAtRef(ref, rootDir) {
-  const content = execGit(['show', `${ref}:package.json`], rootDir)
-  if (!content) return null
-  try {
-    const parsed = JSON.parse(content)
-    return typeof parsed.version === 'string' ? parsed.version : null
-  } catch {
-    return null
+  for (const relPath of ['npm/package.json', 'package.json']) {
+    const content = execGit(['show', `${ref}:${relPath}`], rootDir)
+    if (!content) continue
+    try {
+      const parsed = JSON.parse(content)
+      if (typeof parsed.version === 'string') return parsed.version
+    } catch {
+      // ignore invalid JSON
+    }
   }
+  return null
 }
 
 export function findVersionIntroductionCommit(version, rootDir = getRootDir()) {
-  const output = execGit(['log', '--format=%H', '--', 'package.json'], rootDir)
+  const output = execGit(['log', '--format=%H', '--', 'npm/package.json', 'package.json'], rootDir)
   if (!output) return null
 
   const commits = output.split('\n').filter(Boolean)

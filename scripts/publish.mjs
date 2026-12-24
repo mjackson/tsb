@@ -5,7 +5,7 @@
 //   --check          Inspect pending `.changes/`, GitHub release state, and npm
 //                    state, writing outputs to GITHUB_OUTPUT.
 //   --tag            Ensure git tag `v<version>` exists and points at the commit
-//                    that introduced `<version>` in `package.json`.
+//                    that introduced `<version>` in `npm/package.json`.
 //   --release-notes  Write CHANGELOG.md release notes for `<version>` to stdout
 //                    (or to `--out <file>`).
 import { execFileSync } from 'node:child_process'
@@ -107,7 +107,7 @@ function runTag() {
 
   const targetCommit = findVersionIntroductionCommit(version)
   if (!targetCommit) {
-    throw new Error(`Could not find commit introducing version ${version} in package.json`)
+    throw new Error(`Could not find commit introducing version ${version} in npm/package.json`)
   }
 
   const localTarget = getLocalTagTarget(tag)

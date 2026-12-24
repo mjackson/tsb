@@ -1,6 +1,7 @@
 #!/usr/bin/env node
-// Bumps versions in package.json and package.blood, updates CHANGELOG.md,
-// removes consumed `.changes/*.md` files, and creates a release commit.
+// Bumps versions in npm/package.json, package.blood, and src/version.blood,
+// updates CHANGELOG.md, removes consumed `.changes/*.md` files, and creates a
+// release commit.
 //
 // Usage:
 //   node scripts/changes-version.mjs [--no-commit]
@@ -38,7 +39,7 @@ console.log(`Preparing ${release.packageName} ${release.currentVersion} -> ${rel
 
 const changelogSection = generateChangelogSection(release)
 updatePackageJsonVersion(release.nextVersion)
-console.log(`  - Updated package.json to ${release.nextVersion}`)
+console.log(`  - Updated npm/package.json to ${release.nextVersion}`)
 
 updatePackageBloodVersion(release.nextVersion)
 console.log(`  - Updated package.blood to ${release.nextVersion}`)
@@ -58,7 +59,7 @@ if (skipCommit) {
 }
 
 const commitMessage = generateCommitMessage(release)
-const pathsToStage = ['package.json', 'package.blood', 'src/version.blood', 'CHANGELOG.md']
+const pathsToStage = ['npm/package.json', 'package.blood', 'src/version.blood', 'CHANGELOG.md']
 const trackedChanges = execFileSync('git', ['ls-files', '.changes'], { encoding: 'utf8' }).trim()
 if (existsSync('.changes') || trackedChanges.length > 0) {
   pathsToStage.push('.changes')

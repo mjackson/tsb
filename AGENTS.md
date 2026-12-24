@@ -8,8 +8,8 @@ This repository contains `tsb`, a small, fast TypeScript compiler written in Blo
 - `make bandage` — Static analysis
 - `make build` — Build local `./tsb` binary
 - `make verify` — Full local verification suite
-- `npm run changes:validate` — Validate pending release notes in `.changes/`
-- `npm run changes:preview` — Preview the next version and `CHANGELOG.md` entry
+- `make changes-validate` — Validate pending release notes in `.changes/`
+- `make changes-preview` — Preview the next version and `CHANGELOG.md` entry
 
 ## Release Notes (`.changes/`)
 
@@ -17,8 +17,8 @@ This repository contains `tsb`, a small, fast TypeScript compiler written in Blo
 - Name change files `.changes/[major|minor|patch].<short-description>.md` (for example `.changes/patch.fix-jsx-emit.md`).
 - While on `0.x`, use `minor.` for new features and breaking changes (prefixing breaking change text with `BREAKING CHANGE: `) and `patch.` for bug fixes.
 - Write concise, user-focused changelog copy without leading `-`/`*` bullets and without manually adding PR or issue links (the release tooling adds attribution automatically).
-- Do not manually bump `package.json`, `package.blood`, or edit `CHANGELOG.md` for routine PRs — the always-open Release PR workflow handles versioning and changelog updates when merging to `main`.
-- Always run `npm run changes:validate` and `npm run changes:preview` after adding or editing change files.
+- Do not manually bump `npm/package.json`, `package.blood`, or edit `CHANGELOG.md` for routine PRs — the always-open Release PR workflow handles versioning and changelog updates when merging to `main`.
+- Always run `make changes-validate` and `make changes-preview` after adding or editing change files.
 - Follow the detailed guidelines in `.agents/skills/make-changes/SKILL.md`.
 
 ## GitHub And Attribution

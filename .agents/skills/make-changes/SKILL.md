@@ -11,11 +11,11 @@ Write concise release notes that match this repository's root `.changes/` conven
 
 ## Workflow
 
-1. Read `package.json`, `package.blood`, existing files in `.changes/`, and `CHANGELOG.md` (if present) for editorial voice and overlap.
+1. Read `npm/package.json`, `package.blood`, existing files in `.changes/`, and `CHANGELOG.md` (if present) for editorial voice and overlap.
 2. Check whether an unpublished change file already covers the same work; update it in place instead of creating a duplicate.
 3. Choose the bump type from the current version and user-facing impact.
 4. Create or update `.changes/[major|minor|patch].<short-description>.md`.
-5. Run `npm run changes:validate` and `npm run changes:preview` and review the rendered changelog section as a whole.
+5. Run `make changes-validate` and `make changes-preview` and review the rendered changelog section as a whole.
 
 ## Bump Rules
 
@@ -28,7 +28,7 @@ Write concise release notes that match this repository's root `.changes/` conven
 
 - Place files in `.changes/[major|minor|patch].<short-description>.md`.
 - Keep the slug short, lowercase, hyphenated, and descriptive (e.g. `patch.fix-watch-debounce.md`).
-- Do not modify `package.json`, `package.blood`, or `CHANGELOG.md` manually; the Release PR workflow consumes `.changes/*.md` automatically.
+- Do not modify `npm/package.json`, `package.blood`, or `CHANGELOG.md` manually; the Release PR workflow consumes `.changes/*.md` automatically.
 
 ## Note Content
 

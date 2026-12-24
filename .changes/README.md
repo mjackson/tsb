@@ -15,12 +15,12 @@ Do not start the file with `-` or `*` — bullets and PR/commit links are added 
 ## Local commands
 
 ```sh
-npm run changes:validate   # validate all files in .changes/
-npm run changes:preview    # preview the next version and CHANGELOG.md entry
+make changes-validate   # validate all files in .changes/
+make changes-preview    # preview the next version and CHANGELOG.md entry
 ```
 
 ## Release flow
 
 1. Pushing changes with files in `.changes/` automatically opens or updates the `Release vX.Y.Z` pull request (`release-pr/main` -> `main`).
-2. Merging that pull request bumps `package.json` and `package.blood`, updates `CHANGELOG.md`, and clears `.changes/*.md`.
+2. Merging that pull request bumps `npm/package.json`, `package.blood`, and `src/version.blood`, updates `CHANGELOG.md`, and clears `.changes/*.md`.
 3. Once merged to `main`, the `Publish` workflow builds PGO release binaries for `darwin-arm64`, `linux-x64`, and `linux-arm64`, creates the `vX.Y.Z` GitHub Release with attached archives, and publishes `@mjackson/tsb` to npm.
