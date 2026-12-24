@@ -24,10 +24,17 @@ standalone executable with no Node.js or Go runtime dependencies.
 
 ## Quick Start
 
-Install a prebuilt binary on `darwin-arm64`, `linux-x64`, or `linux-arm64`:
+Install via npm:
 
 ```sh
-sh packaging/install.sh
+npm install -D @mjackson/tsb
+```
+
+Or install the standalone binary directly from GitHub Releases (`darwin-arm64`,
+`linux-x64`, `linux-arm64`):
+
+```sh
+curl -fsSL https://github.com/mjackson/tsb/releases/latest/download/install.sh | sh
 ```
 
 Then initialize, type-check, or build a project:

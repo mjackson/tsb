@@ -72,6 +72,19 @@ function smoke() {
 
 try {
   mkdirSync(dirname(bin),{recursive:true})
+  // Stage pinned standard library declarations first so PGO training can use
+  // them without relying on a pre-populated local .cache/tsb-lib directory.
+  const libs = 'tsc/internal/bundled/libs'
+  const paths = git('ls-tree','-r','--name-only',revision,libs).trim().split('\n')
+    .filter(path => /^lib.*\.d\.ts$/.test(basename(path)))
+  assert.equal(paths.length,116)
+  const indexTargets = []
+  for (const path of paths) {
+    const file = 'lib/tsb/' + basename(path)
+    const text = git('show',revision + ':' + path)
+    put(file,text)
+    if (Buffer.byteLength(text) >= 65536) indexTargets.push(file)
+  }
   // The development store can change object ordering based on edit history.
   // Give each release an empty store with only the package's source inputs.
   const build = join(temp,'source')
@@ -82,24 +95,18 @@ try {
     execFileSync(realpathSync(tool),['build','--release','--lto','thin','--opt','3','--pgo','use='+resolve(process.env.TSB_PGO_PROFILE),'-o',bin],
       {...options,cwd:build,stdio:'inherit'})
   } else if (process.env.TSB_PGO === '1') {
-    execFileSync(process.execPath,[resolve('tools/pgo.mjs'),'--source-dir',build,'--out',bin],
+    execFileSync(process.execPath,[resolve('tools/pgo.mjs'),'--source-dir',build,'--lib-dir',join(root,'lib','tsb'),'--out',bin],
       {...options,env:{...process.env,BLOOD:realpathSync(tool)},stdio:'inherit'})
   } else {
     execFileSync(realpathSync(tool),['build','--release','--lto','thin','--opt','3','-o',bin],
       {...options,cwd:build,stdio:'inherit'})
   }
-  const libs = 'tsc/internal/bundled/libs'
-  const paths = git('ls-tree','-r','--name-only',revision,libs).trim().split('\n')
-    .filter(path => /^lib.*\.d\.ts$/.test(basename(path)))
-  assert.equal(paths.length,116)
-  for (const path of paths) {
-    const file = 'lib/tsb/' + basename(path)
-    const text = git('show',revision + ':' + path)
-    put(file,text)
-    if (Buffer.byteLength(text) >= 65536) put(file + '.tsb-index',execFileSync(bin,['--index-lib',join(root,file)],options))
+  for (const file of indexTargets) {
+    put(file + '.tsb-index',execFileSync(bin,['--index-lib',join(root,file)],options))
   }
   for (const file of ['LICENSE.txt','NOTICE.txt']) put('lib/tsb/' + file,git('show',revision + ':' + file))
   for (const file of ['LICENSE','THIRD-PARTY-NOTICES.md']) put('share/doc/tsb/blood/' + file,readFileSync(join(home,file)))
+  put('share/doc/tsb/LICENSE',readFileSync('LICENSE'))
   put('share/doc/tsb/README.md',readFileSync('README.md'))
   put('share/doc/tsb/THIRD-PARTY-NOTICES.md',readFileSync('THIRD-PARTY-NOTICES.md'))
   put('share/doc/tsb/docs/05_migration.md',readFileSync('docs/05_migration.md'))

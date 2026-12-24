@@ -2,7 +2,7 @@
 # Standalone SHA-256 verified installer for tsb (macOS & Linux).
 set -eu
 
-VERSION="${TSB_VERSION:-0.1.0}"
+VERSION="${TSB_VERSION:-latest}"
 ROOT="${TSB_ROOT:-$HOME/.tsb}"
 REPO="${TSB_REPO:-mjackson/tsb}"
 
@@ -26,6 +26,19 @@ if [ "$platform" = "darwin" ] && [ "$arch" = "x64" ]; then
   exit 1
 fi
 
+if [ "$VERSION" = "latest" ]; then
+  latest_url="$(curl -fsSL -o /dev/null -w '%{url_effective}' "https://github.com/${REPO}/releases/latest")"
+  case "$latest_url" in
+    */tag/v*) VERSION="${latest_url##*/tag/v}" ;;
+    */tag/*)  VERSION="${latest_url##*/tag/}" ;;
+    *)
+      echo "tsb installer: could not determine latest release version from ${latest_url}" >&2
+      exit 1
+      ;;
+  esac
+fi
+
+VERSION="${VERSION#v}"
 ARCHIVE="tsb-${VERSION}-${platform}-${arch}.tar.gz"
 BASE_URL="https://github.com/${REPO}/releases/download/v${VERSION}"
 
