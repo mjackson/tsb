@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
 import { once } from 'node:events'
 import { createInterface } from 'node:readline'
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join, normalize, relative, resolve } from 'node:path'
 import test from 'node:test'
@@ -231,8 +231,8 @@ for (const inline of [false, true]) {
 
 test('unsupported runtime transforms prevent publishing any planned file', t => {
   const p = project(t, {
-    'tsconfig.json': { compilerOptions: {outDir: 'dist'}, files: ['a.ts', 'b.ts'] },
-    'a.ts': 'export const a = 1;', 'b.ts': 'declare function dec(c: any): void; @dec export class Example {}'
+    'tsconfig.json': { compilerOptions: {outDir: 'dist', module: 'esnext'}, files: ['a.ts', 'b.ts'] },
+    'a.ts': 'export const a = 1;', 'b.ts': 'const ok = 1; export = ok;'
   })
   assert.match(p.run(tsb, ['-p', '.'], 3).stderr, /b\.ts/)
   assert.ok(!existsSync(join(p.cwd, 'dist/a.js')))
@@ -1938,4 +1938,471 @@ test('solution build continues independent siblings after errors, skips dependen
   // --stopBuildOnErrors halts at the first failing project without building good.
   p.run(tsb, ['-b', '--stopBuildOnErrors', '.'], 2)
   assert.ok(!existsSync(join(p.cwd, 'good/dist/index.js')))
+})
+
+test('strict checker flags, comment directives, using declarations, and stage 3 decorators work via tsconfig and CLI', t => {
+  const p = project(t, {
+    'tsconfig.json': {
+      compilerOptions: {
+        noEmit: true,
+        strict: true,
+        lib: ['es5'],
+        skipLibCheck: true,
+        noUncheckedIndexedAccess: true,
+        noImplicitReturns: true,
+        noFallthroughCasesInSwitch: true,
+        noUnusedLocals: true,
+        noUnusedParameters: true,
+        noImplicitOverride: true,
+        noPropertyAccessFromIndexSignature: true,
+        noUncheckedSideEffectImports: true,
+        allowUnusedLabels: false
+      },
+      files: ['app.ts']
+    },
+    'app.ts': [
+      "import './missing-side-effect.js';",
+      '// @ts-ignore',
+      'const ignored: number = "ok";',
+      '// @ts-expect-error',
+      'const expected: number = "ok";',
+      '// @ts-expect-error',
+      'export const unusedExpect: number = 1;',
+      'declare const nums: number[];',
+      'export const first: number = nums[0];',
+      'export function maybe(ok: boolean) { if (ok) return 1; }',
+      'export function sw(x: number) { switch (x) { case 1: x = 2; case 2: break; } }',
+      'export function lbl() { dead: { return 1; } }',
+      'export function params(used: number, unused: string) { const deadLocal = 1; return used; }',
+      'class Base { go() {} }',
+      'export class Sub extends Base { go() {} }',
+      'interface Dict { [k: string]: number }',
+      'declare const dict: Dict;',
+      'export const fromIdx = dict.dynamicProp;',
+      'const notADec = 42;',
+      '@notADec export class Decorated {}'
+    ].join('\n')
+  })
+  const out = p.run(tsb, ['-p', '.'], 2).stderr
+  for (const code of ['TS2882', 'TS2578', 'TS2322', 'TS7030', 'TS7029', 'TS7028', 'TS6133', 'TS4114', 'TS4111', 'TS1238']) {
+    assert.ok(out.includes(code), 'missing ' + code + ' in:\n' + out)
+  }
+  assert.ok(!out.includes('app.ts(3,'), '@ts-ignore failed to suppress line 3:\n' + out)
+  assert.ok(!out.includes('app.ts(5,'), '@ts-expect-error failed to suppress line 5:\n' + out)
+})
+
+test('Milestone 5 tsconfig options: verbatimModuleSyntax, erasableSyntaxOnly, isolatedModules, rewriteRelativeImportExtensions, crlf, exports/imports, arbitraryExtensions, symlinks, TS7 deprecations', t => {
+  // 1. verbatimModuleSyntax (TS1484) + isolatedModules (TS1205, TS1208) + erasableSyntaxOnly (TS1294)
+  const p = project(t, {
+    'tsconfig.json': {
+      compilerOptions: {
+        noEmit: true, strict: true, lib: ['es5'], skipLibCheck: true,
+        verbatimModuleSyntax: true, erasableSyntaxOnly: true, isolatedModules: true
+      },
+      files: ['types.ts', 'app.ts', 'script.ts']
+    },
+    'types.ts': 'export interface Item { id: number }\nexport const val = 1;\n',
+    'app.ts': [
+      'import { Item, val } from "./types.js";',
+      'export { Item };',
+      'export enum Kind { A = 1 }',
+      'export class Box { constructor(public x: number) {} }',
+      'export const v = val;'
+    ].join('\n'),
+    'script.ts': 'const globalOnly = 1;\n'
+  })
+  const err = p.run(tsb, ['-p', '.'], 2).stderr
+  for (const code of ['TS1484', 'TS1205', 'TS1294', 'TS1208']) {
+    assert.ok(err.includes(code), 'missing ' + code + ' in:\n' + err)
+  }
+
+  // 2. rewriteRelativeImportExtensions + newLine: crlf + alwaysStrict: false
+  const rw = project(t, {
+    'package.json': { type: 'module' },
+    'tsconfig.json': {
+      compilerOptions: {
+        module: 'esnext', target: 'esnext', rootDir: 'src', outDir: 'dist',
+        strict: true, skipLibCheck: true, alwaysStrict: false, newLine: 'crlf',
+        rewriteRelativeImportExtensions: true
+      },
+      files: ['src/index.ts']
+    },
+    'src/dep.ts': 'export const answer = 42;\n',
+    'src/index.ts': 'import { answer } from "./dep.ts";\nconsole.log(answer);\n'
+  })
+  rw.run(tsb, ['-p', '.'])
+  const emitted = rw.read('dist/index.js')
+  assert.ok(emitted.includes('"./dep.js"'), 'expected rewritten .js extension in:\n' + emitted)
+  assert.ok(emitted.includes('\r\n'), 'expected CRLF newlines')
+  assert.equal(rw.run(process.execPath, ['dist/index.js']).stdout, '42\n')
+
+  // 3. exports null blocking, #imports -> bare package, allowArbitraryExtensions, resolvePackageJsonExports: false
+  const res = project(t, {
+    'package.json': {
+      type: 'module',
+      imports: { '#dep': 'bare-lib' }
+    },
+    'node_modules/bare-lib/package.json': {
+      name: 'bare-lib',
+      exports: {
+        '.': { types: './index.d.ts', default: './index.js' },
+        './secret': null
+      }
+    },
+    'node_modules/bare-lib/index.d.ts': 'export declare const ok: number;\n',
+    'node_modules/bare-lib/secret.d.ts': 'export declare const hidden: number;\n',
+    'tsconfig.json': {
+      compilerOptions: {
+        noEmit: true, strict: true, lib: ['es5'], skipLibCheck: true,
+        module: 'nodenext', moduleResolution: 'nodenext',
+        allowArbitraryExtensions: true
+      },
+      files: ['app.ts']
+    },
+    'style.d.css.ts': 'export declare const cls: string;\n',
+    'app.ts': [
+      'import { ok } from "#dep";',
+      'import { cls } from "./style.css";',
+      'export const out: string = cls + ok;'
+    ].join('\n')
+  })
+  res.run(tsb, ['-p', '.'])
+  res.write('app.ts', 'import { hidden } from "bare-lib/secret";\nexport const h = hidden;\n')
+  assert.match(res.run(tsb, ['-p', '.'], 2).stderr, /TS2307/)
+  // Turning off resolvePackageJsonExports lets bare-lib/secret resolve directly.
+  res.run(tsb, ['-p', '.', '--resolvePackageJsonExports=false'])
+
+  // 4. Symlinked pnpm-style workspace package resolution
+  const ws = project(t, {
+    'packages/shared/package.json': { name: '@ws/shared', types: './index.d.ts' },
+    'packages/shared/index.d.ts': 'export declare function greet(): string;\n',
+    'app/tsconfig.json': {
+      compilerOptions: { noEmit: true, strict: true, lib: ['es5'], skipLibCheck: true },
+      files: ['index.ts']
+    },
+    'app/index.ts': 'import { greet } from "@ws/shared";\nexport const msg: string = greet();\n'
+  })
+  const nmScope = join(ws.cwd, 'app/node_modules/@ws')
+  mkdirSync(nmScope, { recursive: true })
+  symlinkSync(join(ws.cwd, 'packages/shared'), join(nmScope, 'shared'), 'dir')
+  ws.run(tsb, ['-p', 'app'])
+  ws.run(tsb, ['-p', 'app', '--preserveSymlinks'])
+
+  // 5. TypeScript 7.0 removed option diagnostics
+  const dep = project(t, {
+    'tsconfig.json': { compilerOptions: { baseUrl: '.', noEmit: true }, files: ['a.ts'] },
+    'a.ts': 'export const x = 1;\n'
+  })
+  assert.match(dep.run(tsb, ['-p', '.'], 1).stderr, /baseUrl.*removed in TypeScript 7\.0/)
+  dep.write('tsconfig.json', { compilerOptions: { outFile: 'bundle.js', noEmit: true }, files: ['a.ts'] })
+  assert.match(dep.run(tsb, ['-p', '.'], 1).stderr, /outFile.*removed in TypeScript 7\.0/)
+  dep.write('tsconfig.json', { compilerOptions: { moduleResolution: 'classic', noEmit: true }, files: ['a.ts'] })
+  assert.match(dep.run(tsb, ['-p', '.'], 1).stderr, /classic.*removed in TypeScript 7\.0/)
+})
+
+test('downlevel emit (es2020, assignment fields, private WeakMap, static blocks, using, decorators, CJS interop, JSX pragmas)', t => {
+  // 1. Target ES2020 downlevel: assignment fields, private fields/methods, static blocks, auto-accessors, using/await using
+  const dl = project(t, {
+    'package.json': { type: 'module' },
+    'tsconfig.json': {
+      compilerOptions: {
+        target: 'es2020', module: 'esnext', moduleResolution: 'bundler',
+        strict: true, lib: ['es2020', 'esnext.disposable', 'dom'], skipLibCheck: true,
+        rootDir: 'src', outDir: 'dist', sourceMap: true
+      },
+      files: ['src/app.ts']
+    },
+    'src/app.ts': [
+      'class Base { baseVal = 1; }',
+      'class Sub extends Base {',
+      '  static count = 0;',
+      '  static { Sub.count = 5; }',
+      '  #hidden: number = 10;',
+      '  accessor tag: string = "init";',
+      '  derivedVal = this.baseVal + 41;',
+      '  #double(n: number) { return this.#hidden + n; }',
+      '  compute() { return this.#double(Sub.count); }',
+      '}',
+      'const s = new Sub();',
+      's.tag = "updated";',
+      'const disposed: string[] = [];',
+      'function makeRes(name: string) {',
+      '  return { [Symbol.dispose]() { disposed.push(name); } };',
+      '}',
+      'function useSync() {',
+      '  using r1 = makeRes("first");',
+      '  using r2 = makeRes("second");',
+      '  return !!r1 && !!r2;',
+      '}',
+      'useSync();',
+      'console.log(JSON.stringify({ derivedVal: s.derivedVal, compute: s.compute(), tag: s.tag, disposed }));'
+    ].join('\n')
+  })
+  dl.run(tsb, ['-p', '.'])
+  const dlOut = JSON.parse(dl.run(process.execPath, ['dist/app.js']).stdout.trim())
+  assert.deepEqual(dlOut, { derivedVal: 42, compute: 15, tag: 'updated', disposed: ['second', 'first'] })
+
+  // 2. Experimental decorators + emitDecoratorMetadata + importHelpers + Stage 3 decorators
+  const dec = project(t, {
+    'package.json': { type: 'module' },
+    'node_modules/tslib/package.json': { name: 'tslib', type: 'module', main: 'index.js' },
+    'node_modules/tslib/index.js': [
+      'export function __decorate(decorators, target, key, desc) {',
+      '  let c = arguments.length, r = c < 3 ? target : desc === null ? desc = Object.getOwnPropertyDescriptor(target, key) : desc, d;',
+      '  for (let i = decorators.length - 1; i >= 0; i--) if (d = decorators[i]) r = (c < 3 ? d(r) : c > 3 ? d(target, key, r) : d(target, key)) || r;',
+      '  return c > 3 && r && Object.defineProperty(target, key, r), r;',
+      '}',
+      'export function __metadata(k, v) { return function(t, p) { globalThis.__meta.push([k, p || t.name, Array.isArray(v) ? v.map(x => x.name) : v.name]); }; }'
+    ].join('\n'),
+    'tsconfig.json': {
+      compilerOptions: {
+        target: 'es2022', module: 'esnext', moduleResolution: 'bundler',
+        strict: false, lib: ['es2022', 'dom'], skipLibCheck: true,
+        experimentalDecorators: true, emitDecoratorMetadata: true, importHelpers: true,
+        rootDir: 'src', outDir: 'dist'
+      },
+      files: ['src/dec.ts']
+    },
+    'src/dec.ts': [
+      '(globalThis as any).__meta = [];',
+      'function mark(ctor: any) { ctor.marked = true; }',
+      'function prop(_t: any, _k: string) {}',
+      '@mark class Service { @prop title: string = "a"; constructor(count: number) {} }',
+      'console.log(JSON.stringify({ marked: (Service as any).marked, meta: (globalThis as any).__meta }));'
+    ].join('\n')
+  })
+  dec.run(tsb, ['-p', '.'])
+  assert.match(dec.read('dist/dec.js'), /from "tslib"/)
+  const decOut = JSON.parse(dec.run(process.execPath, ['dist/dec.js']).stdout.trim())
+  assert.equal(decOut.marked, true)
+  assert.ok(decOut.meta.some(m => m[0] === 'design:type' && m[1] === 'title' && m[2] === 'String'))
+  assert.ok(decOut.meta.some(m => m[0] === 'design:paramtypes' && m[1] === 'Service' && m[2][0] === 'Number'))
+
+  // 3. CommonJS esModuleInterop, destructured exports, anonymous default export, circular live bindings, dynamic import preservation
+  const cjs = project(t, {
+    'package.json': { type: 'commonjs' },
+    'tsconfig.json': {
+      compilerOptions: {
+        target: 'es2022', module: 'commonjs', moduleResolution: 'node',
+        esModuleInterop: true, strict: true, lib: ['es2022', 'dom'], skipLibCheck: true,
+        rootDir: 'src', outDir: 'dist'
+      },
+      include: ['src/**/*.ts']
+    },
+    'src/raw.ts': 'export = { a: 3, b: 4 };\n',
+    'src/anon.ts': 'export default function() { return 10; }\n',
+    'src/cycA.ts': 'import { bVal } from "./cycB"; export let aVal = 1; export function bump() { aVal = 7; return bVal(); }\n',
+    'src/cycB.ts': 'import { aVal } from "./cycA"; export function bVal() { return aVal * 2; }\n',
+    'src/main.ts': [
+      'import raw from "./raw";',
+      'import anon from "./anon";',
+      'import { bump } from "./cycA";',
+      'export const { a, b: renamed } = raw;',
+      'export const [first] = [a + renamed];',
+      'console.log(JSON.stringify({ first, anon: anon(), cyc: bump() }));'
+    ].join('\n')
+  })
+  cjs.run(tsb, ['-p', '.'])
+  assert.match(cjs.read('dist/main.js'), /__importDefault/)
+  const cjsOut = JSON.parse(cjs.run(process.execPath, ['dist/main.js']).stdout.trim())
+  assert.deepEqual(cjsOut, { first: 7, anon: 10, cyc: 14 })
+
+  // 4. JSX per-file pragmas and complex expression keys
+  const jsxProj = project(t, {
+    'package.json': { type: 'module' },
+    'tsconfig.json': {
+      compilerOptions: {
+        target: 'es2022', module: 'esnext', moduleResolution: 'bundler',
+        jsx: 'react', strict: true, lib: ['es2022', 'dom'], skipLibCheck: true,
+        rootDir: 'src', outDir: 'dist'
+      },
+      files: ['src/view.tsx']
+    },
+    'src/view.tsx': [
+      '/** @jsx h */',
+      '/** @jsxFrag Frag */',
+      'declare namespace JSX { interface IntrinsicElements { span: any; } }',
+      'const Frag = "FRAG";',
+      'function h(tag: any, props: any, ...children: any[]) { return { tag, props, children }; }',
+      'const items = [{ id: 1 }, { id: 2 }];',
+      'const out = <>{items.map(it => <span key={it.id * 10}>{it.id}</span>)}</>;',
+      'console.log(JSON.stringify(out));'
+    ].join('\n')
+  })
+  jsxProj.run(tsb, ['-p', '.'])
+  const jsxOut = JSON.parse(jsxProj.run(process.execPath, ['dist/view.js']).stdout.trim())
+  assert.equal(jsxOut.tag, 'FRAG')
+  assert.equal(jsxOut.children[0][1].props.key, 20)
+})
+
+test('Milestone 7: declaration maps, CJS JS declarations, JSDoc @implements/@this/@augments, and full JSX namespace checking', t => {
+  // 1. Declarations: anonymous default fn, string/accessor class members, declarationMap, and TS4029/TS4058
+  const decl = project(t, {
+    'tsconfig.json': {
+      compilerOptions: {
+        target: 'es2022', module: 'esnext', moduleResolution: 'bundler',
+        strict: true, lib: ['es2022'], skipLibCheck: true,
+        declaration: true, declarationMap: true, emitDeclarationOnly: true,
+        rootDir: 'src', outDir: 'dist'
+      },
+      include: ['src/**/*.ts']
+    },
+    'src/anon.ts': 'export default function(x: number) { return x + 1; }\n',
+    'src/widget.ts': [
+      'export class Widget {',
+      '  "data-id": string = "w1";',
+      '  accessor count: number = 0;',
+      '  [key: string]: any;',
+      '  constructor(public readonly name: string) {}',
+      '  greet(prefix: string) { return prefix + this.name; }',
+      '}'
+    ].join('\n')
+  })
+  decl.run(tsb, ['-p', '.'])
+  assert.match(decl.read('dist/anon.d.ts'), /export default function \(x: number\): number;/)
+  const wDts = decl.read('dist/widget.d.ts')
+  assert.match(wDts, /"data-id": string;/)
+  assert.match(wDts, /accessor count: number;/)
+  const wMap = JSON.parse(decl.read('dist/widget.d.ts.map'))
+  assert.ok(wMap.mappings.length > 10)
+
+  // Public class property unnameable external type -> TS4029
+  const leak = project(t, {
+    'tsconfig.json': {
+      compilerOptions: {
+        target: 'es2022', module: 'esnext', moduleResolution: 'bundler',
+        strict: true, lib: ['es2022'], skipLibCheck: true,
+        declaration: true, emitDeclarationOnly: true, outDir: 'dist'
+      },
+      files: ['a.ts', 'b.ts']
+    },
+    'a.ts': 'export interface Secret { token: string; } export function make(): Secret { return { token: "x" }; }\n',
+    'b.ts': 'import { make } from "./a"; export class Holder { prop = make(); }\n'
+  })
+  assert.match(leak.run(tsb, ['-p', '.'], 2).stderr, /TS4029/)
+
+  // 2. Mixed JS/TS with JSDoc @implements, @this, @augments, and CommonJS exports.x declaration generation
+  const jsProj = project(t, {
+    'tsconfig.json': {
+      compilerOptions: {
+        target: 'es2022', module: 'commonjs', moduleResolution: 'node',
+        allowJs: true, checkJs: true, declaration: true, strict: true,
+        lib: ['es2022'], skipLibCheck: true, rootDir: 'src', outDir: 'dist'
+      },
+      files: ['src/math.js', 'src/model.js']
+    },
+    'src/math.js': [
+      '/** @param {number} a @param {number} b @returns {number} */',
+      'exports.add = function(a, b) { return a + b; };',
+      'exports.VERSION = 3;'
+    ].join('\n'),
+    'src/model.js': [
+      '/** @typedef {{ label: string }} Labeled */',
+      '/** @implements {Labeled} */',
+      'export class Tag { label = "ok"; }',
+      '/** @this {{ value: number }} @returns {number} */',
+      'export function readValue() { return this.value; }'
+    ].join('\n')
+  })
+  jsProj.run(tsb, ['-p', '.'])
+  const mathDts = jsProj.read('dist/math.d.ts')
+  assert.match(mathDts, /export declare const add:/)
+  assert.match(mathDts, /export declare const VERSION: number;/)
+
+  // 3. JSX namespace checking: custom ElementAttributesProperty, ElementChildrenAttribute, IntrinsicAttributes, generic class component, multiple children
+  const jsxCheck = project(t, {
+    'tsconfig.json': {
+      compilerOptions: {
+        target: 'es2022', module: 'esnext', moduleResolution: 'bundler',
+        jsx: 'preserve', strict: true, lib: ['es2022'], skipLibCheck: true, noEmit: true
+      },
+      files: ['app.tsx']
+    },
+    'app.tsx': [
+      'declare namespace JSX {',
+      '  interface Element { __brand: true; }',
+      '  interface ElementClass { render(): Element; }',
+      '  interface ElementAttributesProperty { attrs: {}; }',
+      '  interface ElementChildrenAttribute { kids: {}; }',
+      '  interface IntrinsicAttributes { key?: string; }',
+      '  interface IntrinsicClassAttributes<T> { ref?: (inst: T) => void; }',
+      '  interface IntrinsicElements { box: { kids?: number[] }; }',
+      '}',
+      'declare class GenericComp<T> {',
+      '  attrs: { value: T };',
+      '  render(): JSX.Element;',
+      '}',
+      'const ok1 = <GenericComp<number> key="k1" ref={(x) => {}} value={42} />;',
+      'const ok2 = <box>{1}{2}</box>;',
+      'const bad1 = <GenericComp<number> value="nope" />;',
+      'const bad2 = <box>{"wrong"}{2}</box>;'
+    ].join('\n')
+  })
+  const jsxErr = jsxCheck.run(tsb, ['-p', '.'], 2).stderr
+  assert.match(jsxErr, /app\.tsx\(16,35\): error TS2322/)
+  assert.match(jsxErr, /app\.tsx\(17,14\): error TS2322/)
+  assert.ok(!jsxErr.includes('app.tsx(14,'))
+  assert.ok(!jsxErr.includes('app.tsx(15,'))
+})
+
+test('Milestone 8: drop-in CLI ergonomics (--help, --init, @rsp, boolean flags, --pretty, --explainFiles, --listEmittedFiles, --generateTrace)', t => {
+  const p = project(t, {})
+  const help = p.run(tsb, ['--help'], 0)
+  assert.match(help.stdout, /Usage:/)
+  assert.match(help.stdout, /--generateTrace/)
+  assert.match(p.run(tsb, ['-h'], 0).stdout, /--explainFiles/)
+  assert.match(p.run(tsb, ['-v'], 0).stdout, /tsb /)
+
+  // --init creates tsconfig.json and refuses to overwrite an existing one.
+  const initOk = p.run(tsb, ['--init'], 0)
+  assert.match(initOk.stdout, /Created a new tsconfig\.json/)
+  assert.ok(existsSync(join(p.cwd, 'tsconfig.json')))
+  assert.match(p.run(tsb, ['--init'], 1).stderr, /TS5054/)
+
+  // Full CLI flags on a multi-file project.
+  const proj = project(t, {
+    'tsconfig.json': {
+      compilerOptions: {
+        target: 'es2022', module: 'esnext', moduleResolution: 'bundler',
+        strict: true, lib: ['es2022'], skipLibCheck: true, outDir: 'dist', declaration: true
+      },
+      include: ['src/*.ts']
+    },
+    'src/dep.ts': 'export const value: number = 7;\n',
+    'src/main.ts': 'import { value } from "./dep.js";\nexport const doubled = value * 2;\n',
+    'args.rsp': '# response file\n-p .\n--explainFiles\n--listEmittedFiles\n--diagnostics\n--generateTrace trace-out\n'
+  })
+  const rspRes = proj.run(tsb, ['@args.rsp'], 0)
+  assert.match(rspRes.stdout, /src\/main\.ts\n  Root file specified for compilation/)
+  assert.match(rspRes.stdout, /TSFILE: dist\/src\/main\.js/)
+  assert.match(rspRes.stdout, /TSFILE: dist\/src\/main\.d\.ts/)
+  assert.match(rspRes.stdout, /Files:/)
+  const traceJson = JSON.parse(proj.read('trace-out/trace.json'))
+  assert.ok(Array.isArray(traceJson) && traceJson.some(e => e.name === 'checkProgram'))
+  assert.ok(existsSync(join(proj.cwd, 'trace-out/types.json')))
+
+  // Circular response file fails cleanly.
+  proj.write('a.rsp', '@b.rsp\n')
+  proj.write('b.rsp', '@a.rsp\n')
+  assert.match(proj.run(tsb, ['@a.rsp'], 1).stderr, /Circular response file/)
+
+  // Space-separated boolean flags and --pretty colorized excerpts with squiggles.
+  const bad = project(t, {
+    'tsconfig.json': {
+      compilerOptions: { strict: true, lib: ['es5'], skipLibCheck: true, noEmit: true },
+      files: ['bad.ts']
+    },
+    'bad.ts': 'function f(x) { return x; }\nconst n: number = "oops";\n'
+  })
+  // --noImplicitAny false silences TS7006, leaving only TS2322.
+  const plainErr = bad.run(tsb, ['-p', '.', '--noImplicitAny', 'false', '--pretty', 'false'], 2).stderr
+  assert.ok(!plainErr.includes('TS7006'))
+  assert.match(plainErr, /bad\.ts\(2,7\): error TS2322/)
+  assert.ok(!plainErr.includes('\u001b['))
+
+  const prettyErr = bad.run(tsb, ['-p', '.', '--noImplicitAny', 'false', '--pretty', 'true'], 2).stderr
+  assert.ok(prettyErr.includes('\u001b[91merror\u001b[0m'))
+  assert.ok(prettyErr.includes('const n: number = "oops";'))
+  assert.ok(prettyErr.includes('~'))
+  assert.match(prettyErr, /Found 1 error in 1 file\./)
 })

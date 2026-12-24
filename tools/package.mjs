@@ -93,6 +93,9 @@ try {
   for (const file of ['LICENSE.txt','NOTICE.txt']) put('lib/tsb/' + file,git('show',revision + ':' + file))
   for (const file of ['LICENSE','THIRD-PARTY-NOTICES.md']) put('share/doc/tsb/blood/' + file,readFileSync(join(home,file)))
   put('share/doc/tsb/README.md',readFileSync('README.md'))
+  put('share/doc/tsb/THIRD-PARTY-NOTICES.md',readFileSync('THIRD-PARTY-NOTICES.md'))
+  put('share/doc/tsb/docs/migration.md',readFileSync('docs/migration.md'))
+  put('share/doc/tsb/docs/api-stability.md',readFileSync('docs/api-stability.md'))
   put('share/doc/tsb/roadmap.md',readFileSync('roadmap.md'))
   for (const file of files) {
     chmodSync(join(root,file),file === 'bin/tsb' ? 0o755 : 0o644)

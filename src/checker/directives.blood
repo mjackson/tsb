@@ -1,0 +1,401 @@
+namespace tsb
+
+@derive(Copy)
+priv struct CommentDirective {
+    span: Span
+    target_line: u64
+    expect_error: bool
+    used: bool = false
+}
+
+priv fn line_of_offset(text: str, pos: u64) -> u64 {
+    let bytes: [u8] = text
+    let limit = std.num.min(pos, bytes.len())
+    let line: u64 = 1
+    let i: u64 = 0
+    while i < limit {
+        if bytes[i] == 10 { line += 1 }
+        else if bytes[i] == 13 {
+            line += 1
+            if i + 1 < limit && bytes[i + 1] == 10 { i += 1 }
+        }
+        i += 1
+    }
+    line
+}
+
+// Parse `// @ts-ignore` and `// @ts-expect-error` directives from comment
+// spans and filter diagnostics on the immediately following line.
+priv fn parse_comment_directive(text: str, span: Span) -> Option<bool> {
+    if span.end <= span.start + 12 || span.end > text.len() { return .None }
+    let raw = text[span.start..span.end]
+    if !raw.contains("@ts-") { return .None }
+    let inner = if raw.starts_with("//") {
+        raw[2..raw.len()]
+    } else if raw.starts_with("/*") && raw.ends_with("*/") && raw.len() >= 4 {
+        raw[2..raw.len() - 2]
+    } else {
+        return .None
+    }
+    // Check the last line inside a block comment or the single line of a `//` comment.
+    let tail = inner
+    if (try inner.rfind("\n")) is .Ok(nl) {
+        tail = inner[nl + 1..inner.len()]
+    }
+    let trimmed = tail.trim_start()
+    while trimmed.starts_with("/") || trimmed.starts_with("*") {
+        trimmed = trimmed[1..trimmed.len()].trim_start()
+    }
+    if trimmed.starts_with("@ts-expect-error") {
+        let rest = trimmed[16..trimmed.len()]
+        if rest.is_empty() || !(rest.byte(0) >= 'a' && rest.byte(0) <= 'z') && !(rest.byte(0) >= 'A' && rest.byte(0) <= 'Z') && !(rest.byte(0) >= '0' && rest.byte(0) <= '9') && rest.byte(0) != '_' {
+            return .Some(true)
+        }
+    } else if trimmed.starts_with("@ts-ignore") {
+        let rest = trimmed[10..trimmed.len()]
+        if rest.is_empty() || !(rest.byte(0) >= 'a' && rest.byte(0) <= 'z') && !(rest.byte(0) >= 'A' && rest.byte(0) <= 'Z') && !(rest.byte(0) >= '0' && rest.byte(0) <= '9') && rest.byte(0) != '_' {
+            return .Some(false)
+        }
+    }
+    .None
+}
+
+priv fn apply_comment_directives(text: str, comments: Vec<Span>, mut errors: Vec<Diagnostic>, syntax_count: u64) -> u64 {
+    if comments.is_empty() { return syntax_count }
+    let directives: Vec<CommentDirective> = []
+    for span in comments {
+        if parse_comment_directive(text, span) is .Some(expect_error) {
+            let line = line_of_offset(text, span.end)
+            directives.push(CommentDirective { span, target_line: line + 1, expect_error })
+        }
+    }
+    if directives.is_empty() { return syntax_count }
+    let kept: Vec<Diagnostic> = []
+    let new_syntax_count: u64 = 0
+    for i in 0..errors.len() {
+        let d = errors[i].clone()
+        let d_line = line_of_offset(text, d.span.start)
+        let suppressed = false
+        for j in 0..directives.len() {
+            if directives[j].target_line == d_line {
+                directives[j].used = true
+                suppressed = true
+            }
+        }
+        if !suppressed {
+            if i < syntax_count { new_syntax_count += 1 }
+            kept.push(move d)
+        }
+    }
+    for dir in directives {
+        if dir.expect_error && !dir.used {
+            kept.push(Diagnostic {
+                code: 2578,
+                span: dir.span,
+                message: "Unused '@ts-expect-error' directive.",
+            })
+        }
+    }
+    errors = move kept
+    new_syntax_count
+}
+
+priv fn check_unused_bindings(text: str, b: Bindings, root: Node, options: CheckOptions, mut errors: Vec<Diagnostic>) {
+    if !options.no_unused_locals && !options.no_unused_parameters { return }
+    if b.scopes.is_empty() || b.scopes[0].ambient { return }
+    let used: Set<u64> = Set.new()
+    for r in b.references {
+        if r.symbol != 0 { used.insert(r.symbol.to_u64()) }
+    }
+    // Collect binder symbol IDs that are exported or ambient so they are never flagged.
+    let exempt: Set<u64> = Set.new()
+    for scope in b.scopes {
+        if scope.ambient {
+            for id in symbol_ids(b, scope.locals) { exempt.insert(id.to_u64()) }
+        }
+        for id in symbol_ids(b, scope_exports(b, scope)) { exempt.insert(id.to_u64()) }
+    }
+    let param_props: Set<u64> = Set.new()
+    collect_param_properties(root, mut param_props)
+    for id in 1..b.symbols.len() {
+        if used.contains(id) || exempt.contains(id) { continue }
+        let sym = b.symbols[id]
+        if sym.exported != 0 { continue }
+        if sym.name.is_empty() || sym.name.starts_with("@") { continue }
+        let decls = declarations(b, sym)
+        if decls.is_empty() { continue }
+        let first = decls[0]
+        if first.kind == .Parameter {
+            if !options.no_unused_parameters { continue }
+            if sym.name == "this" || sym.name.starts_with("_") { continue }
+            if param_props.contains(first.name.start.to_u64()) { continue }
+            if is_ambient_or_signature_param(root, first.span.start.to_u64()) { continue }
+            errors.push(Diagnostic {
+                code: 6133,
+                span: to_span(first.name),
+                message: "'${sym.name}' is declared but its value is never read.",
+            })
+        } else if options.no_unused_locals &&
+            first.kind is .VariableDeclaration | .FunctionDeclaration | .ClassDeclaration |
+                .InterfaceDeclaration | .TypeAliasDeclaration | .EnumDeclaration |
+                .ImportClause | .ImportSpecifier | .NamespaceImport | .ImportEqualsDeclaration {
+            let flags = sym.flags.to_u64()
+            let code: u64 = if (flags & (INTERFACE | TYPE_ALIAS)) != 0 && (flags & VALUES) == 0 { 6196 } else { 6133 }
+            let msg = if code == 6196 {
+                "'${sym.name}' is declared but never used."
+            } else {
+                "'${sym.name}' is declared but its value is never read."
+            }
+            errors.push(Diagnostic {
+                code,
+                span: to_span(first.name),
+                message: move msg,
+            })
+        }
+    }
+    if options.no_unused_locals {
+        check_unused_private_members(text, root, mut errors)
+    }
+}
+
+priv fn collect_private_uses(text: str, n: Node, mut used: Vec<str>, is_root_class: bool) {
+    if !is_root_class && n.kind is .ClassDeclaration | .ClassExpression {
+        // Check nested class independently via outer traversal, but still
+        // allow inner class to reference outer private members that it does not shadow.
+        let inner_decls: Set<str> = Set.new()
+        for ch in n.children {
+            if ch.kind is .PropertyDeclaration | .MethodDeclaration | .GetAccessor | .SetAccessor {
+                let idx = name_index(ch)
+                if idx < ch.children.len() && ch.children[idx].kind == .PrivateIdentifier {
+                    let k = ch.children[idx]
+                    inner_decls.insert(text[k.start..k.span.end].clone())
+                }
+            }
+        }
+        let inner_uses: Vec<str> = []
+        collect_private_uses(text, n, mut inner_uses, true)
+        for u in inner_uses {
+            if !inner_decls.contains(u) { used.push(u.clone()) }
+        }
+        return
+    }
+    if n.kind == .PropertyAccessExpression && n.children.len() >= 2 && n.children[1].kind == .PrivateIdentifier {
+        let k = n.children[1]
+        used.push(text[k.start..k.span.end].clone())
+    }
+    if n.kind == .BinaryExpression && n.children.len() >= 2 && n.children[0].kind == .PrivateIdentifier {
+        let k = n.children[0]
+        used.push(text[k.start..k.span.end].clone())
+    }
+    for ch in n.children { collect_private_uses(text, ch, mut used, false) }
+}
+
+priv fn check_unused_private_members(text: str, n: Node, mut errors: Vec<Diagnostic>) {
+    if n.kind is .ClassDeclaration | .ClassExpression && !has_child(n, .DeclareKeyword) {
+        let used_list: Vec<str> = []
+        collect_private_uses(text, n, mut used_list, true)
+        let used: Set<str> = Set.new()
+        for u in used_list { used.insert(u.clone()) }
+        let reported: Set<str> = Set.new()
+        for part in n.children {
+            if !(part.kind is .PropertyDeclaration | .MethodDeclaration | .GetAccessor | .SetAccessor) { continue }
+            let idx = name_index(part)
+            if idx >= part.children.len() { continue }
+            let k = part.children[idx]
+            if k.kind != .PrivateIdentifier { continue }
+            let raw = text[k.start..k.span.end]
+            if !used.contains(raw) && reported.insert(raw.clone()) {
+                errors.push(Diagnostic {
+                    code: 6133,
+                    span: Span { start: k.start, end: k.span.end },
+                    message: "'$raw' is declared but its value is never read.",
+                })
+            }
+        }
+    }
+    for ch in n.children { check_unused_private_members(text, ch, mut errors) }
+}
+
+priv fn collect_param_properties(n: Node, mut out: Set<u64>) {
+    if n.kind == .Parameter &&
+        (has_child(n, .PublicKeyword) || has_child(n, .PrivateKeyword) ||
+         has_child(n, .ProtectedKeyword) || has_child(n, .ReadonlyKeyword)) {
+        let idx = name_index(n)
+        if idx < n.children.len() { out.insert(n.children[idx].start) }
+    }
+    for ch in n.children { collect_param_properties(ch, mut out) }
+}
+
+priv fn is_ambient_or_signature_param(n: Node, param_start: u64) -> bool {
+    if param_start < n.span.start || param_start > n.span.end { return false }
+    if n.kind is .FunctionType | .ConstructorType | .CallSignature | .ConstructSignature | .MethodSignature | .IndexSignature {
+        return true
+    }
+    if has_child(n, .DeclareKeyword) || has_child(n, .AbstractKeyword) { return true }
+    if n.kind is .FunctionDeclaration | .MethodDeclaration | .Constructor && !has_child(n, .Block) { return true }
+    for ch in n.children {
+        if is_ambient_or_signature_param(ch, param_start) { return true }
+    }
+    false
+}
+
+priv fn has_disposable_method(c: Checker, ty: u64, async_dispose: bool, depth: u64 = 0) -> bool {
+    if depth >= 16 { return true }
+    let u = underlying(c, ty)
+    if u == BAD || u == ANY || u == NEVER || u == NULL || u == UNDEFINED { return true }
+    let t = c.arena[u]
+    if t.form == .Union {
+        return for part in t.parts {
+            if !has_disposable_method(c, part, async_dispose, depth + 1) { break false }
+        } else { true }
+    }
+    if t.form == .Intersection {
+        return for part in t.parts {
+            if has_disposable_method(c, part, async_dispose, depth + 1) { break true }
+        } else { false }
+    }
+    if t.form == .Parameter {
+        return t.base != BAD && has_disposable_method(c, t.base, async_dispose, depth + 1)
+    }
+    if field_of(c, u, "[Symbol.dispose]") is .Some(_) { return true }
+    if async_dispose && field_of(c, u, "[Symbol.asyncDispose]") is .Some(_) { return true }
+    false
+}
+
+priv fn check_disposable_initializer(mut c: Checker, async_dispose: bool, ty: u64, rhs: Node) {
+    if !has_disposable_method(c, ty, async_dispose, 0) {
+        if async_dispose {
+            problem(mut c, rhs, 2851, "The initializer of an 'await using' declaration must be either an object with a '[Symbol.asyncDispose]()' or '[Symbol.dispose]()' method, or be 'null' or 'undefined'.")
+        } else {
+            problem(mut c, rhs, 2850, "The initializer of a 'using' declaration must be either an object with a '[Symbol.dispose]()' method, or be 'null' or 'undefined'.")
+        }
+    }
+}
+
+// Check TC39 Stage 3 decorators on classes and class members when
+// `experimentalDecorators` is off: infer each decorator expression and
+// ensure it is callable with a valid decorator signature.
+priv fn check_stage3_decorators(mut c: Checker, n: Node) {
+    if c.options.experimental_decorators || c.skip_declaration_checks || n.kind == .ClassStaticBlockDeclaration { return }
+    let ctx_sig: u64 = BAD
+    for ch in n.children {
+        if !is_modifier(ch.kind) { break }
+        if ch.kind != .Decorator || ch.children.is_empty() { continue }
+        let expr = ch.children[0]
+        if ctx_sig == BAD {
+            ctx_sig = add_type(mut c, Type {
+                form: .Function,
+                base: ANY,
+                parameters: [Field { name: "target", ty: ANY }, Field { name: "context", ty: ANY }],
+            })
+        }
+        let dec_ty = underlying(c, infer(mut c, expr, ctx_sig))
+        if dec_ty == BAD || dec_ty == ANY || dec_ty == NEVER { continue }
+        let callable = c.arena[dec_ty].form == .Function ||
+            c.arena[dec_ty].name == "Function" ||
+            (c.arena[dec_ty].form == .Record && c.arena[dec_ty].base != BAD)
+        if !callable {
+            problem(mut c, expr, 1238, "Unable to resolve signature of decorator when called as an expression. Type '${type_name(c, dec_ty)}' is not callable.")
+        }
+    }
+}
+
+// Enforce `erasableSyntaxOnly` (TS1294): reject non-ambient enums, runtime
+// namespaces, constructor parameter properties, and `import =` / `export =`.
+priv fn check_erasable_syntax(n: Node, ambient: bool, mut errors: Vec<Diagnostic>) {
+    let is_ambient = ambient || has_child(n, .DeclareKeyword)
+    if is_ambient { return }
+    match n.kind {
+        .EnumDeclaration => {
+            errors.push(Diagnostic {
+                code: 1294,
+                span: Span { start: n.start, end: std.num.min(n.start + 4, n.span.end) },
+                message: "This syntax is not allowed when 'erasableSyntaxOnly' is enabled.",
+            })
+            return
+        },
+        .ModuleDeclaration => {
+            if has_child(n, .ModuleBlock) {
+                errors.push(Diagnostic {
+                    code: 1294,
+                    span: Span { start: n.start, end: std.num.min(n.start + 9, n.span.end) },
+                    message: "This syntax is not allowed when 'erasableSyntaxOnly' is enabled.",
+                })
+                return
+            }
+        },
+        .ImportEqualsDeclaration => {
+            if n.operator != .Type {
+                errors.push(Diagnostic {
+                    code: 1294,
+                    span: Span { start: n.start, end: std.num.min(n.start + 6, n.span.end) },
+                    message: "This syntax is not allowed when 'erasableSyntaxOnly' is enabled.",
+                })
+                return
+            }
+        },
+        .ExportAssignment => {
+            if n.operator == .Equals {
+                errors.push(Diagnostic {
+                    code: 1294,
+                    span: Span { start: n.start, end: std.num.min(n.start + 6, n.span.end) },
+                    message: "This syntax is not allowed when 'erasableSyntaxOnly' is enabled.",
+                })
+                return
+            }
+        },
+        .Constructor => {
+            for ch in n.children {
+                if ch.kind == .Parameter &&
+                    (has_child(ch, .PublicKeyword) || has_child(ch, .PrivateKeyword) ||
+                     has_child(ch, .ProtectedKeyword) || has_child(ch, .ReadonlyKeyword)) {
+                    errors.push(Diagnostic {
+                        code: 1294,
+                        span: ch.span,
+                        message: "This syntax is not allowed when 'erasableSyntaxOnly' is enabled.",
+                    })
+                }
+            }
+        },
+        _ => {},
+    }
+    for ch in n.children { check_erasable_syntax(ch, is_ambient, mut errors) }
+}
+
+priv fn check_module_policy(file: SourceFile, c: Checker, options: CheckOptions, mut errors: Vec<Diagnostic>) {
+    if file.library || declaration_file(file.path) || file.path.ends_with(".json") { return }
+    if options.erasable_syntax_only {
+        check_erasable_syntax(file.tree.root, false, mut errors)
+    }
+    if options.isolated_modules && !file.bindings.javascript && !file.bindings.module_file {
+        errors.push(Diagnostic {
+            code: 1208,
+            span: Span { start: 0, end: if c.text.is_empty() { 0 } else { 1 } },
+            message: "'${file.path}' cannot be compiled under '--isolatedModules' because it is considered a global script file. Add an import, export, or an empty 'export {}' statement to make it a module.",
+        })
+    }
+}
+
+priv fn check_casing_collisions(program: Program, mut states: Vec<FileState>, options: CheckOptions) {
+    if !options.force_consistent_casing || program.files.len() < 2 { return }
+    let user_count = program.files.len() - program.libraries
+    if user_count < 2 { return }
+    let seen: Map<str, str> = Map.new()
+    for i in 0..program.files.len() {
+        if program.files[i].library { continue }
+        let p = program.files[i].path
+        let lower = case_text(.Lowercase, p)
+        if seen.lookup(lower) is .Some(prior) {
+            if prior != p {
+                states[i].errors.push(Diagnostic {
+                    code: 1149,
+                    span: Span { start: 0, end: 0 },
+                    message: "File name '$p' differs from already included file name '$prior' only in casing.",
+                })
+            }
+        } else {
+            seen.insert(move lower, p.clone())
+        }
+    }
+}
+

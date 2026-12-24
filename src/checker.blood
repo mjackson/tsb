@@ -16,7 +16,10 @@ priv fn check_source(text: str, file: Parsed, b: Bindings, options: CheckOptions
     library(mut c)
     if has_child(file.root, .ModuleDeclaration) || has_child(file.root, .ImportEqualsDeclaration) { index_namespaces(mut c, text, b, []) }
     if begin_checks(mut c, file, b) { check_block(mut c, file.root) }
-    let result = finish_checks(mut c, file.errors.len(), trace_types)
+    check_unused_bindings(c.text, b, file.root, options, mut c.errors)
+    if options.erasable_syntax_only { check_erasable_syntax(file.root, false, mut c.errors) }
+    let sc = apply_comment_directives(c.text, file.comments, mut c.errors, file.errors.len())
+    let result = finish_checks(mut c, sc, trace_types)
     if file.errors.is_empty() { collect_emit_facts(mut result.facts, c, file.root) }
     move result
 }
@@ -259,6 +262,12 @@ priv fn check_statement_type(mut c: Checker, n: Node) {
     if c.standard && c.omitted.contains(n.start) { return }
     if n.kind == .ModuleDeclaration || expression_base(n,.Some(c)) { complete_type(mut c, n) }
     if n.kind == .ClassDeclaration {
+        check_stage3_decorators(mut c, n)
+        for part in n.children {
+            if !part.children.is_empty() && is_modifier(part.children[0].kind) {
+                check_stage3_decorators(mut c, part)
+            }
+        }
         if !c.pending_abstract.is_empty() { check_abstract_members(mut c,n) }
         if !c.deferred_members.is_empty() { check_class_bodies(mut c,n) }
     }
@@ -360,8 +369,13 @@ priv fn check_statement_type(mut c: Checker, n: Node) {
             if n.children.len() > 1 {
                 let label = spelling(c.text, n.children[0])
                 c.labels.push((move label, c.function_depth + c.static_block_depth))
+                c.label_used.push(false)
                 check_statement_type(mut c,n.children[1])
                 let _ = c.labels.pop() ?? { return }
+                let was_used = c.label_used.pop() ?? true
+                if !was_used && c.options.allow_unused_labels == .Some(false) {
+                    problem(mut c, n.children[0], 7028, "Unused label.")
+                }
             }
         },
         .TryStatement => check_try(mut c, n),
@@ -387,6 +401,7 @@ priv fn check_jump_label(mut c: Checker, n: Node) {
     while i > 0 {
         i -= 1
         if c.labels[i].0 == target {
+            if i < c.label_used.len() { c.label_used[i] = true }
             if c.labels[i].1 != cur_depth {
                 problem(mut c, n, 1107, "Jump target cannot cross function boundary.")
             }
@@ -396,7 +411,8 @@ priv fn check_jump_label(mut c: Checker, n: Node) {
 }
 
 priv fn check_variables(mut c: Checker, list: Node, ambient: bool) {
-    let constant = list.operator == .Const
+    let is_using = list.operator is .Using | .AwaitUsing
+    let constant = list.operator == .Const || is_using
     for decl in list.children {
         let key = decl.children[0]
         if key.kind is .ObjectBindingPattern | .ArrayBindingPattern {
@@ -507,11 +523,21 @@ priv fn check_variables(mut c: Checker, list: Node, ambient: bool) {
                 } else { ty = actual }
             }
             else { ty = inferred_value(mut c, actual) }
+            if is_using && !ambient {
+                check_disposable_initializer(mut c, list.operator == .AwaitUsing, ty, rhs)
+            }
             c.unassigned.remove(sym)
             flow_ty = if annotated && !circular { narrow_by_assignment(mut c, ty, actual) } else { ty }
         } else {
             if !annotated { ty = ANY }
-            if constant && !ambient { problem(mut c, key, 1155, "'const' declarations must be initialized.") }
+            if constant && !ambient {
+                if is_using {
+                    let kw = if list.operator == .AwaitUsing { "await using" } else { "using" }
+                    problem(mut c, key, 1155, "'$kw' declarations must be initialized.")
+                } else {
+                    problem(mut c, key, 1155, "'const' declarations must be initialized.")
+                }
+            }
             if c.options.strict_nulls && !ambient && !accepts(c, ty, UNDEFINED) && !has_child(decl, .ExclamationToken) {
                 c.unassigned.insert(sym)
             }
@@ -576,12 +602,14 @@ priv fn register_forward_values(mut c: Checker, stmt: Node) {
 
 priv fn exits(n: Node) -> bool {
     if n.kind is .ThrowStatement | .ReturnStatement { return true }
+    if n.kind == .LabeledStatement && n.children.len() >= 2 { return exits(n.children[1]) }
     if n.kind == .Block && !n.children.is_empty() { return exits(n.children[n.children.len() - 1]) }
     n.kind == .IfStatement && n.children.len() == 3 && exits(n.children[1]) && exits(n.children[2])
 }
 
 priv fn branches_out(n: Node) -> bool {
     if n.kind is .ThrowStatement | .ReturnStatement | .BreakStatement | .ContinueStatement { return true }
+    if n.kind == .LabeledStatement && n.children.len() >= 2 { return branches_out(n.children[1]) }
     if n.kind == .Block && !n.children.is_empty() { return branches_out(n.children[n.children.len() - 1]) }
     n.kind == .IfStatement && n.children.len() == 3 && branches_out(n.children[1]) && branches_out(n.children[2])
 }
@@ -969,6 +997,9 @@ priv fn check_switch(mut c: Checker, n: Node) {
         if clause.children.len() > start {
             let tail = clause.children[clause.children.len() - 1]
             if tail.kind is .ReturnStatement | .ThrowStatement | .BreakStatement | .ContinueStatement { fallthrough = false }
+            if fallthrough && c.options.no_fallthrough_cases && index + 1 < n.children[1].children.len() && !branches_out(tail) {
+                problem(mut c, clause, 7029, "Fallthrough case in switch.")
+            }
             if tail.kind is .ReturnStatement | .ThrowStatement {
                 for lbl in fallthrough_labels.clone() {
                     if c.arena[lbl].form == .Literal || nullable(lbl) {
