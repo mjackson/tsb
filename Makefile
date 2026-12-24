@@ -2,7 +2,7 @@ BLOOD ?= $(if $(wildcard .cache/blood),.cache/blood,blood)
 BANDAGE ?= $(if $(wildcard .cache/bandage),.cache/bandage,bandage)
 export PATH := $(if $(wildcard .cache/go-sdk/go/bin),$(CURDIR)/.cache/go-sdk/go/bin:)$(PATH)
 
-.PHONY: test build bandage bandage-bin hooks scanner parser binder checker conformance oracle
+.PHONY: test build bandage bandage-bin hooks scanner parser binder checker conformance oracle diagnostics
 
 test:
 	$(BLOOD) check
@@ -62,6 +62,9 @@ binder: build
 checker: build
 	node tests/checker.mjs
 
+diagnostics: build oracle-bin libraries
+	node tests/diagnostics.mjs
+
 .PHONY: bench
 bench:
 	BLOOD="$(BLOOD)" node bench/run.mjs
@@ -112,4 +115,4 @@ verify-bench: oracle-bin libraries
 	BLOOD="$(BLOOD)" node bench/run.mjs --smoke
 	BLOOD="$(BLOOD)" BUILD_PHASE=declarations node bench/build.mjs --smoke
 
-verify: test verify-blood corpus scanner parser binder checker semantics project program conformance oracle ecosystem fuzz package verify-bench
+verify: test verify-blood corpus scanner parser binder checker semantics diagnostics project program conformance oracle ecosystem fuzz package verify-bench

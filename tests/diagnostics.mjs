@@ -1,0 +1,100 @@
+// Verify exact diagnostic codes, line/column spans, ordering, message wording,
+// and relatedInformation chains against the pinned TypeScript 7.1.2 oracle.
+import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
+import test from 'node:test'
+
+const tsb = resolve('tsb')
+const tsgo = resolve('.cache/oracle/node_modules/.bin/tsc')
+const ansi = /\u001b\[[0-9;]*m/g
+
+function runBoth(files, options = { strict: true, noEmit: true }, pretty = false) {
+  const dir = mkdtempSync(join(tmpdir(), 'tsb-diags-'))
+  try {
+    writeFileSync(join(dir, 'tsconfig.json'), JSON.stringify({ compilerOptions: options }))
+    for (const [name, source] of Object.entries(files)) writeFileSync(join(dir, name), source)
+    const args = ['-p', join(dir, 'tsconfig.json'), '--pretty', pretty ? 'true' : 'false']
+    const a = spawnSync(tsgo, args, { encoding: 'utf8', cwd: dir })
+    const b = spawnSync(tsb, args, { encoding: 'utf8', cwd: dir })
+    return {
+      tsgoStatus: a.status,
+      tsbStatus: b.status,
+      tsgoOut: (a.stdout + a.stderr).replace(ansi, ''),
+      tsbOut: (b.stdout + b.stderr).replace(ansi, ''),
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+}
+
+function parsePlain(output) {
+  const rows = []
+  for (const line of output.split('\n')) {
+    const m = line.match(/([^/\\(]+)\((\d+),(\d+)\): error TS(\d+): (.+)$/)
+    if (m) rows.push({ file: m[1], line: Number(m[2]), col: Number(m[3]), code: Number(m[4]), message: m[5] })
+  }
+  return rows
+}
+
+function parseRelated(output) {
+  const rows = []
+  for (const line of output.split('\n')) {
+    const m = line.match(/^\s+.*?([^/\\:\s]+):(\d+):(\d+) - (.+)$/)
+    if (m) rows.push({ file: m[1], line: Number(m[2]), col: Number(m[3]), message: m[4] })
+  }
+  return rows
+}
+
+const cases = [
+  ['primitive assignment mismatch (TS2322)', 'const x: number = "hello";\n'],
+  ['missing required property (TS2741)', 'interface User { id: number; email: string; }\nconst u: User = { id: 1 };\n'],
+  ['excess property in object literal (TS2353)', 'interface Point { x: number; }\nconst p: Point = { x: 1, y: 2 };\n'],
+  ['missing function argument (TS2554)', 'function add(a: number, b: number) { return a + b; }\nadd(1);\n'],
+  ['too many function arguments (TS2554)', 'function id(x: number) { return x; }\nid(1, 2);\n'],
+  ['argument type mismatch (TS2345)', 'function greet(name: string) { return name; }\ngreet(42);\n'],
+  ['missing property on type (TS2339)', 'const obj = { a: 1 };\nobj.b;\n'],
+  ['cannot find name (TS2304)', 'const y = missingName;\n'],
+  ['readonly property write (TS2540)', 'interface Config { readonly port: number; }\ndeclare const c: Config;\nc.port = 8080;\n'],
+  ['private member access (TS2341)', 'class Secret { private key = 1; }\nnew Secret().key;\n'],
+  ['protected member access (TS2445)', 'class Base { protected x = 1; }\nnew Base().x;\n'],
+  ['block-scoped variable before declaration (TS2448)', 'console.log(late);\nconst late = 1;\n'],
+  ['implicit any parameter (TS7006)', 'function f(x) { return x; }\n'],
+  ['missing override modifier (TS4114)', 'class A { m() {} }\nclass B extends A { m() {} }\n', { strict: true, noEmit: true, noImplicitOverride: true }],
+  ['redeclare block-scoped variable (TS2451)', 'const dup = 1;\nconst dup = 2;\n'],
+  ['unused @ts-expect-error directive (TS2578)', '// @ts-expect-error\nconst ok: number = 1;\n'],
+  ['uninitialized class property (TS2564)', 'class Box { value: string; }\n'],
+  ['generic constraint violation (TS2344)', 'type OnlyNum<T extends number> = T;\ntype Bad = OnlyNum<string>;\n'],
+  ['not callable expression (TS2349)', 'const n = 123;\nn();\n'],
+  ['syntax error ordering and message', 'const x: = 1;\n'],
+]
+
+for (const [name, source, options] of cases) {
+  test(`exact diagnostic parity: ${name}`, () => {
+    const res = runBoth({ 'index.ts': source }, options ?? { strict: true, noEmit: true }, false)
+    assert.notEqual(res.tsgoStatus, 0, 'oracle must report error')
+    assert.notEqual(res.tsbStatus, 0, 'tsb must report error')
+    const want = parsePlain(res.tsgoOut)
+    const got = parsePlain(res.tsbOut)
+    assert.deepEqual(got, want)
+  })
+}
+
+test('exact relatedInformation chains in pretty mode (TS2741, TS2554, TS2448)', () => {
+  const source = [
+    'interface User { id: number; email: string; }',
+    'const u: User = { id: 1 };',
+    'function pair(a: number, b: string) { return a + b.length; }',
+    'pair(1);',
+    'const early = later;',
+    'const later = 10;',
+    '',
+  ].join('\n')
+  const res = runBoth({ 'index.ts': source }, { strict: true, noEmit: true }, true)
+  const want = parseRelated(res.tsgoOut)
+  const got = parseRelated(res.tsbOut)
+  assert.ok(want.length >= 3, 'expected at least 3 relatedInformation entries from tsgo')
+  assert.deepEqual(got, want)
+})
