@@ -20,23 +20,18 @@ priv fn fingerprint(bytes: [u8]) -> str {
     std.enc.hex_32(std.hash.blake3(bytes))
 }
 
+priv fn source_file_digest(file: SourceFile, shared_libs: Map<str,SharedLibEntry>, dts_digests: Map<str,str>) -> str {
+    if shared_libs.get_view(file.path) is .Some(hit) && !hit.digest.is_empty() { return hit.digest.clone() }
+    if !dts_digests.is_empty() && dts_digests.get_view(file.path) is .Some(d) { return d.to_owned() }
+    fingerprint(file.text)
+}
+
 priv fn compute_source_digests(program: Program, shared_libs: Map<str,SharedLibEntry> = Map.new(), parallel: bool = true, dts_digests: Map<str,str> = Map.new()) -> Vec<str> needs { std.tasks.Tasks } {
     if !parallel || program.files.len() < 8 {
-        return [
-            if shared_libs.get_view(file.path) is .Some(hit) && !hit.digest.is_empty() { hit.digest.clone() }
-            else if !dts_digests.is_empty() && dts_digests.get_view(file.path) is .Some(d) { d.to_owned() }
-            else { fingerprint(file.text) }
-            for file in program.files
-        ]
+        return [source_file_digest(file, shared_libs, dts_digests) for file in program.files]
     }
-    let indices: Vec<u64> = []
-    for i in 0..program.files.len() { indices.push(i) }
-    std.tasks.par_map(indices.view_of()) { i =>
-        let file = program.files[i]
-        if shared_libs.get_view(file.path) is .Some(hit) && !hit.digest.is_empty() { hit.digest.clone() }
-        else if !dts_digests.is_empty() && dts_digests.get_view(file.path) is .Some(d) { d.to_owned() }
-        else { fingerprint(file.text) }
-    }
+    let indices: Vec<u64> = [i for i in 0..program.files.len()]
+    std.tasks.par_map(indices.view_of()) { i => source_file_digest(program.files[i], shared_libs, dts_digests) }
 }
 
 priv fn build_lock_path(config: ProjectConfig) -> str {
@@ -111,24 +106,29 @@ priv fn release_build_lock(lock: str) -> bool needs { std.sys.Fs } {
 // stamped cannot be modified without changing (dev, inode, len, mtime, ctime).
 // Any timestamp reset (utimes updates ctime), coarse clock, symlink, atomic
 // replace, or recent edit falls back to comparing full BLAKE3 bytes.
-priv fn output_stamp(path: str) -> str needs { std.sys.Fs } {
+priv fn valid_digest_prefix(s: str) -> bool {
+    s.len() >= 64 && std.text.is_char_boundary(s, 64)
+}
+
+priv fn stat_file_stamp(path: str, expected_len: Option<u64>, now_ns: i64) -> str needs { std.sys.Fs } {
     let stat = std.sys.Fs.lstat(path) ?? { return "" }
     if stat.kind != .File || stat.inode == 0 || stat.changed.ns % 1000000 == 0 { return "" }
+    if expected_len is .Some(len) && stat.len != len { return "" }
+    if now_ns != 0 && (now_ns <= stat.changed.ns || (now_ns - stat.changed.ns) < 2_000_000) { return "" }
     "${stat.dev}.${stat.inode_hi}.${stat.inode}.${stat.len}.${stat.modified.ns}.${stat.changed.ns}"
+}
+
+priv fn output_stamp(path: str) -> str needs { std.sys.Fs } {
+    stat_file_stamp(path, .None, 0)
 }
 
 priv fn input_stamp(path: str, now_ns: i64) -> str needs { std.sys.Fs } {
     if now_ns == 0 { return "" }
-    let stat = std.sys.Fs.lstat(path) ?? { return "" }
-    if stat.kind != .File || stat.inode == 0 || stat.changed.ns % 1000000 == 0 { return "" }
-    if now_ns <= stat.changed.ns || (now_ns - stat.changed.ns) < 2_000_000 { return "" }
-    "${stat.dev}.${stat.inode_hi}.${stat.inode}.${stat.len}.${stat.modified.ns}.${stat.changed.ns}"
+    stat_file_stamp(path, .None, now_ns)
 }
 
 priv fn output_stamp_sized(path: str, expected_len: u64) -> str needs { std.sys.Fs } {
-    let stat = std.sys.Fs.lstat(path) ?? { return "" }
-    if stat.kind != .File || stat.inode == 0 || stat.len != expected_len || stat.changed.ns % 1000000 == 0 { return "" }
-    "${stat.dev}.${stat.inode_hi}.${stat.inode}.${stat.len}.${stat.modified.ns}.${stat.changed.ns}"
+    stat_file_stamp(path, .Some(expected_len), 0)
 }
 
 priv fn file_digest_matches(path: str, expected: str) -> bool needs { std.sys.Fs } {
@@ -173,9 +173,9 @@ priv fn check_one_input_cached(item: InputCheck, known_digests: Map<str,str>) ->
         if known_digests.get_view(item.path) is .Some(d) { return d.is_empty() }
         return !(std.sys.Fs.exists(item.path) ?? true)
     }
-    if item.expected.len() < 64 || !std.text.is_char_boundary(item.expected, 64) { return false }
+    if !valid_digest_prefix(item.expected) { return false }
     if known_digests.get_view(item.path) is .Some(d) {
-        if d.len() < 64 || !std.text.is_char_boundary(d, 64) { return false }
+        if !valid_digest_prefix(d) { return false }
         return d[0..64] == item.expected[0..64]
     }
     if item.expected.len() > 64 {
@@ -207,28 +207,31 @@ priv fn build_unchanged(path: str, key: str, mut saved: SavedBuild) -> bool need
     build_unchanged_from_sections(fields, extra, key, mut saved, Map.new(), true)
 }
 
-priv fn build_unchanged_from_sections(fields: Vec<str>, extra: str, key: str, mut saved: SavedBuild, known_digests: Map<str,str>, parallel_outputs: bool = true) -> bool needs { std.sys.Fs, std.tasks.Tasks } {
-    saved = SavedBuild {}
-    if key.is_empty() || fields.is_empty() || fields[0] != key { return false }
+priv fn parse_build_io_sections(fields: Vec<str>) -> Option<(Vec<InputCheck>, Vec<InputCheck>)> {
     let i: u64 = 1
     let inputs: Vec<InputCheck> = []
     while i < fields.len() && !fields[i].is_empty() {
-        if i+1 == fields.len() || fields[i].contains("\0") { return false }
-        inputs.push(InputCheck { path: fields[i].clone(), expected: fields[i+1].clone() })
+        if i + 1 == fields.len() || fields[i].contains("\0") { return .None }
+        inputs.push(InputCheck { path: fields[i].clone(), expected: fields[i + 1].clone() })
         i += 2
     }
-    if i == fields.len() { return false }
-    let inputs_end = i
+    if i == fields.len() { return .None }
     i += 1
     let outputs: Vec<InputCheck> = []
     while i < fields.len() {
         let file = fields[i]
-        let expected = fields[i+1]
-        if file.is_empty() || file.contains("\0") || expected.len() < 64 ||
-            !std.text.is_char_boundary(expected, 64) { return false }
+        let expected = fields[i + 1]
+        if file.is_empty() || file.contains("\0") || !valid_digest_prefix(expected) { return .None }
         outputs.push(InputCheck { path: file.clone(), expected: expected.clone() })
         i += 2
     }
+    .Some((move inputs, move outputs))
+}
+
+priv fn build_unchanged_from_sections(fields: Vec<str>, extra: str, key: str, mut saved: SavedBuild, known_digests: Map<str,str>, parallel_outputs: bool = true) -> bool needs { std.sys.Fs, std.tasks.Tasks } {
+    saved = SavedBuild {}
+    if key.is_empty() || fields.is_empty() || fields[0] != key { return false }
+    let .Some((inputs, outputs)) = parse_build_io_sections(fields) else { return false }
     let input_results = if inputs.len() < 8 || !known_digests.is_empty() {
         [check_one_input_cached(item, known_digests) for item in inputs]
     } else {
@@ -269,14 +272,11 @@ priv fn build_unchanged_from_sections(fields: Vec<str>, extra: str, key: str, mu
     // Most unchanged builds need no lookup tables. Populate them only after
     // validating the complete record and finding reusable output files.
     if !saved.outputs.is_empty() {
-        let j: u64 = 1
-        while j < inputs_end {
-            let source = fields[j]
-            if fields[j+1].len() >= 64 && std.text.is_char_boundary(fields[j+1], 64) && !declaration_file(source) &&
-                (ts_source(source) || source.ends_with(".tsx") || javascript_source(source)) {
-                saved.sources.insert(source.clone(), fields[j+1][0..64].clone())
+        for item in inputs {
+            if valid_digest_prefix(item.expected) && !declaration_file(item.path) &&
+                (ts_source(item.path) || item.path.ends_with(".tsx") || javascript_source(item.path)) {
+                saved.sources.insert(item.path.clone(), item.expected[0..64].clone())
             }
-            j += 2
         }
     }
     if manifests_unchanged && absent_unchanged && all_outputs_valid &&
@@ -386,30 +386,33 @@ priv fn stamp_input_digest(path: str, move digest: str, now_ns: i64, shared_libs
     move digest
 }
 
+priv fn write_build_info(path: str, payload: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.path.parent(path) ?? "."
+    if !dir.is_empty() { std.sys.Fs.make_dir_all(dir)? }
+    std.sys.Fs.write_atomic(path, payload)?
+}
+
 priv fn build_record(program: Program, outputs: Vec<Artifact>, key: str, source_digests: [str], summaries: Vec<ModuleSummary>, parallel_outputs: bool = true, now_ns: i64 = 0, shared_libs: Map<str,SharedLibEntry> = Map.new()) -> str
     needs { std.sys.Fs, std.tasks.Tasks } {
     let records: Vec<str> = [key.clone()]
-    let digests = if source_digests.len() == program.files.len() {
-        Vec.new()
-    } else {
-        compute_source_digests(program, shared_libs, parallel_outputs)
-    }
+    let has_digests = source_digests.len() == program.files.len()
+    let computed = if has_digests { Vec.new() } else { compute_source_digests(program, shared_libs, parallel_outputs) }
     let file_records = if now_ns == 0 {
         Vec.new<str>()
     } else if !parallel_outputs || program.files.len() < 16 {
-        [stamp_input_digest(program.files[i].path, if source_digests.len() == program.files.len() { source_digests[i].clone() } else { digests[i].clone() }, now_ns, shared_libs) for i in 0..program.files.len()]
+        [stamp_input_digest(program.files[i].path, if has_digests { source_digests[i].clone() } else { computed[i].clone() }, now_ns, shared_libs) for i in 0..program.files.len()]
     } else {
         let idxs: Vec<u64> = [i for i in 0..program.files.len()]
         std.tasks.par_map(idxs.view_of()) { i =>
-            let d = if source_digests.len() == program.files.len() { source_digests[i].clone() } else { digests[i].clone() }
+            let d = if has_digests { source_digests[i].clone() } else { computed[i].clone() }
             stamp_input_digest(program.files[i].path, move d, now_ns, shared_libs)
         }
     }
     for i in 0..program.files.len() {
         records.push(program.files[i].path.clone())
         if now_ns != 0 { records.push(file_records[i].clone()) }
-        else if source_digests.len() == program.files.len() { records.push(source_digests[i].clone()) }
-        else { records.push(digests[i].clone()) }
+        else if has_digests { records.push(source_digests[i].clone()) }
+        else { records.push(computed[i].clone()) }
     }
     for dir in program.searched.items_view() {
         let mpath = std.path.join(dir, "package.json")
@@ -494,8 +497,6 @@ priv fn make_pending_write(
 priv fn save_pending_build_record(job: PendingWrite, now_ns: i64, shared_libs: Map<str,SharedLibEntry>)
     needs { std.sys.Fs } fails { std.sys.IoError } {
     if job.key.is_empty() || job.info.is_empty() { return }
-    let dir = std.path.parent(job.info) ?? "."
-    if !dir.is_empty() { std.sys.Fs.make_dir_all(dir)? }
     let records: Vec<str> = [job.key.clone()]
     for i in 0..job.file_paths.len() {
         let path = job.file_paths[i]
@@ -517,15 +518,13 @@ priv fn save_pending_build_record(job: PendingWrite, now_ns: i64, shared_libs: M
         records.push(output.path.clone())
         records.push(stamp_one_output(output))
     }
-    std.sys.Fs.write_atomic(job.info, encode_build_payload(records, job.summaries))?
+    write_build_info(job.info, encode_build_payload(records, job.summaries))?
 }
 
 priv fn save_build_record(path: str, program: Program, outputs: Vec<Artifact>, key: str, source_digests: [str], summaries: Vec<ModuleSummary>, parallel_outputs: bool = true, now_ns: i64 = 0, shared_libs: Map<str,SharedLibEntry> = Map.new())
     needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
-    let dir = std.path.parent(path) ?? "."
-    if !dir.is_empty() { std.sys.Fs.make_dir_all(dir)? }
     let record = build_record(program, outputs, key, source_digests, summaries, parallel_outputs, now_ns, shared_libs)
-    std.sys.Fs.write_atomic(path, record)?
+    write_build_info(path, record)?
 }
 
 priv fn save_selective_build_record(
@@ -557,9 +556,7 @@ priv fn save_selective_build_record(
             summaries.push(summary.to_owned())
         }
     }
-    let dir = std.path.parent(path) ?? "."
-    if !dir.is_empty() { std.sys.Fs.make_dir_all(dir)? }
-    std.sys.Fs.write_atomic(path, encode_build_payload(records, summaries))?
+    write_build_info(path, encode_build_payload(records, summaries))?
 }
 
 priv fn read_build_sections(path: str) -> Option<(Vec<str>, str)> needs { std.sys.Fs } {
@@ -606,6 +603,14 @@ priv fn has_output_extension(path: str) -> bool {
         path.ends_with(".d.ts") || path.ends_with(".d.mts") || path.ends_with(".d.cts") || path.ends_with(".map")
 }
 
+priv fn path_in_output_area(config: ProjectConfig, path: str) -> bool {
+    if !config.out_dir.is_empty() || !config.declaration_dir.is_empty() {
+        path_inside(path, config.out_dir) || path_inside(path, config.declaration_dir)
+    } else {
+        path_inside(path, config.directory) && has_output_extension(path)
+    }
+}
+
 priv fn prune_stale_outputs(
     config: ProjectConfig,
     info: str,
@@ -618,18 +623,11 @@ priv fn prune_stale_outputs(
     for o in current_outputs { active.insert(o.path.clone()) }
     active.insert(info.clone())
     active.insert(config.file.clone())
-    let has_out_root = !config.out_dir.is_empty() || !config.declaration_dir.is_empty()
     for entry in prior_outputs {
         let old_path = entry.0
         let old_digest = entry.1
         if active.contains(old_path) || program.paths.contains(old_path) { continue }
-        if old_digest.len() < 64 || !std.text.is_char_boundary(old_digest, 64) { continue }
-        let inside = if has_out_root {
-            path_inside(old_path, config.out_dir) || path_inside(old_path, config.declaration_dir)
-        } else {
-            path_inside(old_path, config.directory) && has_output_extension(old_path)
-        }
-        if !inside { continue }
+        if !valid_digest_prefix(old_digest) || !path_in_output_area(config, old_path) { continue }
         if !(std.sys.Fs.exists(old_path) ?? false) { continue }
         let stat = std.sys.Fs.lstat(old_path) ?? { continue }
         if stat.kind != .File { continue }
