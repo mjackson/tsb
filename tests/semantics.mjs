@@ -32,10 +32,9 @@ const totals = {inputs:files.length,configurations:0,diagnostics:0,types:0,combi
 const supported = ['strict','target','module','allowJs','checkJs','jsx','lib','strictNullChecks',
   'strictPropertyInitialization','strictBindCallApply','noImplicitAny','skipLibCheck','declaration','noEmitOnError','noEmit',
   'outDir','declarationMap','sourceMap','useUnknownInCatchVariables','useDefineForClassFields','experimentalDecorators','allowUnreachableCode',
-  'noUnusedLocals','noImplicitReturns','alwaysStrict']
-const referenceOnly = ['esModuleInterop','isolatedModules',
-  'importHelpers','skipDefaultLibCheck','ignoreDeprecations',
-  'downlevelIteration','noEmitHelpers']
+  'noUnusedLocals','noImplicitReturns','alwaysStrict','esModuleInterop','isolatedModules',
+  'importHelpers','skipDefaultLibCheck','ignoreDeprecations','downlevelIteration','noEmitHelpers']
+const referenceOnly = []
 const names = [...supported,...referenceOnly]
 
 function variants(settings) {
