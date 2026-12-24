@@ -758,8 +758,8 @@ correctness gates in force throughout optimization.
   incremental benchmark (`tsb fresh=60.0 ms` vs `tsgo fresh=135.7 ms`,
   `tsb edit=25.4 ms`).
 - [x] **Cross-platform CI matrix.** Expanded [CI](.github/workflows/ci.yml) to
-  run `make verify`, cross-compilation, and relocated package tests across
-  `linux-x64`, `linux-arm64`, `darwin-arm64`, `darwin-x64`, and `windows-x64`.
+  run the full `make verify` suite and relocated package tests across all
+  Blood 0.0.19 host platforms (`linux-x64`, `linux-arm64`, `darwin-arm64`).
 - [x] **Reproducible, signed and attested releases.** Added
   [.github/workflows/release.yml](.github/workflows/release.yml) for tagged
   release builds producing reproducible archives, `SHA256SUMS.txt`, CycloneDX
