@@ -405,7 +405,6 @@
     set("hero-bin-size", `${m.binaryMB} MB`);
     set("mem-bin-size", `${m.binaryMB} MB`);
     set("hero-bench-ratio", `${bs.totalWins}/${bs.totalBenchmarks}`);
-    set("bench-meta-note", `${bs.cpu} · ${bs.rounds} rounds · parity-checked before every timed pass.`);
     set("lib-stamp", String(m.libCount));
     set("lib-total-mib", `${m.libTotalMiB} MiB`);
     set("blood-loc-stamp", `${(m.bloodLoc / 1000).toFixed(1)}k`);
@@ -476,12 +475,13 @@
   }
 
   // =========================================================================
-  // 4. Multi-Competitor Benchmark Charts (tsb vs tsgo, ready for tsrs!)
+  // 4. Multi-Competitor Benchmark Charts (Real-world repos + 4-engine CLI)
   // =========================================================================
   const ENGINE_META = {
-    tsb: { label: "tsb (Blood)", color: "#dc1f3a", cls: "tsb" },
-    tsgo: { label: "tsgo (Go)", color: "#3f3f48", cls: "tsgo" },
-    tsrs: { label: "tsrs (Rust)", color: "#8c6a4a", cls: "tsrs" },
+    tsb: { label: "tsb (Blood)", color: "#dc1f3a", cls: "tsb", order: 0 },
+    tsrs: { label: "tsrs (Rust)", color: "#a36d45", cls: "tsrs", order: 1 },
+    "tsrs-fast": { label: "tsrs-fast (Rust)", color: "#75533c", cls: "tsrs-fast", order: 2 },
+    tsgo: { label: "tsgo (Go 7.1.2)", color: "#434654", cls: "tsgo", order: 3 },
   };
 
   function engineInfo(name) {
@@ -490,95 +490,160 @@
         label: name,
         color: "#526270",
         cls: "other",
+        order: 9,
       }
     );
   }
 
   function formatMetric(val, metric) {
     if (val == null) return "—";
-    if (metric === "rssMiB") return `${val.toFixed(2)} MiB`;
+    if (metric === "rssMiB") {
+      return val >= 100 ? `${val.toFixed(0)} MiB` : `${val.toFixed(1)} MiB`;
+    }
     if (val < 1) return `${val.toFixed(3)} ms`;
+    if (val >= 100) return `${val.toFixed(1)} ms`;
     return `${val.toFixed(2)} ms`;
   }
 
+  function formatRatio(val) {
+    if (typeof val !== "number") return "—";
+    return val.toFixed(2);
+  }
+
+  function byId(suite, id) {
+    return suite.rows.find((r) => r.id === id) || suite.rows[0];
+  }
+
   const SUITE_HEADLINES = {
-    builds: (suite, metric) => {
-      const r8 = suite.rows[0];
-      const r512 = suite.rows[suite.rows.length - 1];
+    realworld: (suite, metric) => {
+      const tf = byId(suite, "type-fest");
+      if (metric === "rssMiB") {
+        return {
+          stamp: `${tf.ratios.tsgo.rss}×`,
+          copy: `less RAM than <code>tsgo</code> on <code>type-fest</code> (<strong>${tf.engines.tsb.rssMiB} MiB</strong> vs <strong>${tf.engines.tsgo.rssMiB} MiB</strong>).`,
+        };
+      }
+      return {
+        stamp: `${tf.speedupWall}×`,
+        copy: `faster than <code>tsgo</code> on <code>type-fest</code>. <strong>${suite.wins}/${suite.totalPackages}</strong> pinned open-source TypeScript repos faster than <code>tsgo</code>.`,
+      };
+    },
+    check: (suite, metric) => {
+      const r8 = byId(suite, "app-8");
+      const r512 = byId(suite, "app-512");
       if (metric === "cpuMs") {
         return {
-          stamp: `${r8.speedupCpu}×`,
-          copy: `less CPU than <code>tsgo</code> on an 8-module fresh build. <strong>${r512.speedupCpu}×</strong> less CPU at 512 modules.`,
+          stamp: `${r8.ratios.tsgo.cpu}×`,
+          copy: `less CPU than <code>tsgo</code> (<strong>${r8.ratios.tsrs.cpu}×</strong> less than <code>tsrs</code>) on 8-module type-check.`,
         };
       }
       if (metric === "rssMiB") {
         return {
-          stamp: `${r8.rssRatio}×`,
-          copy: `less peak RAM on an 8-module build. <strong>${r512.engines.tsb.rssMiB} MiB</strong> vs <strong>${r512.engines.tsgo.rssMiB} MiB</strong> at 512 modules.`,
+          stamp: `${r8.ratios.tsgo.rss}×`,
+          copy: `less RAM than <code>tsgo</code> and <strong>${r8.ratios.tsrs.rss}×</strong> less than <code>tsrs</code> on type-check.`,
         };
       }
       return {
-        stamp: `${r8.speedupWall}×`,
-        copy: `faster than <code>tsgo</code> on an 8-module native build. <strong>${r512.speedupWall}×</strong> faster at 512 modules (${r512.engines.tsb.wallMs} ms vs ${r512.engines.tsgo.wallMs} ms).`,
+        stamp: `${r8.ratios.tsgo.wall}×`,
+        copy: `faster than <code>tsgo</code> and <strong>${r8.ratios.tsrs.wall}×</strong> faster than <code>tsrs</code> on type-check (512 modules: <strong>${r512.engines.tsb.wallMs} ms</strong>).`,
+      };
+    },
+    builds: (suite, metric) => {
+      const r8 = byId(suite, "app-8");
+      const r512 = byId(suite, "app-512");
+      if (metric === "cpuMs") {
+        return {
+          stamp: `${r8.ratios.tsgo.cpu}×`,
+          copy: `less CPU than <code>tsgo</code> (<strong>${r8.ratios.tsrs.cpu}×</strong> less than <code>tsrs</code>) on fresh ESM + source-map builds.`,
+        };
+      }
+      if (metric === "rssMiB") {
+        return {
+          stamp: `${r8.ratios.tsgo.rss}×`,
+          copy: `less peak RAM than <code>tsgo</code> and <strong>${r512.ratios.tsrs.rss}×</strong> less than <code>tsrs</code> at 512 modules.`,
+        };
+      }
+      return {
+        stamp: `${r8.ratios.tsgo.wall}×`,
+        copy: `faster than <code>tsgo</code> and <strong>${r8.ratios.tsrs.wall}×</strong> faster than <code>tsrs</code> on fresh builds (512 modules: <strong>${r512.engines.tsb.wallMs} ms</strong>).`,
+      };
+    },
+    solution: (suite, metric) => {
+      const ed = byId(suite, "monorepo-edit");
+      const cold = byId(suite, "monorepo-cold");
+      if (metric === "rssMiB") {
+        return {
+          stamp: `${ed.ratios.tsgo.rss}×`,
+          copy: `less RAM than <code>tsgo</code> and <strong>${ed.ratios.tsrs.rss}×</strong> less than <code>tsrs</code> on a 16-package <code>-b</code> edit.`,
+        };
+      }
+      if (metric === "cpuMs") {
+        return {
+          stamp: `${cold.ratios.tsgo.cpu}×`,
+          copy: `less CPU than <code>tsgo</code> on a cold 16-package monorepo DAG build (<strong>${cold.ratios.tsrs.cpu}×</strong> less than <code>tsrs</code>).`,
+        };
+      }
+      return {
+        stamp: `${ed.ratios.tsgo.wall}×`,
+        copy: `faster than <code>tsgo</code> and <strong>${ed.ratios.tsrs.wall}×</strong> faster than <code>tsrs</code> on a 16-package monorepo edit (<strong>${ed.engines.tsb.wallMs} ms</strong>).`,
       };
     },
     edit: (suite, metric) => {
-      const r8 = suite.rows[0];
-      const r512 = suite.rows[suite.rows.length - 1];
+      const r512 = byId(suite, "app-512");
       if (metric === "rssMiB") {
         return {
-          stamp: `${r512.rssRatio}×`,
-          copy: `less RAM on a 512-module single-file edit (<strong>${r512.engines.tsb.rssMiB} MiB</strong> vs <strong>${r512.engines.tsgo.rssMiB} MiB</strong>).`,
+          stamp: `${r512.ratios.tsgo.rss}×`,
+          copy: `less RAM than <code>tsgo</code> (<strong>${r512.ratios.tsrs.rss}×</strong> less than <code>tsrs</code>) on a 512-module 1-file edit.`,
         };
       }
       if (metric === "cpuMs") {
         return {
-          stamp: `${r8.speedupCpu}×`,
-          copy: `less CPU after editing a leaf module with selective incremental checking (<code>tsb-build-3</code>).`,
+          stamp: `${r512.ratios.tsgo.cpu}×`,
+          copy: `less CPU than <code>tsgo</code> and <strong>${r512.ratios.tsrs.cpu}×</strong> less than <code>tsrs</code> on a 512-module edit.`,
         };
       }
       return {
-        stamp: `${r8.speedupWall}×`,
-        copy: `faster after a single-file edit. <strong>${r512.engines.tsb.wallMs} ms</strong> vs <strong>${r512.engines.tsgo.wallMs} ms</strong> across 512 modules.`,
+        stamp: `${r512.ratios.tsgo.wall}×`,
+        copy: `faster than <code>tsgo</code> and <strong>${r512.ratios.tsrs.wall}×</strong> faster than <code>tsrs</code> on a 512-module single-file edit (<strong>${r512.engines.tsb.wallMs} ms</strong>).`,
       };
     },
     unchanged: (suite, metric) => {
-      const r8 = suite.rows[0];
-      const r512 = suite.rows[suite.rows.length - 1];
+      const r128 = byId(suite, "app-128");
+      const r512 = byId(suite, "app-512");
       if (metric === "rssMiB") {
         return {
-          stamp: `${r512.rssRatio}×`,
-          copy: `less RAM on a 512-module warm unchanged rebuild (<strong>${r512.engines.tsb.rssMiB} MiB</strong> vs <strong>${r512.engines.tsgo.rssMiB} MiB</strong>).`,
+          stamp: `${r512.ratios.tsgo.rss}×`,
+          copy: `less RAM than <code>tsgo</code> and <strong>${r512.ratios.tsrs.rss}×</strong> less than <code>tsrs</code> on 512 modules (<strong>${r512.engines.tsb.rssMiB} MiB</strong>).`,
         };
       }
       if (metric === "cpuMs") {
         return {
-          stamp: `${r8.speedupCpu}×`,
-          copy: `less CPU on warm unchanged repeat builds across 8 modules.`,
+          stamp: `${r128.ratios.tsgo.cpu}×`,
+          copy: `less CPU than <code>tsgo</code> and <strong>${r128.ratios.tsrs.cpu}×</strong> less than <code>tsrs</code> on warm unchanged builds.`,
         };
       }
       return {
-        stamp: `${r8.speedupWall}×`,
-        copy: `faster on warm unchanged builds. <strong>${r512.engines.tsb.wallMs} ms</strong> vs <strong>${r512.engines.tsgo.wallMs} ms</strong> at 512 modules.`,
+        stamp: `${r128.ratios.tsgo.wall}×`,
+        copy: `faster than <code>tsgo</code> and <strong>${r128.ratios.tsrs.wall}×</strong> faster than <code>tsrs</code> on warm rebuilds (512 modules: <strong>${r512.engines.tsb.wallMs} ms</strong>).`,
       };
     },
     declarations: (suite, metric) => {
-      const r = suite.rows[0];
+      const up = byId(suite, "upstream-ts");
       if (metric === "cpuMs") {
         return {
-          stamp: `${r.speedupCpu}×`,
-          copy: `less CPU emitting <code>.d.ts</code> declarations on 4 unmodified Microsoft TypeScript compiler API modules.`,
+          stamp: `${up.ratios.tsgo.cpu}×`,
+          copy: `less CPU than <code>tsgo</code> and <strong>${up.ratios.tsrs.cpu}×</strong> less than <code>tsrs</code> emitting <code>.d.ts</code> declarations.`,
         };
       }
       if (metric === "rssMiB") {
         return {
-          stamp: `${r.rssRatio}×`,
-          copy: `less RAM emitting strict ES2022 + DOM declarations (<strong>${r.engines.tsb.rssMiB} MiB</strong> vs <strong>${r.engines.tsgo.rssMiB} MiB</strong>).`,
+          stamp: `${up.ratios.tsgo.rss}×`,
+          copy: `less RAM than <code>tsgo</code> and <strong>${up.ratios.tsrs.rss}×</strong> less than <code>tsrs</code> emitting strict ES2022 + DOM declarations.`,
         };
       }
       return {
-        stamp: `${r.speedupWall}×`,
-        copy: `faster emitting <code>.d.ts</code> on 4 TypeScript compiler modules (<strong>${r.engines.tsb.wallMs} ms</strong> vs <strong>${r.engines.tsgo.wallMs} ms</strong>).`,
+        stamp: `${up.ratios.tsgo.wall}×`,
+        copy: `faster than <code>tsgo</code> and <strong>${up.ratios.tsrs.wall}×</strong> faster than <code>tsrs</code> emitting <code>.d.ts</code> on upstream TypeScript API modules (<strong>${up.engines.tsb.wallMs} ms</strong>).`,
       };
     },
     inMemory: (suite) => ({
@@ -588,16 +653,21 @@
   };
 
   function initBenchmarks() {
-    let activeSuite = "builds";
+    let activeSuite = "realworld";
     let activeMetric = "wallMs";
+    let showAllRealworld = false;
 
     const suiteTabs = document.querySelectorAll("#bench-tabs [role='tab']");
     const metricBtns = document.querySelectorAll("#metric-switch button");
     const metricSwitch = document.getElementById("metric-switch");
+    const cpuBtn = document.querySelector('#metric-switch button[data-metric="cpuMs"]');
     const legendEl = document.getElementById("chart-legend");
     const rowsEl = document.getElementById("chart-rows");
     const stampValEl = document.getElementById("bench-stamp-val");
     const stampCopyEl = document.getElementById("bench-stamp-copy");
+    const metaNoteEl = document.getElementById("bench-meta-note");
+    const moreWrap = document.getElementById("chart-more-wrap");
+    const moreBtn = document.getElementById("chart-more-btn");
 
     let hasRenderedOnce = false;
 
@@ -606,8 +676,27 @@
       if (!suite || !rowsEl) return;
 
       const isInMem = activeSuite === "inMemory";
+      const isRealworld = activeSuite === "realworld";
+
       if (metricSwitch) metricSwitch.style.display = isInMem ? "none" : "inline-flex";
+      if (cpuBtn) cpuBtn.style.display = isRealworld ? "none" : "";
+      if (isRealworld && activeMetric === "cpuMs") {
+        activeMetric = "wallMs";
+        metricBtns.forEach((b) =>
+          b.setAttribute("aria-pressed", String(b.dataset.metric === activeMetric))
+        );
+      }
+
       const metric = isInMem ? "wallMs" : activeMetric;
+      const metricKey = metric === "cpuMs" ? "cpu" : metric === "rssMiB" ? "rss" : "wall";
+
+      if (metaNoteEl) {
+        metaNoteEl.innerHTML = isRealworld
+          ? `Apple M5 Pro · 5 warm rounds · unmodified <code>tsconfig.json</code> · cold check (<code>--incremental false</code>) · 0 crashes · 17/17 injected <code>TS2322</code> fault checks passing.`
+          : isInMem
+            ? `Apple M5 Pro · 40 warm samples · parity-verified traces before every timed pass.`
+            : `Apple M5 Pro · 20 rounds · strict 4-way <code>--listFiles</code> / SHA-256 input &amp; output parity across <code>tsb</code>, <code>tsgo</code> 7.1.2, <code>tsrs</code> 7.1.0, and <code>tsrs-fast</code>.`;
+      }
 
       // Update rail stamp with rolling transition
       const hl = SUITE_HEADLINES[activeSuite](suite, metric);
@@ -620,40 +709,63 @@
       }
       if (stampCopyEl) stampCopyEl.innerHTML = hl.copy;
 
-      // Detect engines present in this suite
       const engOrder = [];
       for (const r of suite.rows) {
         for (const k of Object.keys(r.engines || {})) {
           if (!engOrder.includes(k)) engOrder.push(k);
         }
       }
-      // Keep tsb first
-      engOrder.sort((a, b) => (a === "tsb" ? -1 : b === "tsb" ? 1 : a.localeCompare(b)));
+      engOrder.sort((a, b) => engineInfo(a).order - engineInfo(b).order);
 
       if (legendEl) {
-        legendEl.innerHTML = engOrder
-          .map((e) => {
-            const info = engineInfo(e);
-            return `<span class="legend-item"><i class="legend-dot" style="background:${info.color}"></i>${info.label}</span>`;
-          })
-          .join("") + `<span class="legend-item" style="color:var(--ink-3);margin-left:auto">lower is better</span>`;
+        legendEl.innerHTML =
+          engOrder
+            .map((e) => {
+              const info = engineInfo(e);
+              return `<span class="legend-item"><i class="legend-dot" style="background:${info.color}"></i>${info.label}</span>`;
+            })
+            .join("") +
+          `<span class="legend-item" style="color:var(--ink-3);margin-left:auto">lower is better</span>`;
       }
 
-      rowsEl.innerHTML = suite.rows
+      const visibleRows =
+        isRealworld && !showAllRealworld ? suite.rows.slice(0, 10) : suite.rows;
+
+      if (moreWrap && moreBtn) {
+        moreWrap.hidden = !isRealworld || suite.rows.length <= 10;
+        moreBtn.textContent = showAllRealworld
+          ? "show top 10 repos"
+          : `show all ${suite.rows.length} pinned repos`;
+      }
+
+      rowsEl.innerHTML = visibleRows
         .map((row) => {
           const vals = engOrder
             .map((e) => row.engines[e]?.[metric])
             .filter((v) => typeof v === "number");
           const maxVal = Math.max(...vals, 0.0001);
 
-          const ratioVal =
-            metric === "cpuMs"
-              ? row.speedupCpu
-              : metric === "rssMiB"
-                ? row.rssRatio
-                : row.speedupWall;
-          const ratioSuffix =
-            metric === "rssMiB" ? "× less RAM" : metric === "cpuMs" ? "× less CPU" : "× faster";
+          const tsgoRatio = row.ratios?.tsgo?.[metricKey];
+          const tsrsRatio = row.ratios?.tsrs?.[metricKey];
+          const suffix =
+            metric === "rssMiB" ? "× less RAM" : metric === "cpuMs" ? "× less CPU" : "×";
+
+          const ratioBadges = [];
+          if (typeof tsgoRatio === "number") {
+            const cls = tsgoRatio >= 1 ? "chart-row-ratio" : "chart-row-ratio chart-row-ratio-dim";
+            ratioBadges.push(
+              `<span class="${cls}">${formatRatio(tsgoRatio)}${suffix} vs tsgo</span>`
+            );
+          }
+          if (typeof tsrsRatio === "number") {
+            const cls =
+              tsrsRatio >= 1
+                ? "chart-row-ratio-sec"
+                : "chart-row-ratio-sec chart-row-ratio-dim";
+            ratioBadges.push(
+              `<span class="${cls}">${formatRatio(tsrsRatio)}${suffix} vs tsrs</span>`
+            );
+          }
 
           const barsHtml = engOrder
             .map((eng) => {
@@ -674,11 +786,19 @@
             })
             .join("");
 
+          const subNote =
+            row.note && row.note !== "check + fault PASS"
+              ? `<span class="chart-row-sub">${row.note}</span>`
+              : "";
+
           return `
             <div class="chart-row">
               <div class="chart-row-head">
-                <span class="chart-row-label">${row.label}</span>
-                ${ratioVal ? `<span class="chart-row-ratio">${ratioVal}${ratioSuffix}</span>` : ""}
+                <div class="chart-row-title">
+                  <span class="chart-row-label">${row.label}</span>
+                  ${subNote}
+                </div>
+                <div class="chart-row-ratios">${ratioBadges.join("")}</div>
               </div>
               <div class="bar-stack">${barsHtml}</div>
             </div>`;
@@ -713,19 +833,25 @@
       });
     });
 
+    moreBtn?.addEventListener("click", () => {
+      AudioEngine.playTick();
+      showAllRealworld = !showAllRealworld;
+      render();
+    });
+
     render();
   }
 
   // =========================================================================
-  // 5. Memory / Zero GC Pillar Visualizer
+  // 5. Memory / Zero GC 4-Engine Pillar Visualizer
   // =========================================================================
   function initMemoryBlocks() {
     const container = document.getElementById("mem-blocks");
     if (!container) return;
 
-    const b512 = DATA.benchmarks.builds?.rows.find((r) => r.modules === 512);
-    const e512 = DATA.benchmarks.edit?.rows.find((r) => r.modules === 512);
-    const u512 = DATA.benchmarks.unchanged?.rows.find((r) => r.modules === 512);
+    const b512 = DATA.benchmarks.builds?.rows.find((r) => r.id === "app-512");
+    const e512 = DATA.benchmarks.edit?.rows.find((r) => r.id === "app-512");
+    const u512 = DATA.benchmarks.unchanged?.rows.find((r) => r.id === "app-512");
 
     const cards = [
       { title: "512-mod fresh", row: b512 },
@@ -733,37 +859,48 @@
       { title: "512-mod unchanged", row: u512 },
     ].filter((c) => c.row);
 
+    const engs = ["tsb", "tsrs", "tsrs-fast", "tsgo"];
+    const shortLbl = { tsb: "tsb", tsrs: "tsrs", "tsrs-fast": "fast", tsgo: "tsgo" };
+
     const globalMax = Math.max(
-      ...cards.flatMap((c) => [c.row.engines.tsb.rssMiB, c.row.engines.tsgo.rssMiB]),
+      ...cards.flatMap((c) =>
+        engs.map((e) => c.row.engines[e]?.rssMiB || 0)
+      ),
       90
     );
 
     container.innerHTML = cards
       .map(({ title, row }) => {
-        const tsb = row.engines.tsb.rssMiB;
-        const tsgo = row.engines.tsgo.rssMiB;
-        const tsbH = Math.max(8, (tsb / globalMax) * 100);
-        const tsgoH = Math.max(8, (tsgo / globalMax) * 100);
+        const colsHtml = engs
+          .map((e) => {
+            const val = row.engines[e]?.rssMiB;
+            if (typeof val !== "number") return "";
+            const h = Math.max(7, (val / globalMax) * 100);
+            const cls = engineInfo(e).cls;
+            return `
+              <div class="mem-col">
+                <span class="mem-num">${val.toFixed(1)}</span>
+                <div class="mem-pillar mem-pillar-${cls}" style="height:${h.toFixed(1)}%"></div>
+              </div>`;
+          })
+          .join("");
+
+        const footHtml = engs
+          .map((e) =>
+            e === "tsb"
+              ? `<span style="color:var(--ink-1)">${shortLbl[e]}</span>`
+              : `<span>${shortLbl[e]}</span>`
+          )
+          .join("");
+
         return `
           <div class="mem-card">
             <div class="mem-card-title">
               <span>${title}</span>
-              <span class="mem-ratio">${row.rssRatio}×</span>
+              <span class="mem-ratio">${formatRatio(row.ratios.tsgo.rss)}×</span>
             </div>
-            <div class="mem-visual">
-              <div class="mem-col">
-                <span class="mem-num">${tsb.toFixed(1)}</span>
-                <div class="mem-pillar mem-pillar-tsb" style="height:${tsbH.toFixed(1)}%"></div>
-              </div>
-              <div class="mem-col">
-                <span class="mem-num">${tsgo.toFixed(1)}</span>
-                <div class="mem-pillar mem-pillar-tsgo" style="height:${tsgoH.toFixed(1)}%"></div>
-              </div>
-            </div>
-            <div class="mem-foot">
-              <span style="color:var(--ink-1)">tsb (MiB)</span>
-              <span>tsgo (MiB)</span>
-            </div>
+            <div class="mem-visual">${colsHtml}</div>
+            <div class="mem-foot">${footHtml}</div>
           </div>`;
       })
       .join("");
@@ -869,7 +1006,7 @@
         `  <span class="t-dim">42</span>  const port: number = env.PORT`,
         `  <span class="t-dim">  </span>                     <span class="t-red">~~~~~~~~</span>`,
         ``,
-        `<span class="t-dim">Checked 128 modules + indexed ES2015/DOM libs in</span> <span class="t-ok">16.1 ms</span> <span class="t-dim">(peak RSS 18.9 MiB)</span>`,
+        `<span class="t-dim">Checked 128 modules + indexed ES2015/DOM libs in</span> <span class="t-ok">5.4 ms</span> <span class="t-dim">(tsrs: 10.6 ms · tsgo: 21.3 ms)</span>`,
         `<span class="t-red">Found 1 error.</span>`,
       ],
     },
@@ -877,11 +1014,11 @@
       title: "~/monorepo — tsb -b",
       lines: [
         `<span class="t-prompt">$</span> tsb -b packages/core packages/api packages/web`,
-        `<span class="t-dim">[wave 1/3]</span> building <strong>packages/core</strong> <span class="t-dim">(64 modules)</span> .............. <span class="t-ok">11.4 ms</span>`,
-        `<span class="t-dim">[wave 2/3]</span> building <strong>packages/api</strong> + <strong>packages/shared</strong> (parallel) .. <span class="t-ok">14.2 ms</span>`,
-        `<span class="t-dim">[wave 3/3]</span> building <strong>packages/web</strong> <span class="t-dim">(180 modules, TSX)</span> ......... <span class="t-ok">19.8 ms</span>`,
+        `<span class="t-dim">[wave 1/3]</span> building <strong>core</strong> + <strong>schema</strong> (parallel) ............ <span class="t-ok">9.8 ms</span>`,
+        `<span class="t-dim">[wave 2/3]</span> building <strong>api</strong> + <strong>client</strong> (in-memory .d.ts) ..... <span class="t-ok">12.4 ms</span>`,
+        `<span class="t-dim">[wave 3/3]</span> building <strong>web</strong> + <strong>12 leaf packages</strong> .............. <span class="t-ok">14.7 ms</span>`,
         ``,
-        `<span class="t-ok">Solution build complete in 45.4 ms.</span> <span class="t-dim">0 errors · 3 .tsbuildinfo caches updated</span>`,
+        `<span class="t-ok">16-package solution build complete in 36.9 ms.</span> <span class="t-dim">(tsrs: 53.9 ms · tsgo: 66.5 ms)</span>`,
       ],
     },
     watch: {
@@ -889,11 +1026,11 @@
       lines: [
         `<span class="t-prompt">$</span> tsb -w -p tsconfig.json`,
         `<span class="t-dim">[20:14:02]</span> Starting native FSEvents watcher (512 modules)...`,
-        `<span class="t-dim">[20:14:02]</span> Initial build complete in <span class="t-ok">53.7 ms</span> <span class="t-dim">(0 errors)</span>`,
+        `<span class="t-dim">[20:14:02]</span> Initial build complete in <span class="t-ok">51.1 ms</span> <span class="t-dim">(0 errors)</span>`,
         ``,
         `<span class="t-dim">[20:14:09]</span> File change detected: <span class="t-cyan">src/leaf_419.ts</span>`,
         `<span class="t-dim">[20:14:09]</span> Public declaration summary unchanged — reusing 511 cached modules`,
-        `<span class="t-dim">[20:14:09]</span> Incremental rebuild complete in <span class="t-ok">11.2 ms</span> <span class="t-dim">(RSS 15.5 MiB · 0 errors)</span>`,
+        `<span class="t-dim">[20:14:09]</span> Incremental rebuild complete in <span class="t-ok">6.4 ms</span> <span class="t-dim">(tsrs: 15.7 ms · tsgo: 29.4 ms)</span>`,
       ],
     },
     emit: {
@@ -905,7 +1042,7 @@
         `<span class="t-dim">emit</span> dist/index.d.ts        <span class="t-dim">1.9 KiB</span>`,
         `<span class="t-dim">emit</span> dist/index.d.ts.map    <span class="t-dim">2.1 KiB</span>`,
         ``,
-        `<span class="t-ok">Built 4 strict ES2022 declaration modules in 14.6 ms</span> <span class="t-dim">(tsgo: 21.1 ms)</span>`,
+        `<span class="t-ok">Built upstream TypeScript API declarations in 6.6 ms</span> <span class="t-dim">(tsrs: 13.0 ms · tsgo: 21.5 ms)</span>`,
       ],
     },
     rsp: {
@@ -915,7 +1052,7 @@
         `<span class="t-dim">-p tsconfig.ci.json --strict --isolatedDeclarations --noEmitOnError</span>`,
         `<span class="t-prompt">$</span> tsb @args.rsp`,
         `<span class="t-dim">Expanded response file: 5 flags · 512 roots · skipLibCheck=true</span>`,
-        `<span class="t-ok">0 errors in 7.8 ms</span> <span class="t-dim">(warm unchanged · 9.9 MiB peak RSS)</span>`,
+        `<span class="t-ok">0 errors in 3.3 ms</span> <span class="t-dim">(warm unchanged · 7.4 MiB peak RSS vs 75.5 MiB tsgo)</span>`,
       ],
     },
   };
@@ -1110,29 +1247,40 @@ priv fn valid_library_index(data: [u8], text: str) -> bool {
   // =========================================================================
   function initScoreboard() {
     const list = document.getElementById("score-list");
-    if (!list) return;
+    if (list) {
+      list.innerHTML = (DATA.conformance || [])
+        .map((item) => {
+          const pct = item.total > 0 ? (item.passed / item.total) * 100 : 0;
+          const full = item.passed === item.total && item.total > 0;
+          const pctStr = full ? "100%" : `${pct.toFixed(1)}%`;
+          return `
+            <div class="score-row">
+              <div class="score-head">
+                <span class="score-area">${item.area}</span>
+                <span class="score-nums">
+                  ${item.passed.toLocaleString()} / ${item.total.toLocaleString()}
+                  <span class="${full ? "score-pct-full" : ""}">(${pctStr})</span>
+                </span>
+              </div>
+              <div class="score-track">
+                <div class="score-fill ${full ? "" : "score-fill-wip"}" style="width:${Math.max(pct, item.passed > 0 ? 2 : 0).toFixed(1)}%"></div>
+              </div>
+              <div class="score-note">${item.note}</div>
+            </div>`;
+        })
+        .join("");
+    }
 
-    list.innerHTML = (DATA.conformance || [])
-      .map((item) => {
-        const pct = item.total > 0 ? (item.passed / item.total) * 100 : 0;
-        const full = item.passed === item.total && item.total > 0;
-        const pctStr = full ? "100%" : `${pct.toFixed(1)}%`;
-        return `
-          <div class="score-row">
-            <div class="score-head">
-              <span class="score-area">${item.area}</span>
-              <span class="score-nums">
-                ${item.passed.toLocaleString()} / ${item.total.toLocaleString()}
-                <span class="${full ? "score-pct-full" : ""}">(${pctStr})</span>
-              </span>
-            </div>
-            <div class="score-track">
-              <div class="score-fill ${full ? "" : "score-fill-wip"}" style="width:${Math.max(pct, item.passed > 0 ? 2 : 0).toFixed(1)}%"></div>
-            </div>
-            <div class="score-note">${item.note}</div>
-          </div>`;
-      })
-      .join("");
+    const pills = document.getElementById("repo-pills");
+    const rw = DATA.benchmarks.realworld;
+    if (pills && rw?.rows?.length) {
+      pills.innerHTML = rw.rows
+        .map(
+          (r) =>
+            `<span class="repo-pill"><span>${r.label}</span><span class="repo-pill-x">${formatRatio(r.speedupWall)}×</span></span>`
+        )
+        .join("");
+    }
   }
 
   // =========================================================================
@@ -1457,7 +1605,7 @@ priv fn valid_library_index(data: [u8], text: str) -> bool {
       if (metricTarget && !e.shiftKey) {
         const btn = document.querySelector(`#metric-switch button[data-metric="${metricTarget}"]`);
         const sw = document.getElementById("metric-switch");
-        if (btn && sw && sw.style.display !== "none") {
+        if (btn && sw && sw.style.display !== "none" && btn.style.display !== "none") {
           e.preventDefault();
           btn.click();
           const benchIdx = sections.findIndex((s) => s.id === "bench");
