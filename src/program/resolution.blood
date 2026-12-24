@@ -11,22 +11,48 @@ pub struct ModuleRequest {
     pub path_reference: bool = false
 }
 
+priv fn dts_first_paths(base: str, jsx: bool) -> Vec<str> {
+    if ts_source(base) { return [base.clone()] }
+    if base.ends_with(".js") || (jsx && base.ends_with(".jsx")) {
+        let ext: u64 = if base.ends_with(".jsx") { 4 } else { 3 }
+        let stem = base[0..base.len()-ext]
+        return if jsx { ["$stem.d.ts", "$stem.ts", "$stem.tsx"] } else { ["$stem.d.ts", "$stem.ts"] }
+    }
+    if base.ends_with(".mjs") || base.ends_with(".cjs") {
+        let stem = base[0..base.len()-4]
+        let ext = if base.ends_with(".mjs") { "mts" } else { "cts" }
+        return ["$stem.d.$ext", "$stem.$ext"]
+    }
+    if jsx && base.ends_with(".tsx") { return [base.clone()] }
+    let index = std.path.join(base, "index")
+    if jsx {
+        ["$base.d.ts", "$index.d.ts", "$base.ts", "$base.tsx", "$index.ts", "$index.tsx"]
+    } else {
+        ["$base.d.ts", "$index.d.ts", "$base.ts", "$index.ts"]
+    }
+}
+
 priv fn module_candidates(path: str, specifier: str, options: ResolutionOptions) -> Vec<str> {
     if !specifier.starts_with("./") && !specifier.starts_with("../") && !specifier.starts_with("/") &&
         specifier != "." && specifier != ".." { return [] }
     let dir = std.path.parent(path) ?? "."
     let base = project_path(dir, specifier)
-    let paths = module_paths(base)
-    if options.jsx && !ts_source(base) {
-        if base.ends_with(".tsx") { paths = [base.clone()] }
-        else if base.ends_with(".js") || base.ends_with(".jsx") {
-            let ext: u64 = if base.ends_with(".jsx") { 4 } else { 3 }
-            let stem = base[0..base.len()-ext]
-            paths = ["$stem.ts", "$stem.tsx", "$stem.d.ts"]
-        } else if !javascript_source(base) {
-            let index = std.path.join(base, "index")
-            paths = ["$base.ts", "$base.tsx", "$base.d.ts", "$index.ts", "$index.tsx", "$index.d.ts"]
+    let paths = if declaration_file(path) && path.contains("/node_modules/") {
+        dts_first_paths(base, options.jsx)
+    } else {
+        let p = module_paths(base)
+        if options.jsx && !ts_source(base) {
+            if base.ends_with(".tsx") { p = [base.clone()] }
+            else if base.ends_with(".js") || base.ends_with(".jsx") {
+                let ext: u64 = if base.ends_with(".jsx") { 4 } else { 3 }
+                let stem = base[0..base.len()-ext]
+                p = ["$stem.ts", "$stem.tsx", "$stem.d.ts"]
+            } else if !javascript_source(base) {
+                let index = std.path.join(base, "index")
+                p = ["$base.ts", "$base.tsx", "$base.d.ts", "$index.ts", "$index.tsx", "$index.d.ts"]
+            }
         }
+        move p
     }
     if options.allow_js && !ts_source(base) {
         if javascript_source(base) { paths.push(base.clone()) }
@@ -78,10 +104,10 @@ priv fn module_requests(path: str, text: str, root: Node, options: ResolutionOpt
     move requests
 }
 
-priv fn read_manifest(mut program: Program, dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    if !program.searched.insert(dir.clone()) { return }
+priv fn read_manifest(mut program: Program, dir: str) needs { std.sys.Fs } {
+    if program.searched.contains(dir) { return }
+    program.searched.insert(dir.clone())
     let path = std.path.join(dir, "package.json")
-    if !std.sys.Fs.exists(path)? { return }
     let json = std.sys.Fs.read_text(path) ?? { return }
     add_package_json(mut program, path, move json) ?? { return }
 }
@@ -90,6 +116,33 @@ priv struct ProbeCache {
     files: Map<str,bool> = Map.new()
     dirs: Map<str,bool> = Map.new()
     anchors: Map<str,str> = Map.new()
+    nm_ancestors: Map<str,Vec<str>> = Map.new()
+    canon_targets: Map<str,str> = Map.new()
+}
+
+priv fn dedup_symlink_target(move target: str, preserve_symlinks: bool, mut probes: ProbeCache) -> str needs { std.sys.Fs } {
+    if preserve_symlinks || target.is_empty() || !target.contains("/node_modules/") { return move target }
+    let .Ok(canon) = (try std.sys.Fs.resolve(target)) else { return move target }
+    if probes.canon_targets.lookup(canon) is .Some(existing) { return move existing }
+    probes.canon_targets.insert(move canon, target.clone())
+    move target
+}
+
+priv fn node_modules_ancestors(anchor: str, mut probes: ProbeCache) -> Vec<str> needs { std.sys.Fs } {
+    if probes.nm_ancestors.lookup(anchor) is .Some(hit) { return move hit }
+    let out: Vec<str> = []
+    let cur = anchor.clone()
+    loop {
+        if (std.path.file_name(cur) ?? "") != "node_modules" {
+            let nm = std.path.join(cur, "node_modules")
+            if dir_exists_cached(nm, mut probes) { out.push(cur.clone()) }
+        }
+        let parent = std.path.parent(cur) ?? ""
+        if parent.is_empty() || parent == cur { break }
+        cur = move parent
+    }
+    probes.nm_ancestors.insert(anchor.clone(), out.clone())
+    move out
 }
 
 priv fn dir_exists_cached(dir: str, mut probes: ProbeCache) -> bool needs { std.sys.Fs } {
@@ -136,21 +189,41 @@ priv fn resolution_anchor(dir: str, mut probes: ProbeCache) -> str needs { std.s
 
 // Resolve bare specifiers against the nearest containing package and
 // node_modules directories. Both hits and misses are local to this build.
-priv fn collect_manifests(mut program: Program, file: str, spec: str, mut probes: ProbeCache) needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn collect_manifests_at(mut program: Program, file: str, spec: str, nm_dirs: [str], mut probes: ProbeCache) needs { std.sys.Fs } {
     let .Some(pkg) = split_package(spec) else { return }
-    for dir in ancestor_dirs(file) {
-        read_manifest(mut program, dir)?
-        if spec.starts_with("#") { continue }
-        let nm = std.path.join(dir, "node_modules")
-        if !dir_exists_cached(nm, mut probes) { continue }
-        read_manifest(mut program, package_root(dir, pkg.name))?
-        read_manifest(mut program, package_root(dir, "@types/${pkg.types}"))?
+    let cur = std.path.parent(file) ?? "."
+    loop {
+        if (std.path.file_name(cur) ?? "") != "node_modules" {
+            read_manifest(mut program, cur)
+            if program.manifests.contains(cur) { break }
+        }
+        let parent = std.path.parent(cur) ?? ""
+        if parent.is_empty() || parent == cur { break }
+        cur = move parent
+    }
+    if spec.starts_with("#") { return }
+    for dir in nm_dirs {
+        let pkg_dir = package_root(dir, pkg.name)
+        if !program.searched.contains(pkg_dir) && dir_exists_cached(pkg_dir, mut probes) {
+            read_manifest(mut program, pkg_dir)
+        }
+        let types_dir = package_root(dir, "@types/${pkg.types}")
+        if !program.searched.contains(types_dir) && dir_exists_cached(types_dir, mut probes) {
+            read_manifest(mut program, types_dir)
+        }
     }
 }
 
-priv fn package_paths(request: ModuleRequest, file: SourceFile, program: Program) -> Vec<str> {
+priv fn collect_manifests(mut program: Program, file: str, spec: str, mut probes: ProbeCache) needs { std.sys.Fs } {
+    let dir = std.path.parent(file) ?? "."
+    let anchor = resolution_anchor(dir, mut probes)
+    let nm_dirs = node_modules_ancestors(anchor, mut probes)
+    collect_manifests_at(mut program, file, spec, nm_dirs.view_of(), mut probes)
+}
+
+priv fn package_paths_known(request: ModuleRequest, file: SourceFile, program: Program, known_dirs: Map<str,bool>, nm_dirs: [str], use_nm_dirs: bool) -> Vec<str> {
     if !request.candidates.is_empty() { return [] }
-    let packages = package_candidates(file.path, request.name, program.manifests, request.require_mode, program.resolution) ?? []
+    let packages = package_candidates_known(file.path, request.name, program.manifests, request.require_mode, program.resolution, known_dirs, nm_dirs, use_nm_dirs) ?? []
     if program.resolution.paths.is_empty() {
         redirect_candidates(mut packages, program.resolution)
         return move packages
@@ -161,9 +234,13 @@ priv fn package_paths(request: ModuleRequest, file: SourceFile, program: Program
     move choices
 }
 
-priv fn read_nearest_manifest(mut program: Program, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn package_paths(request: ModuleRequest, file: SourceFile, program: Program) -> Vec<str> {
+    package_paths_known(request, file, program, Map.new(), [], false)
+}
+
+priv fn read_nearest_manifest(mut program: Program, path: str) needs { std.sys.Fs } {
     for dir in ancestor_dirs(path) {
-        read_manifest(mut program, dir)?
+        read_manifest(mut program, dir)
         if program.manifests.contains(dir) { break }
     }
 }
@@ -297,15 +374,15 @@ priv fn probe_candidates_only(candidates: [str]) -> (str, Vec<str>) needs { std.
 // path for linking, while virtual programs can still receive new sources
 // and manifests between checks.
 priv fn missing_sources(mut program: Program, index: u64, mut cache: Map<str,str>, mut probes: ProbeCache, mut deferred_relative: Vec<(u64,u64)>) -> Vec<str>
-    needs { std.sys.Fs } fails { std.sys.IoError } {
+    needs { std.sys.Fs } {
     let missing: Vec<str> = []
     let path = program.files[index].path.clone()
     if !program.files[index].library && (program.resolution.mode == "node16" || program.resolution.mode == "nodenext") {
-        read_nearest_manifest(mut program, path)?
+        read_nearest_manifest(mut program, path)
     }
     if !program.files[index].library && jsx_source(path) && !program.resolution.jsx_runtime.is_empty() {
         let rt = program.resolution.jsx_runtime.clone()
-        collect_manifests(mut program, path, rt, mut probes)?
+        collect_manifests(mut program, path, rt, mut probes)
         let rt_candidates = package_candidates(path, rt, program.manifests, .None, program.resolution) ?? []
         let rt_target = disk_target(program.paths, rt_candidates, program.track_probes, mut program.absent, mut probes, program.virtual_files)
         if !rt_target.is_empty() && !program.paths.contains(rt_target) { missing.push(move rt_target) }
@@ -318,6 +395,7 @@ priv fn missing_sources(mut program: Program, index: u64, mut cache: Map<str,str
         if program.files[index].requests[i].candidates.is_empty() {
             if anchor.is_empty() { anchor = resolution_anchor(dir, mut probes) }
             let spec = program.files[index].requests[i].name.clone()
+            if spec.starts_with("node:") && program.resolution.paths.is_empty() { continue }
             let req_mode = if program.files[index].requests[i].require_mode is .Some(m) { m }
                 else if path.ends_with(".cts") || path.ends_with(".cjs") { true }
                 else if path.ends_with(".mts") || path.ends_with(".mjs") { false }
@@ -327,10 +405,12 @@ priv fn missing_sources(mut program: Program, index: u64, mut cache: Map<str,str
             let key = "$mode\0$anchor\0$spec"
             if cache.lookup(key) is .Some(prior) { target = move prior }
             else {
-                collect_manifests(mut program, path, spec, mut probes)?
+                let nm_dirs = node_modules_ancestors(anchor, mut probes)
+                collect_manifests_at(mut program, path, spec, nm_dirs.view_of(), mut probes)
                 let file = program.files[index]
-                let packages = package_paths(file.requests[i], file, program)
+                let packages = package_paths_known(file.requests[i], file, program, probes.dirs, nm_dirs.view_of(), true)
                 target = disk_target(program.paths, packages, program.track_probes, mut program.absent, mut probes, program.virtual_files)
+                target = dedup_symlink_target(move target, program.resolution.preserve_symlinks, mut probes)
                 cache.insert(move key, target.clone())
             }
             if !target.is_empty() { program.files[index].requests[i].candidates.push(target.clone()) }
