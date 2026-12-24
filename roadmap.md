@@ -34,7 +34,7 @@ Shipped and gated by `make verify` in CI (`linux-x64`, `linux-arm64`, `darwin-ar
 | --- | ---: | ---: | --- |
 | Blood unit, property & guarded native | 392/392 | 0 | 13 Tape properties × 1,024 seeds, 379 guarded release tests, 0 lint / 0 bandage findings |
 | Scanner, parser, JSX parser, binder | 2,450/2,450 | 0 | Focused lexical, syntax, TSX, and local symbol suites |
-| Full corpus front end (`make corpus`) | 12,484/13,213 | 716 fixtures | Parse + bind across 17,469 virtual files (`16,670` matched both; 0 failures) |
+| Full corpus front end (`make corpus`) | 12,486/13,213 | 714 fixtures | Parse + bind across 17,469 virtual files (`16,673` matched both; 0 failures) |
 | Type checker (`make checker`) | 696/845 | 149 configs | `conformance/types` diagnostics + named-variable types (0 incomplete) |
 | Semantic suites (`make semantics`) | 1,067/1,156 | 89 configs | `classes`, `controlFlow`, `interfaces` (69/69), `enums` (14/14), `internalModules` (77/77), `async` (185/185), `generators` (18/18); `referenceOnly` options = 0 |
 | Exact diagnostic parity (`make diagnostics`) | 21/21 | 0 | Exact error codes, spans, ordering, message wording, and `relatedInformation` chains vs `tsgo` |
@@ -99,7 +99,7 @@ fault checks passing):
 - [x] **Type checker burn-down** (`tests/checker.mjs`): Improved from
   `688/845` → `696/845` (+8 configs, 0 incomplete).
 - [ ] **Remaining suite closure**: Burn down the remaining 149 `checker.mjs`
-  configs, 89 `semantics.mjs` configs, and 716 `corpus.mjs` front-end fixtures.
+  configs, 89 `semantics.mjs` configs, and 714 `corpus.mjs` front-end fixtures.
 
 ## 2. Full TypeScript 7.1.2 corpus semantic coverage
 
