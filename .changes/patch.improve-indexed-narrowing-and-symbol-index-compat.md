@@ -1,0 +1,1 @@
+Fix false-positive type-checking errors across deferred indexed access types (`T[K]`, `Obj[K]`), `symbol` index signatures, property and optional-chain narrowing, discriminated union tags containing `any`, overload predicate callback filtering, and explicit `never`-returning calls.

@@ -512,7 +512,8 @@ priv fn check_statement_type(mut c: Checker, n: Node) {
     if n.kind == .InterfaceDeclaration && !c.standard && !c.skip_declaration_checks {
         check_interface_heritage(mut c, n)
     }
-    if is_named_type(n.kind) { return }
+    if is_named_type(n.kind) { c.last_stmt_never = false; return }
+    c.last_stmt_never = false
     match n.kind {
         .NamespaceExportDeclaration | .EmptyStatement | .EndOfFile | .DebuggerStatement => {},
         .BreakStatement => {
@@ -560,9 +561,18 @@ priv fn check_statement_type(mut c: Checker, n: Node) {
             }
         },
         .ExpressionStatement => {
+            c.last_stmt_never = false
             for expr in n.children {
                 if is_modifier(expr.kind) { continue }
-                discard_expression(mut c, expr)
+                c.last_call_explicit_never = false
+                let expr_ty = discard_expression(mut c, expr)
+                let unwrapped: view Node = expr
+                while unwrapped.kind == .ParenthesizedExpression && !unwrapped.children.is_empty() {
+                    unwrapped = unwrapped.children[0]
+                }
+                if unwrapped.kind == .CallExpression && expr_ty == NEVER && c.last_call_explicit_never {
+                    c.last_stmt_never = true
+                }
                 if expr.kind == .CallExpression && c.predicates.lookup(expr.start) is .Some(guard_info) && guard_info.asserts {
                     if predicate_subject(expr, guard_info.argument) is .Some(key) {
                         if guard_info.ty == BAD { narrow(mut c, key, true) }
@@ -573,6 +583,7 @@ priv fn check_statement_type(mut c: Checker, n: Node) {
             }
         },
         .ThrowStatement => {
+            c.last_stmt_never = true
             for expr in n.children {
                 if is_modifier(expr.kind) { continue }
                 infer(mut c, expr, BAD)
@@ -591,14 +602,15 @@ priv fn check_statement_type(mut c: Checker, n: Node) {
                     problem(mut c, n.children[0], 7028, "Unused label.")
                 }
             }
+            c.last_stmt_never = false
         },
-        .TryStatement => check_try(mut c, n),
-        .SwitchStatement => check_switch(mut c, n),
-        .IfStatement => check_if(mut c, n),
-        .ForInStatement | .ForOfStatement => check_iteration(mut c, n),
-        .ForStatement => check_for(mut c, n),
-        .WhileStatement => check_while(mut c, n),
-        .DoStatement => check_do(mut c, n),
+        .TryStatement => { check_try(mut c, n); c.last_stmt_never = false },
+        .SwitchStatement => { check_switch(mut c, n); c.last_stmt_never = false },
+        .IfStatement => { check_if(mut c, n); c.last_stmt_never = false },
+        .ForInStatement | .ForOfStatement => { check_iteration(mut c, n); c.last_stmt_never = false },
+        .ForStatement => { check_for(mut c, n); c.last_stmt_never = false },
+        .WhileStatement => { check_while(mut c, n); c.last_stmt_never = false },
+        .DoStatement => { check_do(mut c, n); c.last_stmt_never = false },
         .WithStatement => {
             c.errors.push(Diagnostic {
                 code: 2410,
@@ -614,6 +626,7 @@ priv fn check_statement_type(mut c: Checker, n: Node) {
                 c.in_with = old_with
                 truncate_errors(mut c, err_mark)
             }
+            c.last_stmt_never = false
         },
         .ImportEqualsDeclaration => check_internal_alias(mut c, n),
         .ImportDeclaration | .ExportDeclaration | .JSImportDeclaration => {
@@ -975,6 +988,22 @@ priv fn branches_out(n: Node) -> bool {
     if n.kind is .ThrowStatement | .ReturnStatement | .BreakStatement | .ContinueStatement { return true }
     if n.kind == .LabeledStatement && n.children.len() >= 2 { return branches_out(n.children[1]) }
     if n.kind == .Block && !n.children.is_empty() { return branches_out(n.children[n.children.len() - 1]) }
+    if n.kind == .TryStatement && !n.children.is_empty() {
+        let try_exits = branches_out(n.children[0])
+        let has_catch = false
+        let catch_exits = false
+        let finally_exits = false
+        for i in 1..n.children.len() {
+            let ch = n.children[i]
+            if ch.kind == .CatchClause {
+                has_catch = true
+                if !ch.children.is_empty() { catch_exits = branches_out(ch.children[ch.children.len() - 1]) }
+            } else if ch.kind == .Block {
+                finally_exits = branches_out(ch)
+            }
+        }
+        return finally_exits || (try_exits && (!has_catch || catch_exits))
+    }
     n.kind == .IfStatement && n.children.len() == 3 && branches_out(n.children[1]) && branches_out(n.children[2])
 }
 
@@ -1148,16 +1177,19 @@ priv fn narrow_identifier_equality(mut c: Checker, left: Node, right: Node, stri
         if tested_ty != UNKNOWN || strict_eq { filter_value(mut c, tested, tag, truth == eq) }
         return
     }
-    if !strict_eq || truth != eq { return }
+    if !strict_eq { return }
     // Strict equality against a typed expression narrows `unknown` to
     // the other operand's type, and narrows unions against unit types
-    // (including `unique symbol` constants).
+    // (including `unique symbol` constants) in both branches.
     let other_ty = if other.kind == .Identifier { value_at(c, symbol_at(c, other)) ?? BAD } else { BAD }
+    if other_ty != BAD && type_at(c, underlying(c, other_ty)).form == .Literal && !nullable(other_ty) {
+        filter_value(mut c, tested, other_ty, truth == eq)
+        return
+    }
+    if truth != eq { return }
     if tested_ty == UNKNOWN && other_ty != BAD && other_ty != ANY && other_ty != UNKNOWN {
         set_value(mut c, tested_sym, other_ty)
         propagate_dependent_narrowing(mut c, tested_sym, other_ty)
-    } else if other_ty != BAD && type_at(c, underlying(c, other_ty)).form == .Literal && !nullable(other_ty) {
-        filter_value(mut c, tested, other_ty, true)
     }
     if other.kind == .Identifier {
         let other_sym = symbol_at(c, other)
@@ -1219,6 +1251,28 @@ priv fn narrow_binary(mut c: Checker, condition_node: Node, truth: bool) {
     }
 }
 
+priv fn narrow_non_nullish(mut c: Checker, expr: Node) {
+    let target = unwrap_target(expr)
+    if target.kind == .Identifier {
+        let id = symbol_at(c, target)
+        let ty = value_at(c, id) ?? BAD
+        let filtered = without_null(mut c, ty)
+        if filtered != ty {
+            set_value(mut c, id, filtered)
+            c.unassigned.remove(id)
+            propagate_dependent_narrowing(mut c, id, filtered)
+        }
+        return
+    }
+    if target.kind is .PropertyAccessExpression | .ElementAccessExpression {
+        if has_child(target, .QuestionDotToken) { narrow_non_nullish(mut c, target.children[0]) }
+        if current_access_type(mut c, target) is .Some((slot, ty)) {
+            let filtered = without_null(mut c, ty)
+            if filtered != ty { set_value(mut c, slot, filtered) }
+        }
+    }
+}
+
 priv fn narrow(mut c: Checker, condition_node: Node, truth: bool) {
     if condition_node.kind == .PrefixUnaryExpression && condition_node.operator == .Not {
         narrow(mut c, condition_node.children[0], !truth)
@@ -1230,14 +1284,15 @@ priv fn narrow(mut c: Checker, condition_node: Node, truth: bool) {
     }
     if condition_node.kind == .PropertyAccessExpression {
         if truth && has_child(condition_node, .QuestionDotToken) {
-            narrow(mut c, condition_node.children[0], true)
+            narrow_non_nullish(mut c, condition_node.children[0])
         }
+        let owner_sym = property_receiver(c, unwrap_target(condition_node.children[0])) ?? 0
+        let before_owner = receiver_type(c, owner_sym)
         narrow_property(mut c, condition_node, truth)
         if !c.property_slots.is_empty() || !truth {
             if current_access_type(mut c, condition_node) is .Some((slot, ty)) {
-                let owner_sym = property_receiver(c, unwrap_target(condition_node.children[0])) ?? 0
                 let owner = receiver_type(c, owner_sym)
-                if type_at(c, owner).form != .Union {
+                if type_at(c, owner).form != .Union || owner == before_owner {
                     let filtered = truth_filter(mut c, ty, truth)
                     if filtered != ty { set_value(mut c, slot, filtered) }
                 }
@@ -1263,10 +1318,22 @@ priv fn narrow(mut c: Checker, condition_node: Node, truth: bool) {
         if truth { c.unassigned.remove(id) }
         if filtered != ty { propagate_dependent_narrowing(mut c, id, filtered) }
     }
-    if condition_node.kind == .CallExpression && c.predicates.lookup(condition_node.start) is .Some(guard_info) {
-        if predicate_subject(condition_node, guard_info.argument) is .Some(key) {
-            if key.kind == .ThisKeyword && truth { refine(mut c, key, guard_info.ty) }
-            else { filter_value(mut c, key, guard_info.ty, truth) }
+    if condition_node.kind == .CallExpression {
+        if truth {
+            let chain: view Node = condition_node
+            loop {
+                if chain.children.is_empty() { break }
+                if has_child(chain, .QuestionDotToken) { narrow_non_nullish(mut c, chain.children[0]) }
+                if chain.children[0].kind is .PropertyAccessExpression | .ElementAccessExpression | .CallExpression {
+                    chain = chain.children[0]
+                } else { break }
+            }
+        }
+        if c.predicates.lookup(condition_node.start) is .Some(guard_info) {
+            if predicate_subject(condition_node, guard_info.argument) is .Some(key) {
+                if key.kind == .ThisKeyword && truth { refine(mut c, key, guard_info.ty) }
+                else { filter_value(mut c, key, guard_info.ty, truth) }
+            }
         }
         return
     }
