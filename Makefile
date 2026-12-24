@@ -98,7 +98,7 @@ bench-repeat: oracle-bin libraries
 	BLOOD="$(BLOOD)" BUILD_PHASE=unchanged node bench/build.mjs
 	BLOOD="$(BLOOD)" BUILD_PHASE=edit node bench/build.mjs
 
-.PHONY: verify-blood verify-bench verify corpus corpus-semantics emit declarations sourcemaps ecosystem fuzz
+.PHONY: verify-blood verify-bench verify corpus corpus-semantics emit declarations sourcemaps ecosystem realworld realworld-ci fuzz
 corpus:
 	BLOOD="$(BLOOD)" node tests/corpus.mjs
 
@@ -116,6 +116,12 @@ sourcemaps: build oracle-bin libraries
 
 ecosystem: build oracle-bin libraries
 	node tests/ecosystem.mjs
+
+realworld: build oracle-bin libraries
+	node tools/realworld.mjs --bin ./tsb --install --fault --markdown
+
+realworld-ci: build oracle-bin libraries
+	node tools/realworld.mjs --bin ./tsb --install --ci --fault --markdown
 
 fuzz: build libraries
 	node tests/fuzz.mjs
