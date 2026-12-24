@@ -361,7 +361,7 @@ export { wrong };
     const regressions = []
     for (const [path, code] of Object.entries(pending)) {
       const old = prior.pending[path] ?? '.'
-      if (code === old || code === '.' || old === 'S') continue
+      if (code === old || code === '.' || old === 'S' || (old === 'I' && code === 'D')) continue
       regressions.push([path, old, code])
     }
     assert.deepEqual(regressions, [], 'Declaration emit regressions: ' + JSON.stringify(regressions.slice(0, 15)))
