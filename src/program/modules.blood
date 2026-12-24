@@ -6,6 +6,7 @@ namespace tsb
 priv struct ModuleTable {
     exports: Map<str,u64> = Map.new()
     targets: Map<u64,u64> = Map.new()
+    ambient_targets: Map<u64,u64> = Map.new()
     stars: Vec<(u64,Span)> = []
 }
 
@@ -18,9 +19,10 @@ priv struct AliasTarget {
 priv struct ModuleLinks {
     aliases: Map<u64,AliasTarget> = Map.new()
     namespaces: Map<u64,u64> = Map.new()
+    ambient_namespaces: Map<u64,u64> = Map.new()
 }
 
-priv fn module_table(c: Checker, file: SourceFile, program: Program, mut state: FileState) -> ModuleTable {
+priv fn module_table(c: Checker, file: SourceFile, program: Program, index: u64, mut state: FileState) -> ModuleTable {
     let table = ModuleTable {}
     let b = file.bindings
     for local_id in symbol_ids(b, scope_exports(b, b.scopes[0])) {
@@ -86,8 +88,14 @@ priv fn module_table(c: Checker, file: SourceFile, program: Program, mut state: 
                 state.errors.push(Diagnostic { code: 5097, span: request.span,
                     message: "An import path can only end with a TypeScript extension when 'allowImportingTsExtensions' is enabled." })
             }
-        } else if request.import_type && c.ambient_modules.lookup(request.name) is .Some(ns) {
-            state.import_types.insert(request.span.start, ns)
+        } else if c.ambient_modules.lookup(request.name) is .Some(ns) {
+            if request.import_type { state.import_types.insert(request.span.start, ns) }
+            else { table.ambient_targets.insert(request.span.start, ns) }
+            if c.ambient_module_files.lookup(ns) is .Some(dep_files) {
+                for dep in dep_files {
+                    if dep != index { state.depends.push(dep) }
+                }
+            }
         } else if !program.resolution.resolve_json && request.name.ends_with(".json") && !request.side_effect {
             state.errors.push(Diagnostic { code: 2732, span: request.span,
                 message: "Cannot find module '${request.name}'. Consider using '--resolveJsonModule' to import module with '.json' extension." })
@@ -150,20 +158,28 @@ priv fn connect_alias(mut state: FileState, mut links: ModuleLinks, source: u64,
 }
 
 priv fn connect_import(file: SourceFile, clause: Node, exports: Map<str,u64>, target: Option<u64>,
-    mut state: FileState, mut links: ModuleLinks, synthetic_default: bool = false) {
+    mut state: FileState, mut links: ModuleLinks, synthetic_default: bool = false, ambient_ns: Option<u64> = .None) {
     let type_only = clause.operator == .Type
+    let missing = target.is_none() && ambient_ns.is_none()
     for child in clause.children {
         if child.kind == .Identifier {
             let alias = alias_name(file, state, child)
             let value = exports.lookup("default") ?? exports.lookup("export=") ?? 0
-            if value == 0 && synthetic_default && target is .Some(dest) {
-                links.namespaces.insert(alias, dest)
-                continue
+            if value == 0 && synthetic_default {
+                if target is .Some(dest) { links.namespaces.insert(alias, dest); continue }
+                if ambient_ns is .Some(ns) { links.ambient_namespaces.insert(alias, ns); continue }
             }
-            connect_alias(mut state, mut links, alias, value, type_only, child, "default", target.is_none())
+            connect_alias(mut state, mut links, alias, value, type_only, child, "default", missing)
         } else if child.kind == .NamespaceImport && !child.children.is_empty() {
             let alias = alias_name(file, state, child.children[0])
             if target is .Some(dest) { links.namespaces.insert(alias, dest) }
+            else if ambient_ns is .Some(ns) {
+                if exports.lookup("export=") is .Some(assigned) && assigned != 0 {
+                    links.aliases.insert(alias, AliasTarget { symbol: assigned, type_only })
+                } else {
+                    links.ambient_namespaces.insert(alias, ns)
+                }
+            }
             else { links.aliases.insert(alias, AliasTarget { symbol: 0 }) }
         } else if child.kind == .NamedImports {
             for spec in child.children {
@@ -179,13 +195,13 @@ priv fn connect_import(file: SourceFile, clause: Node, exports: Map<str,u64>, ta
                     continue
                 }
                 connect_alias(mut state, mut links, alias, value, type_only || spec.operator == .Type,
-                    key, name, target.is_none())
+                    key, name, missing)
             }
         }
     }
 }
 
-priv fn connect_file(program: Program, tables: Vec<ModuleTable>, index: u64, mut state: FileState, mut links: ModuleLinks, synthetic_default: bool = false) {
+priv fn connect_file(c: Checker, program: Program, tables: Vec<ModuleTable>, index: u64, mut state: FileState, mut links: ModuleLinks, synthetic_default: bool = false) {
     let file = program.files[index]
     let table = tables[index]
     for n in file.tree.root.children {
@@ -198,6 +214,7 @@ priv fn connect_file(program: Program, tables: Vec<ModuleTable>, index: u64, mut
         let last = n.children[module_specifier(n)]
         let external = last.kind == .StringLiteral
         let target = table.targets.lookup(last.start)
+        let ambient_ns: Option<u64> = if target.is_none() { table.ambient_targets.lookup(last.start) } else { .None }
         if target is .Some(dest) && n.children[0].kind != .StringLiteral && !program.files[dest].bindings.module_file {
             target = .None
             state.errors.push(Diagnostic { code: 2306, span: name_span(last),
@@ -205,18 +222,28 @@ priv fn connect_file(program: Program, tables: Vec<ModuleTable>, index: u64, mut
         }
         if n.kind == .ImportDeclaration {
             if n.children[0].kind == .ImportClause {
-                let empty: Map<str,u64> = Map.new()
-                if target is .Some(dest) { connect_import(file, n.children[0], tables[dest].exports, target, mut state, mut links, synthetic_default) }
-                else { connect_import(file, n.children[0], empty, target, mut state, mut links, synthetic_default) }
+                if target is .Some(dest) {
+                    connect_import(file, n.children[0], tables[dest].exports, target, mut state, mut links, synthetic_default)
+                } else if ambient_ns is .Some(ns) {
+                    let amb_exports = c.module_members.lookup(ns) ?? Map.new()
+                    connect_import(file, n.children[0], amb_exports, .None, mut state, mut links, synthetic_default, .Some(ns))
+                } else {
+                    let empty: Map<str,u64> = Map.new()
+                    connect_import(file, n.children[0], empty, .None, mut state, mut links, synthetic_default)
+                }
             }
             continue
         }
         let list = n.children[0]
-        if list.kind == .NamespaceExport && !list.children.is_empty() && target is .Some(dest) {
+        if list.kind == .NamespaceExport && !list.children.is_empty() {
             let key = spelling(file.text, list.children[0])
-            if table.exports.lookup(key) is .Some(alias) { links.namespaces.insert(alias, dest) }
+            if table.exports.lookup(key) is .Some(alias) {
+                if target is .Some(dest) { links.namespaces.insert(alias, dest) }
+                else if ambient_ns is .Some(ns) { links.ambient_namespaces.insert(alias, ns) }
+            }
         }
         if list.kind != .NamedExports { continue }
+        let amb_exports = if ambient_ns is .Some(ns) { c.module_members.lookup(ns) ?? Map.new() } else { Map.new() }
         for spec in list.children {
             if spec.children.is_empty() { continue }
             let key = spec.children[0]
@@ -224,6 +251,7 @@ priv fn connect_file(program: Program, tables: Vec<ModuleTable>, index: u64, mut
             let public_name = spelling(file.text, spec.children[spec.children.len()-1])
             let alias = table.exports.lookup(public_name) ?? 0
             let value = if target is .Some(dest) { tables[dest].exports.lookup(name) ?? 0 }
+                else if ambient_ns.is_some() { amb_exports.lookup(name) ?? 0 }
                 else if !external { alias_name(file, state, key) } else { 0 }
             if value == 0 && target is .Some(dest) && tables[dest].exports.contains("default") {
                 state.errors.push(Diagnostic { code: 2614, span: name_span(key), message: "Module has no exported member '$name'. Did you mean to use a default import instead?" })
@@ -245,7 +273,7 @@ priv fn connect_file(program: Program, tables: Vec<ModuleTable>, index: u64, mut
                 }
             }
             connect_alias(mut state, mut links, alias, value, n.operator == .Type || spec.operator == .Type,
-                key, name, external && target.is_none())
+                key, name, external && target.is_none() && ambient_ns.is_none())
         }
     }
 }
@@ -374,12 +402,12 @@ priv fn link_modules(mut c: Checker, program: Program, mut states: Vec<FileState
             }
         }
     }
-    for i in 0..program.files.len() { tables.push(module_table(c, program.files[i], program, mut states[i])) }
+    for i in 0..program.files.len() { tables.push(module_table(c, program.files[i], program, i, mut states[i])) }
     let order = dependency_order(states)
     expand_stars(mut tables, order)
     link_module_augmentations(mut c, program, mut tables, mut states)
     let links = ModuleLinks {}
-    for i in order { connect_file(program, tables, i, mut states[i], mut links, c.options.allow_synthetic_default_imports) }
+    for i in order { connect_file(c, program, tables, i, mut states[i], mut links, c.options.allow_synthetic_default_imports) }
     let cycles: Set<u64> = Set.new()
     let aliases = resolve_aliases(links, mut cycles)
     // Re-exports have their own alias symbols. Follow the same chains as
@@ -400,6 +428,11 @@ priv fn link_modules(mut c: Checker, program: Program, mut states: Vec<FileState
         let dest = links.namespaces.lookup(alias) ?? 0
         let ty = source_namespace(mut c, program, tables, aliases, mut namespaces, dest)
         set_value(mut c, alias, ty)
+    }
+    for alias in links.ambient_namespaces.keys_view() {
+        let ns = links.ambient_namespaces.lookup(alias) ?? 0
+        c.namespace_types.insert(alias, ns)
+        set_value(mut c, alias, ns)
     }
     for i in 0..program.files.len() {
         for request in program.files[i].requests {
@@ -472,14 +505,14 @@ priv fn link_modules(mut c: Checker, program: Program, mut states: Vec<FileState
                 }
             }
         }
-        if (!aliases.is_empty() || !links.namespaces.is_empty()) &&
+        if (!aliases.is_empty() || !links.namespaces.is_empty() || !links.ambient_namespaces.is_empty()) &&
             (b.module_file || b.javascript || has_child(program.files[i].tree.root, .ImportEqualsDeclaration)) {
             for r in b.references {
                 let sym_id = r.symbol.to_u64()
                 if sym_id == 0 || (b.symbols[sym_id].flags.to_u64() & ALIAS) == 0 { continue }
                 let id = states[i].ids[sym_id].to_u64()
                 let resolved = aliases.lookup(id) ?? {
-                    if !links.namespaces.contains(id) { continue }
+                    if !links.namespaces.contains(id) && !links.ambient_namespaces.contains(id) { continue }
                     AliasTarget { symbol: id }
                 }
                 let start = r.span.start.to_u64()
