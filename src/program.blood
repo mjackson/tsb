@@ -163,28 +163,42 @@ priv fn program_pass(mut c: Checker, mut file: SourceFile, mut state: FileState,
 }
 
 pub fn check_program(mut program: Program, options: CheckOptions, trace_types: bool) -> Vec<Checked> {
-    check_program_with_facts(mut program, options, trace_types, true)
+    check_program_with_facts(mut program, options, trace_types, true, false).0
 }
 
-priv fn check_program_with_facts(mut program: Program, options: CheckOptions, trace_types: bool, collect_facts: bool) -> Vec<Checked> {
+priv struct DeferredCheckDrop {
+    checkers: Vec<Checker> = []
+    states: Vec<FileState> = []
+    worker_states: Vec<Vec<FileState>> = []
+}
+
+priv fn check_program_with_facts(
+    mut program: Program,
+    options: CheckOptions,
+    trace_types: bool,
+    collect_facts: bool,
+    defer_drop: bool = false,
+) -> (Vec<Checked>, DeferredCheckDrop) {
     if !options.no_lib && !options.declaration && program.files.len() == 1 && !program.files[0].bindings.javascript && program.libraries == 0 && !declaration_file(program.files[0].path) &&
         program.files[0].requests.is_empty() && program.files[0].directive_errors.is_empty() &&
         find_name(program.files[0].bindings, program.files[0].bindings.scopes[0].locals, "@global") == 0 {
         let file = program.files[0]
-        return [check_source(file.text, file.tree, file.bindings, options, trace_types)]
+        return ([check_source(file.text, file.tree, file.bindings, options, trace_types)], DeferredCheckDrop {})
     }
     // Never publish a partial result. The speculative checker is dropped
     // before replay and every borrowed file has already been exchanged back.
     if options.skip_lib_check && program.libraries != 0 {
-        let attempt = check_pass(mut program, options, trace_types, true, collect_facts)
-        if !attempt.retry { return attempt.results }
+        let attempt = check_pass(mut program, options, trace_types, true, collect_facts, defer_drop)
+        if !attempt.retry { return (move attempt.results, move attempt.kept) }
     }
-    check_pass(mut program, options, trace_types, false, collect_facts).results
+    let attempt = check_pass(mut program, options, trace_types, false, collect_facts, defer_drop)
+    (move attempt.results, move attempt.kept)
 }
 
 priv struct CheckAttempt {
     retry: bool = false
     results: Vec<Checked> = []
+    kept: DeferredCheckDrop = DeferredCheckDrop {}
 }
 
 priv struct ProgramRun {
@@ -262,6 +276,9 @@ priv fn run_pre_check_passes(
         if pass == .Prepare {
             if !c.pending_inherits.is_empty() { flush_pending_inherits(mut c) }
             if !c.pending_keys.is_empty() { refresh_keys(mut c) }
+            bump_cache_epoch(mut c)
+        } else if pass == .Publish {
+            bump_cache_epoch(mut c)
         }
     }
     true
@@ -415,6 +432,12 @@ priv fn rollback_leaf_state(mut st: FileState, prev_errs: u64, prev_obs: u64, pr
     st.unsupported = prev_unsup
 }
 
+priv struct LeafWorkerOutput {
+    results: Vec<LeafCheckResult> = []
+    kept_checker: Option<Checker> = .None
+    kept_states: Vec<FileState> = []
+}
+
 priv fn run_leaf_worker(
     c: Checker,
     files: [SourceFile],
@@ -423,9 +446,11 @@ priv fn run_leaf_worker(
     trace_types: bool,
     collect_facts: bool,
     lazy: bool,
-) -> Vec<LeafCheckResult> {
+    defer_drop: bool,
+) -> LeafWorkerOutput {
     let local = clone_checker_for_leaf(c)
     let out: Vec<LeafCheckResult> = []
+    let kept_states: Vec<FileState> = []
     loop {
         let next_item: Option<LeafTaskItem> = std.sync.Shared.with_mutex(queue) { mut q =>
             if q.items.is_empty() { .None }
@@ -446,7 +471,8 @@ priv fn run_leaf_worker(
         if !(lazy && demand_missed(local)) {
             let res = finalize_one_file(mut local, files[idx], mut txt, mut st, options, trace_types, collect_facts)
             if !(lazy && demand_missed(local)) {
-                clear_one_state(mut st)
+                if defer_drop { kept_states.push(move st) }
+                else { clear_one_state(mut st) }
                 out.push(LeafCheckResult { index: idx, result: move res, fallback: false })
                 continue
             }
@@ -459,7 +485,8 @@ priv fn run_leaf_worker(
             fallback_state: move st,
         })
     }
-    move out
+    let kept_checker: Option<Checker> = if defer_drop { .Some(move local) } else { .None }
+    LeafWorkerOutput { results: move out, kept_checker: move kept_checker, kept_states: move kept_states }
 }
 
 priv fn check_leaf_file(mut c: Checker, file: SourceFile, mut text: str, mut state: FileState) {
@@ -514,15 +541,22 @@ priv fn has_prunable_node_modules(program: Program, prune_nm: bool = true) -> bo
     false
 }
 
-priv fn check_program_parallel(mut program: Program, options: CheckOptions, trace_types: bool, collect_facts: bool) -> Vec<Checked> needs { std.tasks.Tasks } {
+priv fn check_program_parallel(
+    mut program: Program,
+    options: CheckOptions,
+    trace_types: bool,
+    collect_facts: bool,
+    defer_drop: bool = false,
+) -> (Vec<Checked>, DeferredCheckDrop) needs { std.tasks.Tasks } {
     if program.files.len() < 128 {
-        return check_program_with_facts(mut program, options, trace_types, collect_facts)
+        return check_program_with_facts(mut program, options, trace_types, collect_facts, defer_drop)
     }
     if options.skip_lib_check && program.libraries != 0 && !has_prunable_node_modules(program, !trace_types) {
-        let attempt = check_pass_parallel(mut program, options, trace_types, true, collect_facts)
-        if !attempt.retry { return attempt.results }
+        let attempt = check_pass_parallel(mut program, options, trace_types, true, collect_facts, defer_drop)
+        if !attempt.retry { return (move attempt.results, move attempt.kept) }
     }
-    check_pass_parallel(mut program, options, trace_types, false, collect_facts).results
+    let attempt = check_pass_parallel(mut program, options, trace_types, false, collect_facts, defer_drop)
+    (move attempt.results, move attempt.kept)
 }
 
 priv fn finalize_check_results(
@@ -570,7 +604,26 @@ priv fn run_check_pass_subset(
     true
 }
 
-priv fn finish_parallel_attempt(mut c: Checker, mut states: Vec<FileState>, retry: bool, move results: Vec<Checked> = []) -> CheckAttempt needs { std.tasks.Tasks } {
+priv fn finish_parallel_attempt(
+    move c: Checker,
+    move states: Vec<FileState>,
+    retry: bool,
+    defer_drop: bool,
+    move results: Vec<Checked> = [],
+    move extra_checkers: Vec<Checker> = [],
+    move worker_states: Vec<Vec<FileState>> = [],
+) -> CheckAttempt needs { std.tasks.Tasks } {
+    if !retry && defer_drop {
+        extra_checkers.push(move c)
+        return CheckAttempt {
+            results: move results,
+            kept: DeferredCheckDrop {
+                checkers: move extra_checkers,
+                states: move states,
+                worker_states: move worker_states,
+            },
+        }
+    }
     clear_checker_parallel(mut c)
     clear_states_parallel(mut states)
     if retry { CheckAttempt { retry: true } } else { CheckAttempt { results: move results } }
@@ -586,7 +639,8 @@ priv fn dispatch_leaf_workers(
     trace_types: bool,
     collect_facts: bool,
     lazy: bool,
-) -> Vec<Vec<LeafCheckResult>> needs { std.tasks.Tasks } {
+    defer_drop: bool,
+) -> Vec<LeafWorkerOutput> needs { std.tasks.Tasks } {
     // Sort ascending so pop() hands out largest files first (dynamic LPT work-stealing).
     leaf_order.sort_by_key { idx => program.files[idx].text.len() }
     let max_w = std.num.min(std.tasks.Tasks.width(), 8)
@@ -599,7 +653,7 @@ priv fn dispatch_leaf_workers(
     let queue = std.sync.Shared.new_mutex(LeafWorkQueue { items: move work_items })
     let files = program.files.view_of()
     let worker_outs = std.tasks.run_workers(workers) { _ =>
-        run_leaf_worker(c, files, queue, options, trace_types, collect_facts, lazy)
+        run_leaf_worker(c, files, queue, options, trace_types, collect_facts, lazy, defer_drop)
     }
     match std.sync.Shared.try_unwrap_mutex(move queue) {
         .Ok(_) => (),
@@ -608,7 +662,14 @@ priv fn dispatch_leaf_workers(
     move worker_outs
 }
 
-priv fn check_pass_parallel(mut program: Program, options: CheckOptions, trace_types: bool, lazy: bool, collect_facts: bool = true) -> CheckAttempt needs { std.tasks.Tasks } {
+priv fn check_pass_parallel(
+    mut program: Program,
+    options: CheckOptions,
+    trace_types: bool,
+    lazy: bool,
+    collect_facts: bool = true,
+    defer_drop: bool = false,
+) -> CheckAttempt needs { std.tasks.Tasks } {
     let c = init_program_checker(program, options, trace_types, false, lazy)
     let (states, order, namespaces) = link_symbols_parallel(mut c, program)
     if c.real_lib && options.skip_lib_check {
@@ -630,28 +691,35 @@ priv fn check_pass_parallel(mut program: Program, options: CheckOptions, trace_t
     }
     if leaf_order.len() < 8 || leaf_bytes < 65536 || leaf_bytes < c.arena.len() * 2 {
         if !run_check_pass_subset(mut c, mut program, mut states, order, [], lazy) {
-            return finish_parallel_attempt(mut c, mut states, true)
+            return finish_parallel_attempt(move c, move states, true, defer_drop)
         }
         if lazy { restore_interfaces(mut c, mut program, mut states) }
         let results = finalize_check_results(mut c, mut program, mut states, options, trace_types, collect_facts)
         let missed = lazy && demand_missed(c)
-        return finish_parallel_attempt(mut c, mut states, missed, move results)
+        return finish_parallel_attempt(move c, move states, missed, defer_drop, move results)
     }
     // Check all non-leaf files sequentially so every shared declaration,
     // exported value, inferred return type, and library interface is settled.
     if !run_check_pass_subset(mut c, mut program, mut states, order, is_leaf, lazy) {
-        return finish_parallel_attempt(mut c, mut states, true)
+        return finish_parallel_attempt(move c, move states, true, defer_drop)
     }
     check_casing_collisions(program, mut states, options)
-    let worker_outs = dispatch_leaf_workers(c, program, mut states, mut leaf_order, leaf_bytes, options, trace_types, collect_facts, lazy)
+    let worker_outs = dispatch_leaf_workers(c, program, mut states, mut leaf_order, leaf_bytes, options, trace_types, collect_facts, lazy, defer_drop)
     // Re-check any leaf that needed an on-demand library interface on the main checker.
     let leaf_slot: Vec<(u64, u64)> = Vec.filled(program.files.len(), (0, 0))
     let fallbacks: Vec<u64> = []
+    let extra_checkers: Vec<Checker> = []
+    let worker_states: Vec<Vec<FileState>> = []
     for w in 0..worker_outs.len() {
-        for k in 0..worker_outs[w].len() {
-            let idx = worker_outs[w][k].index
-            if worker_outs[w][k].fallback {
-                states[idx] = std.mem.replace(mut worker_outs[w][k].fallback_state, FileState {})
+        if std.mem.take(mut worker_outs[w].kept_checker) is .Some(ch) {
+            extra_checkers.push(move ch)
+        }
+        let ks = std.mem.take(mut worker_outs[w].kept_states)
+        if !ks.is_empty() { worker_states.push(move ks) }
+        for k in 0..worker_outs[w].results.len() {
+            let idx = worker_outs[w].results[k].index
+            if worker_outs[w].results[k].fallback {
+                states[idx] = std.mem.replace(mut worker_outs[w].results[k].fallback_state, FileState {})
                 is_leaf[idx] = false
                 fallbacks.push(idx)
             } else {
@@ -664,7 +732,7 @@ priv fn check_pass_parallel(mut program: Program, options: CheckOptions, trace_t
         program_pass(mut c, mut program.files[idx], mut states[idx], .Check)
         if lazy && demand_missed(c) {
             restore_interfaces(mut c, mut program, mut states)
-            return finish_parallel_attempt(mut c, mut states, true)
+            return finish_parallel_attempt(move c, move states, true, defer_drop)
         }
     }
     if lazy { restore_interfaces(mut c, mut program, mut states) }
@@ -673,7 +741,7 @@ priv fn check_pass_parallel(mut program: Program, options: CheckOptions, trace_t
         if is_leaf[i] {
             let slot = leaf_slot[i]
             let placeholder = Checked { diagnostics: [], trace: "", unsupported: .None }
-            results.push(std.mem.replace(mut worker_outs[slot.0][slot.1].result, move placeholder))
+            results.push(std.mem.replace(mut worker_outs[slot.0].results[slot.1].result, move placeholder))
         } else {
             let file_text = std.mem.take(mut program.files[i].text)
             let result = finalize_one_file(mut c, program.files[i], mut file_text, mut states[i], options, trace_types, collect_facts)
@@ -682,10 +750,17 @@ priv fn check_pass_parallel(mut program: Program, options: CheckOptions, trace_t
         }
     }
     let missed = lazy && demand_missed(c)
-    finish_parallel_attempt(mut c, mut states, missed, move results)
+    finish_parallel_attempt(move c, move states, missed, defer_drop, move results, move extra_checkers, move worker_states)
 }
 
-priv fn check_pass(mut program: Program, options: CheckOptions, trace_types: bool, lazy: bool, collect_facts: bool = true) -> CheckAttempt {
+priv fn check_pass(
+    mut program: Program,
+    options: CheckOptions,
+    trace_types: bool,
+    lazy: bool,
+    collect_facts: bool = true,
+    defer_drop: bool = false,
+) -> CheckAttempt {
     let run = match run_program_passes(mut program, options, trace_types, false, lazy) {
         .Some(r) => move r,
         .None => return CheckAttempt { retry: true },
@@ -694,5 +769,10 @@ priv fn check_pass(mut program: Program, options: CheckOptions, trace_types: boo
     let states = move run.states
     let results = finalize_check_results(mut c, mut program, mut states, options, trace_types, collect_facts)
     if lazy && demand_missed(c) { return CheckAttempt { retry: true } }
-    CheckAttempt { results: move results }
+    let kept = if defer_drop {
+        DeferredCheckDrop { checkers: [move c], states: move states }
+    } else {
+        DeferredCheckDrop {}
+    }
+    CheckAttempt { results: move results, kept: move kept }
 }

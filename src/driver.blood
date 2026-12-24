@@ -1578,7 +1578,13 @@ priv fn validate_project_roots(config: ProjectConfig, roots: [str]) -> u8 needs 
     0
 }
 
-priv fn run_project_checks(mut program: Program, config: ProjectConfig, key: str, inner_par: bool) -> (Vec<Checked>, u8, bool)
+priv fn run_project_checks(
+    mut program: Program,
+    config: ProjectConfig,
+    key: str,
+    inner_par: bool,
+    defer_drop: bool,
+) -> (Vec<Checked>, u8, bool, DeferredCheckDrop)
     needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
     let options = config_options(config)
     let check_missing_globals = options.no_lib
@@ -1588,18 +1594,19 @@ priv fn run_project_checks(mut program: Program, config: ProjectConfig, key: str
     let missing = if check_missing_globals { missing_global_types(program, config.strict) } else { Vec.new() }
     for name in missing { std.sys.Stdio.eprintln("error TS2318: Cannot find global type '$name'.") }
     let need_facts = !config.no_emit || want_summaries
-    let results = if inner_par && program.files.len() >= 128 {
-        check_program_parallel(mut program, options, config.trace_types, need_facts)
+    let (results, kept) = if inner_par && program.files.len() >= 128 {
+        check_program_parallel(mut program, options, config.trace_types, need_facts, defer_drop)
     } else {
-        check_program_with_facts(mut program, options, config.trace_types, need_facts)
+        check_program_with_facts(mut program, options, config.trace_types, need_facts, defer_drop)
     }
     let checked = report_checks(program, results, config.trace_types, config.pretty ?? false)?
     if checked == 0 && !missing.is_empty() { checked = 2 }
-    (move results, checked, want_summaries)
+    (move results, checked, want_summaries, move kept)
 }
 
 priv fn finish_project_run(config: ProjectConfig, watch_enabled: bool, fast_exit: bool, max_write_workers: u64,
-    checked: u8, mut program: Program, mut results: Vec<Checked>, mut outputs: Vec<Artifact>, timings: ProjectTimings) -> u8
+    checked: u8, mut program: Program, mut results: Vec<Checked>, mut outputs: Vec<Artifact>, timings: ProjectTimings,
+    mut kept: DeferredCheckDrop) -> u8
     needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError } {
     if !config.generate_trace.is_empty() {
         write_performance_trace(config.generate_trace, program, timings)?
@@ -1608,6 +1615,9 @@ priv fn finish_project_run(config: ProjectConfig, watch_enabled: bool, fast_exit
         print_diagnostics_report(program, outputs, config.extended_diagnostics, timings)?
     }
     if fast_exit && !watch_enabled { std.sys.Process.exit(checked) }
+    if !kept.checkers.is_empty() || !kept.states.is_empty() || !kept.worker_states.is_empty() {
+        kept = DeferredCheckDrop {}
+    }
     if max_write_workers > 1 {
         clear_program_parallel(mut program.files, mut results, mut outputs)
     }
@@ -1655,7 +1665,7 @@ priv fn should_defer_project_write(allow_defer_write: bool, checked: u8, config:
 priv fn emit_and_finish_project(config: ProjectConfig, env: ProjectRunEnv, opts: ProjectRunOptions,
     mut program: Program, mut results: Vec<Checked>, checked: u8, want_summaries: bool, mut saved: SavedBuild,
     move key: str, move info: str, prior_outputs: Vec<(str,str)>, dts_digests: Map<str,str>,
-    watch_enabled: bool, mut timings: ProjectTimings, t_check_end: u64) -> ProjectRunOutput
+    watch_enabled: bool, mut timings: ProjectTimings, t_check_end: u64, mut kept: DeferredCheckDrop) -> ProjectRunOutput
     needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError } {
     if !key.is_empty() && (program.paths.contains(info) || info == config.file) {
         std.sys.Stdio.eprintln("tsb: refusing to overwrite input '$info' with build metadata")
@@ -1699,7 +1709,7 @@ priv fn emit_and_finish_project(config: ProjectConfig, env: ProjectRunEnv, opts:
     timings.emit = t_emit_end - t_check_end
     timings.write = t_end - t_emit_end
     timings.total = t_end - opts.t0
-    let status = finish_project_run(config, watch_enabled, opts.fast_exit, opts.max_write_workers, checked, mut program, mut results, mut outputs, timings)?
+    let status = finish_project_run(config, watch_enabled, opts.fast_exit, opts.max_write_workers, checked, mut program, mut results, mut outputs, timings, mut kept)?
     ProjectRunOutput { status, emitted_dts: move emitted_dts }
 }
 
@@ -1722,7 +1732,7 @@ priv fn report_project_file_lists(program: Program, config: ProjectConfig) needs
 
 priv fn prepare_project_roots(mut config: ProjectConfig, move precomputed_roots: Option<Vec<str>>,
     precomputed_redirects: Map<str,Vec<(str,str)>>, mut watch: WatchState) -> (Vec<str>, Option<u8>)
-    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
     if config.error.is_empty() && !config.show_config { reference_redirects(mut config, precomputed_redirects)? }
     if !config.error.is_empty() {
         if watch.enabled { watch.request = config.error.clone() }
@@ -1731,7 +1741,7 @@ priv fn prepare_project_roots(mut config: ProjectConfig, move precomputed_roots:
     }
     let roots = match move precomputed_roots {
         .Some(r) => move r,
-        .None => project_roots(config)?,
+        .None => project_roots_parallel(config)?,
     }
     if watch.enabled {
         watch.request = watch_request(config, roots)
@@ -1780,7 +1790,8 @@ priv fn run_project_parsed(move config: ProjectConfig, env: ProjectRunEnv, move 
     if watch.enabled { watch_program(mut watch, program) }
     if status != 0 { return ProjectRunOutput { status } }
     if config.trace_resolution { trace_resolution(program)? }
-    let (results, checked, want_summaries) = run_project_checks(mut program, config, key, opts.inner_par)?
+    let defer_drop = opts.fast_exit && !watch.enabled
+    let (results, checked, want_summaries, kept) = run_project_checks(mut program, config, key, opts.inner_par, defer_drop)?
     let t_check_end = std.perf.now_ns()
     report_project_file_lists(program, config)?
     let timings = ProjectTimings {
@@ -1789,12 +1800,12 @@ priv fn run_project_parsed(move config: ProjectConfig, env: ProjectRunEnv, move 
     if checked == 3 || (checked != 0 && (config.no_emit || config.no_emit_on_error)) {
         timings.total = std.perf.now_ns() - opts.t0
         let empty_outputs: Vec<Artifact> = []
-        let code = finish_project_run(config, watch.enabled, opts.fast_exit, opts.max_write_workers, checked, mut program, mut results, mut empty_outputs, timings)?
+        let code = finish_project_run(config, watch.enabled, opts.fast_exit, opts.max_write_workers, checked, mut program, mut results, mut empty_outputs, timings, mut kept)?
         return ProjectRunOutput { status: code }
     }
     emit_and_finish_project(
         config, env, opts, mut program, mut results, checked, want_summaries, mut saved,
-        move key, move info, prior_outputs, dts_digests, watch.enabled, mut timings, t_check_end,
+        move key, move info, prior_outputs, dts_digests, watch.enabled, mut timings, t_check_end, mut kept,
     )?
 }
 
