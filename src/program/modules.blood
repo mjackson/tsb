@@ -22,7 +22,7 @@ priv struct ModuleLinks {
     ambient_namespaces: Map<u64,u64> = Map.new()
 }
 
-priv fn module_table(c: Checker, file: SourceFile, program: Program, index: u64, mut state: FileState) -> ModuleTable {
+priv fn module_table_parts(ambient_modules: Map<str,u64>, ambient_module_files: Map<u64,Vec<u64>>, no_unchecked_side_effect_imports: bool, file: SourceFile, program: Program, index: u64, mut state: FileState) -> ModuleTable {
     let table = ModuleTable {}
     let b = file.bindings
     for local_id in symbol_ids(b, scope_exports(b, b.scopes[0])) {
@@ -70,11 +70,16 @@ priv fn module_table(c: Checker, file: SourceFile, program: Program, index: u64,
             }
             continue
         }
-        let packages = package_paths(request, file, program)
-        let paths = if request.candidates.is_empty() { packages.view_of() } else { request.candidates.view_of() }
-        let target: Option<u64> = for path in paths {
-            if program.paths.lookup(path) is .Some(id) { break .Some(id) }
-        } else { .None }
+        let target: Option<u64> = if !request.candidates.is_empty() {
+            for path in request.candidates {
+                if program.paths.lookup(path) is .Some(id) { break .Some(id) }
+            } else { .None }
+        } else {
+            let packages = package_paths(request, file, program)
+            for path in packages {
+                if program.paths.lookup(path) is .Some(id) { break .Some(id) }
+            } else { .None }
+        }
         if target is .Some(id) {
             if !request.import_type && esm_needs_extension(file.path, request.name, program) {
                 let suggested = suggest_js_specifier(request.name, program.files[id].path)
@@ -88,10 +93,10 @@ priv fn module_table(c: Checker, file: SourceFile, program: Program, index: u64,
                 state.errors.push(Diagnostic { code: 5097, span: request.span,
                     message: "An import path can only end with a TypeScript extension when 'allowImportingTsExtensions' is enabled." })
             }
-        } else if c.ambient_modules.lookup(request.name) is .Some(ns) {
+        } else if ambient_modules.lookup(request.name) is .Some(ns) {
             if request.import_type { state.import_types.insert(request.span.start, ns) }
             else { table.ambient_targets.insert(request.span.start, ns) }
-            if c.ambient_module_files.lookup(ns) is .Some(dep_files) {
+            if ambient_module_files.lookup(ns) is .Some(dep_files) {
                 for dep in dep_files {
                     if dep != index { state.depends.push(dep) }
                 }
@@ -99,7 +104,7 @@ priv fn module_table(c: Checker, file: SourceFile, program: Program, index: u64,
         } else if !program.resolution.resolve_json && request.name.ends_with(".json") && !request.side_effect {
             state.errors.push(Diagnostic { code: 2732, span: request.span,
                 message: "Cannot find module '${request.name}'. Consider using '--resolveJsonModule' to import module with '.json' extension." })
-        } else if request.side_effect && !c.options.no_unchecked_side_effect_imports {
+        } else if request.side_effect && !no_unchecked_side_effect_imports {
         } else {
             let code: u64 = if request.side_effect { 2882 } else { 2307 }
             let part = if request.side_effect { " for side-effect import of" } else { "" }
@@ -115,12 +120,17 @@ priv fn module_table(c: Checker, file: SourceFile, program: Program, index: u64,
     move table
 }
 
+priv fn module_table(c: Checker, file: SourceFile, program: Program, index: u64, mut state: FileState) -> ModuleTable {
+    module_table_parts(c.ambient_modules, c.ambient_module_files, c.options.no_unchecked_side_effect_imports, file, program, index, mut state)
+}
+
 // Each pass only adds names. Acyclic barrels converge in one dependency
 // traversal. In a cycle, repeat until every reachable export is present.
 priv fn expand_stars(mut tables: Vec<ModuleTable>, order: Vec<u64>) {
     loop {
         let changed = false
         for i in order {
+            if tables[i].stars.is_empty() { continue }
             let edges = tables[i].stars.clone()
             for edge in edges {
                 let dest = edge.0
@@ -434,13 +444,144 @@ priv fn collect_used_ambient_modules(mut c: Checker, program: Program, tables: V
     }
 }
 
-priv fn link_modules(mut c: Checker, program: Program, mut states: Vec<FileState>) -> Vec<u64> {
-    let tables: Vec<ModuleTable> = Vec.with_capacity(program.files.len())
-    for i in 0..program.files.len() { index_namespaces(mut c, program.files[i].text, program.files[i].bindings, states[i].ids, i) }
+priv struct ParallelModuleTable {
+    table: ModuleTable = ModuleTable {}
+    depends: Vec<u64> = []
+    errors: Vec<Diagnostic> = []
+    import_types: Vec<(u64,u64)> = []
+    export_value: u64 = 0
+}
+
+priv fn build_parallel_module_table_chunk(
+    ambient_modules: Map<str,u64>,
+    ambient_module_files: Map<u64,Vec<u64>>,
+    no_unchecked_side_effect_imports: bool,
+    program: Program,
+    states: [FileState],
+    lo: u64,
+    hi: u64,
+) -> Vec<ParallelModuleTable> {
+    let out: Vec<ParallelModuleTable> = Vec.with_capacity(hi - lo)
+    for index in lo..hi {
+        let file = program.files[index]
+        let state = states[index]
+        let temp = FileState {
+            ids: state.ids.clone(),
+            symbols: if file.path.ends_with(".json") { state.symbols.clone() } else { SourceSymbols {} },
+        }
+        let table = module_table_parts(ambient_modules, ambient_module_files, no_unchecked_side_effect_imports, file, program, index, mut temp)
+        let itypes: Vec<(u64,u64)> = []
+        for k in temp.import_types.keys_view() {
+            if temp.import_types.lookup(k) is .Some(v) { itypes.push((k, v)) }
+        }
+        out.push(ParallelModuleTable {
+            table: move table,
+            depends: move temp.depends,
+            errors: move temp.errors,
+            import_types: move itypes,
+            export_value: temp.export_value,
+        })
+    }
+    move out
+}
+
+priv fn finish_file_module_links(
+    file: SourceFile,
+    tables: Vec<ModuleTable>,
+    i: u64,
+    decls: [DeclarationInfo],
+    options: CheckOptions,
+    aliases: Map<u64,AliasTarget>,
+    links: ModuleLinks,
+    cycles: Set<u64>,
+    mut state: FileState,
+) {
+    let b = file.bindings
+    check_star_conflicts(file, tables, i, aliases, mut state)
+    if !file.library && !declaration_file(file.path) && !file.path.ends_with(".json") &&
+        (options.verbatim_module_syntax || options.isolated_modules) {
+        for n in file.tree.root.children {
+            if options.verbatim_module_syntax && n.kind == .ImportDeclaration && !n.children.is_empty() && n.children[0].kind == .ImportClause {
+                let clause = n.children[0]
+                if clause.operator == .Type { continue }
+                for ch in clause.children {
+                    if ch.kind == .NamedImports {
+                        for spec in ch.children {
+                            if spec.operator == .Type || spec.children.is_empty() { continue }
+                            let local_node = spec.children[spec.children.len() - 1]
+                            let alias_id = alias_name(file, state, local_node)
+                            if alias_id == 0 { continue }
+                            let target = aliases.lookup(alias_id) ?? AliasTarget { symbol: alias_id }
+                            if target.symbol != 0 && target.symbol < decls.len() {
+                                let flags = decls[target.symbol].flags
+                                if (flags & VALUES) == 0 && (flags & TYPES) != 0 {
+                                    let name = spelling(file.text, local_node)
+                                    state.errors.push(Diagnostic {
+                                        code: 1484,
+                                        span: name_span(local_node),
+                                        message: "'$name' is a type and must be imported using a type-only import when 'verbatimModuleSyntax' is enabled.",
+                                    })
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if options.isolated_modules && n.kind == .ExportDeclaration && n.operator != .Type && !n.children.is_empty() && n.children[0].kind == .NamedExports {
+                for spec in n.children[0].children {
+                    if spec.operator == .Type || spec.children.is_empty() { continue }
+                    let key = spec.children[0]
+                    let pub_name = spelling(file.text, spec.children[spec.children.len() - 1])
+                    let alias_id = tables[i].exports.lookup(pub_name) ?? alias_name(file, state, key)
+                    if alias_id == 0 { continue }
+                    let target = aliases.lookup(alias_id) ?? AliasTarget { symbol: alias_id }
+                    if target.symbol != 0 && target.symbol < decls.len() {
+                        let flags = decls[target.symbol].flags
+                        if (flags & VALUES) == 0 && (flags & TYPES) != 0 {
+                            state.errors.push(Diagnostic {
+                                code: 1205,
+                                span: name_span(spec),
+                                message: "Re-exporting a type when 'isolatedModules' is enabled requires using 'export type'.",
+                            })
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !cycles.is_empty() {
+        for j in 1..b.symbols.len() {
+            if cycles.contains(state.ids[j].to_u64()) {
+                let sym = b.symbols[j]
+                state.errors.push(Diagnostic { code: 2303, span: to_span(sym.first[0].name),
+                    message: "Circular definition of import alias '${sym.name}'." })
+            }
+        }
+    }
+    if (!aliases.is_empty() || !links.namespaces.is_empty() || !links.ambient_namespaces.is_empty()) &&
+        (b.module_file || b.javascript || has_child(file.tree.root, .ImportEqualsDeclaration)) {
+        for r in b.references {
+            let sym_id = r.symbol.to_u64()
+            if sym_id == 0 || (b.symbols[sym_id].flags.to_u64() & ALIAS) == 0 { continue }
+            let id = state.ids[sym_id].to_u64()
+            let resolved = aliases.lookup(id) ?? {
+                if !links.namespaces.contains(id) && !links.ambient_namespaces.contains(id) { continue }
+                AliasTarget { symbol: id }
+            }
+            let start = r.span.start.to_u64()
+            state.imports.insert(start, resolved.type_only)
+            if resolved.symbol != 0 { index_position(mut state.symbols, start, resolved.symbol) }
+        }
+    }
+}
+
+priv fn index_module_namespaces(mut c: Checker, program: Program, mut states: Vec<FileState>) {
+    let n = program.files.len()
+    for i in 0..n { index_namespaces(mut c, program.files[i].text, program.files[i].bindings, states[i].ids, i) }
     // Check a class or function before any augmenting namespace. Even an
     // illegal cross-file merge should see the original constructor signature.
     if !c.runtime_owners.is_empty() {
-        for i in 0..program.files.len() {
+        for i in 0..n {
             for scope in program.files[i].bindings.scopes {
                 if scope.owner.kind != .ModuleDeclaration { continue }
                 let owner = states[i].ids[scope.owner_symbol.to_u64()].to_u64()
@@ -448,14 +589,22 @@ priv fn link_modules(mut c: Checker, program: Program, mut states: Vec<FileState
             }
         }
     }
-    for i in 0..program.files.len() { tables.push(module_table(c, program.files[i], program, i, mut states[i])) }
+}
+
+priv fn resolve_module_links(
+    mut c: Checker,
+    program: Program,
+    mut tables: Vec<ModuleTable>,
+    mut states: Vec<FileState>,
+) -> (Vec<u64>, ModuleLinks, Map<u64,AliasTarget>, Set<u64>) {
+    let n = program.files.len()
     if c.options.skip_lib_check && c.ambient_modules.len() >= 16 {
         collect_used_ambient_modules(mut c, program, tables)
     }
     let order = dependency_order(states)
     expand_stars(mut tables, order)
     link_module_augmentations(mut c, program, mut tables, mut states)
-    let links = ModuleLinks {}
+    let links = ModuleLinks { aliases: Map.with_capacity(n * 2) }
     for i in order { connect_file(c, program, tables, i, mut states[i], mut links, c.options.allow_synthetic_default_imports) }
     let cycles: Set<u64> = Set.new()
     let aliases = resolve_aliases(links, mut cycles)
@@ -483,7 +632,7 @@ priv fn link_modules(mut c: Checker, program: Program, mut states: Vec<FileState
         c.namespace_types.insert(alias, ns)
         set_value(mut c, alias, ns)
     }
-    for i in 0..program.files.len() {
+    for i in 0..n {
         for request in program.files[i].requests {
             if !request.import_type { continue }
             if tables[i].targets.lookup(request.span.start) is .Some(dest) {
@@ -491,85 +640,68 @@ priv fn link_modules(mut c: Checker, program: Program, mut states: Vec<FileState
                 states[i].import_types.insert(request.span.start, ty)
             }
         }
-        let b = program.files[i].bindings
-        check_star_conflicts(program.files[i], tables, i, aliases, mut states[i])
-        if !program.files[i].library && !declaration_file(program.files[i].path) && !program.files[i].path.ends_with(".json") &&
-            (c.options.verbatim_module_syntax || c.options.isolated_modules) {
-            let file = program.files[i]
-            for n in file.tree.root.children {
-                if c.options.verbatim_module_syntax && n.kind == .ImportDeclaration && !n.children.is_empty() && n.children[0].kind == .ImportClause {
-                    let clause = n.children[0]
-                    if clause.operator == .Type { continue }
-                    for ch in clause.children {
-                        if ch.kind == .NamedImports {
-                            for spec in ch.children {
-                                if spec.operator == .Type || spec.children.is_empty() { continue }
-                                let local_node = spec.children[spec.children.len() - 1]
-                                let alias_id = alias_name(file, states[i], local_node)
-                                if alias_id == 0 { continue }
-                                let target = aliases.lookup(alias_id) ?? AliasTarget { symbol: alias_id }
-                                if target.symbol != 0 && target.symbol < c.declarations.len() {
-                                    let flags = c.declarations[target.symbol].flags
-                                    if (flags & VALUES) == 0 && (flags & TYPES) != 0 {
-                                        let name = spelling(file.text, local_node)
-                                        states[i].errors.push(Diagnostic {
-                                            code: 1484,
-                                            span: name_span(local_node),
-                                            message: "'$name' is a type and must be imported using a type-only import when 'verbatimModuleSyntax' is enabled.",
-                                        })
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                if c.options.isolated_modules && n.kind == .ExportDeclaration && n.operator != .Type && !n.children.is_empty() && n.children[0].kind == .NamedExports {
-                    for spec in n.children[0].children {
-                        if spec.operator == .Type || spec.children.is_empty() { continue }
-                        let key = spec.children[0]
-                        let pub_name = spelling(file.text, spec.children[spec.children.len() - 1])
-                        let alias_id = tables[i].exports.lookup(pub_name) ?? alias_name(file, states[i], key)
-                        if alias_id == 0 { continue }
-                        let target = aliases.lookup(alias_id) ?? AliasTarget { symbol: alias_id }
-                        if target.symbol != 0 && target.symbol < c.declarations.len() {
-                            let flags = c.declarations[target.symbol].flags
-                            if (flags & VALUES) == 0 && (flags & TYPES) != 0 {
-                                states[i].errors.push(Diagnostic {
-                                    code: 1205,
-                                    span: name_span(spec),
-                                    message: "Re-exporting a type when 'isolatedModules' is enabled requires using 'export type'.",
-                                })
-                            }
-                        }
-                    }
-                }
-            }
+    }
+    for k in aliases.keys_view() {
+        if aliases.lookup(k) is .Some(res) && res.symbol == 0 {
+            set_value(mut c, k, BAD)
         }
-        if !cycles.is_empty() {
-            for j in 1..b.symbols.len() {
-                if cycles.contains(states[i].ids[j].to_u64()) {
-                    let sym = b.symbols[j]
-                    states[i].errors.push(Diagnostic { code: 2303, span: to_span(sym.first[0].name),
-                        message: "Circular definition of import alias '${sym.name}'." })
-                }
-            }
+    }
+    (move order, move links, move aliases, move cycles)
+}
+
+priv fn link_modules_parallel(mut c: Checker, program: Program, mut states: Vec<FileState>) -> Vec<u64> needs { std.tasks.Tasks } {
+    if program.files.len() < 128 { return link_modules(mut c, program, mut states) }
+    let n = program.files.len()
+    index_module_namespaces(mut c, program, mut states)
+    let num_chunks = std.num.min(12, std.num.max(n / 32, 1))
+    let chunk_size = (n + num_chunks - 1) / num_chunks
+    let chunk_ids: Vec<u64> = [k for k in 0..num_chunks]
+    let amb_mods = c.ambient_modules.clone()
+    let amb_files = c.ambient_module_files.clone()
+    let no_unck = c.options.no_unchecked_side_effect_imports
+    let states_view = states.view_of()
+    let built_chunks = std.tasks.par_map(chunk_ids.view_of()) { k =>
+        let lo = k * chunk_size
+        let hi = std.num.min(lo + chunk_size, n)
+        if lo >= hi { Vec.new<ParallelModuleTable>() }
+        else { build_parallel_module_table_chunk(amb_mods, amb_files, no_unck, program, states_view, lo, hi) }
+    }
+    let tables: Vec<ModuleTable> = Vec.with_capacity(n)
+    let bi: u64 = 0
+    for chunk in move built_chunks {
+        for item in move chunk {
+            tables.push(move item.table)
+            if item.export_value != 0 { states[bi].export_value = item.export_value }
+            for dep in move item.depends { states[bi].depends.push(dep) }
+            for err in move item.errors { states[bi].errors.push(move err) }
+            for pair in move item.import_types { states[bi].import_types.insert(pair.0, pair.1) }
+            bi += 1
         }
-        if (!aliases.is_empty() || !links.namespaces.is_empty() || !links.ambient_namespaces.is_empty()) &&
-            (b.module_file || b.javascript || has_child(program.files[i].tree.root, .ImportEqualsDeclaration)) {
-            for r in b.references {
-                let sym_id = r.symbol.to_u64()
-                if sym_id == 0 || (b.symbols[sym_id].flags.to_u64() & ALIAS) == 0 { continue }
-                let id = states[i].ids[sym_id].to_u64()
-                let resolved = aliases.lookup(id) ?? {
-                    if !links.namespaces.contains(id) && !links.ambient_namespaces.contains(id) { continue }
-                    AliasTarget { symbol: id }
-                }
-                let start = r.span.start.to_u64()
-                states[i].imports.insert(start, resolved.type_only)
-                if resolved.symbol == 0 { set_value(mut c, id, BAD) }
-                else { index_position(mut states[i].symbols, start, resolved.symbol) }
-            }
+    }
+    let (order, links, aliases, cycles) = resolve_module_links(mut c, program, mut tables, mut states)
+    let decls = c.declarations.view_of()
+    let opts = c.options
+    let files = program.files.view_of()
+    let chunk = std.num.max(n / 12, 16)
+    std.tasks.par_for_chunks_mut(mut states, chunk) { chunk_idx, mut slice =>
+        let base = chunk_idx * chunk
+        for k in 0..slice.len() {
+            let i = base + k
+            finish_file_module_links(files[i], tables, i, decls, opts, aliases, links, cycles, mut slice[k])
         }
+    }
+    move order
+}
+
+priv fn link_modules(mut c: Checker, program: Program, mut states: Vec<FileState>) -> Vec<u64> {
+    let n = program.files.len()
+    index_module_namespaces(mut c, program, mut states)
+    let tables: Vec<ModuleTable> = Vec.with_capacity(n)
+    for i in 0..n { tables.push(module_table(c, program.files[i], program, i, mut states[i])) }
+    let (order, links, aliases, cycles) = resolve_module_links(mut c, program, mut tables, mut states)
+    let decls = c.declarations.view_of()
+    for i in 0..n {
+        finish_file_module_links(program.files[i], tables, i, decls, c.options, aliases, links, cycles, mut states[i])
     }
     move order
 }

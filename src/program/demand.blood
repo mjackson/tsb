@@ -62,24 +62,44 @@ priv fn library_definition(file: SourceFile, state: FileState, stmt: Node, sym_f
     LibraryUse { id: library_name_id(file, state, stmt.children[index], sym_first, sym_end), meaning }
 }
 
-priv fn reference_symbol_id(c: Checker, file: SourceFile, state: FileState, r: Reference) -> u64 {
+priv fn reference_symbol_id_parts(decls: [DeclarationInfo], globals: Map<str,GlobalBinding>, file: SourceFile, state: FileState, r: Reference) -> u64 {
     if r.symbol != 0 { return state.ids[r.symbol.to_u64()].to_u64() }
     let start = r.span.start.to_u64()
     if lookup_position(state.symbols, start) is .Some(id) { return id }
-    if !c.globals.is_empty() {
+    if !globals.is_empty() {
         let end = r.span.end.to_u64()
         let meaning = r.meaning.to_u64()
         let raw = file.text[start..end]
-        let resolved = if raw.contains("\\") { c.globals.lookup(identifier(file.text, start).0) }
-            else { c.globals.lookup(raw) }
+        let resolved = if raw.contains("\\") { globals.lookup(identifier(file.text, start).0) }
+            else { globals.lookup(raw) }
         if resolved is .Some(binding) {
-            let flags = c.declarations[binding.id].flags
+            let flags = decls[binding.id].flags
             if (flags & meaning) != 0 || (meaning == VALUES && (flags & NAMESPACE) != 0) {
                 return binding.id
             }
         }
     }
     0
+}
+
+priv fn reference_symbol_id(c: Checker, file: SourceFile, state: FileState, r: Reference) -> u64 {
+    reference_symbol_id_parts(c.declarations.view_of(), c.globals, file, state, r)
+}
+
+priv fn push_references_filtered(decls: [DeclarationInfo], globals: Map<str,GlobalBinding>, heads: [u64], file: SourceFile, state: FileState, first: u64, end: u64, mut pending: Vec<LibraryUse>) -> bool
+    requires first <= end && end <= file.bindings.references.len() {
+    let refs = file.bindings.references.view_of()
+    for i in first..end {
+        let r = refs[i]
+        let id = reference_symbol_id_parts(decls, globals, file, state, r)
+        let meaning = r.meaning.to_u64()
+        if id != 0 {
+            if id < heads.len() && heads[id] != 0 { pending.push(LibraryUse { id, meaning }) }
+        } else if (!file.library || meaning != VALUES) && file.text[r.span.start.to_u64()..r.span.end.to_u64()] == "globalThis" {
+            return false
+        }
+    }
+    true
 }
 
 priv fn push_references(c: Checker, file: SourceFile, state: FileState, first: u64, end: u64, mut pending: Vec<LibraryUse>) -> bool
@@ -100,30 +120,98 @@ priv fn push_references(c: Checker, file: SourceFile, state: FileState, first: u
     true
 }
 
-// Compute the transitive closure before preparing declaration bodies.
-// Module files, augmentations and unsplittable declarations remain roots.
-// The plan is local to one check, so new files can introduce new demand.
-priv fn select_declarations(c: Checker, program: Program, mut states: Vec<FileState>, lazy: bool = false) -> Set<u64> {
-    let decl_count = c.declarations.len()
-    let heads: Vec<u64> = Vec.filled(decl_count, 0)
-    let count: u64 = 0
-    for file in program.files { if file.library { count += file.bindings.ranges.len() } }
-    let sites: Vec<LibrarySite> = Vec.with_capacity(count)
-    let pending: Vec<LibraryUse> = Vec.with_capacity(std.num.min(count, 512))
-    let shapes: Vec<u64> = []
+priv struct UserDemandChunk {
+    pending: Vec<LibraryUse> = []
+    shapes: Vec<u64> = []
+    has_yield: bool = false
+    has_using: bool = false
+    bailout: bool = false
+}
+
+priv fn shape_symbol_globals(globals: Map<str,GlobalBinding>, text: str, state: FileState, n: Node) -> u64 {
+    if lookup_position(state.symbols, n.start) is .Some(id) { return id }
+    let span = first_leaf_span(n)
+    if span.end <= span.start || span.end > text.len() { return 0 }
+    let raw = text[span.start..span.end]
+    let resolved = if raw.contains("\\") { globals.lookup(identifier(text, span.start).0) }
+        else { globals.lookup(raw) }
+    if resolved is .Some(b) { b.id } else { 0 }
+}
+
+priv fn shape_dependencies_globals(globals: Map<str,GlobalBinding>, heads: [u64], text: str, state: FileState, n: Node, mut shapes: Vec<u64>, depth: u64 = 0) {
+    if depth >= 96 { return }
+    if n.kind == .HeritageClause {
+        for base in n.children {
+            let sym = shape_symbol_globals(globals, text, state, base)
+            if sym != 0 && sym < heads.len() && heads[sym] != 0 { shapes.push(sym) }
+        }
+    }
+    if n.kind is .TypeOperator | .IndexedAccessType {
+        if !n.children.is_empty() {
+            let sym = shape_symbol_globals(globals, text, state, n.children[0])
+            if sym != 0 && sym < heads.len() && heads[sym] != 0 { shapes.push(sym) }
+        }
+    }
+    for child in n.children {
+        if !child.children.is_empty() { shape_dependencies_globals(globals, heads, text, state, child, mut shapes, depth+1) }
+    }
+}
+
+priv fn scan_user_demand_chunk(
+    decls: [DeclarationInfo],
+    globals: Map<str,GlobalBinding>,
+    heads: [u64],
+    files: [SourceFile],
+    states: [FileState],
+    indices: [u64],
+    lazy: bool,
+) -> UserDemandChunk {
+    let out = UserDemandChunk {}
+    for i in indices {
+        let file = files[i]
+        let b = file.bindings
+        let state = states[i]
+        if !file.library {
+            if !out.has_yield && file.text.contains("yield") { out.has_yield = true }
+            if !out.has_using && file.text.contains("using ") { out.has_using = true }
+        }
+        if !push_references_filtered(decls, globals, heads, file, state, 0, b.references.len(), mut out.pending) {
+            out.bailout = true
+            return move out
+        }
+        if !b.module_file {
+            for local in symbol_ids(b, b.scopes[0].locals) {
+                let id = state.ids[local.to_u64()].to_u64()
+                if decls[id].merged {
+                    if id < heads.len() && heads[id] != 0 { out.pending.push(LibraryUse { id, meaning: TYPES | VALUES }) }
+                    if lazy && id < heads.len() && heads[id] != 0 { out.shapes.push(id) }
+                }
+            }
+        }
+        if lazy {
+            shape_dependencies_globals(globals, heads, file.text, state, file.tree.root, mut out.shapes)
+        }
+    }
+    move out
+}
+
+priv fn collect_library_sites(
+    c: Checker,
+    program: Program,
+    states: Vec<FileState>,
+    lazy: bool,
+    mut heads: Vec<u64>,
+    mut sites: Vec<LibrarySite>,
+    mut pending: Vec<LibraryUse>,
+    mut shapes: Vec<u64>,
+    mut user_indices: Vec<u64>,
+) -> bool {
     for i in 0..program.files.len() {
         let file = program.files[i]
         let b = file.bindings
         let state = states[i]
         if !file.library || b.ranges.is_empty() || !file.tree.errors.is_empty() {
-            if !push_references(c, file, state, 0, b.references.len(), mut pending) { return Set.new() }
-            // A local declaration can reopen a global without referring to it.
-            if !b.module_file {
-                for local in symbol_ids(b, b.scopes[0].locals) {
-                    let id = state.ids[local.to_u64()].to_u64()
-                    if c.declarations[id].merged { pending.push(LibraryUse { id, meaning: TYPES | VALUES }) }
-                }
-            }
+            user_indices.push(i)
             continue
         }
         let stmts = file.tree.root.children.view_of()
@@ -131,7 +219,7 @@ priv fn select_declarations(c: Checker, program: Program, mut states: Vec<FileSt
             let stmt = stmts[range.index.to_u64()]
             let entry = library_definition(file, state, stmt, range.sym_first.to_u64(), range.sym_end.to_u64())
             if entry.id == 0 {
-                if !push_references(c, file, state, range.first.to_u64(), range.end.to_u64(), mut pending) { return Set.new() }
+                if !push_references(c, file, state, range.first.to_u64(), range.end.to_u64(), mut pending) { return false }
                 if lazy { shape_dependencies(c, file.text, state, stmt, mut shapes) }
                 continue
             }
@@ -140,22 +228,25 @@ priv fn select_declarations(c: Checker, program: Program, mut states: Vec<FileSt
             heads[entry.id] = sites.len()
         }
     }
+    true
+}
+
+priv fn push_implicit_library_uses(
+    c: Checker,
+    has_yield: bool,
+    has_using: bool,
+    lazy: bool,
+    mut pending: Vec<LibraryUse>,
+    mut shapes: Vec<u64>,
+) {
     // Implicit references in primitive, array, regexp and async expressions
     // have no explicit identifier in the syntax tree.
     for name in ["Object", "Function", "Array", "ReadonlyArray", "ArrayLike", "Iterable", "String", "Number", "Boolean", "BigInt",
-        "Symbol", "RegExp", "Promise", "PromiseLike"] {
+        "Symbol", "RegExp", "Promise", "PromiseLike", "Awaited"] {
         if c.globals.lookup(name) is .Some(binding) {
             pending.push(LibraryUse { id: binding.id, meaning: TYPES })
             if lazy { shapes.push(binding.id) }
         }
-    }
-    let has_yield = false
-    let has_using = false
-    for file in program.files {
-        if file.library { continue }
-        if !has_yield && file.text.contains("yield") { has_yield = true }
-        if !has_using && file.text.contains("using ") { has_using = true }
-        if has_yield && has_using { break }
     }
     if has_yield {
         for name in ["Generator", "AsyncGenerator", "Iterator", "AsyncIterator", "AsyncIterable", "IterableIterator", "AsyncIterableIterator"] {
@@ -173,20 +264,72 @@ priv fn select_declarations(c: Checker, program: Program, mut states: Vec<FileSt
             }
         }
     }
-    if lazy {
-        for i in 0..program.files.len() {
-            let file = program.files[i]
-            if file.library && !file.bindings.ranges.is_empty() && file.tree.errors.is_empty() { continue }
-            let state = states[i]
-            shape_dependencies(c, file.text, state, file.tree.root, mut shapes)
-            if !file.bindings.module_file {
-                for local in symbol_ids(file.bindings, file.bindings.scopes[0].locals) {
-                    let id = state.ids[local.to_u64()].to_u64()
-                    if c.declarations[id].merged { shapes.push(id) }
-                }
-            }
-        }
+}
+
+priv struct DemandInit {
+    heads: Vec<u64> = []
+    sites: Vec<LibrarySite> = []
+    pending: Vec<LibraryUse> = []
+    shapes: Vec<u64> = []
+    user_indices: Vec<u64> = []
+    ok: bool = true
+}
+
+priv fn init_library_demand(c: Checker, program: Program, states: Vec<FileState>, lazy: bool) -> DemandInit {
+    let heads: Vec<u64> = Vec.filled(c.declarations.len(), 0)
+    let count: u64 = 0
+    for file in program.files { if file.library { count += file.bindings.ranges.len() } }
+    let sites: Vec<LibrarySite> = Vec.with_capacity(count)
+    let pending: Vec<LibraryUse> = Vec.with_capacity(std.num.min(count, 512))
+    let shapes: Vec<u64> = []
+    let user_indices: Vec<u64> = Vec.with_capacity(program.files.len())
+    let ok = collect_library_sites(c, program, states, lazy, mut heads, mut sites, mut pending, mut shapes, mut user_indices)
+    DemandInit { heads: move heads, sites: move sites, pending: move pending, shapes: move shapes, user_indices: move user_indices, ok }
+}
+
+priv fn select_declarations_parallel(c: Checker, program: Program, mut states: Vec<FileState>, lazy: bool = false) -> Set<u64> needs { std.tasks.Tasks } {
+    if program.files.len() < 128 { return select_declarations(c, program, mut states, lazy) }
+    let init = init_library_demand(c, program, states, lazy)
+    if !init.ok { return Set.new() }
+    let has_yield = false
+    let has_using = false
+    let num_chunks = std.num.min(12, std.num.max(init.user_indices.len() / 32, 1))
+    let chunk_size = (init.user_indices.len() + num_chunks - 1) / num_chunks
+    let chunk_ids: Vec<u64> = [k for k in 0..num_chunks]
+    let decls = c.declarations.view_of()
+    let globals = c.globals.clone()
+    let heads_view = init.heads.view_of()
+    let files_view = program.files.view_of()
+    let states_view = states.view_of()
+    let uidxs = init.user_indices.view_of()
+    let chunks = std.tasks.par_map(chunk_ids.view_of()) { k =>
+        let lo = k * chunk_size
+        let hi = std.num.min(lo + chunk_size, uidxs.len())
+        if lo >= hi { UserDemandChunk {} }
+        else { scan_user_demand_chunk(decls, globals, heads_view, files_view, states_view, uidxs[lo..hi], lazy) }
     }
+    for ch in move chunks {
+        if ch.bailout { return Set.new() }
+        if ch.has_yield { has_yield = true }
+        if ch.has_using { has_using = true }
+        for u in move ch.pending { init.pending.push(u) }
+        for s in move ch.shapes { init.shapes.push(s) }
+    }
+    push_implicit_library_uses(c, has_yield, has_using, lazy, mut init.pending, mut init.shapes)
+    finish_select_declarations(c, program, mut states, init.sites, init.heads, mut init.pending, mut init.shapes, lazy)
+}
+
+priv fn finish_select_declarations(
+    c: Checker,
+    program: Program,
+    mut states: Vec<FileState>,
+    sites: Vec<LibrarySite>,
+    heads: Vec<u64>,
+    mut pending: Vec<LibraryUse>,
+    mut shapes: Vec<u64>,
+    lazy: bool,
+) -> Set<u64> {
+    let decl_count = c.declarations.len()
     let live: Vec<bool> = Vec.filled(sites.len(),false)
     let expanded: Vec<bool> = Vec.filled(sites.len(),false)
     let needed: Vec<bool> = Vec.filled(if lazy { decl_count } else { 0 },false)
@@ -278,6 +421,23 @@ priv fn select_declarations(c: Checker, program: Program, mut states: Vec<FileSt
         states[entry.file].omitted.insert(start)
     }
     reserved
+}
+
+// Compute the transitive closure before preparing declaration bodies.
+// Module files, augmentations and unsplittable declarations remain roots.
+// The plan is local to one check, so new files can introduce new demand.
+priv fn select_declarations(c: Checker, program: Program, mut states: Vec<FileState>, lazy: bool = false) -> Set<u64> {
+    let init = init_library_demand(c, program, states, lazy)
+    if !init.ok { return Set.new() }
+    let ch = scan_user_demand_chunk(
+        c.declarations.view_of(), c.globals, init.heads.view_of(),
+        program.files.view_of(), states.view_of(), init.user_indices.view_of(), lazy,
+    )
+    if ch.bailout { return Set.new() }
+    for u in move ch.pending { init.pending.push(u) }
+    for s in move ch.shapes { init.shapes.push(s) }
+    push_implicit_library_uses(c, ch.has_yield, ch.has_using, lazy, mut init.pending, mut init.shapes)
+    finish_select_declarations(c, program, mut states, init.sites, init.heads, mut init.pending, mut init.shapes, lazy)
 }
 
 priv fn first_leaf_span(n: Node) -> Span {

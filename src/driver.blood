@@ -29,30 +29,67 @@ priv struct LibraryPlan {
 priv struct SharedLibEntry {
     path: str
     text: str
+    digest: str = ""
+    stamped_digest: str = ""
     deps: Vec<str>
-    index_data: Option<std.bytes.Bytes> = .None
+    has_index: bool = false
+    index_bytes: std.bytes.Bytes = std.bytes.Bytes.new()
     file: Option<SourceFile> = .None
+}
+
+priv struct SharedDtsEntry {
+    text: str
+    digest: str
+    tree: Parsed
+    bindings: Bindings
+}
+
+priv fn parse_shared_dts(move text: str, move digest: str) -> Option<SharedDtsEntry> {
+    let tree = try { parse(text, false, false)? } catch { Unsupported { .. } => { return .None } }
+    let bindings = bind_file(text, tree, false, true)
+    .Some(SharedDtsEntry { text, digest, tree: move tree, bindings: move bindings })
+}
+
+priv fn materialize_shared_dts(move path: str, move entry: SharedDtsEntry, resolution: ResolutionOptions) -> SourceFile {
+    let text = entry.text
+    let tree = entry.tree
+    let bindings = entry.bindings
+    let requests = if bindings.module_file { module_requests(path, text, tree.root, resolution) } else { Vec.new() }
+    path_references(path, text, tree, mut requests)
+    let directives = file_directives(text, tree)
+    for request in bindings.type_imports {
+        let span = request.0
+        let literal = Node { kind: .StringLiteral, start: span.start, span }
+        let spec = spelling(text, literal)
+        let candidates = module_candidates(path, spec, resolution)
+        requests.push(ModuleRequest { name: move spec, span, candidates: move candidates,
+            side_effect: false, type_only: true, import_type: true, require_mode: request.1 })
+    }
+    SourceFile { path, text: move text, tree: move tree, bindings: move bindings,
+        requests: move requests, directives: move directives }
 }
 
 priv struct LibraryReadResult {
     path: str
     text: str = ""
+    digest: str = ""
     deps: Vec<str> = []
     index_data: Option<std.bytes.Bytes> = .None
     error: u8 = 0
 }
 
-priv fn read_one_library(move path: str, use_indexes: bool) -> LibraryReadResult needs { std.sys.Fs } {
+priv fn read_one_library(move path: str, use_indexes: bool, compute_digest: bool = false) -> LibraryReadResult needs { std.sys.Fs } {
     let text = try { std.sys.Fs.read_text(path)? } catch {
         std.sys.IoError { .. } => { return LibraryReadResult { path, error: 1 } },
         std.Malformed { .. } => { return LibraryReadResult { path, error: 2 } },
     }
     let deps = library_references(text)
+    let digest = if compute_digest { fingerprint(text) } else { "" }
     let index_data: Option<std.bytes.Bytes> = if use_indexes && text.len() >= 65536 {
         let data = std.sys.Fs.read_regular_bounded("$path.tsb-index", 16*1024*1024) ?? std.bytes.Bytes.new()
         if valid_library_index(data.view_of(), text) { .Some(move data) } else { .None }
     } else { .None }
-    LibraryReadResult { path, text: move text, deps: move deps, index_data: move index_data }
+    LibraryReadResult { path, text: move text, digest: move digest, deps: move deps, index_data: move index_data }
 }
 
 priv fn parse_one_library(path: str, move text: str, resolution: ResolutionOptions) -> Option<SourceFile> {
@@ -61,65 +98,142 @@ priv fn parse_one_library(path: str, move text: str, resolution: ResolutionOptio
     }
 }
 
-priv fn preload_library_cache(directory: str, names: Vec<str>, use_indexes: bool) -> Map<str,SharedLibEntry>
+priv struct LibraryLoadItem {
+    path: str
+    text: str = ""
+    digest: str = ""
+    stamped_digest: str = ""
+    deps: Vec<str> = []
+    index_data: Option<std.bytes.Bytes> = .None
+    file: Option<SourceFile> = .None
+    error: u8 = 0
+}
+
+priv struct LibraryWorkQueue {
+    queue: Vec<str> = []
+    seen: Set<str> = Set.new()
+    in_flight: u64 = 0
+    invalid_dep: str = ""
+}
+
+priv fn load_and_parse_one_library(move path: str, use_indexes: bool, compute_digest: bool, now_ns: i64, resolution: ResolutionOptions) -> LibraryLoadItem needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => { return LibraryLoadItem { path, error: 1 } },
+        std.Malformed { .. } => { return LibraryLoadItem { path, error: 2 } },
+    }
+    let deps = library_references(text)
+    let digest = if compute_digest { fingerprint(text) } else { "" }
+    let stamped_digest = if compute_digest && now_ns != 0 { stamp_input_digest(path, digest.clone(), now_ns) } else { "" }
+    let index_data: Option<std.bytes.Bytes> = if use_indexes && text.len() >= 65536 {
+        let data = std.sys.Fs.read_regular_bounded("$path.tsb-index", 16*1024*1024) ?? std.bytes.Bytes.new()
+        if valid_library_index(data.view_of(), text) { .Some(move data) } else { .None }
+    } else { .None }
+    if index_data.is_some() {
+        return LibraryLoadItem { path, text: move text, digest: move digest, stamped_digest: move stamped_digest, deps: move deps, index_data: move index_data }
+    }
+    let parsed = parse_one_library(path, move text, resolution)
+    let .Some(file) = parsed else {
+        return LibraryLoadItem { path, deps: move deps, error: 3 }
+    }
+    file.library = true
+    LibraryLoadItem { path, digest: move digest, stamped_digest: move stamped_digest, deps: move deps, file: .Some(move file) }
+}
+
+priv fn run_library_worker(work: view std.sync.Shared<std.sync.Mutex<LibraryWorkQueue>>, directory: str, use_indexes: bool, compute_digest: bool, now_ns: i64, resolution: ResolutionOptions) -> Vec<LibraryLoadItem>
+    needs { std.sys.Fs } {
+    let local: Vec<LibraryLoadItem> = []
+    let pending_deps: Vec<str> = []
+    let had_job = false
+    loop {
+        let next_path: Option<str> = std.sync.Shared.with_mutex(work) { mut st =>
+            if had_job {
+                for dep in move pending_deps {
+                    let df = library_filename(dep)
+                    if df.is_empty() {
+                        if st.invalid_dep.is_empty() { st.invalid_dep = dep }
+                    } else if st.seen.insert(df.clone()) {
+                        st.queue.push(std.path.join(directory, df))
+                    }
+                }
+                pending_deps = []
+                st.in_flight -= 1
+            }
+            if (try st.queue.pop()) is .Ok(p) {
+                st.in_flight += 1
+                .Some(move p)
+            } else if st.in_flight == 0 {
+                .None
+            } else {
+                .Some("")
+            }
+        }
+        let .Some(path) = next_path else { break }
+        if path.is_empty() {
+            had_job = false
+            std.tasks.fiber_yield()
+            continue
+        }
+        had_job = true
+        let item = load_and_parse_one_library(move path, use_indexes, compute_digest, now_ns, resolution)
+        if item.error == 0 {
+            for dep in item.deps { pending_deps.push(dep.clone()) }
+        }
+        local.push(move item)
+    }
+    move local
+}
+
+priv fn load_library_graph_parallel(directory: str, names: Vec<str>, use_indexes: bool, compute_digest: bool, resolution: ResolutionOptions, now_ns: i64 = 0, max_workers: u64 = 6) -> (Vec<LibraryLoadItem>, str)
+    needs { std.sys.Fs, std.tasks.Tasks } {
+    let init = LibraryWorkQueue {}
+    for name in names {
+        let df = library_filename(name)
+        if df.is_empty() { return ([], name.clone()) }
+        if init.seen.insert(df.clone()) {
+            init.queue.push(std.path.join(directory, df))
+        }
+    }
+    if init.queue.is_empty() { return ([], "") }
+    let workers = std.num.min(std.tasks.Tasks.width(), max_workers)
+    let work = std.sync.Shared.new_mutex(move init)
+    let chunks = std.tasks.run_workers(workers) { _ =>
+        run_library_worker(work, directory, use_indexes, compute_digest, now_ns, resolution)
+    }
+    let invalid = match std.sync.Shared.try_unwrap_mutex(move work) {
+        .Ok(done) => done.invalid_dep,
+        .Err(s) => {
+            std.sync.Shared.release_mutex(move s)
+            ""
+        },
+    }
+    let total: u64 = 0
+    for chunk in chunks { total += chunk.len() }
+    let all: Vec<LibraryLoadItem> = Vec.with_capacity(total)
+    for chunk in move chunks {
+        for item in move chunk { all.push(move item) }
+    }
+    (move all, move invalid)
+}
+
+priv fn preload_library_cache(directory: str, names: Vec<str>, use_indexes: bool, now_ns: i64 = 0) -> Map<str,SharedLibEntry>
     needs { std.sys.Fs, std.tasks.Tasks } {
     let cache: Map<str,SharedLibEntry> = Map.new()
     if directory.is_empty() || names.is_empty() { return move cache }
-    let seen: Set<str> = Set.new()
-    let frontier: Vec<str> = []
-    for name in names {
-        let file = library_filename(name)
-        if file.is_empty() || !seen.insert(file.clone()) { continue }
-        frontier.push(std.path.join(directory, file))
-    }
-    let raw: Vec<LibraryReadResult> = []
-    while !frontier.is_empty() {
-        let batch = std.mem.take(mut frontier)
-        let results = if batch.len() >= 2 {
-            std.tasks.par_map(batch.view_of()) { p => read_one_library(p.clone(), use_indexes) }
-        } else {
-            [read_one_library(p.clone(), use_indexes) for p in batch]
-        }
-        for item in move results {
-            if item.error != 0 { continue }
-            for dep in item.deps {
-                let file = library_filename(dep)
-                if file.is_empty() || !seen.insert(file.clone()) { continue }
-                frontier.push(std.path.join(directory, file))
-            }
-            raw.push(move item)
-        }
-    }
-    let to_parse: Vec<u64> = []
-    for i in 0..raw.len() {
-        if raw[i].index_data.is_none() { to_parse.push(i) }
-    }
-    let resolution = ResolutionOptions {}
-    let parsed = if to_parse.len() >= 2 {
-        std.tasks.par_map(to_parse.view_of()) { idx =>
-            parse_one_library(raw[idx].path, raw[idx].text.clone(), resolution)
-        }
-    } else {
-        [parse_one_library(raw[idx].path, raw[idx].text.clone(), resolution) for idx in to_parse]
-    }
-    let parse_pos: Map<u64,u64> = Map.with_capacity(to_parse.len())
-    for j in 0..to_parse.len() { parse_pos.insert(to_parse[j], j) }
-    for i in 0..raw.len() {
-        let item = raw[i]
-        let file: Option<SourceFile> = if parse_pos.lookup(i) is .Some(j) {
-            if parsed[j] is .Some(f) {
-                let mut_f = f.clone()
-                mut_f.library = true
-                .Some(move mut_f)
-            } else { .None }
-        } else { .None }
-        let path = item.path.clone()
-        cache.insert(move path, SharedLibEntry {
+    let (items, _) = load_library_graph_parallel(directory, names, use_indexes, true, ResolutionOptions {}, now_ns)
+    for item in move items {
+        if item.error != 0 { continue }
+        let key = item.path.clone()
+        let has_index = item.index_data.is_some()
+        let index_bytes = item.index_data ?? std.bytes.Bytes.new()
+        cache.insert(move key, SharedLibEntry {
             path: item.path,
             text: item.text,
+            digest: item.digest,
+            stamped_digest: item.stamped_digest,
             deps: item.deps,
-            index_data: item.index_data,
-            file: move file,
+            has_index,
+            index_bytes: move index_bytes,
+            file: item.file,
         })
     }
     move cache
@@ -156,8 +270,123 @@ priv fn register_library_file(mut program: Program, path: str, move file: Source
     program.libraries += 1
 }
 
+priv fn register_loaded_libraries(mut program: Program, directory: str, names: Vec<str>, move items: Vec<LibraryLoadItem>, invalid: str, mut indexes: Vec<IndexedLibrary>, silent_missing: bool) -> u8
+    needs { std.sys.Stdio } {
+    if !invalid.is_empty() {
+        if !silent_missing { std.sys.Stdio.eprintln("tsb: invalid library name '$invalid'") }
+        return 1
+    }
+    let by_path: Map<str, LibraryLoadItem> = Map.with_capacity(items.len())
+    for item in move items {
+        if item.error != 0 {
+            if !silent_missing {
+                if item.error == 1 { std.sys.Stdio.eprintln("tsb: cannot read ${item.path}") }
+                else if item.error == 2 { std.sys.Stdio.eprintln("tsb: expected UTF-8 in ${item.path}") }
+                else { std.sys.Stdio.eprintln("tsb: parser nesting limit exceeded in ${item.path}") }
+            }
+            if item.error == 1 && program.track_probes { program.absent.insert(item.path.clone()) }
+            return if item.error == 3 { 3 } else { 1 }
+        }
+        let key = item.path.clone()
+        by_path.insert(move key, move item)
+    }
+    let pending: Vec<(str,bool)> = []
+    let seen: Set<str> = Set.new()
+    for i in 0..names.len() { pending.push((names[names.len()-1-i].clone(), false)) }
+    while !pending.is_empty() {
+        let visit = pending.pop() ?? { break }
+        if visit.1 {
+            let path = visit.0
+            let .Some(item) = by_path.remove(path) else { continue }
+            if program.paths.contains(path) { continue }
+            if item.file is .Some(file) {
+                register_library_file(mut program, path, move file)
+            } else if item.index_data is .Some(data) {
+                let id = add_library(mut program, path, "") ?? { return 3 }
+                program.files[id].text = move item.text
+                if program.track_reasons && !program.reasons.contains(program.files[id].path) {
+                    program.reasons.insert(program.files[id].path.clone(), "Library referenced via 'lib'")
+                }
+                indexes.push(IndexedLibrary { id, data: move data })
+            }
+            continue
+        }
+        let file = library_filename(visit.0)
+        if !seen.insert(file.clone()) { continue }
+        let path = std.path.join(directory, file)
+        let deps = if by_path.get_view(path) is .Some(item) { item.deps.clone() } else { Vec.new() }
+        pending.push((move path, true))
+        for i in 0..deps.len() { pending.push((deps[deps.len()-1-i].clone(), false)) }
+    }
+    0
+}
+
 priv fn load_libraries(mut program: Program, directory: str, names: Vec<str>, use_indexes: bool, mut indexes: Vec<IndexedLibrary>, override_anchor: str = "", silent_missing: bool = false, shared: Map<str,SharedLibEntry> = Map.new()) -> u8
     needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    // Fast path: when there are no libReplacement overrides and no shared cache,
+    // read and parse the entire transitive library graph in one concurrent worklist
+    // pass, then register in exact deterministic DFS postorder.
+    if override_anchor.is_empty() && shared.is_empty() && !directory.is_empty() {
+        let (items, invalid) = load_library_graph_parallel(directory, names, use_indexes, false, program.resolution)
+        return register_loaded_libraries(mut program, directory, names, move items, invalid, mut indexes, silent_missing)
+    }
+    // Fast path for solution builds where the shared library cache already holds
+    // all required libraries: register directly in deterministic DFS postorder
+    // without allocating intermediate read/plan maps.
+    if override_anchor.is_empty() && !shared.is_empty() && !directory.is_empty() {
+        let all_cached = true
+        let check_stack: Vec<str> = [n.clone() for n in names]
+        let checked_seen: Set<str> = Set.new()
+        while !check_stack.is_empty() {
+            let name = check_stack.pop() ?? { break }
+            let file = library_filename(name)
+            if file.is_empty() {
+                if !silent_missing { std.sys.Stdio.eprintln("tsb: invalid library name '$name'") }
+                return 1
+            }
+            if !checked_seen.insert(file.clone()) { continue }
+            let path = std.path.join(directory, file)
+            if shared.get_view(path) is .Some(hit) {
+                for dep in hit.deps { check_stack.push(dep.clone()) }
+            } else {
+                all_cached = false
+                break
+            }
+        }
+        if all_cached {
+            let pending: Vec<(str,bool)> = []
+            let seen: Set<str> = Set.new()
+            for i in 0..names.len() { pending.push((names[names.len()-1-i].clone(), false)) }
+            while !pending.is_empty() {
+                let visit = pending.pop() ?? { break }
+                if visit.1 {
+                    let path = visit.0
+                    if program.paths.contains(path) { continue }
+                    if shared.get_view(path) is .Some(hit) {
+                        if hit.file is .Some(f) {
+                            register_library_file(mut program, path, f.clone())
+                        } else if hit.has_index {
+                            let id = add_library(mut program, path, "") ?? { return 3 }
+                            if program.track_reasons && !program.reasons.contains(program.files[id].path) {
+                                program.reasons.insert(program.files[id].path.clone(), "Library referenced via 'lib'")
+                            }
+                            indexes.push(IndexedLibrary { id, data: std.bytes.Bytes.new(), shared_path: path.clone() })
+                        }
+                    }
+                    continue
+                }
+                let file = library_filename(visit.0)
+                if !seen.insert(file.clone()) { continue }
+                let path = std.path.join(directory, file)
+                pending.push((path.clone(), true))
+                if shared.get_view(path) is .Some(hit) {
+                    let count = hit.deps.len()
+                    for i in 0..count { pending.push((hit.deps[count-1-i].clone(), false)) }
+                }
+            }
+            return 0
+        }
+    }
     // First discover and read all required library files in parallel waves
     // (hitting the shared cache when available), then emit plans in exact
     // deterministic DFS postorder so declaration merging order is preserved.
@@ -193,7 +422,7 @@ priv fn load_libraries(mut program: Program, directory: str, names: Vec<str>, us
                     path: entry.1,
                     text: if hit.file.is_some() { "" } else { hit.text.clone() },
                     deps: hit.deps.clone(),
-                    index_data: hit.index_data.clone(),
+                    index_data: if hit.has_index { .Some(hit.index_bytes.clone()) } else { .None },
                 })
             } else {
                 to_read.push(move entry)
@@ -317,17 +546,127 @@ priv fn load_one_source(move path: str, resolution: ResolutionOptions) -> Loaded
     LoadedSource { path, file: .Some(move file) }
 }
 
-priv fn load_source_wave(mut program: Program, paths: [str]) -> u8
+priv struct CandidateLoad {
+    path: str = ""
+    file: Option<SourceFile> = .None
+    absent: Vec<str> = []
+    error: u8 = 0
+}
+
+priv fn norm_fast(path: str) -> str {
+    if !path.contains("..") && !path.contains("\\") && !path.contains("//") && !path.contains("/./") && !path.starts_with("./") {
+        return path.clone()
+    }
+    std.path.normalize(path)
+}
+
+priv fn read_and_bind_candidate(move path: str, resolution: ResolutionOptions, track_probes: bool, mut absent: Vec<str>) -> Option<CandidateLoad> needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => {
+            if track_probes { absent.push(move path) }
+            return .None
+        },
+        std.Malformed { .. } => { return .Some(CandidateLoad { path, absent: std.mem.take(mut absent), error: 2 }) },
+    }
+    let file = try { parse_and_bind_source(path, move text, resolution)? } catch {
+        Unsupported { .. } => { return .Some(CandidateLoad { path, absent: std.mem.take(mut absent), error: 3 }) },
+    }
+    .Some(CandidateLoad { path, file: .Some(move file), absent: std.mem.take(mut absent) })
+}
+
+priv fn load_one_candidate_dts(cands: [str], resolution: ResolutionOptions, track_probes: bool, mut shared_dts: Map<str,SharedDtsEntry>, mut dts_digests: Map<str,str>) -> CandidateLoad needs { std.sys.Fs } {
+    let absent: Vec<str> = []
+    for raw in cands {
+        let path = norm_fast(raw)
+        if !shared_dts.is_empty() && declaration_file(path) {
+            if shared_dts.remove(path) is .Some(hit) {
+                if !hit.digest.is_empty() { dts_digests.insert(path.clone(), hit.digest.clone()) }
+                let file = materialize_shared_dts(path.clone(), move hit, resolution)
+                return CandidateLoad { path, file: .Some(move file), absent: move absent }
+            }
+        }
+        if read_and_bind_candidate(move path, resolution, track_probes, mut absent) is .Some(loaded) {
+            return move loaded
+        }
+    }
+    CandidateLoad { absent: move absent }
+}
+
+priv fn load_one_candidate(cands: [str], resolution: ResolutionOptions, track_probes: bool) -> CandidateLoad needs { std.sys.Fs } {
+    let absent: Vec<str> = []
+    for raw in cands {
+        let path = norm_fast(raw)
+        if read_and_bind_candidate(move path, resolution, track_probes, mut absent) is .Some(loaded) {
+            return move loaded
+        }
+    }
+    CandidateLoad { absent: move absent }
+}
+
+priv fn collect_emitted_dts(outputs: Vec<Artifact>, mut emitted_dts: Vec<(str,SharedDtsEntry)>) {
+    for output in outputs {
+        if !output.path.ends_with(".map") && declaration_file(output.path) {
+            let d = if output.verified.len() >= 64 && std.text.is_char_boundary(output.verified, 64) {
+                output.verified[0..64].clone()
+            } else {
+                fingerprint(output.text)
+            }
+            if parse_shared_dts(output.text.clone(), move d) is .Some(entry) {
+                emitted_dts.push((output.path.clone(), move entry))
+            }
+        }
+    }
+}
+
+priv fn clear_program_parallel(mut files: Vec<SourceFile>, mut results: Vec<Checked>, mut outputs: Vec<Artifact>) needs { std.tasks.Tasks } {
+    if files.len() >= 128 {
+        let chunk = std.num.max(files.len() / 16, 16)
+        std.tasks.par_for_chunks_mut(mut files, chunk) { _, mut slice =>
+            for item in mut slice {
+                item.path = ""
+                item.text = ""
+                item.tree.root.children = []
+                item.tree.comments = []
+                item.tree.errors = []
+                item.bindings = Bindings {}
+                item.requests = []
+                item.directives = []
+            }
+        }
+    }
+    if results.len() >= 128 {
+        let chunk = std.num.max(results.len() / 16, 16)
+        std.tasks.par_for_chunks_mut(mut results, chunk) { _, mut slice =>
+            for item in mut slice {
+                item.diagnostics = []
+                item.facts = EmitFacts {}
+                item.declaration = .None
+            }
+        }
+    }
+    if outputs.len() >= 256 {
+        let chunk = std.num.max(outputs.len() / 16, 32)
+        std.tasks.par_for_chunks_mut(mut outputs, chunk) { _, mut slice =>
+            for item in mut slice {
+                item.path = ""
+                item.text = ""
+                item.verified = ""
+            }
+        }
+    }
+}
+
+priv fn load_source_wave(mut program: Program, paths: [str], parallel: bool = true) -> u8
     needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
     let batch: Vec<str> = []
     let queued: Set<str> = Set.new()
     for path in paths {
-        let name = std.path.normalize(path)
+        let name = norm_fast(path)
         if program.paths.contains(name) || !queued.insert(name.clone()) { continue }
         batch.push(move name)
     }
     if batch.is_empty() { return 0 }
-    if batch.len() < 4 {
+    if !parallel || batch.len() < 4 {
         for name in batch {
             let status = load_source(mut program, name)
             if status != 0 { return status }
@@ -372,15 +711,133 @@ priv fn check_paths(paths: [str], options: CheckOptions, trace_types: bool, libr
     return report_checks(program, results, trace_types)?
 }
 
-priv fn load_program(mut program: Program, paths: [str], library_dir: str, libs: Vec<str>, use_indexes: bool, no_lib: bool = false, override_anchor: str = "", shared_libs: Map<str,SharedLibEntry> = Map.new()) -> u8
-    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
-    let indexes: Vec<IndexedLibrary> = []
-    if !libs.is_empty() {
-        let status = load_libraries(mut program, library_dir, libs, use_indexes, mut indexes, override_anchor, false, shared_libs)?
-        if status != 0 { return status }
+priv struct RelativeGraphWork {
+    queue: Vec<(str, Vec<str>)> = []
+    seen: Set<str> = Set.new()
+    in_flight: u64 = 0
+}
+
+priv fn run_relative_worker(work: view std.sync.Shared<std.sync.Mutex<RelativeGraphWork>>, resolution: ResolutionOptions, track_probes: bool, worker_count: u64) -> Vec<(str, CandidateLoad)>
+    needs { std.sys.Fs } {
+    let local: Vec<(str, CandidateLoad)> = []
+    let pending_discovered: Vec<(str, Vec<str>)> = []
+    let completed: u64 = 0
+    loop {
+        let batch: Vec<(str, Vec<str>)> = []
+        let done = false
+        std.sync.Shared.with_mutex(work) { mut st =>
+            if completed > 0 {
+                for dpair in move pending_discovered {
+                    if st.seen.insert(dpair.0.clone()) {
+                        st.queue.push(move dpair)
+                    }
+                }
+                pending_discovered = []
+                st.in_flight -= completed
+                completed = 0
+            }
+            if !st.queue.is_empty() {
+                let want = std.num.max(1, std.num.min(4, st.queue.len() / worker_count + 1))
+                for _ in 0..want {
+                    if (try st.queue.pop()) is .Ok(item) { batch.push(move item) }
+                    else { break }
+                }
+                st.in_flight += batch.len()
+            } else if st.in_flight == 0 {
+                done = true
+            }
+        }
+        if done { break }
+        if batch.is_empty() {
+            std.tasks.fiber_yield()
+            continue
+        }
+        completed = batch.len()
+        for pair in move batch {
+            let head = pair.0
+            let cands = pair.1
+            let loaded = load_one_candidate(cands.view_of(), resolution, track_probes)
+            if loaded.file is .Some(file) {
+                for r in file.requests {
+                    if !r.candidates.is_empty() {
+                        pending_discovered.push((norm_fast(r.candidates[0]), r.candidates.clone()))
+                    }
+                }
+            }
+            local.push((move head, move loaded))
+        }
     }
+    move local
+}
+
+priv fn preload_relative_graph(move initial: Vec<(str, Vec<str>)>, already_loaded: Map<str,u64>, resolution: ResolutionOptions, track_probes: bool, max_workers: u64 = 10) -> Map<str, CandidateLoad>
+    needs { std.sys.Fs, std.tasks.Tasks } {
+    let init = RelativeGraphWork {}
+    for k in already_loaded.keys_view() { init.seen.insert(k.clone()) }
+    for pair in move initial {
+        if init.seen.insert(pair.0.clone()) {
+            init.queue.push(move pair)
+        }
+    }
+    if init.queue.is_empty() { return Map.new() }
+    let workers = std.num.min(std.tasks.Tasks.width(), max_workers)
+    if workers < 2 {
+        let out: Map<str, CandidateLoad> = Map.new()
+        while !init.queue.is_empty() {
+            let pair = init.queue.pop() ?? { break }
+            let head = pair.0
+            let cands = pair.1
+            let loaded = load_one_candidate(cands.view_of(), resolution, track_probes)
+            if loaded.file is .Some(file) {
+                for r in file.requests {
+                    if !r.candidates.is_empty() {
+                        let nh = norm_fast(r.candidates[0])
+                        if init.seen.insert(nh.clone()) {
+                            init.queue.push((move nh, r.candidates.clone()))
+                        }
+                    }
+                }
+            }
+            out.insert(move head, move loaded)
+        }
+        return move out
+    }
+    let work = std.sync.Shared.new_mutex(move init)
+    let chunks = std.tasks.run_workers(workers) { _ => run_relative_worker(work, resolution, track_probes, workers) }
+    match std.sync.Shared.try_unwrap_mutex(move work) {
+        .Ok(_) => (),
+        .Err(s) => std.sync.Shared.release_mutex(move s),
+    }
+    let total: u64 = 0
+    for chunk in chunks { total += chunk.len() }
+    let results: Map<str, CandidateLoad> = Map.with_capacity(total)
+    for chunk in move chunks {
+        for pair in move chunk { results.insert(pair.0, pair.1) }
+    }
+    move results
+}
+
+priv struct DualLoadResult {
+    lib_items: Vec<LibraryLoadItem> = []
+    lib_invalid: str = ""
+    preloaded: Map<str, CandidateLoad> = Map.new()
+}
+
+priv fn load_program(mut program: Program, paths: [str], library_dir: str, libs: Vec<str>, use_indexes: bool, no_lib: bool = false, override_anchor: str = "", shared_libs: Map<str,SharedLibEntry> = Map.new(), inner_par: bool = true) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let (status, _) = load_program_dts(mut program, paths, library_dir, libs, use_indexes, no_lib, override_anchor, shared_libs, inner_par, Map.new(), true)?
+    status
+}
+
+priv fn load_program_dts(mut program: Program, paths: [str], library_dir: str, libs: Vec<str>, use_indexes: bool, no_lib: bool = false, override_anchor: str = "", shared_libs: Map<str,SharedLibEntry> = Map.new(), inner_par: bool = true, move shared_dts: Map<str,SharedDtsEntry> = Map.new(), allow_rel_preload: bool = true) -> (u8, Map<str,str>)
+    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let dts_digests: Map<str,str> = Map.new()
+    if !shared_dts.is_empty() {
+        for k in shared_dts.keys_view() { program.virtual_files.insert(k.clone()) }
+    }
+    let indexes: Vec<IndexedLibrary> = []
     for path in paths {
-        if path.starts_with("--") { return usage() }
+        if path.starts_with("--") { return (usage(), move dts_digests) }
         if program.track_reasons {
             let norm = std.path.normalize(path)
             if !program.reasons.contains(norm) {
@@ -388,14 +845,93 @@ priv fn load_program(mut program: Program, paths: [str], library_dir: str, libs:
             }
         }
     }
-    let status = load_source_wave(mut program, paths)
-    if status != 0 { return status }
+    let preloaded: Map<str, CandidateLoad> = Map.new()
+    let libs_loaded = false
+    let roots_loaded = false
+    // Overlap standard library loading with relative DAG preloading when
+    // starting from a small set of entry points (e.g. large-2048). Reads hit
+    // different directories (libDir vs src) so APFS directory locks do not contend.
+    if inner_par && override_anchor.is_empty() && shared_libs.is_empty() && !libs.is_empty() && !library_dir.is_empty() &&
+        !paths.is_empty() && paths.len() <= 16 {
+        let resolution = program.resolution.clone()
+        let root_batch: Vec<str> = []
+        let root_seen: Set<str> = Set.new()
+        for path in paths {
+            let norm = norm_fast(path)
+            if root_seen.insert(norm.clone()) { root_batch.push(move norm) }
+        }
+        let root_items = [load_one_source(name.clone(), resolution) for name in root_batch]
+        let root_ok = for item in root_items { if item.error != 0 { break false } } else { true }
+        if root_ok {
+            let initial_rel: Vec<(str, Vec<str>)> = []
+            let init_seen: Set<str> = Set.new()
+            for rpath in root_batch { init_seen.insert(rpath.clone()) }
+            for item in root_items {
+                if item.file is .Some(file) {
+                    for r in file.requests {
+                        if !r.candidates.is_empty() {
+                            let h = norm_fast(r.candidates[0])
+                            if init_seen.insert(h.clone()) {
+                                initial_rel.push((move h, r.candidates.clone()))
+                            }
+                        }
+                    }
+                }
+            }
+            if initial_rel.len() >= 4 {
+                let track = program.track_probes
+                let already: Map<str,u64> = Map.new()
+                for rpath in root_batch { already.insert(rpath.clone(), 0) }
+                let slots: Vec<u64> = [0, 1]
+                let dual = std.tasks.par_map(slots.view_of()) { slot =>
+                    if slot == 0 {
+                        let (litems, linv) = load_library_graph_parallel(library_dir, libs, use_indexes, false, resolution, 0, 4)
+                        DualLoadResult { lib_items: move litems, lib_invalid: move linv }
+                    } else {
+                        let rel = preload_relative_graph(initial_rel.clone(), already, resolution, track, 10)
+                        DualLoadResult { preloaded: move rel }
+                    }
+                }
+                let lib_part = std.mem.replace(mut dual[0], DualLoadResult {})
+                let rel_part = std.mem.replace(mut dual[1], DualLoadResult {})
+                let lstatus = register_loaded_libraries(mut program, library_dir, libs, move lib_part.lib_items, lib_part.lib_invalid, mut indexes, false)
+                if lstatus != 0 { return (lstatus, move dts_digests) }
+                let total_est = program.files.len() + root_items.len() + rel_part.preloaded.len() + 64
+                if total_est > 128 {
+                    let old_paths = std.mem.replace(mut program.paths, Map.with_capacity(total_est))
+                    for k in old_paths.keys_view() {
+                        if old_paths.lookup(k) is .Some(v) { program.paths.insert(k.clone(), v) }
+                    }
+                }
+                program.files.reserve(root_items.len() + rel_part.preloaded.len())
+                for item in move root_items {
+                    if item.file is .Some(file) && !program.paths.contains(item.path) {
+                        let id = program.files.len()
+                        program.paths.insert(item.path, id)
+                        program.files.push(move file)
+                    }
+                }
+                preloaded = move rel_part.preloaded
+                libs_loaded = true
+                roots_loaded = true
+            }
+        }
+    }
+    if !libs_loaded && !libs.is_empty() {
+        let status = load_libraries(mut program, library_dir, libs, use_indexes, mut indexes, override_anchor, false, shared_libs)?
+        if status != 0 { return (status, move dts_digests) }
+    }
+    if !roots_loaded {
+        let status = load_source_wave(mut program, paths, inner_par)
+        if status != 0 { return (status, move dts_digests) }
+    }
     let cache: Map<str,str> = Map.new()
+    let wave_count: u64 = 0
     let index: u64 = 0
     while index < program.files.len() {
         let frontier_end = program.files.len()
         let wave: Vec<str> = []
-        let deferred_relative: Vec<Vec<str>> = []
+        let deferred_relative: Vec<(u64, u64)> = []
         let deferred_importers: Vec<str> = []
         while index < frontier_end {
             let importer = if program.track_reasons || !program.files[index].directives.is_empty() {
@@ -409,7 +945,7 @@ priv fn load_program(mut program: Program, paths: [str], library_dir: str, libs:
                         .Lib => {
                             if no_lib || library_dir.is_empty() { continue }
                             let lib_status = load_libraries(mut program, library_dir, [d.name.clone()], use_indexes, mut indexes, override_anchor, true, shared_libs)?
-                            if lib_status == 3 { return 3 }
+                            if lib_status == 3 { return (3, move dts_digests) }
                             if lib_status != 0 {
                                 program.files[index].directive_errors.push(Diagnostic {
                                     code: 2726,
@@ -455,35 +991,112 @@ priv fn load_program(mut program: Program, paths: [str], library_dir: str, libs:
             index += 1
         }
         if !deferred_relative.is_empty() {
-            let probed = if deferred_relative.len() >= 16 {
-                std.tasks.par_map(deferred_relative.view_of()) { cands => probe_candidates_only(cands.view_of()) }
-            } else {
-                [probe_candidates_only(cands.view_of()) for cands in deferred_relative]
-            }
-            let pi: u64 = 0
-            for item in move probed {
-                if program.track_probes {
-                    for miss in move item.1 { program.absent.insert(move miss) }
+            let unique_heads: Vec<str> = []
+            let unique_importers: Vec<str> = []
+            let missing_cands: Vec<(str, Vec<str>)> = []
+            let seen_head: Set<str> = Set.new()
+            let di: u64 = 0
+            for pair in deferred_relative {
+                let cands = program.files[pair.0].requests[pair.1].candidates.view_of()
+                if !cands.is_empty() {
+                    let head = norm_fast(cands[0])
+                    if !program.paths.contains(head) && seen_head.insert(head.clone()) {
+                        if !preloaded.contains(head) {
+                            missing_cands.push((head.clone(), program.files[pair.0].requests[pair.1].candidates.clone()))
+                        }
+                        unique_heads.push(move head)
+                        if program.track_reasons { unique_importers.push(deferred_importers[di].clone()) }
+                    }
                 }
-                if !item.0.is_empty() && !program.paths.contains(item.0) {
-                    if program.track_reasons {
-                        let norm_m = std.path.normalize(item.0)
-                        if !program.reasons.contains(norm_m) {
-                            program.reasons.insert(move norm_m, "Imported from file '${deferred_importers[pi]}'")
+                di += 1
+            }
+            if !missing_cands.is_empty() {
+                let resolution = program.resolution.clone()
+                let track = program.track_probes
+                if allow_rel_preload && inner_par && shared_dts.is_empty() && (missing_cands.len() >= 4 || wave_count >= 1) {
+                    let extra = preload_relative_graph(move missing_cands, program.paths, resolution, track, 10)
+                    if preloaded.is_empty() {
+                        preloaded = move extra
+                    } else {
+                        let keys: Vec<str> = [k.clone() for k in extra.keys_view()]
+                        for k in move keys {
+                            if extra.remove(k) is .Some(v) { preloaded.insert(move k, move v) }
                         }
                     }
-                    wave.push(item.0)
+                } else if !shared_dts.is_empty() {
+                    for pair in move missing_cands {
+                        let loaded = load_one_candidate_dts(pair.1.view_of(), resolution, track, mut shared_dts, mut dts_digests)
+                        preloaded.insert(pair.0, move loaded)
+                    }
+                } else {
+                    for pair in move missing_cands {
+                        let loaded = load_one_candidate(pair.1.view_of(), resolution, track)
+                        preloaded.insert(pair.0, move loaded)
+                    }
                 }
-                pi += 1
+            }
+            if !unique_heads.is_empty() {
+                program.files.reserve(unique_heads.len())
+                let pi: u64 = 0
+                for head in move unique_heads {
+                    let .Some(item) = preloaded.remove(head) else {
+                        pi += 1
+                        continue
+                    }
+                    if program.track_probes {
+                        for miss in move item.absent { program.absent.insert(move miss) }
+                    }
+                    if item.error == 2 {
+                        std.sys.Stdio.eprintln("tsb: expected UTF-8 in ${item.path}")
+                        return (1, move dts_digests)
+                    }
+                    if item.error == 3 {
+                        std.sys.Stdio.eprintln("tsb: parser nesting limit exceeded in ${item.path}")
+                        return (3, move dts_digests)
+                    }
+                    if item.file is .Some(file) {
+                        if !program.paths.contains(item.path) {
+                            if program.track_reasons && !program.reasons.contains(item.path) {
+                                program.reasons.insert(item.path.clone(), "Imported from file '${unique_importers[pi]}'")
+                            }
+                            let id = program.files.len()
+                            program.paths.insert(item.path, id)
+                            program.files.push(move file)
+                        }
+                    }
+                    pi += 1
+                }
+                wave_count += 1
             }
         }
         if !wave.is_empty() {
-            let wave_status = load_source_wave(mut program, wave.view_of())
-            if wave_status != 0 { return wave_status }
+            let disk_wave: Vec<str> = []
+            if !shared_dts.is_empty() {
+                for p in move wave {
+                    let norm = norm_fast(p)
+                    if !program.paths.contains(norm) {
+                        if shared_dts.remove(norm) is .Some(entry) {
+                            dts_digests.insert(norm.clone(), entry.digest.clone())
+                            let file = materialize_shared_dts(norm.clone(), move entry, program.resolution)
+                            let id = program.files.len()
+                            program.paths.insert(move norm, id)
+                            program.files.push(move file)
+                            continue
+                        }
+                    }
+                    disk_wave.push(move p)
+                }
+            } else {
+                disk_wave = move wave
+            }
+            if !disk_wave.is_empty() {
+                let wave_status = load_source_wave(mut program, disk_wave.view_of(), inner_par)
+                if wave_status != 0 { return (wave_status, move dts_digests) }
+            }
         }
     }
-    finish_libraries(mut program, indexes) ?? { return 3 }
-    0
+    finish_libraries(mut program, indexes, shared_libs, inner_par) ?? { return (3, move dts_digests) }
+    (0, move dts_digests)
 }
 
 priv fn report_checks(program: Program, results: Vec<Checked>, trace_types: bool, pretty: bool = false) -> u8
@@ -555,10 +1168,10 @@ priv fn try_selective_build(config: ProjectConfig, info: str, key: str, saved: S
             index += 1
             continue
         }
-        let deferred_rel: Vec<Vec<str>> = []
+        let deferred_rel: Vec<(u64, u64)> = []
         let missing = missing_sources(mut small, index, mut cache, mut deferred_rel)?
-        for cands in deferred_rel {
-            let found = probe_candidates_only(cands.view_of())
+        for pair in deferred_rel {
+            let found = probe_candidates_only(small.files[pair.0].requests[pair.1].candidates.view_of())
             if !found.0.is_empty() && !small.paths.contains(found.0) { missing.push(found.0) }
         }
         let disk_wave: Vec<str> = []
@@ -676,23 +1289,30 @@ priv fn print_diagnostics_report(program: Program, outputs: Vec<Artifact>, exten
 }
 
 priv fn run_project(args: Vec<str>, mut watch: WatchState, force: bool = false) -> u8
-    needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError } {
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
     let default_lib_dir = library_directory()?
     let exe_key = resolve_exe_key()
-    run_project_with_env(args, mut watch, force, default_lib_dir, exe_key)?
+    run_project_with_env(args, mut watch, force, default_lib_dir, exe_key, Map.new(), Map.new(), 3)?
 }
 
-priv fn run_project_with_env(args: Vec<str>, mut watch: WatchState, force: bool, default_lib_dir: str, exe_key: str, shared_libs: Map<str,SharedLibEntry> = Map.new(), precomputed_redirects: Map<str,Vec<(str,str)>> = Map.new()) -> u8
-    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+priv fn run_project_with_env(args: Vec<str>, mut watch: WatchState, force: bool, default_lib_dir: str, exe_key: str, shared_libs: Map<str,SharedLibEntry> = Map.new(), precomputed_redirects: Map<str,Vec<(str,str)>> = Map.new(), max_write_workers: u64 = 3) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
     let t0 = std.perf.now_ns()
     let config = parse_project_args(args)?
+    let unused_dts: Vec<(str, SharedDtsEntry)> = []
+    let unused_pw: Option<PendingWrite> = .None
+    run_project_parsed(move config, Vec.new(), false, t0, mut watch, force, default_lib_dir, exe_key, shared_libs, precomputed_redirects, max_write_workers, true, false, Map.new(), false, mut unused_dts, false, mut unused_pw)?
+}
+
+priv fn run_project_parsed(move config: ProjectConfig, move precomputed_roots: Vec<str>, has_roots: bool, t0: u64, mut watch: WatchState, force: bool, default_lib_dir: str, exe_key: str, shared_libs: Map<str,SharedLibEntry>, precomputed_redirects: Map<str,Vec<(str,str)>>, max_write_workers: u64, inner_par: bool, skip_unchanged: bool, move shared_dts: Map<str,SharedDtsEntry>, collect_dts: bool, mut emitted_dts: Vec<(str, SharedDtsEntry)>, allow_defer_write: bool, mut deferred_write: Option<PendingWrite>) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
     if config.error.is_empty() && !config.show_config { reference_redirects(mut config, precomputed_redirects)? }
     if !config.error.is_empty() {
         if watch.enabled { watch.request = config.error.clone() }
         std.sys.Stdio.eprintln("tsb: ${config.error}")
         return 1
     }
-    let roots = project_roots(config)?
+    let roots = if has_roots { move precomputed_roots } else { project_roots(config)? }
     if watch.enabled {
         watch.request = watch_request(config, roots)
         for path in roots { watch_path(mut watch, path) }
@@ -727,11 +1347,11 @@ priv fn run_project_with_env(args: Vec<str>, mut watch: WatchState, force: bool,
     let key = build_key_with_exe(config, roots, exe_key)
     let info = if key.is_empty() { "" } else { build_info_path(config) }
     let saved = SavedBuild {}
-    if !force && !watch.enabled && build_unchanged(info, key, mut saved) { return 0 }
-    if !force && !watch.enabled && !saved.changed_inputs.is_empty() {
+    if !skip_unchanged && !force && !watch.enabled && build_unchanged(info, key, mut saved) { return 0 }
+    if !skip_unchanged && !force && !watch.enabled && !saved.changed_inputs.is_empty() {
         if try_selective_build(config, info, key, saved)? is .Some(status) { return status }
     }
-    let prior_outputs: Vec<(str,str)> = if !key.is_empty() && !config.no_emit {
+    let prior_outputs: Vec<(str,str)> = if !skip_unchanged && !key.is_empty() && !config.no_emit {
         if !saved.all_outputs.is_empty() { saved.all_outputs.clone() } else { read_prior_outputs(info) }
     } else { [] }
     let program = new_program(config.lookup.clone())
@@ -745,7 +1365,7 @@ priv fn run_project_with_env(args: Vec<str>, mut watch: WatchState, force: bool,
     }
     let t_cfg_end = std.perf.now_ns()
     let override_anchor = if config.lib_replacement { project_path(config.directory, "tsconfig.json") } else { "" }
-    let status = load_program(mut program, roots, config.library_dir, config.libs, config.skip_lib_check, config.no_lib, override_anchor, shared_libs)?
+    let (status, dts_digests) = load_program_dts(mut program, roots, config.library_dir, config.libs, config.skip_lib_check, config.no_lib, override_anchor, shared_libs, inner_par, move shared_dts, !collect_dts && shared_libs.is_empty())?
     let t_load_end = std.perf.now_ns()
     if watch.enabled { watch_program(mut watch, program) }
     if status != 0 { return status }
@@ -757,7 +1377,12 @@ priv fn run_project_with_env(args: Vec<str>, mut watch: WatchState, force: bool,
     if want_summaries { options.declaration = true }
     let missing = if check_missing_globals { missing_global_types(program, config.strict) } else { Vec.new() }
     for name in missing { std.sys.Stdio.eprintln("error TS2318: Cannot find global type '$name'.") }
-    let results = check_program(mut program, options, config.trace_types)
+    let need_facts = !config.no_emit || want_summaries
+    let results = if inner_par && program.files.len() >= 128 {
+        check_program_parallel(mut program, options, config.trace_types, need_facts)
+    } else {
+        check_program_with_facts(mut program, options, config.trace_types, need_facts)
+    }
     let t_check_end = std.perf.now_ns()
     let checked = report_checks(program, results, config.trace_types, config.pretty ?? false)?
     if checked == 0 && !missing.is_empty() { checked = 2 }
@@ -773,6 +1398,10 @@ priv fn run_project_with_env(args: Vec<str>, mut watch: WatchState, force: bool,
         if config.diagnostics {
             print_diagnostics_report(program, [], config.extended_diagnostics, t_cfg_end - t0, t_load_end - t_cfg_end, t_check_end - t_load_end, 0, 0, t_end - t0)?
         }
+        if max_write_workers > 1 {
+            let empty_outputs: Vec<Artifact> = []
+            clear_program_parallel(mut program.files, mut results, mut empty_outputs)
+        }
         return checked
     }
     if !key.is_empty() && (program.paths.contains(info) || info == config.file) {
@@ -781,12 +1410,12 @@ priv fn run_project_with_env(args: Vec<str>, mut watch: WatchState, force: bool,
     }
     let outputs: Vec<Artifact> = []
     let source_digests: Vec<str> = if !config.no_emit && (!saved.outputs.is_empty() || (checked == 0 && !key.is_empty())) {
-        compute_source_digests(program)
+        compute_source_digests(program, shared_libs, inner_par, dts_digests)
     } else { [] }
     let summaries: Vec<ModuleSummary> = if checked == 0 && want_summaries {
         build_summaries(program, results)
     } else { [] }
-    let error = if config.no_emit { "" } else { project_artifacts(program, config, saved, source_digests.view_of(), mut results, mut outputs) }
+    let error = if config.no_emit { "" } else { project_artifacts(program, config, saved, source_digests.view_of(), mut results, mut outputs, inner_par) }
     let t_emit_end = std.perf.now_ns()
     if !error.is_empty() {
         std.sys.Stdio.eprintln("tsb: $error")
@@ -802,10 +1431,20 @@ priv fn run_project_with_env(args: Vec<str>, mut watch: WatchState, force: bool,
     }
     let destination = if config.declaration_dir.is_empty() { config.out_dir.clone() }
         else if config.declaration_only { config.declaration_dir.clone() } else { "" }
+    if allow_defer_write && checked == 0 && !config.no_emit && !config.lookup.allow_js &&
+        !config.list_emitted_files && !config.diagnostics && config.generate_trace.is_empty() && prior_outputs.is_empty() {
+        if collect_dts { collect_emitted_dts(outputs, mut emitted_dts) }
+        deferred_write = .Some(make_pending_write(
+            move outputs, move destination, config.incremental || watch.enabled,
+            move info, move key, program, move source_digests, move summaries,
+        ))
+        return 0
+    }
     try {
-        write_artifacts(outputs, destination, config.incremental || watch.enabled)?
+        write_artifacts(outputs, destination, config.incremental || watch.enabled, max_write_workers)?
         if checked == 0 && !key.is_empty() {
-            save_build_record(info, program, outputs, key, source_digests.view_of(), summaries)?
+            let now_ns = std.sys.Clock.wall().ns
+            save_build_record(info, program, outputs, key, source_digests.view_of(), summaries, inner_par, now_ns, shared_libs)?
             if !config.no_emit && !prior_outputs.is_empty() {
                 prune_stale_outputs(config, info, prior_outputs, outputs, program)?
             }
@@ -816,6 +1455,7 @@ priv fn run_project_with_env(args: Vec<str>, mut watch: WatchState, force: bool,
             return 1
         },
     }
+    if collect_dts && checked == 0 { collect_emitted_dts(outputs, mut emitted_dts) }
     if config.list_emitted_files {
         for output in outputs { std.sys.Stdio.write_out("TSFILE: ${output.path}\n")? }
     }
@@ -825,6 +1465,9 @@ priv fn run_project_with_env(args: Vec<str>, mut watch: WatchState, force: bool,
     }
     if config.diagnostics {
         print_diagnostics_report(program, outputs, config.extended_diagnostics, t_cfg_end - t0, t_load_end - t_cfg_end, t_check_end - t_load_end, t_emit_end - t_check_end, t_end - t_emit_end, t_end - t0)?
+    }
+    if max_write_workers > 1 {
+        clear_program_parallel(mut program.files, mut results, mut outputs)
     }
     checked
 }

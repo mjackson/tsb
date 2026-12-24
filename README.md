@@ -40,12 +40,18 @@ tsb @args.rsp                            # read CLI flags from response file
 ## Verification & benchmarks
 
 ```sh
-make verify             # full verification suite
-make bench BENCH_ROUNDS=20
-make bench-build BENCH_ROUNDS=20
-make bench-declarations BENCH_ROUNDS=20
-make bench-repeat BENCH_ROUNDS=20
+make verify                               # full verification suite
+make bench BENCH_ROUNDS=20                # in-memory front-end & checker vs tsgo
+make bench-all BENCH_ROUNDS=10            # all 6 CLI phases vs tsgo, tsrs, tsrs-fast
+make bench-check BENCH_ROUNDS=20          # --noEmit type-checking (8 workloads)
+make bench-build BENCH_ROUNDS=20          # fresh JS + source-map builds (5 workloads)
+make bench-declarations BENCH_ROUNDS=20   # --emitDeclarationOnly + 4x4 consumer parity
+make bench-solution BENCH_ROUNDS=20       # -b 16-package composite monorepo
+make bench-repeat BENCH_ROUNDS=20         # incremental unchanged & single-file edit
 ```
+
+See [bench/README.md](bench/README.md) for benchmark methodology and equivalence
+guarantees.
 
 ## Documentation
 
