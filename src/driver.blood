@@ -22,7 +22,37 @@ priv struct LibraryPlan {
     path: str
     text: str = ""
     index_data: Option<std.bytes.Bytes> = .None
+    cached_file: Option<SourceFile> = .None
     parse_slot: u64 = 0
+}
+
+priv struct SharedLibEntry {
+    path: str
+    text: str
+    deps: Vec<str>
+    index_data: Option<std.bytes.Bytes> = .None
+    file: Option<SourceFile> = .None
+}
+
+priv struct LibraryReadResult {
+    path: str
+    text: str = ""
+    deps: Vec<str> = []
+    index_data: Option<std.bytes.Bytes> = .None
+    error: u8 = 0
+}
+
+priv fn read_one_library(move path: str, use_indexes: bool) -> LibraryReadResult needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => { return LibraryReadResult { path, error: 1 } },
+        std.Malformed { .. } => { return LibraryReadResult { path, error: 2 } },
+    }
+    let deps = library_references(text)
+    let index_data: Option<std.bytes.Bytes> = if use_indexes && text.len() >= 65536 {
+        let data = std.sys.Fs.read_regular_bounded("$path.tsb-index", 16*1024*1024) ?? std.bytes.Bytes.new()
+        if valid_library_index(data.view_of(), text) { .Some(move data) } else { .None }
+    } else { .None }
+    LibraryReadResult { path, text: move text, deps: move deps, index_data: move index_data }
 }
 
 priv fn parse_one_library(path: str, move text: str, resolution: ResolutionOptions) -> Option<SourceFile> {
@@ -31,14 +61,168 @@ priv fn parse_one_library(path: str, move text: str, resolution: ResolutionOptio
     }
 }
 
-priv fn load_libraries(mut program: Program, directory: str, names: Vec<str>, use_indexes: bool, mut indexes: Vec<IndexedLibrary>, override_anchor: str = "", silent_missing: bool = false) -> u8
+priv fn preload_library_cache(directory: str, names: Vec<str>, use_indexes: bool) -> Map<str,SharedLibEntry>
+    needs { std.sys.Fs, std.tasks.Tasks } {
+    let cache: Map<str,SharedLibEntry> = Map.new()
+    if directory.is_empty() || names.is_empty() { return move cache }
+    let seen: Set<str> = Set.new()
+    let frontier: Vec<str> = []
+    for name in names {
+        let file = library_filename(name)
+        if file.is_empty() || !seen.insert(file.clone()) { continue }
+        frontier.push(std.path.join(directory, file))
+    }
+    let raw: Vec<LibraryReadResult> = []
+    while !frontier.is_empty() {
+        let batch = std.mem.take(mut frontier)
+        let results = if batch.len() >= 2 {
+            std.tasks.par_map(batch.view_of()) { p => read_one_library(p.clone(), use_indexes) }
+        } else {
+            [read_one_library(p.clone(), use_indexes) for p in batch]
+        }
+        for item in move results {
+            if item.error != 0 { continue }
+            for dep in item.deps {
+                let file = library_filename(dep)
+                if file.is_empty() || !seen.insert(file.clone()) { continue }
+                frontier.push(std.path.join(directory, file))
+            }
+            raw.push(move item)
+        }
+    }
+    let to_parse: Vec<u64> = []
+    for i in 0..raw.len() {
+        if raw[i].index_data.is_none() { to_parse.push(i) }
+    }
+    let resolution = ResolutionOptions {}
+    let parsed = if to_parse.len() >= 2 {
+        std.tasks.par_map(to_parse.view_of()) { idx =>
+            parse_one_library(raw[idx].path, raw[idx].text.clone(), resolution)
+        }
+    } else {
+        [parse_one_library(raw[idx].path, raw[idx].text.clone(), resolution) for idx in to_parse]
+    }
+    let parse_pos: Map<u64,u64> = Map.with_capacity(to_parse.len())
+    for j in 0..to_parse.len() { parse_pos.insert(to_parse[j], j) }
+    for i in 0..raw.len() {
+        let item = raw[i]
+        let file: Option<SourceFile> = if parse_pos.lookup(i) is .Some(j) {
+            if parsed[j] is .Some(f) {
+                let mut_f = f.clone()
+                mut_f.library = true
+                .Some(move mut_f)
+            } else { .None }
+        } else { .None }
+        let path = item.path.clone()
+        cache.insert(move path, SharedLibEntry {
+            path: item.path,
+            text: item.text,
+            deps: item.deps,
+            index_data: item.index_data,
+            file: move file,
+        })
+    }
+    move cache
+}
+
+priv fn enqueue_lib_deps(mut program: Program, deps: Vec<str>, directory: str, override_anchor: str, silent_missing: bool,
+    mut seen_read: Set<str>, mut path_of_name: Map<str,str>, mut frontier: Vec<(str,str)>) -> u8
+    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    for dep in deps {
+        let df = library_filename(dep)
+        if df.is_empty() {
+            if !silent_missing { std.sys.Stdio.eprintln("tsb: invalid library name '$dep'") }
+            return 1
+        }
+        if !seen_read.insert(df.clone()) { continue }
+        let override_path: Option<str> = if !override_anchor.is_empty() { resolve_lib_override(mut program, override_anchor, dep)? } else { .None }
+        let dp = if override_path is .Some(p) { move p } else { std.path.join(directory, df) }
+        path_of_name.insert(df.clone(), dp.clone())
+        frontier.push((move df, move dp))
+    }
+    0
+}
+
+priv fn register_library_file(mut program: Program, path: str, move file: SourceFile) {
+    let name = std.path.normalize(path)
+    if program.paths.contains(name) { return }
+    file.library = true
+    let id = program.files.len()
+    if program.track_reasons && !program.reasons.contains(name) {
+        program.reasons.insert(name.clone(), "Library referenced via 'lib'")
+    }
+    program.paths.insert(move name, id)
+    program.files.push(move file)
+    program.libraries += 1
+}
+
+priv fn load_libraries(mut program: Program, directory: str, names: Vec<str>, use_indexes: bool, mut indexes: Vec<IndexedLibrary>, override_anchor: str = "", silent_missing: bool = false, shared: Map<str,SharedLibEntry> = Map.new()) -> u8
     needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
-    // Each file has an enter and a finish visit. Mark it on entry to
-    // break cycles, and collect it in postorder on exit so non-indexed
-    // libraries can be parsed and bound in parallel before registration.
+    // First discover and read all required library files in parallel waves
+    // (hitting the shared cache when available), then emit plans in exact
+    // deterministic DFS postorder so declaration merging order is preserved.
+    let loaded: Map<str,LibraryReadResult> = Map.new()
+    let cached_files: Map<str,SourceFile> = Map.new()
+    let path_of_name: Map<str,str> = Map.new()
+    let seen_read: Set<str> = Set.new()
+    let frontier: Vec<(str,str)> = []
+    for name in names {
+        let file = library_filename(name)
+        if file.is_empty() {
+            if !silent_missing { std.sys.Stdio.eprintln("tsb: invalid library name '$name'") }
+            return 1
+        }
+        if !seen_read.insert(file.clone()) { continue }
+        let override_path: Option<str> = if !override_anchor.is_empty() { resolve_lib_override(mut program, override_anchor, name)? } else { .None }
+        let path = if override_path is .Some(p) { move p } else { std.path.join(directory, file) }
+        path_of_name.insert(file.clone(), path.clone())
+        frontier.push((move file, move path))
+    }
+    while !frontier.is_empty() {
+        let batch = std.mem.take(mut frontier)
+        let to_read: Vec<(str,str)> = []
+        for entry in move batch {
+            if shared.get_view(entry.1) is .Some(hit) {
+                let dep_status = enqueue_lib_deps(mut program, hit.deps.clone(), directory, override_anchor, silent_missing,
+                    mut seen_read, mut path_of_name, mut frontier)?
+                if dep_status != 0 { return dep_status }
+                if hit.file is .Some(f) {
+                    cached_files.insert(entry.1.clone(), f.clone())
+                }
+                loaded.insert(entry.1.clone(), LibraryReadResult {
+                    path: entry.1,
+                    text: if hit.file.is_some() { "" } else { hit.text.clone() },
+                    deps: hit.deps.clone(),
+                    index_data: hit.index_data.clone(),
+                })
+            } else {
+                to_read.push(move entry)
+            }
+        }
+        if to_read.is_empty() { continue }
+        let results = if to_read.len() >= 2 {
+            std.tasks.par_map(to_read.view_of()) { entry => read_one_library(entry.1.clone(), use_indexes) }
+        } else {
+            [read_one_library(entry.1.clone(), use_indexes) for entry in to_read]
+        }
+        for item in move results {
+            if item.error != 0 {
+                if !silent_missing {
+                    if item.error == 1 { std.sys.Stdio.eprintln("tsb: cannot read ${item.path}") }
+                    else { std.sys.Stdio.eprintln("tsb: expected UTF-8 in ${item.path}") }
+                }
+                if program.track_probes { program.absent.insert(item.path.clone()) }
+                return 1
+            }
+            let dep_status = enqueue_lib_deps(mut program, item.deps.clone(), directory, override_anchor, silent_missing,
+                mut seen_read, mut path_of_name, mut frontier)?
+            if dep_status != 0 { return dep_status }
+            let key = item.path.clone()
+            loaded.insert(move key, move item)
+        }
+    }
     let pending: Vec<(str,bool)> = []
     let seen: Set<str> = Set.new()
-    let files: Map<str,str> = Map.new()
     let plans: Vec<LibraryPlan> = []
     let to_parse: Vec<LibraryJob> = []
     for i in 0..names.len() { pending.push((names[names.len()-1-i].clone(), false)) }
@@ -46,44 +230,25 @@ priv fn load_libraries(mut program: Program, directory: str, names: Vec<str>, us
         let visit = pending.pop() ?? { break }
         if visit.1 {
             let path = visit.0
-            let .Some(text) = files.remove(path) else { return 1 }
+            let .Some(item) = loaded.remove(path) else { continue }
             if program.paths.contains(path) { continue }
-            if use_indexes && text.len() >= 65536 {
-                let data = std.sys.Fs.read_regular_bounded("$path.tsb-index", 16*1024*1024) ?? std.bytes.Bytes.new()
-                if valid_library_index(data.view_of(), text) {
-                    plans.push(LibraryPlan { path: move path, text: move text, index_data: .Some(move data) })
-                    continue
-                }
+            if cached_files.remove(path) is .Some(f) {
+                plans.push(LibraryPlan { path: move path, cached_file: .Some(move f) })
+                continue
+            }
+            if item.index_data is .Some(data) {
+                plans.push(LibraryPlan { path: move path, text: item.text, index_data: .Some(move data) })
+                continue
             }
             let slot = to_parse.len()
-            to_parse.push(LibraryJob { path: path.clone(), text: move text })
+            to_parse.push(LibraryJob { path: path.clone(), text: item.text })
             plans.push(LibraryPlan { path: move path, parse_slot: slot })
             continue
         }
         let file = library_filename(visit.0)
-        if file.is_empty() {
-            if !silent_missing { std.sys.Stdio.eprintln("tsb: invalid library name '${visit.0}'") }
-            return 1
-        }
         if !seen.insert(file.clone()) { continue }
-        let override_path: Option<str> = if !override_anchor.is_empty() { resolve_lib_override(mut program, override_anchor, visit.0)? } else { .None }
-        let path = if override_path is .Some(p) { move p } else { std.path.join(directory, file) }
-        let text = if silent_missing {
-            try { std.sys.Fs.read_text(path)? } catch {
-                std.sys.IoError { .. } => {
-                    if program.track_probes { program.absent.insert(path.clone()) }
-                    return 1
-                },
-                std.Malformed { .. } => { return 1 },
-            }
-        } else {
-            read_input(path) ?? {
-                if program.track_probes { program.absent.insert(path.clone()) }
-                return 1
-            }
-        }
-        let deps = library_references(text)
-        files.insert(path.clone(), move text)
+        let .Some(path) = path_of_name.lookup(file) else { return 1 }
+        let deps = if loaded.get_view(path) is .Some(item) { item.deps.clone() } else { Vec.new() }
         pending.push((move path, true))
         for i in 0..deps.len() { pending.push((deps[deps.len()-1-i].clone(), false)) }
     }
@@ -100,11 +265,15 @@ priv fn load_libraries(mut program: Program, directory: str, names: Vec<str>, us
         move out
     }
     for plan in move plans {
+        if plan.cached_file is .Some(file) {
+            register_library_file(mut program, plan.path, move file)
+            continue
+        }
         if plan.index_data is .Some(data) {
             if !program.paths.contains(plan.path) {
                 let id = add_library(mut program, plan.path, "") ?? { return 3 }
                 program.files[id].text = move plan.text
-                if !program.reasons.contains(program.files[id].path) {
+                if program.track_reasons && !program.reasons.contains(program.files[id].path) {
                     program.reasons.insert(program.files[id].path.clone(), "Library referenced via 'lib'")
                 }
                 indexes.push(IndexedLibrary { id, data: move data })
@@ -116,17 +285,7 @@ priv fn load_libraries(mut program: Program, directory: str, names: Vec<str>, us
             std.sys.Stdio.eprintln("tsb: parser nesting limit exceeded in ${plan.path}")
             return 3
         }
-        let name = std.path.normalize(plan.path)
-        if !program.paths.contains(name) {
-            file.library = true
-            let id = program.files.len()
-            if !program.reasons.contains(name) {
-                program.reasons.insert(name.clone(), "Library referenced via 'lib'")
-            }
-            program.paths.insert(move name, id)
-            program.files.push(move file)
-            program.libraries += 1
-        }
+        register_library_file(mut program, plan.path, move file)
     }
     0
 }
@@ -213,18 +372,20 @@ priv fn check_paths(paths: [str], options: CheckOptions, trace_types: bool, libr
     return report_checks(program, results, trace_types)?
 }
 
-priv fn load_program(mut program: Program, paths: [str], library_dir: str, libs: Vec<str>, use_indexes: bool, no_lib: bool = false, override_anchor: str = "") -> u8
+priv fn load_program(mut program: Program, paths: [str], library_dir: str, libs: Vec<str>, use_indexes: bool, no_lib: bool = false, override_anchor: str = "", shared_libs: Map<str,SharedLibEntry> = Map.new()) -> u8
     needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
     let indexes: Vec<IndexedLibrary> = []
     if !libs.is_empty() {
-        let status = load_libraries(mut program, library_dir, libs, use_indexes, mut indexes, override_anchor)?
+        let status = load_libraries(mut program, library_dir, libs, use_indexes, mut indexes, override_anchor, false, shared_libs)?
         if status != 0 { return status }
     }
     for path in paths {
         if path.starts_with("--") { return usage() }
-        let norm = std.path.normalize(path)
-        if !program.reasons.contains(norm) {
-            program.reasons.insert(move norm, "Root file specified for compilation")
+        if program.track_reasons {
+            let norm = std.path.normalize(path)
+            if !program.reasons.contains(norm) {
+                program.reasons.insert(move norm, "Root file specified for compilation")
+            }
         }
     }
     let status = load_source_wave(mut program, paths)
@@ -234,8 +395,12 @@ priv fn load_program(mut program: Program, paths: [str], library_dir: str, libs:
     while index < program.files.len() {
         let frontier_end = program.files.len()
         let wave: Vec<str> = []
+        let deferred_relative: Vec<Vec<str>> = []
+        let deferred_importers: Vec<str> = []
         while index < frontier_end {
-            let importer = program.files[index].path.clone()
+            let importer = if program.track_reasons || !program.files[index].directives.is_empty() {
+                program.files[index].path.clone()
+            } else { "" }
             if !program.files[index].library && !program.files[index].directives.is_empty() {
                 let file_path = importer.clone()
                 let dirs = program.files[index].directives.clone()
@@ -243,7 +408,7 @@ priv fn load_program(mut program: Program, paths: [str], library_dir: str, libs:
                     match d.kind {
                         .Lib => {
                             if no_lib || library_dir.is_empty() { continue }
-                            let lib_status = load_libraries(mut program, library_dir, [d.name.clone()], use_indexes, mut indexes, override_anchor, true)?
+                            let lib_status = load_libraries(mut program, library_dir, [d.name.clone()], use_indexes, mut indexes, override_anchor, true, shared_libs)?
                             if lib_status == 3 { return 3 }
                             if lib_status != 0 {
                                 program.files[index].directive_errors.push(Diagnostic {
@@ -255,9 +420,11 @@ priv fn load_program(mut program: Program, paths: [str], library_dir: str, libs:
                         },
                         .Types => {
                             if resolve_type_package(mut program, file_path, d.name)? is .Some(target) {
-                                let norm_t = std.path.normalize(target)
-                                if !program.reasons.contains(norm_t) {
-                                    program.reasons.insert(move norm_t, "Type library referenced via '${d.name}' from file '$importer'")
+                                if program.track_reasons {
+                                    let norm_t = std.path.normalize(target)
+                                    if !program.reasons.contains(norm_t) {
+                                        program.reasons.insert(move norm_t, "Type library referenced via '${d.name}' from file '$importer'")
+                                    }
                                 }
                                 wave.push(move target)
                             } else {
@@ -271,15 +438,44 @@ priv fn load_program(mut program: Program, paths: [str], library_dir: str, libs:
                     }
                 }
             }
-            let missing = missing_sources(mut program, index, mut cache)?
+            let before_def = deferred_relative.len()
+            let missing = missing_sources(mut program, index, mut cache, mut deferred_relative)?
+            if program.track_reasons {
+                for _ in before_def..deferred_relative.len() { deferred_importers.push(importer.clone()) }
+            }
             for path in move missing {
-                let norm_m = std.path.normalize(path)
-                if !program.reasons.contains(norm_m) {
-                    program.reasons.insert(move norm_m, "Imported from file '$importer'")
+                if program.track_reasons {
+                    let norm_m = std.path.normalize(path)
+                    if !program.reasons.contains(norm_m) {
+                        program.reasons.insert(move norm_m, "Imported from file '$importer'")
+                    }
                 }
                 wave.push(move path)
             }
             index += 1
+        }
+        if !deferred_relative.is_empty() {
+            let probed = if deferred_relative.len() >= 16 {
+                std.tasks.par_map(deferred_relative.view_of()) { cands => probe_candidates_only(cands.view_of()) }
+            } else {
+                [probe_candidates_only(cands.view_of()) for cands in deferred_relative]
+            }
+            let pi: u64 = 0
+            for item in move probed {
+                if program.track_probes {
+                    for miss in move item.1 { program.absent.insert(move miss) }
+                }
+                if !item.0.is_empty() && !program.paths.contains(item.0) {
+                    if program.track_reasons {
+                        let norm_m = std.path.normalize(item.0)
+                        if !program.reasons.contains(norm_m) {
+                            program.reasons.insert(move norm_m, "Imported from file '${deferred_importers[pi]}'")
+                        }
+                    }
+                    wave.push(item.0)
+                }
+                pi += 1
+            }
         }
         if !wave.is_empty() {
             let wave_status = load_source_wave(mut program, wave.view_of())
@@ -359,7 +555,12 @@ priv fn try_selective_build(config: ProjectConfig, info: str, key: str, saved: S
             index += 1
             continue
         }
-        let missing = missing_sources(mut small, index, mut cache)?
+        let deferred_rel: Vec<Vec<str>> = []
+        let missing = missing_sources(mut small, index, mut cache, mut deferred_rel)?
+        for cands in deferred_rel {
+            let found = probe_candidates_only(cands.view_of())
+            if !found.0.is_empty() && !small.paths.contains(found.0) { missing.push(found.0) }
+        }
         let disk_wave: Vec<str> = []
         for path in move missing {
             let norm = std.path.normalize(path)
@@ -481,11 +682,11 @@ priv fn run_project(args: Vec<str>, mut watch: WatchState, force: bool = false) 
     run_project_with_env(args, mut watch, force, default_lib_dir, exe_key)?
 }
 
-priv fn run_project_with_env(args: Vec<str>, mut watch: WatchState, force: bool, default_lib_dir: str, exe_key: str) -> u8
+priv fn run_project_with_env(args: Vec<str>, mut watch: WatchState, force: bool, default_lib_dir: str, exe_key: str, shared_libs: Map<str,SharedLibEntry> = Map.new(), precomputed_redirects: Map<str,Vec<(str,str)>> = Map.new()) -> u8
     needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
     let t0 = std.perf.now_ns()
     let config = parse_project_args(args)?
-    if config.error.is_empty() && !config.show_config { reference_redirects(mut config)? }
+    if config.error.is_empty() && !config.show_config { reference_redirects(mut config, precomputed_redirects)? }
     if !config.error.is_empty() {
         if watch.enabled { watch.request = config.error.clone() }
         std.sys.Stdio.eprintln("tsb: ${config.error}")
@@ -535,6 +736,7 @@ priv fn run_project_with_env(args: Vec<str>, mut watch: WatchState, force: bool,
     } else { [] }
     let program = new_program(config.lookup.clone())
     program.track_probes = watch.enabled || !key.is_empty()
+    program.track_reasons = config.explain_files
     let error = explicit_type_packages(mut program, config)?
     if !error.is_empty() {
         if watch.enabled { watch_program(mut watch, program) }
@@ -543,7 +745,7 @@ priv fn run_project_with_env(args: Vec<str>, mut watch: WatchState, force: bool,
     }
     let t_cfg_end = std.perf.now_ns()
     let override_anchor = if config.lib_replacement { project_path(config.directory, "tsconfig.json") } else { "" }
-    let status = load_program(mut program, roots, config.library_dir, config.libs, config.skip_lib_check, config.no_lib, override_anchor)?
+    let status = load_program(mut program, roots, config.library_dir, config.libs, config.skip_lib_check, config.no_lib, override_anchor, shared_libs)?
     let t_load_end = std.perf.now_ns()
     if watch.enabled { watch_program(mut watch, program) }
     if status != 0 { return status }
@@ -705,7 +907,7 @@ priv fn print_pretty_errors(source: str, path: str, errors: Vec<Diagnostic>) nee
             let rpos = Position {}
             let rfile = if rel.file.is_empty() { path } else { rel.file }
             if rel.file.is_empty() { advance(mut rpos, source, rel.span.start) }
-            std.sys.Stdio.eprintln("  $esc[96m$rfile$esc[0m:$esc[93m${rpos.line}$esc[0m:$esc[93m${rpos.column}$esc[0m\n    ${rel.message}")
+            std.sys.Stdio.eprintln("  $esc[96m$rfile$esc[0m:$esc[93m${rpos.line}$esc[0m:$esc[93m${rpos.column}$esc[0m - ${rel.message}")
         }
     }
 }
@@ -720,11 +922,5 @@ priv fn print_errors(source: str, path: str, errors: Vec<Diagnostic>) needs { st
     for d in errors {
         advance(mut pos, source, d.span.start)
         std.sys.Stdio.eprintln("$path(${pos.line},${pos.column}): error TS${d.code}: ${d.message}")
-        for rel in d.related {
-            let rpos = Position {}
-            let rfile = if rel.file.is_empty() { path } else { rel.file }
-            if rel.file.is_empty() { advance(mut rpos, source, rel.span.start) }
-            std.sys.Stdio.eprintln("  $rfile(${rpos.line},${rpos.column}): ${rel.message}")
-        }
     }
 }

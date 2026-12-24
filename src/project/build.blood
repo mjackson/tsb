@@ -55,8 +55,17 @@ priv fn solution_only(config: ProjectConfig) -> bool {
     false
 }
 
-priv fn reference_redirects(mut config: ProjectConfig) needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn reference_redirects(mut config: ProjectConfig, precomputed: Map<str,Vec<(str,str)>> = Map.new()) needs { std.sys.Fs } fails { std.sys.IoError } {
     for path in config.references {
+        if !precomputed.is_empty() {
+            let cid = canonical_config_path(path)
+            if precomputed.get_view(cid) is .Some(pairs) {
+                for pair in pairs.view_of() {
+                    config.lookup.redirects.insert(pair.0.clone(), pair.1.clone())
+                }
+                continue
+            }
+        }
         let dependency = parse_project_args(["-p", path.clone()])?
         if !dependency.error.is_empty() { config.error = dependency.error; return }
         if solution_only(dependency) { continue }
@@ -73,6 +82,40 @@ priv fn reference_redirects(mut config: ProjectConfig) needs { std.sys.Fs } fail
             config.lookup.redirects.insert(input.clone(), move declaration)
         }
     }
+}
+
+priv fn precompute_solution_redirects(projects: Vec<ProjectConfig>) -> Map<str,Vec<(str,str)>> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Map<str,Vec<(str,str)>> = Map.new()
+    for config in projects {
+        if solution_only(config) || !config.composite || config.no_emit { continue }
+        let pairs: Vec<(str,str)> = []
+        let ok = for input in project_roots(config)? {
+            if declaration_file(input) || input.ends_with(".json") { continue }
+            let .Some(declaration) = output_path(config, input, true) else { break false }
+            pairs.push((input.clone(), move declaration))
+        } else { true }
+        if ok { out.insert(canonical_config_path(config.file), move pairs) }
+    }
+    move out
+}
+
+priv fn preload_solution_libraries(projects: Vec<ProjectConfig>, default_lib_dir: str) -> Map<str,SharedLibEntry>
+    needs { std.sys.Fs, std.tasks.Tasks } {
+    let names: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for config in projects {
+        if solution_only(config) || config.no_lib || config.lib_replacement { continue }
+        if !config.library_dir.is_empty() && config.library_dir != default_lib_dir { continue }
+        if config.explicit_libs {
+            for lib in config.libs {
+                if seen.insert(lib.clone()) { names.push(lib.clone()) }
+            }
+        } else {
+            let def = default_lib(config.target)
+            if !def.is_empty() && seen.insert(def.clone()) { names.push(move def) }
+        }
+    }
+    preload_library_cache(default_lib_dir, names, true)
 }
 
 priv fn canonical_config_path(path: str) -> str needs { std.sys.Fs } {
@@ -97,12 +140,12 @@ priv struct ParallelProjectRun {
     stderr: str
 }
 
-priv fn run_solution_project_captured(file: str, force: bool, default_lib_dir: str, exe_key: str) -> ParallelProjectRun
+priv fn run_solution_project_captured(file: str, force: bool, default_lib_dir: str, exe_key: str, shared_libs: Map<str,SharedLibEntry>, redirects: Map<str,Vec<(str,str)>>) -> ParallelProjectRun
     needs { std.sys.Fs, std.tasks.Tasks } {
     provide { std.sys.Stdio.Capture } {
         let state = WatchState {}
         let project: Vec<str> = ["-p", file.clone(), "--incremental"]
-        let status: u8 = try { run_project_with_env(project, mut state, force, default_lib_dir, exe_key)? } catch {
+        let status: u8 = try { run_project_with_env(project, mut state, force, default_lib_dir, exe_key, shared_libs, redirects)? } catch {
             std.sys.IoError { .. } => 1,
         }
         let out = std.sys.Stdio.Capture.stdout_text() ?? ""
@@ -111,11 +154,11 @@ priv fn run_solution_project_captured(file: str, force: bool, default_lib_dir: s
     }
 }
 
-priv fn run_solution_project(file: str, force: bool, default_lib_dir: str, exe_key: str) -> u8
+priv fn run_solution_project(file: str, force: bool, default_lib_dir: str, exe_key: str, shared_libs: Map<str,SharedLibEntry>, redirects: Map<str,Vec<(str,str)>>) -> u8
     needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
     let state = WatchState {}
     let project: Vec<str> = ["-p", file.clone(), "--incremental"]
-    try { run_project_with_env(project, mut state, force, default_lib_dir, exe_key)? } catch {
+    try { run_project_with_env(project, mut state, force, default_lib_dir, exe_key, shared_libs, redirects)? } catch {
         std.sys.IoError { .. } => 1,
     }
 }
@@ -212,6 +255,8 @@ priv fn build_solution(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, st
     }
     let default_lib_dir = library_directory()?
     let exe_key = resolve_exe_key()
+    let shared_libs = preload_solution_libraries(solution.projects, default_lib_dir)
+    let redirects = precompute_solution_redirects(solution.projects)?
     let waves = build_solution_waves(solution.projects)
     for wave in waves {
         let ready: Vec<u64> = []
@@ -231,7 +276,7 @@ priv fn build_solution(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, st
         if ready.len() == 1 {
             let config = solution.projects[ready[0]]
             let lock = acquire_build_lock(build_info_path(config))
-            let status = run_solution_project(config.file, force, default_lib_dir, exe_key)
+            let status = run_solution_project(config.file, force, default_lib_dir, exe_key, shared_libs, redirects)
             let _ = release_build_lock(lock)
             if status != 0 {
                 if overall_status == 0 { overall_status = status }
@@ -241,7 +286,7 @@ priv fn build_solution(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, st
             let locks: Vec<str> = [acquire_build_lock(build_info_path(solution.projects[idx])) for idx in ready]
             let runs = std.tasks.par_map(ready.view_of()) { idx =>
                 let config = solution.projects[idx]
-                run_solution_project_captured(config.file, force, default_lib_dir, exe_key)
+                run_solution_project_captured(config.file, force, default_lib_dir, exe_key, shared_libs, redirects)
             }
             for lock in locks { let _ = release_build_lock(lock) }
             for i in 0..ready.len() {
