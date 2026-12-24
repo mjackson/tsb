@@ -15,7 +15,119 @@ priv fn deferred(c: Checker, id: u64, depth: u64 = 0) -> bool {
     false
 }
 
+// Like `deferred`, but also checks inside compound conditional operands
+// (tuples like `[T]`, arrays, generic functions like `(<G>() => G extends T ? 1 : 2)`,
+// and generic applications) while excluding type parameters bound locally.
+priv fn has_free_deferred(c: Checker, id: u64, bound: [u64], depth: u64, mut budget: u64) -> bool {
+    if depth > 8 || budget == 0 { return false }
+    budget -= 1
+    let cur = identity_type(c, id)
+    let t = c.arena[cur]
+    if t.form == .Parameter {
+        for b in bound { if b == cur { return false } }
+        return true
+    }
+    if t.form is .Awaited | .KeySet | .Indexed | .Mapped | .Extract | .Exclude {
+        if bound.is_empty() { return true }
+        if t.base != BAD && has_free_deferred(c, t.base, bound, depth + 1, mut budget) { return true }
+        for part in t.parts { if has_free_deferred(c, part, bound, depth + 1, mut budget) { return true } }
+        return false
+    }
+    if t.form == .Conditional {
+        if bound.is_empty() { return true }
+        for part in t.parts { if has_free_deferred(c, part, bound, depth + 1, mut budget) { return true } }
+        return false
+    }
+    if is_mapping(t.form) {
+        return has_free_deferred(c, t.base, bound, depth + 1, mut budget)
+    }
+    if t.form is .Template | .Intersection | .Union | .Tuple {
+        for part in t.parts {
+            if has_free_deferred(c, part, bound, depth + 1, mut budget) { return true }
+        }
+        return false
+    }
+    if t.form == .Function {
+        let te = type_extra(c, t)
+        if !te.generics.is_empty() {
+            let next_bound: Vec<u64> = Vec.with_capacity(bound.len() + te.generics.len())
+            for b in bound { next_bound.push(b) }
+            for g in te.generics { next_bound.push(g) }
+            let view_bound = next_bound.view_of()
+            if t.base != BAD && has_free_deferred(c, t.base, view_bound, depth + 1, mut budget) { return true }
+            if te.receiver != BAD && has_free_deferred(c, te.receiver, view_bound, depth + 1, mut budget) { return true }
+            for p in t.parameters {
+                if has_free_deferred(c, p.ty, view_bound, depth + 1, mut budget) { return true }
+            }
+            return false
+        }
+    }
+    false
+}
+
+priv fn conditional_deferred(c: Checker, id: u64, bound: [u64]) -> bool {
+    let budget: u64 = 64
+    has_free_deferred(c, id, bound, 0, mut budget)
+}
+
+priv fn is_pending_var_query(c: Checker, id: u64) -> bool {
+    if c.pending_var_queries.is_empty() { return false }
+    for q in c.pending_var_queries {
+        if q.0 == id { return true }
+    }
+    false
+}
+
+priv fn flush_deferred_var_types(mut c: Checker) {
+    if c.deferred_var_types.is_empty() { return }
+    let any_progressed = false
+    for _ in 0..4 {
+        if c.deferred_var_types.is_empty() { break }
+        let items = std.mem.take(mut c.deferred_var_types)
+        let keep: Vec<u64> = []
+        let progressed = false
+        for tid in items {
+            let form = c.arena[tid].form
+            if form == .KeySet {
+                let target = c.arena[tid].base
+                if !is_pending_var_query(c, target) && !(c.arena[target].form == .Alias && c.arena[target].base == BAD) {
+                    let resolved = key_set(mut c, target)
+                    if resolved != tid {
+                        c.arena[tid] = Type { form: .Alias, base: resolved }
+                        progressed = true
+                        any_progressed = true
+                        continue
+                    }
+                }
+                keep.push(tid)
+            } else if form == .Mapped {
+                let keys = underlying(c, c.arena[tid].base)
+                let ms = extra_of(c, tid).mapped_source
+                let ms_pending = ms != BAD && (is_pending_var_query(c, ms) || (c.arena[ms].form == .Alias && c.arena[ms].base == BAD))
+                if !deferred(c, keys) && !ms_pending {
+                    let resolved = mapped_result(mut c, c.arena[tid].clone(), ms)
+                    if resolved != tid {
+                        c.arena[tid] = Type { form: .Alias, base: resolved }
+                        progressed = true
+                        any_progressed = true
+                        continue
+                    }
+                }
+                keep.push(tid)
+            }
+        }
+        c.deferred_var_types = move keep
+        if !progressed { break }
+    }
+    if any_progressed { bump_cache_epoch(mut c) }
+}
+
 priv fn key_set(mut c: Checker, operand: u64) -> u64 {
+    if !c.pending_var_queries.is_empty() && is_pending_var_query(c, operand) {
+        let ks = add_type(mut c, Type { form: .KeySet, base: operand })
+        c.deferred_var_types.push(ks)
+        return ks
+    }
     load_all_members(mut c, operand)
     let id = underlying(c, operand)
     if type_flag(c.arena[id], TF_IS_SHELL) { materialize_shell(mut c, id) }
@@ -58,8 +170,12 @@ priv fn key_set(mut c: Checker, operand: u64) -> u64 {
             keys.push(NUMBER)
         } else if field.name == "[number]" { keys.push(NUMBER) }
         else if !field.name.is_empty() {
-            let label = std.json.encode(field.name)
-            keys.push(literal_type(mut c, STRING, move label))
+            if !c.field_key_types.is_empty() && c.field_key_types.lookup((id, field.name.clone())) is .Some(kt) {
+                keys.push(kt)
+            } else {
+                let label = std.json.encode(field.name)
+                keys.push(literal_type(mut c, STRING, move label))
+            }
         }
     }
     if c.arena[id].form is .Array | .Tuple {
@@ -121,7 +237,11 @@ priv fn index_type(mut c: Checker, object: u64, index: u64, depth: u64) -> u64 {
         }
         if base == STRING { return STRING }
     }
-    let field = shell_member(mut c, base, name)
+    let field = if c.arena[base].form is .Array | .Tuple {
+        array_or_tuple_member_type(mut c, base, name)
+    } else {
+        shell_member(mut c, base, name)
+    }
     if field.is_none() && numeric { field = shell_member(mut c, base, "[number]") }
     if field.is_none() { field = shell_member(mut c, base, "[string]") }
     if field is .Some(f) {
@@ -229,7 +349,8 @@ priv fn remap_keys(mut c: Checker, t: Type, names: Vec<u64>, depth: u64) -> (Vec
 
 priv fn mapped_result(mut c: Checker, move t: Type, mapped_source: u64, depth: u64 = 0) -> u64 {
     let keys = underlying(c, t.base)
-    if mapped_source != BAD && !deferred(c, mapped_source) {
+    let ms_pending = mapped_source != BAD && is_pending_var_query(c, mapped_source)
+    if mapped_source != BAD && !ms_pending && !deferred(c, mapped_source) {
         let source = underlying(c, mapped_source)
         if t.parts.is_empty() {
             if !t.name.is_empty() {
@@ -254,9 +375,11 @@ priv fn mapped_result(mut c: Checker, move t: Type, mapped_source: u64, depth: u
             return mapped_sequence(mut c, source, t)
         }
     }
-    if t.parts.is_empty() || deferred(c, keys) {
-        if mapped_source != BAD { return add_type_extra(mut c, move t, TypeExtra { mapped_source }) }
-        return add_type(mut c, move t)
+    if t.parts.is_empty() || ms_pending || deferred(c, keys) {
+        let track = ms_pending || (!c.pending_var_queries.is_empty() && c.arena[keys].form == .KeySet && is_pending_var_query(c, c.arena[keys].base))
+        let out = if mapped_source != BAD { add_type_extra(mut c, move t, TypeExtra { mapped_source }) } else { add_type(mut c, move t) }
+        if track { c.deferred_var_types.push(out) }
+        return out
     }
     let names = collect_mapped_keys(mut c, keys, mapped_source)
     let (order, by_key) = remap_keys(mut c, t, names, depth)
@@ -364,7 +487,7 @@ priv fn match_conditional(mut c: Checker, test_id: u64, pattern: u64, generics: 
 
 priv fn conditional_result(mut c: Checker, move t: Type, move generics: Vec<u64>, distribute: u64, depth: u64 = 0) -> u64 {
     let test_id = underlying(c, t.parts[0])
-    if deferred(c, test_id) || (deferred(c, t.parts[1]) && generics.is_empty()) {
+    if conditional_deferred(c, test_id, []) || conditional_deferred(c, t.parts[1], generics.view_of()) {
         if !generics.is_empty() || distribute != BAD {
             return add_type_extra(mut c, move t, TypeExtra { generics: move generics, distribute })
         }
@@ -389,7 +512,9 @@ priv fn instantiate_conditional_id(mut c: Checker, id: u64, args: Map<u64,u64>, 
     let p1 = instantiate(mut c, raw1, args, mut memo, depth + 1)
     let test_id = underlying(c, p0)
     let no_generics = extra_of(c, id).generics.is_empty()
-    if deferred(c, test_id) || (deferred(c, p1) && no_generics) {
+    let p1_deferred = if no_generics { conditional_deferred(c, p1, []) }
+        else { conditional_deferred(c, p1, extra_of(c, id).generics.view_of()) }
+    if conditional_deferred(c, test_id, []) || p1_deferred {
         let p2 = instantiate(mut c, raw2, args, mut memo, depth + 1)
         let p3 = instantiate(mut c, raw3, args, mut memo, depth + 1)
         let t = c.arena[id].clone()

@@ -80,6 +80,7 @@ priv struct BlockDeclarations {
 }
 
 priv fn check_block(mut c: Checker, block_node: Node) {
+    let pq_mark = c.pending_var_queries.len()
     let block_info = declare_block(mut c, block_node)
     prepare_block(mut c, block_node, block_info)
     if !c.pending_keys.is_empty() { refresh_keys(mut c) }
@@ -91,12 +92,15 @@ priv fn check_block(mut c: Checker, block_node: Node) {
         }
     }
     check_statements(mut c, block_node)
-    if !c.pending_var_queries.is_empty() {
-        let queries = std.mem.take(mut c.pending_var_queries)
-        for q in queries {
+    if c.pending_var_queries.len() > pq_mark {
+        let resolved_any = false
+        while c.pending_var_queries.len() > pq_mark {
+            let q = c.pending_var_queries.pop() ?? { break }
             let target = c.values[q.1] ?? ANY
             c.arena[q.0].base = if target == q.0 || target == BAD { ANY } else { target }
+            resolved_any = true
         }
+        if resolved_any { flush_deferred_var_types(mut c) }
     }
 }
 
@@ -123,11 +127,123 @@ priv fn speculative_read_type(mut c: Checker, n: Node, allow_errors: bool) -> (u
     (ty, clean)
 }
 
+priv fn contains_break_stmt(n: Node) -> bool {
+    if n.kind == .BreakStatement { return true }
+    if n.kind is .FunctionDeclaration | .FunctionExpression | .ArrowFunction | .ClassDeclaration | .ClassExpression { return false }
+    for ch in n.children { if contains_break_stmt(ch) { return true } }
+    false
+}
+
+priv fn statement_always_exits(n: Node) -> bool {
+    if branches_out(n) { return true }
+    if n.kind == .WhileStatement && n.children.len() >= 2 && n.children[0].kind == .TrueKeyword && !contains_break_stmt(n.children[1]) {
+        return true
+    }
+    if n.kind == .DoStatement && n.children.len() >= 2 && n.children[1].kind == .TrueKeyword && !contains_break_stmt(n.children[0]) {
+        return true
+    }
+    if n.kind == .TryStatement && !n.children.is_empty() {
+        let try_exits = statement_always_exits(n.children[0])
+        let has_catch = false
+        let catch_exits = false
+        let finally_exits = false
+        for i in 1..n.children.len() {
+            let ch = n.children[i]
+            if ch.kind == .CatchClause {
+                has_catch = true
+                if !ch.children.is_empty() { catch_exits = statement_always_exits(ch.children[ch.children.len() - 1]) }
+            } else if ch.kind == .Block {
+                finally_exits = statement_always_exits(ch)
+            }
+        }
+        return finally_exits || (try_exits && (!has_catch || catch_exits))
+    }
+    false
+}
+
+priv fn is_reachable_hoisted(n: Node) -> bool {
+    if n.kind is .FunctionDeclaration | .InterfaceDeclaration | .TypeAliasDeclaration | .EmptyStatement | .EndOfFile {
+        return true
+    }
+    if n.kind == .VariableStatement {
+        let has_exec = false
+        for ch in n.children {
+            if ch.kind != .VariableDeclarationList { continue }
+            if ch.operator != .Var { return false }
+            for decl in ch.children {
+                if decl.operator == .Equals { has_exec = true; break }
+            }
+        }
+        return !has_exec
+    }
+    false
+}
+
+priv fn report_unreachable_statements(mut c: Checker, stmts: [Node], start_idx: u64) {
+    let unreachable = false
+    let unreach_start: u64 = 0
+    let unreach_end: u64 = 0
+    let reported = false
+    for i in start_idx..stmts.len() {
+        let n = stmts[i]
+        if n.kind == .EndOfFile { break }
+        if unreachable {
+            if !is_reachable_hoisted(n) {
+                if !reported {
+                    if unreach_start == 0 { unreach_start = n.span.start }
+                    unreach_end = n.span.end
+                }
+            } else if unreach_end > unreach_start && !reported {
+                c.errors.push(Diagnostic { code: 7027, span: Span { start: unreach_start, end: unreach_end }, message: "Unreachable code detected." })
+                reported = true
+            }
+        } else if statement_always_exits(n) {
+            unreachable = true
+        }
+    }
+    if unreach_end > unreach_start && !reported {
+        c.errors.push(Diagnostic { code: 7027, span: Span { start: unreach_start, end: unreach_end }, message: "Unreachable code detected." })
+    }
+}
+
+priv fn resolve_function_signature(mut c: Checker, n: Node) -> u64 {
+    let sym = function_symbol(c, n)
+    let ty = c.declarations[sym].signature
+    if ty == BAD {
+        ty = c.signatures.lookup(n.start) ?? {
+            let late = signature_type(mut c, n, BAD)
+            publish_value(mut c, sym, late)
+            late
+        }
+    }
+    ty
+}
+
 priv fn check_statements(mut c: Checker, block_node: Node, skip_variables: bool = false) {
+    if c.options.allow_unreachable == .Some(false) && !c.ambient && !c.skip_declaration_checks {
+        report_unreachable_statements(mut c, block_node.children.view_of(), 0)
+    }
     let calls: Vec<view Node> = []
+    let deferred_fns: Vec<(u64, u64)> = []
+    let last_var: u64 = 0
+    if !skip_variables {
+        let len = block_node.children.len()
+        let j = len
+        while j > 0 {
+            j -= 1
+            if block_node.children[j].kind == .VariableStatement { last_var = j; break }
+        }
+    }
     for i in 0..block_node.children.len() {
         let n: view Node = block_node.children[i]
         if skip_variables && n.kind == .VariableStatement { continue }
+        if i < last_var && n.kind == .FunctionDeclaration && !is_omitted_node(c, n) && has_child(n, .Block) {
+            let body = n.children[n.children.len() - 1]
+            if body.kind == .Block && references_unpublished_or_outer_var(c, body) {
+                deferred_fns.push((i, resolve_function_signature(mut c, n)))
+                continue
+            }
+        }
         if n.kind != .EnumDeclaration || c.computed_members.is_empty() {
             check_statement_type(mut c, n)
             continue
@@ -145,6 +261,7 @@ priv fn check_statements(mut c: Checker, block_node: Node, skip_variables: bool 
             } else { check_enum_expression(mut c, rhs) }
         }
     }
+    for df in deferred_fns { check_body(mut c, block_node.children[df.0], df.1) }
     for rhs in calls { check_enum_expression(mut c, rhs) }
 }
 
@@ -183,7 +300,21 @@ priv fn declare_block(mut c: Checker, block_node: Node) -> BlockDeclarations {
             if n.kind == .ModuleDeclaration { reserve_members(mut c, n) }
         }
         if n.kind == .FunctionDeclaration { functions = true }
-        if n.kind == .VariableStatement { variables = true }
+        if n.kind == .VariableStatement {
+            variables = true
+            if c.function_depth > 0 {
+                let d = c.function_depth
+                for list in n.children {
+                    if list.kind != .VariableDeclarationList || list.operator == .Var { continue }
+                    for decl in list.children {
+                        if !decl.children.is_empty() && decl.children[0].kind == .Identifier {
+                            let s = symbol_at(c, decl.children[0])
+                            if s != 0 { set_decl_depth(mut c.declarations[s], d) }
+                        }
+                    }
+                }
+            }
+        }
     }
     BlockDeclarations { named, functions, variables }
 }
@@ -396,15 +527,7 @@ priv fn check_statement_type(mut c: Checker, n: Node) {
         },
         .VariableDeclarationList => check_variables(mut c, n, false),
         .FunctionDeclaration => {
-            let sym = function_symbol(c, n)
-            let ty = c.declarations[sym].signature
-            if ty == BAD {
-                ty = c.signatures.lookup(n.start) ?? {
-                    let late = signature_type(mut c, n, BAD)
-                    publish_value(mut c, sym, late)
-                    late
-                }
-            }
+            let ty = resolve_function_signature(mut c, n)
             if has_child(n, .Block) { check_body(mut c, n, ty) }
         },
         .Block | .ModuleBlock => check_block(mut c, n),
@@ -564,12 +687,15 @@ priv fn resolve_pending_var_queries(mut c: Checker, sym: u64, ty: u64, circular:
     if c.pending_var_queries.is_empty() || sym == 0 { return }
     let keep: Vec<(u64,u64)> = []
     let pending = std.mem.take(mut c.pending_var_queries)
+    let resolved_any = false
     for q in pending {
         if q.1 == sym {
             c.arena[q.0].base = if circular || ty == q.0 || ty == BAD { ANY } else { ty }
+            resolved_any = true
         } else { keep.push(q) }
     }
     c.pending_var_queries = move keep
+    if resolved_any { flush_deferred_var_types(mut c) }
 }
 
 priv fn check_variables(mut c: Checker, list: Node, ambient: bool) {
@@ -645,7 +771,8 @@ priv fn check_variables(mut c: Checker, list: Node, ambient: bool) {
                 module_object(mut c, ty)
             } else { ty }
             if ty != BAD && !same_type(c, previous, ty) && type_name(c, previous) != type_name(c, ty) &&
-                !equivalent_types(c, previous, shape) {
+                (!equivalent_types(c, previous, shape) || (previous != ANY && shape != ANY &&
+                    !{ let vis: Vec<(u64,u64)> = []; any_consistent(c, previous, shape, mut vis, 0) })) {
                 problem(mut c, key, 2403, "Subsequent variable declarations must have the same type. Variable '${spelling(c.text, key)}' must be of type '${type_name(c, previous)}', but here has type '${type_name(c, ty)}'.")
             }
             ty = previous
@@ -659,6 +786,49 @@ priv fn check_variables(mut c: Checker, list: Node, ambient: bool) {
         resolve_pending_var_queries(mut c, sym, ty, circular)
         record_observation(mut c, name_span(key), !annotated, ty)
     }
+}
+
+priv fn any_consistent(c: Checker, a: u64, b: u64, mut visited: Vec<(u64,u64)>, depth: u64) -> bool {
+    let lhs = underlying(c, a)
+    let rhs = underlying(c, b)
+    if lhs == rhs || lhs == BAD || rhs == BAD { return true }
+    if (lhs == ANY) != (rhs == ANY) { return false }
+    if depth >= 6 || visited.contains((lhs, rhs)) { return true }
+    visited.push((lhs, rhs))
+    let ta = c.arena[lhs]
+    let tb = c.arena[rhs]
+    if ta.form == .Function && tb.form == .Function {
+        let ga = extra_of(c, lhs).generics
+        let gb = extra_of(c, rhs).generics
+        if ga.len() == gb.len() {
+            for i in 0..ga.len() {
+                let ba = c.arena[ga[i]].base
+                let bb = c.arena[gb[i]].base
+                if (ba == BAD) != (bb == BAD) { return false }
+                if ba != BAD && !equivalent_types(c, ba, bb) { return false }
+            }
+        }
+        for i in 0..std.num.min(ta.parameters.len(), tb.parameters.len()) {
+            if !any_consistent(c, ta.parameters[i].ty, tb.parameters[i].ty, mut visited, depth + 1) { return false }
+        }
+        return any_consistent(c, ta.base, tb.base, mut visited, depth + 1)
+    }
+    if ta.form == .Record && tb.form == .Record {
+        let aa = extra_of(c, lhs).arguments
+        let ab = extra_of(c, rhs).arguments
+        if !aa.is_empty() && aa.len() == ab.len() {
+            for i in 0..aa.len() {
+                if !any_consistent(c, aa[i], ab[i], mut visited, depth + 1) { return false }
+            }
+        }
+        for f in ta.fields {
+            if f.name.is_empty() { continue }
+            if field_of(c, rhs, f.name) is .Some(bf) {
+                if !any_consistent(c, f.ty, bf.ty, mut visited, depth + 1) { return false }
+            }
+        }
+    }
+    true
 }
 
 priv fn annotation_has_uncompleted(c: Checker, n: Node, in_type_arg: bool = false) -> bool {
@@ -698,6 +868,8 @@ priv fn register_forward_values(mut c: Checker, stmt: Node, has_named: bool) {
                 ty = if list.operator == .Const { infer(mut c, value, BAD) }
                     else if value.kind == .NumericLiteral { NUMBER }
                     else if value.kind == .StringLiteral { STRING } else { BOOLEAN }
+            } else if ty == BAD && value.kind == .RegularExpressionLiteral {
+                ty = c.intrinsic.lookup("RegExp") ?? (if c.globals.lookup("RegExp") is .Some(gb) { c.types.lookup(gb.id) ?? BAD } else { BAD })
             }
             let has_ann = (decl.operator == .Equals && decl.children.len() > ann_idx + 1) ||
                 (decl.operator != .Equals && decl.children.len() > ann_idx)
@@ -724,7 +896,9 @@ priv fn register_forward_values(mut c: Checker, stmt: Node, has_named: bool) {
                     }
                 }
             }
-            if ty != BAD { c.forward.insert(sym, ForwardValue { ty, declaration: decl.children[0].start, depth: c.function_depth }) }
+            if ty != BAD {
+                c.forward.insert(sym, ForwardValue { ty, declaration: decl.children[0].start, depth: c.function_depth })
+            }
         }
     }
 }
@@ -835,11 +1009,19 @@ priv fn narrow_in_expression(mut c: Checker, condition_node: Node, truth: bool) 
     let .Some(prop) = prop_opt else { return }
     let sym = symbol_at(c, rhs)
     let old = underlying(c, c.values[sym] ?? BAD)
-    if c.arena[old].form != .Union { return }
+    if c.arena[old].form != .Union {
+        if truth && (old == OBJECT ||
+            (c.arena[old].form is .Record | .Intersection | .Parameter && member_type(mut c, old, prop).is_none())) {
+            let record = add_type(mut c, Type { form: .Record, fields: [Field { name: move prop, ty: UNKNOWN }] })
+            let merged = intersection_of(mut c, [old, record])
+            set_value(mut c, sym, merged)
+        }
+        return
+    }
     let parts = c.arena[old].parts.clone()
     let kept: Vec<u64> = []
     for part in parts {
-        let has = field_of(c, part, prop)
+        let has: Option<Field> = if part == ANY || part == BAD || part == UNKNOWN { .None } else { member_type(mut c, part, prop) }
         if truth {
             if has.is_some() { kept.push(part) }
         } else {
@@ -1062,6 +1244,12 @@ priv fn check_try(mut c: Checker, n: Node) {
     for part in n.children {
         if part.kind == .Block { check_block(mut c, part) }
         if part.kind == .CatchClause {
+            let catch_exits = false
+            for child in part.children {
+                if child.kind == .Block { catch_exits = branches_out(child) }
+            }
+            let after_try = if catch_exits { mark_values(mut c) } else { 0 }
+            let after_try_unassigned = if catch_exits { c.unassigned.clone() } else { Set.new() }
             for child in part.children {
                 if child.kind == .Block { check_block(mut c, child) }
                 if child.kind == .VariableDeclaration {
@@ -1088,6 +1276,10 @@ priv fn check_try(mut c: Checker, n: Node) {
                     set_value(mut c, sym, ty)
                     record_observation(mut c, name_span(key), !annotated, ty)
                 }
+            }
+            if catch_exits {
+                restore_values(mut c, after_try)
+                c.unassigned = move after_try_unassigned
             }
         }
     }
@@ -1143,6 +1335,9 @@ priv fn check_switch(mut c: Checker, n: Node) {
             for label in labels {
                 if c.arena[label].form == .Literal || nullable(label) { narrow_tag(mut c, n.children[0], label, false) }
             }
+        }
+        if c.options.allow_unreachable == .Some(false) && !c.ambient && !c.skip_declaration_checks {
+            report_unreachable_statements(mut c, clause.children.view_of(), start)
         }
         for i in start..clause.children.len() { check_statement_type(mut c, clause.children[i]) }
         restore_values(mut c, saved)

@@ -15,6 +15,7 @@ import { performance } from 'node:perf_hooks';
 
 const root = process.cwd();
 const manifestPath = path.join(root, 'tests/realworld-repos.json');
+const pendingPath = path.join(root, 'tests/realworld-pending.json');
 const cacheDir = path.join(root, '.cache/realworld');
 
 function parseArgs(argv) {
@@ -30,6 +31,7 @@ function parseArgs(argv) {
     rounds: 1,
     emit: true,
     fault: false,
+    record: false,
     json: null,
     markdown: false,
     timeoutMs: 30000,
@@ -40,6 +42,7 @@ function parseArgs(argv) {
     else if (arg === '--ci') opts.ci = true;
     else if (arg === '--no-emit') opts.emit = false;
     else if (arg === '--fault') opts.fault = true;
+    else if (arg === '--record') opts.record = true;
     else if (arg === '--markdown') opts.markdown = true;
     else if (arg === '--bin') opts.bin = path.resolve(argv[++i]);
     else if (arg === '--oracle') opts.oracle = path.resolve(argv[++i]);
@@ -323,8 +326,14 @@ function main() {
   if (!fs.existsSync(opts.bin)) throw new Error(`tsb binary not found: ${opts.bin}`);
   if (!fs.existsSync(opts.oracle)) throw new Error(`tsgo oracle not found: ${opts.oracle}`);
 
+  const priorPending = fs.existsSync(pendingPath) ? JSON.parse(fs.readFileSync(pendingPath, 'utf8')) : null;
+  const nextPending = priorPending
+    ? { target: manifest.target, repos: { ...priorPending.repos } }
+    : { target: manifest.target, repos: {} };
+
   const results = [];
   let failures = 0;
+  let improved = 0;
 
   for (const entry of entries) {
     if (opts.install) ensureRepo(entry);
@@ -366,10 +375,20 @@ function main() {
           (entry.emit.runtimeScript && emit.runtimePass !== true),
       );
     const faultBad = fault != null && !fault.ok;
-    if (crashed || emitBad || faultBad) {
+    const prevCap = priorPending?.repos?.[entry.name];
+    const errRegressed = prevCap != null && tsb.errs > prevCap.tsbErrs;
+    const errImproved = prevCap != null && tsb.errs < prevCap.tsbErrs;
+    if (errImproved) improved++;
+    if (opts.record && !crashed && !errRegressed) {
+      nextPending.repos[entry.name] = {
+        tsbErrs: tsb.errs,
+        tsgoErrs: tsgo.errs,
+      };
+    }
+    if (crashed || emitBad || faultBad || errRegressed) {
       failures++;
       console.error(
-        `[FAIL] ${entry.name}: crashed=${crashed} (status=${tsb.status}, timedOut=${tsb.timedOut}) emitBad=${emitBad} faultBad=${faultBad}`,
+        `[FAIL] ${entry.name}: crashed=${crashed} (status=${tsb.status}, timedOut=${tsb.timedOut}) emitBad=${emitBad} faultBad=${faultBad} errRegressed=${errRegressed}${errRegressed ? ` (${prevCap.tsbErrs}->${tsb.errs})` : ''}`,
       );
       if (emit?.consumerSample) console.error(`       consumerSample: ${emit.consumerSample}`);
       if (emit?.runtimeError) console.error(`       runtimeError: ${emit.runtimeError}`);
@@ -383,6 +402,7 @@ function main() {
       if (emit?.consumerPass === true) extra.push('dts-consumer=PASS');
       if (emit?.runtimePass === true) extra.push('runtime=PASS');
       if (fault?.ok) extra.push('fault=PASS');
+      if (errImproved) extra.push(`improved:${prevCap.tsbErrs}->${tsb.errs}`);
       console.log(
         `[OK] ${entry.name.padEnd(20)} tsb=${tsb.medianMs.toFixed(1).padStart(7)}ms tsgo=${tsgo.medianMs.toFixed(1).padStart(7)}ms (${ratio.padStart(6)})${rss} errs=${tsb.errs}/${tsgo.errs} ${extra.join(' ')}`,
       );
@@ -394,6 +414,12 @@ function main() {
   }
   if (opts.json) {
     fs.writeFileSync(opts.json, JSON.stringify({ target: manifest.target, rounds: opts.rounds, results }, null, 2));
+  }
+  if (opts.record && failures === 0) {
+    fs.writeFileSync(pendingPath, JSON.stringify(nextPending, null, 2) + '\n');
+    console.log(`Recorded monotonic error caps in ${path.relative(root, pendingPath)}.`);
+  } else if (improved > 0) {
+    console.log(`${improved} repo(s) reduced error counts — run with --record to lock in improvements.`);
   }
   console.log(`\nChecked ${results.length}/${entries.length} real-world repositories (${failures} failures).`);
   if (failures > 0) process.exit(1);

@@ -22,6 +22,28 @@ priv fn collect_method_overloads(c: Checker, owner: u64, name: str, mut out: Vec
     }
 }
 
+priv fn with_method_overloads(mut c: Checker, owner: u64, name: str, move field: Field) -> Field {
+    if field.method {
+        let choices: Vec<u64> = []
+        collect_method_overloads(c, owner, name, mut choices, 0)
+        if choices.len() > 1 {
+            let group = callable_set(mut c, choices)
+            return Field { name: name.clone(), ty: group, optional: field.optional, method: true,
+                private_owner: field.private_owner, protected_owner: field.protected_owner }
+        }
+    }
+    field
+}
+
+priv fn intersection_part_member(mut c: Checker, cur: u64, part: u64, name: str) -> Option<Field> {
+    let pu = identity_type(c, part)
+    if pu != cur && c.arena[pu].form is .Union | .Intersection | .Array | .Tuple | .Parameter {
+        return member_type(mut c, pu, name)
+    }
+    let .Some(field) = field_of(c, part, name) else { return .None }
+    .Some(with_method_overloads(mut c, part, name, move field))
+}
+
 priv fn intersection_member_type(mut c: Checker, cur: u64, name: str) -> Option<Field> {
     let parts = c.arena[cur].parts.clone()
     for p in mut parts {
@@ -33,12 +55,14 @@ priv fn intersection_member_type(mut c: Checker, cur: u64, name: str) -> Option<
     }
     let first: Option<Field> = .None
     for p in parts {
-        if field_of(c, p, name) is .Some(f) { first = .Some(f.clone()); break }
+        let hit = intersection_part_member(mut c, cur, p, name)
+        if hit is .Some(f) { first = .Some(f); break }
     }
     let .Some(result) = first else { return .None }
     let types: Vec<u64> = [result.ty]
     for part in parts {
-        if field_of(c, part, name) is .Some(other) {
+        let hit = intersection_part_member(mut c, cur, part, name)
+        if hit is .Some(other) {
             // A required constituent can select the undefined side
             // of an optional member, or refine a broader value.
             if (result.optional && other.ty == UNDEFINED) ||
@@ -66,16 +90,22 @@ priv fn array_or_tuple_member_type(mut c: Checker, cur: u64, name: str) -> Optio
             readonly: type_flag(c.arena[cur], TF_READONLY_COLLECTION) || c.arena[cur].form == .Tuple,
         })
     }
-    if c.real_lib && c.arena[cur].form == .Array {
-        let array = c.array_interface
+    let is_readonly = type_flag(c.arena[cur], TF_READONLY_COLLECTION)
+    if c.real_lib && c.arena[cur].form is .Array | .Tuple {
+        let array = if is_readonly && c.readonly_array_interface != BAD { c.readonly_array_interface } else { c.array_interface }
         if array != BAD && extra_of(c, array).generics.len() == 1 && member_type(mut c, array, name) is .Some(field) {
-            let env = generic_env(extra_of(c, array).generics, [c.arena[cur].base], extra_of(c, array).self_id, cur)
+            let elem = if c.arena[cur].form == .Array { c.arena[cur].base } else {
+                let parts: Vec<u64> = []
+                for i in 0..c.arena[cur].parts.len() { parts.push(tuple_part(c, c.arena[cur], i)) }
+                if parts.is_empty() { NEVER } else { union_of(mut c, parts) }
+            }
+            let env = generic_env(extra_of(c, array).generics, [elem], extra_of(c, array).self_id, cur)
             let result = field.clone()
             result.ty = substitute(mut c, field.ty, env, 0)
             return .Some(move result)
         }
     }
-    if name == "slice" || name == "map" || name == "filter" || name == "forEach" || name == "push" {
+    if name == "slice" || name == "map" || name == "filter" || name == "forEach" || (name == "push" && !is_readonly) {
         return .Some(Field { name: name.clone(), ty: array_method(mut c, cur, name), method: true })
     }
     .None
@@ -83,7 +113,7 @@ priv fn array_or_tuple_member_type(mut c: Checker, cur: u64, name: str) -> Optio
 
 priv fn member_type(mut c: Checker, id: u64, name: str) -> Option<Field> {
     request_member(mut c, id, name)
-    let cur = resolve_constraint(c, id)
+    let cur = resolve_constraint(c, identity_type(c, id))
     if type_flag(c.arena[cur], TF_IS_SHELL) {
         if shell_member(mut c, cur, name).is_none() {
             ensure_shell_bases(mut c, cur)
@@ -119,23 +149,34 @@ priv fn member_type(mut c: Checker, id: u64, name: str) -> Option<Field> {
             }
             return .Some(Field { name: "prototype", ty: base })
         }
-        let .Some(field) = field_of(c, cur, name) else { return late_member(mut c, cur, name) }
-        if field.method {
-            let choices: Vec<u64> = []
-            collect_method_overloads(c, cur, name, mut choices, 0)
-            if choices.len() > 1 {
-                let group = callable_set(mut c, choices)
-                return .Some(Field { name: name.clone(), ty: group, optional: field.optional, method: true,
-                    private_owner: field.private_owner, protected_owner: field.protected_owner })
+        let .Some(field) = field_of(c, cur, name) else {
+            if name != "[string]" && name != "[number]" &&
+                (c.arena[cur].form == .Function || (c.arena[cur].form == .Record && c.arena[cur].base != 0)) {
+                if name == "length" { return .Some(Field { name: "length", ty: NUMBER, readonly: true }) }
+                if name == "name" { return .Some(Field { name: "name", ty: STRING, readonly: true }) }
+                if name == "call" || name == "apply" || name == "bind" {
+                    return .Some(Field { name: name.clone(), ty: function_member(mut c, cur, name), method: true })
+                }
+                if name == "arguments" || name == "prototype" {
+                    return .Some(Field { name: name.clone(), ty: ANY })
+                }
+                let fn_id = if c.globals.lookup("Function") is .Some(gb) { c.types.lookup(gb.id) ?? BAD }
+                    else { c.intrinsic.lookup("Function") ?? BAD }
+                if fn_id != BAD && field_of(c, fn_id, name) is .Some(ff) { return .Some(ff.clone()) }
             }
+            return late_member(mut c, cur, name)
         }
-        return .Some(field.clone())
+        return .Some(with_method_overloads(mut c, cur, name, field.clone()))
     }
     let types: Vec<u64> = []
     let readonly = false
     let optional = false
     let union_parts = c.arena[cur].parts.clone()
     for part in union_parts {
+        if underlying(c, part) == ANY {
+            types.push(ANY)
+            continue
+        }
         let .Some(f) = member_type(mut c, part, name) else { return .None }
         if f.private_owner != 0 || f.protected_owner != 0 { return .None }
         types.push(f.ty)
@@ -186,14 +227,21 @@ priv fn constant_tag(mut c: Checker, n: Node) -> u64 {
     BAD
 }
 
-priv fn narrow_access_tag(mut c: Checker, test_node: Node, symbol: u64, tag: u64, truth: bool) {
-    let .Some((slot, old)) = current_access_type(mut c, test_node) else { return }
-    let cur_old = underlying(c, old)
-    let parts: Vec<u64> = if c.arena[cur_old].form == .Union { c.arena[cur_old].parts.clone() }
-        else if c.arena[cur_old].form == .Enum { [f.ty for f in c.arena[cur_old].fields] }
-        else { [old] }
-    let reg = regular_literal(mut c, tag)
-    let raw = extra_of(c, tag).enum_value
+priv fn filter_access_tag_type(mut c: Checker, ty: u64, tag: u64, reg: u64, raw: u64, truth: bool) -> u64 {
+    let cur = underlying(c, ty)
+    if c.arena[cur].form == .Intersection {
+        let iparts = c.arena[cur].parts.clone()
+        let out: Vec<u64> = []
+        for ip in iparts {
+            let narrowed = filter_access_tag_type(mut c, ip, tag, reg, raw, truth)
+            if narrowed == NEVER { return NEVER }
+            out.push(narrowed)
+        }
+        return intersection_of(mut c, move out)
+    }
+    let parts: Vec<u64> = if c.arena[cur].form == .Union { c.arena[cur].parts.clone() }
+        else if c.arena[cur].form == .Enum { [f.ty for f in c.arena[cur].fields] }
+        else { [ty] }
     let kept: Vec<u64> = []
     for part in parts {
         if !truth {
@@ -203,9 +251,16 @@ priv fn narrow_access_tag(mut c: Checker, test_node: Node, symbol: u64, tag: u64
             kept.push(if part == widen(c, tag) { tag } else { reg })
         } else if accepts(c, reg, part) { kept.push(part) }
     }
-    let result = union_of(mut c, kept)
+    union_of(mut c, kept)
+}
+
+priv fn narrow_access_tag(mut c: Checker, test_node: Node, symbol: u64, tag: u64, truth: bool) {
+    let .Some((slot, old)) = current_access_type(mut c, test_node) else { return }
+    let reg = regular_literal(mut c, tag)
+    let raw = extra_of(c, tag).enum_value
+    let result = filter_access_tag_type(mut c, old, tag, reg, raw, truth)
     set_value(mut c, slot, result)
-    if result == NEVER { set_value(mut c, symbol, NEVER) }
+    if result == NEVER && symbol != 0 { set_value(mut c, symbol, NEVER) }
 }
 
 priv fn narrow_tag(mut c: Checker, test_node: Node, tag: u64, truth: bool) {
@@ -215,7 +270,10 @@ priv fn narrow_tag(mut c: Checker, test_node: Node, tag: u64, truth: bool) {
     }
     if test_node.kind != .PropertyAccessExpression { return }
     let recv = unwrap_target(test_node.children[0])
-    if recv.kind != .Identifier { return }
+    if recv.kind != .Identifier {
+        narrow_access_tag(mut c, test_node, 0, tag, truth)
+        return
+    }
     let symbol = symbol_at(c, recv)
     let ty = underlying(c, c.values[symbol] ?? BAD)
     if ty == BAD { return }
@@ -254,18 +312,44 @@ priv fn narrow_tag(mut c: Checker, test_node: Node, tag: u64, truth: bool) {
     set_value(mut c, symbol, narrowed)
 }
 
-priv fn tag_alternatives(c: Checker, items: Vec<u64>, key: str, tag: u64, truth: bool, optional: bool = false) -> Option<Vec<u64>> {
-    let kept: Vec<u64> = []
+priv fn tag_field_of(c: Checker, id: u64, key: str, depth: u64 = 0) -> Option<Field> {
+    if depth > 8 { return .None }
+    let u = underlying(c, id)
+    if c.arena[u].form == .Intersection {
+        for p in c.arena[u].parts {
+            if tag_field_of(c, p, key, depth + 1) is .Some(f) { return .Some(f) }
+        }
+        return .None
+    }
+    field_of(c, u, key)
+}
+
+priv fn collect_tag_alternatives(c: Checker, items: Vec<u64>, key: str, tag: u64, truth: bool, optional: bool,
+    mut kept: Vec<u64>, depth: u64) -> bool {
+    if depth > 8 { return false }
     for part in items {
-        if optional && nullable(part) {
+        let pu = underlying(c, part)
+        if c.arena[pu].form == .Union {
+            if !collect_tag_alternatives(c, c.arena[pu].parts.clone(), key, tag, truth, optional, mut kept, depth + 1) {
+                return false
+            }
+            continue
+        }
+        if optional && nullable(pu) {
             if truth == (tag == UNDEFINED) { kept.push(part) }
             continue
         }
-        let .Some(field) = field_of(c, part, key) else { return .None }
+        let .Some(field) = tag_field_of(c, pu, key, 0) else { return false }
         if truth && (accepts(c, field.ty, tag) || (tag == UNDEFINED && field.optional)) { kept.push(part) }
         let raw = extra_of(c, tag).enum_value
         if !truth && !accepts(c, tag, field.ty) && !(raw != BAD && same_type(c, raw, field.ty)) { kept.push(part) }
     }
+    true
+}
+
+priv fn tag_alternatives(c: Checker, items: Vec<u64>, key: str, tag: u64, truth: bool, optional: bool = false) -> Option<Vec<u64>> {
+    let kept: Vec<u64> = []
+    if !collect_tag_alternatives(c, items, key, tag, truth, optional, mut kept, 0) { return .None }
     .Some(move kept)
 }
 

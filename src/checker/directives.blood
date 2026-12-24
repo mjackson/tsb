@@ -118,15 +118,48 @@ priv fn apply_comment_directives(text: str, comments: Vec<Span>, mut errors: Vec
     new_syntax_count
 }
 
+priv fn has_cjs_export_write(text: str, n: Node) -> bool {
+    if n.kind == .BinaryExpression && n.children.len() >= 3 && n.children[1].kind == .EqualsToken &&
+        n.children[0].kind == .PropertyAccessExpression && n.children[0].children.len() >= 2 {
+        let obj = n.children[0].children[0]
+        if obj.kind == .Identifier {
+            let name = text[obj.start..obj.span.end]
+            if name == "exports" { return true }
+            if name == "module" && n.children[0].children[1].kind == .Identifier {
+                let prop = n.children[0].children[1]
+                if text[prop.start..prop.span.end] == "exports" { return true }
+            }
+        }
+    }
+    for ch in n.children { if has_cjs_export_write(text, ch) { return true } }
+    false
+}
+
+priv fn collect_write_only_spans(n: Node, mut out: Set<u64>) {
+    if n.kind == .ExpressionStatement && !n.children.is_empty() {
+        let expr = n.children[0]
+        if expr.kind == .BinaryExpression && expr.children.len() >= 3 &&
+            expr.children[1].kind == .EqualsToken && expr.children[0].kind == .Identifier {
+            out.insert(expr.children[0].start)
+        }
+    }
+    for ch in n.children { collect_write_only_spans(ch, mut out) }
+}
+
 priv fn check_unused_bindings(text: str, b: Bindings, root: Node, options: CheckOptions, mut errors: Vec<Diagnostic>) {
     if !options.no_unused_locals && !options.no_unused_parameters { return }
     if b.scopes.is_empty() || b.scopes[0].ambient { return }
+    let write_only: Set<u64> = Set.new()
+    collect_write_only_spans(root, mut write_only)
     let used: Set<u64> = Set.new()
     for r in b.references {
-        if r.symbol != 0 { used.insert(r.symbol.to_u64()) }
+        if r.symbol != 0 && !write_only.contains(r.span.start.to_u64()) { used.insert(r.symbol.to_u64()) }
     }
-    // Collect binder symbol IDs that are exported or ambient so they are never flagged.
+    // Collect binder symbol IDs that are exported, ambient, or script globals so they are never flagged.
     let exempt: Set<u64> = Set.new()
+    if !b.module_file && !(b.javascript && has_cjs_export_write(text, root)) {
+        for id in symbol_ids(b, b.scopes[0].locals) { exempt.insert(id.to_u64()) }
+    }
     for scope in b.scopes {
         if scope.ambient {
             for id in symbol_ids(b, scope.locals) { exempt.insert(id.to_u64()) }
@@ -157,12 +190,21 @@ priv fn check_unused_bindings(text: str, b: Bindings, root: Node, options: Check
                 span: to_span(first.name),
                 message: "'${sym.name}' is declared but its value is never read.",
             })
+        } else if first.kind == .TypeParameter {
+            if !options.no_unused_parameters || sym.name.starts_with("_") { continue }
+            if is_exempt_type_param(root, first.span.start.to_u64()) { continue }
+            errors.push(Diagnostic {
+                code: 6196,
+                span: to_span(first.name),
+                message: "'${sym.name}' is declared but never used.",
+            })
         } else if options.no_unused_locals &&
             first.kind is .VariableDeclaration | .FunctionDeclaration | .ClassDeclaration |
-                .InterfaceDeclaration | .TypeAliasDeclaration | .EnumDeclaration |
+                .InterfaceDeclaration | .TypeAliasDeclaration | .EnumDeclaration | .ModuleDeclaration |
                 .ImportClause | .ImportSpecifier | .NamespaceImport | .ImportEqualsDeclaration {
             let flags = sym.flags.to_u64()
-            let code: u64 = if (flags & (INTERFACE | TYPE_ALIAS)) != 0 && (flags & VALUES) == 0 { 6196 } else { 6133 }
+            let code: u64 = if first.kind is .ClassDeclaration | .InterfaceDeclaration | .TypeAliasDeclaration | .EnumDeclaration ||
+                ((flags & (INTERFACE | TYPE_ALIAS)) != 0 && (flags & VALUES) == 0) { 6196 } else { 6133 }
             let msg = if code == 6196 {
                 "'${sym.name}' is declared but never used."
             } else {
@@ -249,6 +291,15 @@ priv fn collect_param_properties(n: Node, mut out: Set<u64>) {
         if idx < n.children.len() { out.insert(n.children[idx].start) }
     }
     for ch in n.children { collect_param_properties(ch, mut out) }
+}
+
+priv fn is_exempt_type_param(n: Node, pos: u64) -> bool {
+    if pos < n.span.start || pos > n.span.end { return false }
+    if n.kind == .MappedType || has_child(n, .DeclareKeyword) { return true }
+    for ch in n.children {
+        if is_exempt_type_param(ch, pos) { return true }
+    }
+    false
 }
 
 priv fn is_ambient_or_signature_param(n: Node, param_start: u64) -> bool {
@@ -406,8 +457,101 @@ priv fn statement_has_runtime(n: Node) -> bool {
     }
 }
 
+priv fn bound_symbol_flags(text: str, b: Bindings, local: Node) -> Option<u64> {
+    let pos = local.start
+    for r in b.references {
+        if r.span.start.to_u64() == pos && r.symbol != 0 {
+            let sid = r.symbol.to_u64()
+            if sid < b.symbols.len() { return .Some(b.symbols[sid].flags.to_u64()) }
+        }
+    }
+    if !b.scopes.is_empty() && local.kind == .Identifier &&
+        local.start <= local.span.end && local.span.end <= text.len() {
+        let name = text[local.start..local.span.end]
+        let sym = find_name(b, b.scopes[0].locals, name)
+        if sym != 0 && sym < b.symbols.len() { return .Some(b.symbols[sym].flags.to_u64()) }
+    }
+    .None
+}
+
+priv fn is_value_export_stmt(text: str, b: Bindings, n: Node) -> bool {
+    if n.kind == .ExportAssignment { return n.operator != .ExportEquals }
+    if n.kind == .ExportDeclaration {
+        if n.operator == .Type { return false }
+        let has_from = for ch in n.children {
+            if ch.kind == .StringLiteral { break true }
+        } else { false }
+        for ch in n.children {
+            if ch.kind == .NamedExports {
+                if ch.children.is_empty() { return false }
+                for spec in ch.children {
+                    if spec.kind != .ExportSpecifier || spec.operator == .Type { continue }
+                    if has_from { return true }
+                    if !spec.children.is_empty() {
+                        let local = spec.children[0]
+                        if bound_symbol_flags(text, b, local) is .Some(flags) {
+                            if (flags & VALUES) != 0 { return true }
+                        } else {
+                            return true
+                        }
+                    }
+                }
+                return false
+            }
+        }
+        return true
+    }
+    if !has_child(n, .ExportKeyword) { return false }
+    match n.kind {
+        .InterfaceDeclaration | .TypeAliasDeclaration | .JSTypeAliasDeclaration => false,
+        .ModuleDeclaration => module_block_has_runtime(n),
+        _ => true,
+    }
+}
+
+priv fn check_export_assignment_conflicts(text: str, b: Bindings, n: Node, mut errors: Vec<Diagnostic>) {
+    let has_equals = false
+    for stmt in n.children {
+        if stmt.kind == .ExportAssignment && stmt.operator == .ExportEquals {
+            has_equals = true
+        }
+        if stmt.kind == .ModuleDeclaration {
+            let cur: view Node = stmt
+            loop {
+                let i = name_index(cur)
+                if i + 1 >= cur.children.len() { break }
+                let body: view Node = cur.children[i + 1]
+                if body.kind == .ModuleBlock {
+                    check_export_assignment_conflicts(text, b, body, mut errors)
+                    break
+                }
+                if body.kind != .ModuleDeclaration { break }
+                cur = body
+            }
+        }
+    }
+    if !has_equals { return }
+    let has_other_export = for stmt in n.children {
+        if !(stmt.kind == .ExportAssignment && stmt.operator == .ExportEquals) &&
+            is_value_export_stmt(text, b, stmt) { break true }
+    } else { false }
+    if has_other_export {
+        for stmt in n.children {
+            if stmt.kind == .ExportAssignment && stmt.operator == .ExportEquals {
+                errors.push(Diagnostic {
+                    code: 2309,
+                    span: Span { start: stmt.start, end: stmt.span.end },
+                    message: "An export assignment cannot be used in a module with other exported elements.",
+                })
+            }
+        }
+    }
+}
+
 priv fn check_module_policy(file: SourceFile, c: Checker, options: CheckOptions, mut errors: Vec<Diagnostic>) {
-    if file.library || declaration_file(file.path) || file.path.ends_with(".json") { return }
+    if file.library || file.path.ends_with(".json") { return }
+    check_export_assignment_conflicts(c.text, file.bindings, file.tree.root, mut errors)
+    if declaration_file(file.path) { return }
     if options.erasable_syntax_only {
         check_erasable_syntax(file.tree.root, false, mut errors)
     }
@@ -471,6 +615,291 @@ priv fn check_casing_collisions(program: Program, mut states: Vec<FileState>, op
         } else {
             seen.insert(move lower, p.clone())
         }
+    }
+}
+
+priv fn resolve_specifier_id(program: Program, from_path: str, spec: str) -> Option<u64> {
+    let req = ModuleRequest {
+        name: spec.clone(),
+        span: Span { start: 0, end: 0 },
+        candidates: module_candidates(from_path, spec, program.resolution),
+        side_effect: false,
+        type_only: false,
+        import_type: false,
+        require_mode: .None,
+    }
+    let from_file = if program.paths.lookup(from_path) is .Some(fi) { fi } else { 0 }
+    let packages = if req.candidates.is_empty() && from_file < program.files.len() {
+        package_paths(req, program.files[from_file], program)
+    } else { Vec.new() }
+    let paths = if req.candidates.is_empty() { packages.view_of() } else { req.candidates.view_of() }
+    for p in paths {
+        if program.paths.lookup(p) is .Some(id) { return .Some(id) }
+    }
+    .None
+}
+
+priv fn collect_exports_from_nodes(program: Program, from_path: str, text: str, nodes: [Node],
+    mut exports: Set<str>, mut visited: Set<u64>, depth: u64) {
+    for stmt in nodes {
+        if stmt.kind is .FunctionDeclaration | .ClassDeclaration && has_child(stmt, .ExportKeyword) {
+            let idx = name_index(stmt)
+            if idx < stmt.children.len() { exports.insert(spelling(text, stmt.children[idx])) }
+        } else if stmt.kind == .VariableStatement && has_child(stmt, .ExportKeyword) {
+            for ch in stmt.children {
+                if ch.kind != .VariableDeclarationList { continue }
+                for decl in ch.children {
+                    if decl.kind == .VariableDeclaration && !decl.children.is_empty() && decl.children[0].kind == .Identifier {
+                        exports.insert(spelling(text, decl.children[0]))
+                    }
+                }
+            }
+        } else if stmt.kind == .ExportDeclaration {
+            let has_named = false
+            let has_ns = false
+            let spec = ""
+            for ch in stmt.children {
+                if ch.kind == .NamedExports {
+                    has_named = true
+                    for item in ch.children {
+                        if item.kind == .ExportSpecifier && !item.children.is_empty() {
+                            exports.insert(spelling(text, item.children[item.children.len() - 1]))
+                        }
+                    }
+                } else if ch.kind == .NamespaceExport {
+                    has_ns = true
+                } else if ch.kind == .StringLiteral {
+                    spec = spelling(text, ch)
+                }
+            }
+            if !has_named && !has_ns && !spec.is_empty() && depth < 4 {
+                if resolve_specifier_id(program, from_path, spec) is .Some(target_id) {
+                    collect_tslib_exports(program, target_id, mut exports, mut visited, depth + 1)
+                }
+            }
+        }
+    }
+}
+
+priv fn collect_tslib_exports(program: Program, file_id: u64, mut exports: Set<str>, mut visited: Set<u64>, depth: u64) {
+    if depth > 4 || !visited.insert(file_id) { return }
+    let f = program.files[file_id]
+    collect_exports_from_nodes(program, f.path, f.text, f.tree.root.children.view_of(), mut exports, mut visited, depth)
+}
+
+priv fn find_ambient_tslib_exports(program: Program, mut exports: Set<str>) -> bool {
+    let found = false
+    for f in program.files {
+        if f.library { continue }
+        for stmt in f.tree.root.children {
+            if stmt.kind != .ModuleDeclaration { continue }
+            let idx = name_index(stmt)
+            if idx >= stmt.children.len() || stmt.children[idx].kind != .StringLiteral { continue }
+            if spelling(f.text, stmt.children[idx]) != "tslib" { continue }
+            found = true
+            for ch in stmt.children {
+                if ch.kind == .ModuleBlock {
+                    let visited: Set<u64> = Set.new()
+                    collect_exports_from_nodes(program, f.path, f.text, ch.children.view_of(), mut exports, mut visited, 0)
+                }
+            }
+        }
+    }
+    found
+}
+
+priv fn first_decorator_span(n: Node) -> Option<Span> {
+    for ch in n.children {
+        if ch.kind == .Decorator { return .Some(Span { start: ch.start, end: ch.span.end }) }
+        if !is_modifier(ch.kind) { break }
+    }
+    .None
+}
+
+priv fn helper_missing(has_tslib: bool, exports: Set<str>, name: str) -> bool {
+    !has_tslib || !exports.contains(name)
+}
+
+priv fn emit_missing_helper(mut errors: Vec<Diagnostic>, span: Span, has_tslib: bool, name: str) {
+    let msg = if !has_tslib {
+        "This syntax requires an imported helper but module 'tslib' cannot be found."
+    } else {
+        "This syntax requires an imported helper named '$name' which does not exist in 'tslib'. Consider upgrading your version of 'tslib'."
+    }
+    errors.push(Diagnostic { code: 2354, span, message: move msg })
+}
+
+priv fn check_class_import_helpers(n: Node, options: CheckOptions, has_tslib: bool, exports: Set<str>,
+    mut errors: Vec<Diagnostic>) -> bool {
+    if first_decorator_span(n) is .Some(dec_sp) {
+        if options.experimental_decorators {
+            if helper_missing(has_tslib, exports, "__decorate") {
+                emit_missing_helper(mut errors, dec_sp, has_tslib, "__decorate")
+                return true
+            }
+        } else {
+            let needed: Vec<str> = ["__esDecorate", "__runInitializers"]
+            if n.kind == .ClassExpression { needed.push("__setFunctionName") }
+            for h in needed {
+                if helper_missing(has_tslib, exports, h) {
+                    emit_missing_helper(mut errors, dec_sp, has_tslib, h)
+                    return true
+                }
+            }
+        }
+    }
+    if options.target_year < 2015u16 {
+        for ch in n.children {
+            if ch.kind == .HeritageClause && ch.operator == .Extends {
+                if helper_missing(has_tslib, exports, "__extends") {
+                    let idx = name_index(n)
+                    let sp = if idx < n.children.len() { Span { start: n.children[idx].start, end: n.children[idx].span.end } }
+                        else { Span { start: n.start, end: n.span.end } }
+                    emit_missing_helper(mut errors, sp, has_tslib, "__extends")
+                    return true
+                }
+            }
+        }
+    }
+    for member in n.children {
+        if !(member.kind is .PropertyDeclaration | .MethodDeclaration | .GetAccessor | .SetAccessor) { continue }
+        let has_accessor = has_child(member, .AccessorKeyword)
+        let dec_opt = first_decorator_span(member)
+        if dec_opt.is_none() && !has_accessor { continue }
+        let sp = dec_opt ?? Span { start: member.start, end: member.span.end }
+        if options.experimental_decorators && dec_opt.is_some() {
+            if helper_missing(has_tslib, exports, "__decorate") {
+                emit_missing_helper(mut errors, sp, has_tslib, "__decorate")
+                return true
+            }
+        } else if !options.experimental_decorators {
+            let needed: Vec<str> = if dec_opt.is_some() { ["__esDecorate", "__runInitializers"] } else { [] }
+            let idx = name_index(member)
+            if idx < member.children.len() {
+                let key = member.children[idx]
+                if key.kind == .ComputedPropertyName {
+                    needed.push("__propKey")
+                    if member.kind != .PropertyDeclaration { needed.push("__setFunctionName") }
+                } else if key.kind == .PrivateIdentifier {
+                    needed.push("__classPrivateFieldGet")
+                    needed.push("__classPrivateFieldSet")
+                    if member.kind != .PropertyDeclaration { needed.push("__setFunctionName") }
+                }
+            }
+            if has_accessor {
+                needed.push("__classPrivateFieldGet")
+                needed.push("__classPrivateFieldSet")
+            }
+            for h in needed {
+                if helper_missing(has_tslib, exports, h) {
+                    emit_missing_helper(mut errors, sp, has_tslib, h)
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn find_missing_import_helper(n: Node, text: str, options: CheckOptions, has_tslib: bool, exports: Set<str>,
+    mut errors: Vec<Diagnostic>) -> bool {
+    if n.kind is .InterfaceDeclaration | .TypeAliasDeclaration | .EndOfFile | .EmptyStatement { return false }
+    if has_child(n, .DeclareKeyword) { return false }
+    if n.kind == .ExportDeclaration && !options.esm_module && has_child(n, .NamespaceExport) {
+        if helper_missing(has_tslib, exports, "__importStar") {
+            emit_missing_helper(mut errors, Span { start: n.start, end: n.span.end }, has_tslib, "__importStar")
+            return true
+        }
+    }
+    if n.kind == .VariableDeclarationList && (n.operator is .Using | .AwaitUsing) && options.target_year < 9999u16 {
+        let sp = Span { start: n.start, end: n.span.end }
+        if helper_missing(has_tslib, exports, "__addDisposableResource") {
+            emit_missing_helper(mut errors, sp, has_tslib, "__addDisposableResource")
+            return true
+        }
+        if helper_missing(has_tslib, exports, "__disposeResources") {
+            emit_missing_helper(mut errors, sp, has_tslib, "__disposeResources")
+            return true
+        }
+    }
+    if n.kind is .ClassDeclaration | .ClassExpression {
+        if check_class_import_helpers(n, options, has_tslib, exports, mut errors) { return true }
+    }
+    if n.kind is .FunctionDeclaration | .FunctionExpression | .MethodDeclaration | .ArrowFunction &&
+        has_child(n, .AsyncKeyword) && (has_child(n, .Block) || n.kind == .ArrowFunction) {
+        let idx = name_index(n)
+        let sp = if n.kind != .ArrowFunction && idx < n.children.len() && name_syntax(n.children[idx]) {
+            Span { start: n.children[idx].start, end: n.children[idx].span.end }
+        } else { Span { start: n.start, end: n.span.end } }
+        if has_child(n, .AsteriskToken) {
+            if options.target_year < 2018u16 && helper_missing(has_tslib, exports, "__asyncGenerator") {
+                emit_missing_helper(mut errors, sp, has_tslib, "__asyncGenerator")
+                return true
+            }
+        } else if options.target_year < 2017u16 {
+            if helper_missing(has_tslib, exports, "__awaiter") {
+                emit_missing_helper(mut errors, sp, has_tslib, "__awaiter")
+                return true
+            }
+        }
+    }
+    if options.target_year < 2022u16 {
+        if n.kind == .PropertyAccessExpression && n.children.len() >= 2 &&
+            n.children[n.children.len() - 1].kind == .PrivateIdentifier {
+            if helper_missing(has_tslib, exports, "__classPrivateFieldGet") {
+                emit_missing_helper(mut errors, Span { start: n.start, end: n.span.end }, has_tslib, "__classPrivateFieldGet")
+                return true
+            }
+        }
+        if n.kind == .BinaryExpression && n.children.len() >= 3 &&
+            n.children[1].kind == .InKeyword && n.children[0].kind == .PrivateIdentifier {
+            if helper_missing(has_tslib, exports, "__classPrivateFieldIn") {
+                emit_missing_helper(mut errors, Span { start: n.start, end: n.span.end }, has_tslib, "__classPrivateFieldIn")
+                return true
+            }
+        }
+    }
+    if options.target_year < 2015u16 && n.kind == .SpreadAssignment {
+        if helper_missing(has_tslib, exports, "__assign") {
+            emit_missing_helper(mut errors, Span { start: n.start, end: n.span.end }, has_tslib, "__assign")
+            return true
+        }
+    }
+    if options.target_year < 2018u16 && n.kind == .ObjectBindingPattern {
+        for ch in n.children {
+            if ch.kind == .BindingElement && has_child(ch, .DotDotDotToken) {
+                if helper_missing(has_tslib, exports, "__rest") {
+                    let idx = name_index(ch)
+                    let sp = if idx < ch.children.len() { Span { start: ch.children[idx].start, end: ch.children[idx].span.end } }
+                        else { Span { start: ch.start, end: ch.span.end } }
+                    emit_missing_helper(mut errors, sp, has_tslib, "__rest")
+                    return true
+                }
+            }
+        }
+    }
+    for ch in n.children {
+        if find_missing_import_helper(ch, text, options, has_tslib, exports, mut errors) { return true }
+    }
+    false
+}
+
+priv fn check_import_helpers(program: Program, mut states: Vec<FileState>, options: CheckOptions) {
+    if !options.import_helpers { return }
+    for i in 0..program.files.len() {
+        let file = program.files[i]
+        if file.library || declaration_file(file.path) || file.path.ends_with(".json") || !file.bindings.module_file {
+            continue
+        }
+        let exports: Set<str> = Set.new()
+        let has_tslib = if resolve_specifier_id(program, file.path, "tslib") is .Some(tid) {
+            let visited: Set<u64> = Set.new()
+            collect_tslib_exports(program, tid, mut exports, mut visited, 0)
+            true
+        } else {
+            find_ambient_tslib_exports(program, mut exports)
+        }
+        let _ = find_missing_import_helper(file.tree.root, file.text, options, has_tslib, exports, mut states[i].errors)
     }
 }
 

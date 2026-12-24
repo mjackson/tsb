@@ -15,6 +15,8 @@ const rounds = smoke ? 1 : Number(process.env.BENCH_ROUNDS ?? 8)
 const warmup = 3
 const save = smoke ? undefined : process.env.SAVE
 const compare = smoke ? undefined : process.env.COMPARE
+const budgetAlloc = process.env.BUDGET_ALLOC != null ? Number(process.env.BUDGET_ALLOC) : undefined
+const budgetBytes = process.env.BUDGET_BYTES != null ? Number(process.env.BUDGET_BYTES) : undefined
 if (!Number.isInteger(rounds) || rounds < 1 || rounds > 100) throw Error('Set BENCH_ROUNDS between 1 and 100')
 for (const key of [save, compare]) {
   if (key && !/^[a-zA-Z0-9_-]+$/.test(key)) throw Error('Use letters, numbers, - or _ in benchmark names')
@@ -195,16 +197,20 @@ function measure(bins, phase, file, errors) {
 }
 
 const column = (s, n) => String(s).padStart(n)
+const pctDelta = (cur, old) => old > 0 ? (100 * (cur / old - 1)) : (cur > 0 ? Infinity : 0)
+const fmtPct = p => Number.isFinite(p) ? (p >= 0 ? '+' : '') + p.toFixed(1) + '%' : '+inf%'
 function print(row) {
   const { workload, phase, tsb, tsgo } = row
   const old = prior?.rows.find(r => r.workload === workload && r.phase === phase)
-  const delta = old ? (100 * (tsb.ns / old.tsb.ns - 1)).toFixed(1) + '%' : ''
+  const delta = old ? fmtPct(pctDelta(tsb.ns, old.tsb.ns)) : ''
+  const bDelta = old ? fmtPct(pctDelta(tsb.bytes, old.tsb.bytes)) : ''
+  const aDelta = old ? fmtPct(pctDelta(tsb.allocations, old.tsb.allocations)) : ''
   console.log(workload.padEnd(14), phase.padEnd(7),
     ...[tsb, tsgo].map(r => column((r.ns / 1e6).toFixed(3), 9)),
     column((tsb.ns / tsgo.ns).toFixed(2) + 'x', 8),
     column((tsgo.ns / tsb.ns).toFixed(2) + 'x', 8),
     ...[tsb, tsgo].map(r => column((r.bytes / 1024).toFixed(1), 10)),
-    prior ? column(delta, 9) : '')
+    prior ? column(delta, 9) + column(bDelta, 9) + column(aDelta, 9) : '')
 }
 
 mkdirSync(cache, {recursive: true})
@@ -239,7 +245,7 @@ function runBenchmarks(bins) {
   console.log('Parse includes scanning. Bind and check exclude earlier passes.')
   console.log(withChecker ? 'Analyze includes parse, bind and check. Only ES5 and DOM controls use full library sources in both engines.' : 'Checker unavailable in this checkout.')
   if (withProgram) console.log('Linked checks bound modules. Project includes parsing, binding and resolution in memory.')
-  console.log('Workload       Phase      tsb ms   tsgo ms    Ratio  Speedup    tsb KiB   tsgo KiB' + (prior ? '  tsb delta' : ''))
+  console.log('Workload       Phase      tsb ms   tsgo ms    Ratio  Speedup    tsb KiB   tsgo KiB' + (prior ? '  tsb delta  KiB del  alc del' : ''))
   if (withProgram) console.log('ES5 and DOM project rows include identical declaration sources in both engines.')
   for (const [workload, source, phases, libs, std = {}] of workloads) {
     const multi = typeof source !== 'string'
@@ -281,4 +287,29 @@ function runBenchmarks(bins) {
   writeFileSync(join(dir, 'results.json'), json)
   renameSync(join(dir, 'results.json'), join(cache, 'latest.json'))
   console.log('Raw samples: .cache/bench/latest.json')
+  if (prior && (budgetAlloc != null || budgetBytes != null)) {
+    const violations = []
+    for (const row of report.rows) {
+      const old = prior.rows.find(r => r.workload === row.workload && r.phase === row.phase)
+      if (!old) continue
+      if (budgetAlloc != null) {
+        const diff = row.tsb.allocations - old.tsb.allocations
+        const pct = pctDelta(row.tsb.allocations, old.tsb.allocations)
+        if (diff >= 8 && pct > budgetAlloc) {
+          violations.push(`${row.workload}/${row.phase} allocs ${old.tsb.allocations}->${row.tsb.allocations} (${fmtPct(pct)} > +${budgetAlloc}%)`)
+        }
+      }
+      if (budgetBytes != null) {
+        const diff = row.tsb.bytes - old.tsb.bytes
+        const pct = pctDelta(row.tsb.bytes, old.tsb.bytes)
+        if (diff >= 1024 && pct > budgetBytes) {
+          violations.push(`${row.workload}/${row.phase} bytes ${(old.tsb.bytes / 1024).toFixed(1)}->${(row.tsb.bytes / 1024).toFixed(1)} KiB (${fmtPct(pct)} > +${budgetBytes}%)`)
+        }
+      }
+    }
+    if (violations.length) {
+      throw Error('Deterministic allocation/memory budget exceeded:\n  ' + violations.join('\n  '))
+    }
+    console.log(`Deterministic budget check passed (alloc<=${budgetAlloc ?? 'off'}%, bytes<=${budgetBytes ?? 'off'}%).`)
+  }
 }

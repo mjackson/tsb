@@ -155,12 +155,68 @@ priv fn type_reference(mut c: Checker, n: Node) -> u64 {
     apply_arguments(mut c, n, id, name, move args, 1)
 }
 
+priv fn constraint_param_scan(c: Checker, id: u64, self_param: u64, replacements: Map<u64,u64>, depth: u64, mut budget: u64) -> i64 {
+    // Returns: -1 if self_param is referenced (F-bounded), 1 if another param in replacements is found, 0 otherwise.
+    if id <= OBJECT || depth > 5 || budget == 0 { return 0 }
+    budget -= 1
+    let cur = identity_type(c, id)
+    if cur == self_param { return -1 }
+    if replacements.contains(cur) { return 1 }
+    let t = c.arena[cur]
+    if t.form == .Parameter { return 0 }
+    let found: i64 = 0
+    if t.base != BAD {
+        let r = constraint_param_scan(c, t.base, self_param, replacements, depth + 1, mut budget)
+        if r < 0 { return -1 }
+        if r > 0 { found = 1 }
+    }
+    for p in t.parts {
+        let r = constraint_param_scan(c, p, self_param, replacements, depth + 1, mut budget)
+        if r < 0 { return -1 }
+        if r > 0 { found = 1 }
+    }
+    if t.form == .Record {
+        let te = type_extra(c, t)
+        if !te.arguments.is_empty() {
+            for a in te.arguments {
+                let r = constraint_param_scan(c, a, self_param, replacements, depth + 1, mut budget)
+                if r < 0 { return -1 }
+                if r > 0 { found = 1 }
+            }
+            return found
+        }
+        if t.fields.len() <= 24 {
+            for f in t.fields {
+                let r = constraint_param_scan(c, f.ty, self_param, replacements, depth + 1, mut budget)
+                if r < 0 { return -1 }
+                if r > 0 { found = 1 }
+            }
+        }
+    } else if t.form == .Function {
+        for p in t.parameters {
+            let r = constraint_param_scan(c, p.ty, self_param, replacements, depth + 1, mut budget)
+            if r < 0 { return -1 }
+            if r > 0 { found = 1 }
+        }
+    }
+    found
+}
+
+priv fn constraint_needs_sub(c: Checker, constraint: u64, self_param: u64, replacements: Map<u64,u64>) -> bool {
+    if deferred(c, constraint) { return true }
+    let budget: u64 = 64
+    constraint_param_scan(c, constraint, self_param, replacements, 0, mut budget) > 0
+}
+
 priv fn check_type_argument_constraints(mut c: Checker, n: Node, id: u64, args: [u64], supplied: u64, first: u64, replacements: Map<u64,u64>) {
     // Only explicit arguments have a source range at this use site.
     for i in 0..supplied {
         let g = extra_of(c, id).generics[i]
         let constraint = c.arena[g].base
-        if replacements.lookup(constraint) is .Some(bound) { constraint = bound }
+        if constraint != BAD && !replacements.is_empty() {
+            if replacements.lookup(constraint) is .Some(bound) { constraint = bound }
+            else if constraint_needs_sub(c, constraint, g, replacements) { constraint = substitute(mut c, constraint, replacements, 0) }
+        }
         if constraint == BAD { continue }
         let argument = n.children[first + i]
         if argument.kind == .InferType && c.arena[args[i]].form == .Parameter && c.arena[args[i]].base == BAD {
@@ -170,7 +226,7 @@ priv fn check_type_argument_constraints(mut c: Checker, n: Node, id: u64, args: 
             continue
         }
         if c.skip_declaration_checks { continue }
-        if c.ambient && c.linked {
+        if (c.ambient && c.linked) || (!c.deferred_var_types.is_empty() && deferred(c, args[i])) {
             c.constraints.push(DeferredConstraint { bound: constraint, actual: args[i], span: name_span(argument) })
         } else if !argument_satisfies(mut c, constraint, args[i]) {
             assignment(mut c, constraint, args[i], argument, 2344)
@@ -497,7 +553,33 @@ priv fn type_parameters_of(mut c: Checker, n: Node) -> Vec<u64> {
             }
             if child.operator == .Equals && c.defaults.lookup(id) is .Some(value) &&
                 !deferred(c, target) && !deferred(c, value) && !accepts(c, target, value) {
-                assignment(mut c, target, value, child.children[child.children.len() - 1], 2344)
+                let resolved_target = target
+                let satisfied = false
+                if result.len() > 1 && target > OBJECT {
+                    let def_env: Map<u64,u64> = Map.new()
+                    for other in result {
+                        if other != id && c.defaults.lookup(other) is .Some(dv) { def_env.insert(other, dv) }
+                    }
+                    if !def_env.is_empty() {
+                        let sub = substitute(mut c, target, def_env, 0)
+                        if sub != target {
+                            resolved_target = sub
+                            if accepts(c, resolved_target, value) { satisfied = true }
+                        }
+                    }
+                }
+                if !satisfied {
+                    let vu = underlying(c, value)
+                    let uncompleted = c.linked && (
+                        (c.arena[vu].form == .Record && c.arena[vu].fields.is_empty() && !c.completed_records.contains(vu)) ||
+                        (c.arena[vu].form == .Alias && c.arena[vu].base == BAD)
+                    )
+                    if uncompleted {
+                        c.constraints.push(DeferredConstraint { bound: resolved_target, actual: value, span: name_span(child.children[child.children.len() - 1]) })
+                    } else {
+                        assignment(mut c, resolved_target, value, child.children[child.children.len() - 1], 2344)
+                    }
+                }
             }
         }
     }
@@ -597,7 +679,20 @@ priv fn argument_satisfies(mut c: Checker, bound: u64, actual: u64) -> bool {
     let key = c.arena[t].parts[1]
     if c.arena[key].form != .Parameter || c.arena[key].base == BAD { return false }
     let keys = c.arena[key].base
-    if deferred(c, keys) { return false }
+    if deferred(c, keys) {
+        let ku = identity_type(c, keys)
+        if c.arena[ku].form == .KeySet && identity_type(c, c.arena[ku].base) == identity_type(c, object) {
+            let obj_constraint = resolve_constraint(c, identity_type(c, object))
+            if c.arena[obj_constraint].form == .Array {
+                return accepts(c, bound, c.arena[obj_constraint].base)
+            }
+            if c.arena[obj_constraint].form == .Tuple && !c.arena[obj_constraint].parts.is_empty() {
+                let elem = union_of(mut c, c.arena[obj_constraint].parts.clone())
+                return accepts(c, bound, elem)
+            }
+        }
+        return false
+    }
     let values = index_type(mut c, object, keys, 0)
     values != BAD && accepts(c, bound, values)
 }

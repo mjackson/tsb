@@ -307,7 +307,7 @@ try {
           else if (cmp.code === 'T') { totals.diagnosticsMatched++; bump(suite, 'diag') }
           else if (cmp.code === 'I') { totals.incomplete++; bump(suite, 'incomplete') }
           else if (cmp.code === '!') { totals.crashes++; bump(suite, 'crashes') }
-          if (cmp.code === '!' || sampleMismatches.length < 2000) sampleMismatches.push({ path, code: cmp.code, diagDiff: cmp.diagDiff, typeDiff: cmp.typeDiff, detail: cmp.detail })
+          if (cmp.code === '!' || sampleMismatches.length < 20000) sampleMismatches.push({ path, code: cmp.code, diagDiff: cmp.diagDiff, typeDiff: cmp.typeDiff, detail: cmp.detail })
           if (details) console.error(path, cmp.code, JSON.stringify(cmp.diagDiff || cmp.typeDiff || cmp.detail))
         }
       }
