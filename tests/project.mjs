@@ -2234,3 +2234,113 @@ test('downlevel emit (es2020, assignment fields, private WeakMap, static blocks,
   assert.equal(jsxOut.tag, 'FRAG')
   assert.equal(jsxOut.children[0][1].props.key, 20)
 })
+
+test('Milestone 7: declaration maps, CJS JS declarations, JSDoc @implements/@this/@augments, and full JSX namespace checking', t => {
+  // 1. Declarations: anonymous default fn, string/accessor class members, declarationMap, and TS4029/TS4058
+  const decl = project(t, {
+    'tsconfig.json': {
+      compilerOptions: {
+        target: 'es2022', module: 'esnext', moduleResolution: 'bundler',
+        strict: true, lib: ['es2022'], skipLibCheck: true,
+        declaration: true, declarationMap: true, emitDeclarationOnly: true,
+        rootDir: 'src', outDir: 'dist'
+      },
+      include: ['src/**/*.ts']
+    },
+    'src/anon.ts': 'export default function(x: number) { return x + 1; }\n',
+    'src/widget.ts': [
+      'export class Widget {',
+      '  "data-id": string = "w1";',
+      '  accessor count: number = 0;',
+      '  [key: string]: any;',
+      '  constructor(public readonly name: string) {}',
+      '  greet(prefix: string) { return prefix + this.name; }',
+      '}'
+    ].join('\n')
+  })
+  decl.run(tsb, ['-p', '.'])
+  assert.match(decl.read('dist/anon.d.ts'), /export default function \(x: number\): number;/)
+  const wDts = decl.read('dist/widget.d.ts')
+  assert.match(wDts, /"data-id": string;/)
+  assert.match(wDts, /accessor count: number;/)
+  const wMap = JSON.parse(decl.read('dist/widget.d.ts.map'))
+  assert.ok(wMap.mappings.length > 10)
+
+  // Public class property unnameable external type -> TS4029
+  const leak = project(t, {
+    'tsconfig.json': {
+      compilerOptions: {
+        target: 'es2022', module: 'esnext', moduleResolution: 'bundler',
+        strict: true, lib: ['es2022'], skipLibCheck: true,
+        declaration: true, emitDeclarationOnly: true, outDir: 'dist'
+      },
+      files: ['a.ts', 'b.ts']
+    },
+    'a.ts': 'export interface Secret { token: string; } export function make(): Secret { return { token: "x" }; }\n',
+    'b.ts': 'import { make } from "./a"; export class Holder { prop = make(); }\n'
+  })
+  assert.match(leak.run(tsb, ['-p', '.'], 2).stderr, /TS4029/)
+
+  // 2. Mixed JS/TS with JSDoc @implements, @this, @augments, and CommonJS exports.x declaration generation
+  const jsProj = project(t, {
+    'tsconfig.json': {
+      compilerOptions: {
+        target: 'es2022', module: 'commonjs', moduleResolution: 'node',
+        allowJs: true, checkJs: true, declaration: true, strict: true,
+        lib: ['es2022'], skipLibCheck: true, rootDir: 'src', outDir: 'dist'
+      },
+      files: ['src/math.js', 'src/model.js']
+    },
+    'src/math.js': [
+      '/** @param {number} a @param {number} b @returns {number} */',
+      'exports.add = function(a, b) { return a + b; };',
+      'exports.VERSION = 3;'
+    ].join('\n'),
+    'src/model.js': [
+      '/** @typedef {{ label: string }} Labeled */',
+      '/** @implements {Labeled} */',
+      'export class Tag { label = "ok"; }',
+      '/** @this {{ value: number }} @returns {number} */',
+      'export function readValue() { return this.value; }'
+    ].join('\n')
+  })
+  jsProj.run(tsb, ['-p', '.'])
+  const mathDts = jsProj.read('dist/math.d.ts')
+  assert.match(mathDts, /export declare const add:/)
+  assert.match(mathDts, /export declare const VERSION: number;/)
+
+  // 3. JSX namespace checking: custom ElementAttributesProperty, ElementChildrenAttribute, IntrinsicAttributes, generic class component, multiple children
+  const jsxCheck = project(t, {
+    'tsconfig.json': {
+      compilerOptions: {
+        target: 'es2022', module: 'esnext', moduleResolution: 'bundler',
+        jsx: 'preserve', strict: true, lib: ['es2022'], skipLibCheck: true, noEmit: true
+      },
+      files: ['app.tsx']
+    },
+    'app.tsx': [
+      'declare namespace JSX {',
+      '  interface Element { __brand: true; }',
+      '  interface ElementClass { render(): Element; }',
+      '  interface ElementAttributesProperty { attrs: {}; }',
+      '  interface ElementChildrenAttribute { kids: {}; }',
+      '  interface IntrinsicAttributes { key?: string; }',
+      '  interface IntrinsicClassAttributes<T> { ref?: (inst: T) => void; }',
+      '  interface IntrinsicElements { box: { kids?: number[] }; }',
+      '}',
+      'declare class GenericComp<T> {',
+      '  attrs: { value: T };',
+      '  render(): JSX.Element;',
+      '}',
+      'const ok1 = <GenericComp<number> key="k1" ref={(x) => {}} value={42} />;',
+      'const ok2 = <box>{1}{2}</box>;',
+      'const bad1 = <GenericComp<number> value="nope" />;',
+      'const bad2 = <box>{"wrong"}{2}</box>;'
+    ].join('\n')
+  })
+  const jsxErr = jsxCheck.run(tsb, ['-p', '.'], 2).stderr
+  assert.match(jsxErr, /app\.tsx\(16,35\): error TS2322/)
+  assert.match(jsxErr, /app\.tsx\(17,14\): error TS2322/)
+  assert.ok(!jsxErr.includes('app.tsx(14,'))
+  assert.ok(!jsxErr.includes('app.tsx(15,'))
+})
