@@ -1,0 +1,255 @@
+namespace tsb
+
+// Public intrinsic type IDs matching Checker's reserved arena slots.
+pub const TYPE_BAD: u64 = BAD
+pub const TYPE_ANY: u64 = ANY
+pub const TYPE_UNKNOWN: u64 = UNKNOWN
+pub const TYPE_NEVER: u64 = NEVER
+pub const TYPE_VOID: u64 = VOID
+pub const TYPE_UNDEFINED: u64 = UNDEFINED
+pub const TYPE_NULL: u64 = NULL
+pub const TYPE_BOOLEAN: u64 = BOOLEAN
+pub const TYPE_NUMBER: u64 = NUMBER
+pub const TYPE_STRING: u64 = STRING
+pub const TYPE_BIGINT: u64 = BIGINT
+pub const TYPE_SYMBOL: u64 = SYMBOL
+pub const TYPE_OBJECT: u64 = OBJECT
+
+@derive(Copy)
+pub struct SemanticObservation {
+    pub start: u32
+    pub end: u32
+    pub ty: u32
+    pub inferred: bool
+}
+
+pub struct SemanticFile {
+    pub diagnostics: Vec<Diagnostic>
+    pub unsupported: Option<u64>
+    pub expression_types: Map<(u64, u64), u64>
+    pub symbol_types: Map<u64, u64>
+    pub observations: Vec<SemanticObservation>
+}
+
+pub struct SemanticProgram {
+    pub arena: Vec<Type>
+    pub files: Vec<SemanticFile>
+}
+
+priv struct SemanticAttempt {
+    retry: bool = false
+    program: SemanticProgram = SemanticProgram { arena: [], files: [] }
+}
+
+/// Type-check all files in a `Program` and return the shared type arena
+/// alongside per-file diagnostics, symbol types, and flow-narrowed expression types.
+pub fn check_program_semantic(mut program: Program, options: CheckOptions = CheckOptions {}) -> SemanticProgram {
+    if options.skip_lib_check && program.libraries != 0 {
+        let attempt = check_semantic_pass(mut program, options, true)
+        if !attempt.retry { return attempt.program }
+    }
+    check_semantic_pass(mut program, options, false).program
+}
+
+priv fn check_semantic_pass(mut program: Program, options: CheckOptions, lazy: bool) -> SemanticAttempt {
+    let capacity: u64 = 1
+    let library_symbols: u64 = 0
+    let user_symbols: u64 = 0
+    for file in program.files {
+        let count = if splittable_library(file, options.skip_lib_check) {
+            file.bindings.scopes[0].locals.count.to_u64() + 128
+        } else {
+            file.bindings.symbols.len() - 1
+        }
+        capacity += count
+        if file.library { library_symbols += file.bindings.symbols.len() - 1 }
+        else { user_symbols += count }
+    }
+    let arena_cap = if lazy { user_symbols / 3 + 768 } else { capacity / 3 + 128 }
+    let decl_cap = if lazy && options.skip_lib_check { capacity + 1024 } else { capacity }
+    let c = new_checker("", decl_cap, options, if lazy { 0 } else { library_symbols }, arena_cap)
+    c.record_observations = true
+    c.record_expression_types = true
+    c.real_lib = options.no_lib || program.libraries != 0
+    if !c.real_lib { library(mut c) }
+    c.linked = true
+    let (states, order, namespaces) = link_symbols(mut c, program)
+    if c.real_lib && options.skip_lib_check {
+        let reserved = select_declarations(c, program, mut states, lazy)
+        let globals = std.mem.replace(mut c.globals, Map.new())
+        for i in 0..program.files.len() {
+            if splittable_library(program.files[i], true) {
+                index_library_active(mut c, program.files[i], mut states[i], globals, namespaces, reserved, lazy)
+            }
+        }
+        c.globals = move globals
+        c.reserved_shapes = move reserved
+    }
+    let remaining = program.libraries
+    for pass in [ProgramPass.Declare, ProgramPass.Prepare, ProgramPass.Publish, ProgramPass.Check] {
+        for i in order {
+            c.file_index = i
+            program_pass(mut c, mut program.files[i], mut states[i], pass)
+            if lazy && c.demand_miss.get() {
+                restore_interfaces(mut c, mut program, mut states)
+                return SemanticAttempt { retry: true }
+            }
+            if lazy && pass == .Check && program.files[i].library {
+                retain_interfaces(mut c, i, mut program.files[i], mut states[i])
+                remaining -= 1
+                c.libraries_ready = remaining == 0
+            }
+        }
+        if pass == .Prepare && !c.pending_keys.is_empty() { refresh_keys(mut c) }
+    }
+    if lazy { restore_interfaces(mut c, mut program, mut states) }
+    let files: Vec<SemanticFile> = Vec.with_capacity(program.files.len())
+    for i in 0..program.files.len() {
+        let syntax_count = program.files[i].tree.errors.len()
+        exchange_file(mut c, mut program.files[i].text, mut states[i])
+        let js = program.files[i].bindings.javascript
+        if (options.skip_lib_check && declaration_file(program.files[i].path)) ||
+            (js && !javascript_diagnostics(c.text, program.files[i].tree, options.check_js)) {
+            let errors = std.mem.take(mut c.errors)
+            for j in 0..syntax_count { c.errors.push(errors[j].clone()) }
+        }
+        if !c.constraints.is_empty() { check_deferred_constraints(mut c) }
+        c.errors.sort_by_key { d => d.span.start }
+        let observations: Vec<SemanticObservation> = Vec.with_capacity(c.observations.len())
+        for obs in c.observations {
+            observations.push(SemanticObservation {
+                start: obs.start, end: obs.end, ty: obs.ty, inferred: obs.inferred,
+            })
+        }
+        let symbol_types: Map<u64, u64> = Map.new()
+        for binder_id in 1..states[i].ids.len() {
+            let prog_id = states[i].ids[binder_id].to_u64()
+            if prog_id == 0 || prog_id >= c.values.len() { continue }
+            let ty = if c.values[prog_id] is .Some(v) { v }
+                else if c.declarations[prog_id].signature != BAD { c.declarations[prog_id].signature }
+                else { c.declarations[prog_id].declared_type }
+            if ty != BAD { symbol_types.insert(binder_id, ty) }
+        }
+        let file_sem = SemanticFile {
+            diagnostics: std.mem.take(mut c.errors),
+            unsupported: c.unsupported,
+            expression_types: std.mem.take(mut c.expression_types),
+            symbol_types: move symbol_types,
+            observations: move observations,
+        }
+        files.push(move file_sem)
+        exchange_file(mut c, mut program.files[i].text, mut states[i])
+    }
+    if lazy && c.demand_miss.get() { return SemanticAttempt { retry: true } }
+    SemanticAttempt {
+        retry: false,
+        program: SemanticProgram { arena: std.mem.take(mut c.arena), files: move files },
+    }
+}
+
+pub fn semantic_node_text(text: str, n: Node) -> str { spelling(text, n) }
+
+pub fn semantic_symbol_declarations(b: Bindings, sym: Symbol) -> [Site] from { b, sym } {
+    declarations(b, sym)
+}
+
+pub fn semantic_scope_locals(b: Bindings, scope: u64) -> Vec<u32> {
+    if scope >= b.scopes.len() { return [] }
+    let ids = symbol_ids(b, b.scopes[scope].locals)
+    let out: Vec<u32> = Vec.with_capacity(ids.len())
+    for id in ids { out.push(id) }
+    out
+}
+
+pub fn semantic_reference_at(b: Bindings, start: u64) -> Option<Reference> {
+    for r in b.references {
+        if r.span.start.to_u64() == start { return .Some(r) }
+    }
+    .None
+}
+
+pub fn semantic_type_at(sem: SemanticProgram, file_id: u64, start: u64, end: u64) -> Option<u64> {
+    if file_id >= sem.files.len() { return .None }
+    sem.files[file_id].expression_types.lookup((start, end))
+}
+
+pub fn semantic_type_of_node(sem: SemanticProgram, file_id: u64, n: Node) -> Option<u64> {
+    semantic_type_at(sem, file_id, n.start, n.span.end)
+}
+
+pub fn semantic_symbol_type(sem: SemanticProgram, file_id: u64, symbol_id: u64) -> Option<u64> {
+    if file_id >= sem.files.len() { return .None }
+    sem.files[file_id].symbol_types.lookup(symbol_id)
+}
+
+/// Widen literal types (e.g. `42`, `"hi"`, `true`) to their underlying primitive
+/// intrinsic type ID (`TYPE_NUMBER`, `TYPE_STRING`, `TYPE_BOOLEAN`) and unwrap aliases.
+pub fn semantic_widen_type(sem: SemanticProgram, id: u64) -> u64 {
+    let cur = id
+    let steps: u64 = 0
+    while cur < sem.arena.len() && steps < 16 {
+        let t = sem.arena[cur]
+        if t.form == .Literal || t.form == .Alias {
+            if t.base == TYPE_BAD || t.base == cur { break }
+            cur = t.base
+            steps += 1
+        } else { break }
+    }
+    cur
+}
+
+pub fn semantic_type_name(sem: SemanticProgram, id: u64) -> str {
+    if id >= sem.arena.len() || id == TYPE_BAD { return "any" }
+    let t = sem.arena[id]
+    if !t.name.is_empty() { return t.name.clone() }
+    match t.form {
+        .Alias => semantic_type_name(sem, t.base),
+        .Array => "${semantic_type_name(sem, t.base)}[]",
+        .Union => {
+            let parts = [semantic_type_name(sem, p) for p in t.parts]
+            std.text.join(parts, " | ")
+        },
+        .Intersection => {
+            let parts = [semantic_type_name(sem, p) for p in t.parts]
+            std.text.join(parts, " & ")
+        },
+        .Function => "function",
+        .Record => "object",
+        _ => "unknown",
+    }
+}
+
+priv fn collect_expr_trace(mut out: str, text: str, b: Bindings, sem: SemanticProgram, file_id: u64, n: Node) {
+    if semantic_type_of_node(sem, file_id, n) is .Some(ty) {
+        let widened = semantic_widen_type(sem, ty)
+        let name = semantic_type_name(sem, widened)
+        if n.kind == .Identifier {
+            let id_text = semantic_node_text(text, n)
+            let sym_id = if semantic_reference_at(b, n.start) is .Some(r) { r.symbol.to_u64() } else { 0 }
+            out.push("expr ${n.start} ${n.span.end} $id_text#$sym_id $name\n")
+        } else {
+            out.push("expr ${n.start} ${n.span.end} ${std.text.show(n.kind)} $name\n")
+        }
+    }
+    for child in n.children { collect_expr_trace(mut out, text, b, sem, file_id, child) }
+}
+
+priv fn semantic_trace(path: str, source: str) -> str fails { Unsupported } {
+    let program = new_program()
+    let id = add_source(mut program, path, source.clone())?
+    let sem = check_program_semantic(mut program)
+    let out = ""
+    let file = program.files[id]
+    for sym_id in semantic_scope_locals(file.bindings, 0) {
+        let sid = sym_id.to_u64()
+        let sym = file.bindings.symbols[sid]
+        let decls = semantic_symbol_declarations(file.bindings, sym)
+        let ty = semantic_symbol_type(sem, id, sid) ?? TYPE_BAD
+        out.push("sym $sid ${sym.name} decls=${decls.len()} ${semantic_type_name(sem, semantic_widen_type(sem, ty))}\n")
+    }
+    collect_expr_trace(mut out, file.text, file.bindings, sem, id, file.tree.root)
+    for d in sem.files[id].diagnostics {
+        out.push("error ${d.code} ${d.span.start} ${d.span.end}\n")
+    }
+    out
+}
