@@ -79,6 +79,8 @@ priv const TF_CONSTRAINT_ARRAY: u32 = 1u32 << 12
 priv const TF_ANNOTATED_RETURN: u32 = 1u32 << 13
 priv const TF_ASSERTS_PREDICATE: u32 = 1u32 << 14
 priv const TF_CONST_PARAM: u32 = 1u32 << 15
+priv const TF_STANDARD: u32 = 1u32 << 16
+priv const TF_IS_SHELL: u32 = 1u32 << 17
 
 @inline(always)
 priv fn type_flag(t: Type, bit: u32) -> bool { (t.flags & bit) != 0u32 }
@@ -227,9 +229,10 @@ priv struct Checker {
     missing_members: Set<(u64,str)> = Set.new()
     indexed_ranges: Set<(u64,u64)> = Set.new()
     libraries_ready: bool = false
+    leaf_worker: bool = false
     // Pure relation queries can discover a missing body without owning
     // the checker. A miss invalidates the whole attempt, including caches.
-    demand_miss: std.cell.Cell<bool> = std.cell.Cell.new(false)
+    demand_miss: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
     export_value: u64 = 0
     module_members: Map<u64,Map<str,u64>> = Map.new()
     member_spans: Map<(u64,str),Span> = Map.new()
@@ -252,6 +255,8 @@ priv struct Checker {
     ambient_modules: Map<str,u64> = Map.new()
     ambient_module_files: Map<u64,Vec<u64>> = Map.new()
     used_ambient_modules: Set<str> = Set.new()
+    namespace_rooted_symbols: Vec<u64> = []
+    ns_aliases: Set<u64> = Set.new()
     prune_ambient_files: Set<u64> = Set.new()
     import_types: Map<u64,u64> = Map.new()
     ambient: bool = false
@@ -264,8 +269,14 @@ priv struct Checker {
     literals: Map<str,u64> = Map.new()
     instances: Map<(u64,u64),u64> = Map.new()
     multi_instances: Map<Vec<u64>,u64> = Map.new()
+    instance_args: Map<u64,Vec<u64>> = Map.new()
+    multi_instance_keys: Map<u64,Vec<Vec<u64>>> = Map.new()
+    generic_subtypes: Map<u64,Vec<u64>> = Map.new()
     instantiating_origins: Vec<u64> = []
     inferred_calls: Map<(u64,u64),u64> = Map.new()
+    type_suggestions: Map<str,str> = Map.new()
+    global_suggestions: Map<str,str> = Map.new()
+    has_const_params: bool = false
     template_sites: Map<u64,Span> = Map.new()
     // The binder owns symbol identity. Names in separate scopes must not alias.
     symbols: SourceSymbols = SourceSymbols {}
@@ -321,6 +332,8 @@ priv struct Checker {
     array_interface: u64 = BAD
     defaults: Map<u64,u64> = Map.new()
     pending_keys: Vec<(u64,u64)> = []
+    completed_records: Set<u64> = Set.new()
+    pending_inherits: Vec<(u64,u64)> = []
     constraints: Vec<DeferredConstraint> = []
     key_sets: Map<u64,(u64,u64)> = Map.new()
     this_type: u64 = ANY
@@ -341,6 +354,7 @@ priv struct Checker {
     refined_indexes: Vec<(u64,u64)> = []
     current_alias: u64 = BAD
     saw_uncompleted_alias: bool = false
+    uncompleted_alias_id: u64 = BAD
     call_receiver: u64 = BAD
     pending_fn_queries: Vec<(u64,u64)> = []
     pending_var_queries: Vec<(u64,u64)> = []
@@ -507,8 +521,108 @@ priv fn annotation_node(k: Syntax) -> bool {
 }
 
 @inline(always)
+priv fn demand_missed(c: Checker) -> bool { c.demand_miss.load(.Relaxed) }
+
+@inline(always)
+priv fn set_demand_miss(c: Checker, value: bool) { c.demand_miss.store(value, .Relaxed) }
+
+priv fn clear_checker_parallel(mut c: Checker) needs { std.tasks.Tasks } {
+    if c.arena.len() >= 16384 {
+        let chunk = std.num.max(c.arena.len() / 16, 1024)
+        std.tasks.par_for_chunks_mut(mut c.arena, chunk) { _, mut slice =>
+            for item in mut slice {
+                item.name = ""
+                item.parts = []
+                item.fields = []
+                item.parameters = []
+            }
+        }
+    }
+    if c.extras.len() >= 8192 {
+        let chunk = std.num.max(c.extras.len() / 16, 512)
+        std.tasks.par_for_chunks_mut(mut c.extras, chunk) { _, mut slice =>
+            for item in mut slice {
+                item.self_fn_name = ""
+                item.tuple_slots = []
+                item.bases = []
+                item.generics = []
+                item.arguments = []
+            }
+        }
+    }
+}
+
+priv fn clone_checker_for_leaf(c: Checker) -> Checker {
+    Checker {
+        jsx_namespace: c.jsx_namespace,
+        javascript: c.javascript,
+        json_module: c.json_module,
+        text: "",
+        syntax_errors: c.syntax_errors,
+        linked: c.linked,
+        standard: c.standard,
+        skip_declaration_checks: c.skip_declaration_checks,
+        real_lib: c.real_lib,
+        reserved_shapes: c.reserved_shapes.clone(),
+        omitted_types: c.omitted_types.clone(),
+        omitted_values: c.omitted_values.clone(),
+        missing_members: c.missing_members.clone(),
+        libraries_ready: c.libraries_ready,
+        leaf_worker: true,
+        demand_miss: std.sync.Atomic.new(false),
+        export_value: c.export_value,
+        module_members: c.module_members.clone(),
+        member_spans: c.member_spans.clone(),
+        param_spans: c.param_spans.clone(),
+        file_index: c.file_index,
+        runtime_owners: c.runtime_owners.clone(),
+        builtin_promise: c.builtin_promise,
+        has_const_enums: c.has_const_enums,
+        has_internal_aliases: c.has_internal_aliases,
+        implicit_enum_starts: c.implicit_enum_starts.clone(),
+        computed_members: c.computed_members.clone(),
+        merged_namespaces: c.merged_namespaces.clone(),
+        namespace_types: c.namespace_types.clone(),
+        checked_merged_bases: Set.new(),
+        globals: c.globals.clone(),
+        global_object: c.global_object,
+        ambient_modules: c.ambient_modules.clone(),
+        ambient: c.ambient,
+        options: c.options,
+        arena: c.arena.clone(),
+        extras: c.extras.clone(),
+        intrinsic: c.intrinsic.clone(),
+        literals: c.literals.clone(),
+        instances: c.instances.clone(),
+        multi_instances: c.multi_instances.clone(),
+        has_const_params: c.has_const_params,
+        values: c.values.clone(),
+        forward: c.forward.clone(),
+        guards: c.guards.clone(),
+        types: c.types.clone(),
+        wrappers: c.wrappers.clone(),
+        property_slots: c.property_slots.clone(),
+        declarations: c.declarations.clone(),
+        record_observations: c.record_observations,
+        record_expression_types: c.record_expression_types,
+        field_displays: c.field_displays.clone(),
+        field_display_owners: c.field_display_owners.clone(),
+        static_owner: c.static_owner,
+        constructor_owners: c.constructor_owners.clone(),
+        super_context: c.super_context,
+        private_names: c.private_names.clone(),
+        initializing_field: c.initializing_field,
+        array_interface: c.array_interface,
+        defaults: c.defaults.clone(),
+        key_sets: c.key_sets.clone(),
+        this_type: c.this_type,
+        truthy: c.truthy.clone(),
+    }
+}
+
+@inline(always)
 priv fn require_shape(c: Checker, id: u64) {
-    if type_flag(c.arena[id], TF_DEFERRED_SHAPE) { c.demand_miss.set(true) }
+    if type_flag(c.arena[id], TF_DEFERRED_SHAPE) { set_demand_miss(c, true) }
 }
 
 // The normal lookup requires a complete type. Use identity_type only
@@ -579,11 +693,18 @@ priv fn union_fast_string_literals(mut c: Checker, ids: Vec<u64>) -> Option<u64>
     .Some(add_type(mut c, Type { form: .Union, parts: move unique }))
 }
 
-priv fn union_member_redundant(c: Checker, id: u64, all: Vec<u64>, templates: Vec<u64>, has_alias: bool) -> bool {
-    if all.contains(NUMBER) && c.arena[id].form == .Enum && c.arena[id].base == NUMBER { return true }
-    if (c.arena[id].form == .Template || is_mapping(c.arena[id].form)) && all.contains(STRING) { return true }
-    if c.arena[id].form == .Literal && all.contains(widen(c, id)) { return true }
-    if !templates.is_empty() && c.arena[id].form == .Literal && c.arena[id].base == STRING && extra_of(c, id).enum_owner == BAD {
+priv fn union_member_redundant(c: Checker, id: u64, all: Vec<u64>, templates: Vec<u64>, has_alias: bool,
+    has_number: bool, has_string: bool, has_boolean: bool, has_bigint: bool, has_symbol: bool, has_object: bool) -> bool {
+    let form = c.arena[id].form
+    if has_number && form == .Enum && c.arena[id].base == NUMBER { return true }
+    if has_string && (form == .Template || is_mapping(form)) { return true }
+    if form == .Literal {
+        let base = c.arena[id].base
+        if (base == STRING && has_string) || (base == NUMBER && has_number) ||
+            (base == BOOLEAN && has_boolean) || (base == BIGINT && has_bigint) ||
+            (base == SYMBOL && has_symbol) || (base == OBJECT && has_object) { return true }
+    }
+    if !templates.is_empty() && form == .Literal && c.arena[id].base == STRING && extra_of(c, id).enum_owner == BAD {
         let matched = if plain_literal_slice(c, id) is .Some(text) {
             for other in templates { if template_matches(c, other, text) { break true } } else { false }
         } else {
@@ -592,12 +713,19 @@ priv fn union_member_redundant(c: Checker, id: u64, all: Vec<u64>, templates: Ve
         }
         if matched { return true }
     }
-    let resolved = identity_type(c, id)
-    if resolved <= OBJECT && resolved != id && all.contains(resolved) { return true }
-    if has_alias && (c.arena[id].form == .Literal || id == NUMBER || id == STRING) {
+    let resolved = if form is .Alias | .SelfType { identity_type(c, id) } else { id }
+    if resolved <= OBJECT && resolved != id {
+        let present = match resolved {
+            8 => has_number, 9 => has_string, 7 => has_boolean, 10 => has_bigint,
+            11 => has_symbol, 12 => has_object, _ => all.contains(resolved),
+        }
+        if present { return true }
+    }
+    if has_alias && (form == .Literal || id == NUMBER || id == STRING) {
         for alias in all {
+            if c.arena[alias].form != .Alias { continue }
             let target = identity_type(c, alias)
-            if c.arena[alias].form == .Alias && target != id && c.arena[alias].base != BAD &&
+            if target != id && c.arena[alias].base != BAD &&
                 !type_flag(c.arena[target], TF_DEFERRED_SHAPE) && !has_deferred_part(c, target) &&
                 accepts(c, alias, id) { return true }
         }
@@ -648,35 +776,59 @@ priv fn union_sort_parts(c: Checker, mut parts: Vec<u64>, has_enum: bool) {
             return
         }
     }
-    let labels: Map<u64,str> = Map.new()
-    for part in parts {
-        let rank = match part {
-            9 => "1", 8 => "2", 7 => "3", 12 => "3", 6 => "8", 5 => "9", _ => "4",
-        }
-        if c.arena[part].form == .Enum { rank = "39" }
-        if c.arena[part].form == .Parameter { rank = "40" }
-        if c.arena[part].form == .Function { rank = "45" }
-        let pe = extra_of(c, part)
-        if pe.generic_origin != BAD && pe.arguments.len() == 1 {
-            if pe.arguments[0] == STRING { rank = "41" }
-            if pe.arguments[0] == NUMBER { rank = "42" }
-        }
-        if c.arena[part].form == .Array {
-            if c.arena[part].base == STRING { rank = "41" }
-            if c.arena[part].base == NUMBER { rank = "42" }
-        }
-        if has_enum && c.arena[part].form is .Record | .Array | .Tuple { rank = "38$rank" }
-        labels.insert(part, "$rank${type_name(c, part)}")
-    }
     // Anonymous function constituents are ordered by creation, not the
     // alphabetical order of their parameter names and return types.
     let functions = for part in parts { if c.arena[part].form != .Function { break false } } else { true }
+    if functions { return }
     let records = for part in parts {
         if c.arena[part].form != .Record || !c.arena[part].name.is_empty() { break false }
     } else { true }
     if records {
         parts.sort_by_key { id => if c.arena[id].fields.is_empty() { c.arena.len() } else { id } }
-    } else if !functions { parts.sort_by_key { id => labels.lookup(id) ?? "" } }
+        return
+    }
+    if parts.len() == 2 {
+        let r0 = union_rank(c, parts[0], has_enum)
+        let r1 = union_rank(c, parts[1], has_enum)
+        let b0 = r0.byte(0)
+        let b1 = r1.byte(0)
+        if b0 != b1 {
+            if b0 > b1 {
+                let tmp = parts[0]
+                parts[0] = parts[1]
+                parts[1] = tmp
+            }
+            return
+        }
+        let k0 = "$r0${type_name(c, parts[0])}"
+        let k1 = "$r1${type_name(c, parts[1])}"
+        if k0 > k1 {
+            let tmp = parts[0]
+            parts[0] = parts[1]
+            parts[1] = tmp
+        }
+        return
+    }
+    let ranks: Vec<str> = Vec.with_capacity(parts.len())
+    let buckets: [u64; 10] = [0; 10]
+    for part in parts {
+        let r = union_rank(c, part, has_enum)
+        let d = (r.byte(0) - 48).to_u64()
+        if d < 10 { buckets[d] += 1 }
+        ranks.push(move r)
+    }
+    let labels: Map<u64,str> = Map.with_capacity(parts.len())
+    for i in 0..parts.len() {
+        let part = parts[i]
+        let r = ranks[i]
+        let d = (r.byte(0) - 48).to_u64()
+        if d < 10 && buckets[d] == 1 {
+            labels.insert(part, r.clone())
+        } else {
+            labels.insert(part, "$r${type_name(c, part)}")
+        }
+    }
+    parts.sort_by_key { id => labels.lookup(id) ?? "" }
 }
 
 priv fn union_of(mut c: Checker, ids: Vec<u64>) -> u64 {
@@ -702,15 +854,29 @@ priv fn union_of(mut c: Checker, ids: Vec<u64>) -> u64 {
     let templates: Vec<u64> = []
     let has_alias = false
     let has_enum = false
+    let has_number = false
+    let has_string = false
+    let has_boolean = false
+    let has_bigint = false
+    let has_symbol = false
+    let has_object = false
+    let has_non_null = false
     for id in all {
+        if id != NEVER && !nullable(id) { has_non_null = true }
+        match id {
+            8 => { has_number = true },
+            9 => { has_string = true },
+            7 => { has_boolean = true },
+            10 => { has_bigint = true },
+            11 => { has_symbol = true },
+            12 => { has_object = true },
+            _ => {},
+        }
         let f = c.arena[id].form
         if f == .Template { templates.push(id) }
         else if f == .Alias { has_alias = true }
         else if f == .Enum { has_enum = true }
     }
-    let has_non_null = for id in all {
-        if id != NEVER && !nullable(id) { break true }
-    } else { false }
     let parts: Vec<u64> = []
     let yes = false
     let no = false
@@ -718,16 +884,21 @@ priv fn union_of(mut c: Checker, ids: Vec<u64>) -> u64 {
         if id == NEVER || (!c.options.strict_nulls && nullable(id) && has_non_null) { continue }
         if id == ANY || id == BAD { return id }
         if id == UNKNOWN { return UNKNOWN }
-        if union_member_redundant(c, id, all, templates, has_alias) { continue }
+        if union_member_redundant(c, id, all, templates, has_alias,
+            has_number, has_string, has_boolean, has_bigint, has_symbol, has_object) { continue }
         if c.arena[id].base == BOOLEAN && c.arena[id].form == .Literal {
             if c.arena[id].name == "true" { yes = true } else { no = true }
         }
+        let is_anon_rec = c.arena[id].form == .Record && c.arena[id].name.is_empty()
         let unique = for prev in parts {
             if same_type(c, prev, id) { break false }
-            if c.arena[id].form == .Record && c.arena[id].name.is_empty() &&
-                c.arena[prev].form == .Record && c.arena[prev].name.is_empty() &&
-                c.arena[prev].fields.len() == c.arena[id].fields.len() &&
-                type_name(c, prev) == type_name(c, id) { break false }
+            if is_anon_rec && c.arena[prev].form == .Record && c.arena[prev].name.is_empty() &&
+                c.arena[prev].fields.len() == c.arena[id].fields.len() {
+                let same_names = for fi in 0..c.arena[id].fields.len() {
+                    if c.arena[prev].fields[fi].name != c.arena[id].fields[fi].name { break false }
+                } else { true }
+                if same_names && type_name(c, prev) == type_name(c, id) { break false }
+            }
         } else { true }
         if unique { parts.push(id) }
     }
@@ -741,116 +912,188 @@ priv fn union_of(mut c: Checker, ids: Vec<u64>) -> u64 {
     add_type(mut c, Type { form: .Union, parts: move parts })
 }
 
+priv fn union_rank(c: Checker, part: u64, has_enum: bool) -> str {
+    let rank = match part {
+        9 => "1", 8 => "2", 7 => "3", 12 => "3", 6 => "8", 5 => "9", _ => "4",
+    }
+    let form = c.arena[part].form
+    if form == .Enum { rank = "39" }
+    else if form == .Parameter { rank = "40" }
+    else if form == .Function { rank = "45" }
+    else if form == .Array {
+        if c.arena[part].base == STRING { rank = "41" }
+        else if c.arena[part].base == NUMBER { rank = "42" }
+    } else {
+        let pe = extra_of(c, part)
+        if pe.generic_origin != BAD && pe.arguments.len() == 1 {
+            if pe.arguments[0] == STRING { rank = "41" }
+            else if pe.arguments[0] == NUMBER { rank = "42" }
+        }
+    }
+    if has_enum && form is .Record | .Array | .Tuple { return "38$rank" }
+    rank.clone()
+}
+
 priv fn array_of(mut c: Checker, element: u64) -> u64 {
     add_type(mut c, Type { form: .Array, base: element })
+}
+
+priv const DESCRIBE_BUDGET: u64 = 640
+
+priv fn spend_budget(mut budget: u64, amount: u64) -> bool {
+    if amount >= budget { budget = 0; return false }
+    budget -= amount
+    true
 }
 
 // The standard iterable interfaces abbreviate trailing any arguments.
 // Other generic instances retain their full argument lists, including
 // IteratorObject, Generator and user-defined types with defaults.
 priv fn generic_display(c: Checker, origin: u64, args: Vec<u64>) -> str {
-    generic_display_at(c, origin, args, 0)
+    let budget = DESCRIBE_BUDGET
+    generic_display_budgeted(c, origin, args, 0, mut budget)
 }
 
-priv fn generic_display_at(c: Checker, origin: u64, args: Vec<u64>, depth: u64) -> str {
+priv fn generic_display_budgeted(c: Checker, origin: u64, args: Vec<u64>, depth: u64, mut budget: u64) -> str {
     let name = c.arena[origin].name
     let count = args.len()
     if (name == "Iterable" || name == "IterableIterator" || name == "AsyncIterable" ||
         name == "AsyncIterableIterator") && c.intrinsic.lookup(name) == .Some(origin) {
         while count > 1 && args[count-1] == ANY { count -= 1 }
     }
-    let names = [describe_type(c, args[i], depth + 1) for i in 0..count]
+    let _ = spend_budget(mut budget, name.len() + 2)
+    let names: Vec<str> = Vec.with_capacity(count)
+    for i in 0..count {
+        if budget == 0 { names.push("..."); break }
+        let part = describe_type_budgeted(c, args[i], depth + 1, false, false, BAD, mut budget)
+        names.push(move part)
+    }
     "$name<${std.text.join(names,", ")}>"
 }
 
-priv fn type_name(c: Checker, id: u64) -> str { describe_type(c, id, 0) }
+priv fn type_name(c: Checker, id: u64) -> str {
+    let budget = DESCRIBE_BUDGET
+    describe_type_budgeted(c, id, 0, false, false, BAD, mut budget)
+}
 
 priv fn describe_type(c: Checker, id: u64, depth: u64, method: bool = false, structural: bool = false, visiting: u64 = BAD) -> str {
-    if id == BAD { return "any" }
+    let budget = DESCRIBE_BUDGET
+    describe_type_budgeted(c, id, depth, method, structural, visiting, mut budget)
+}
+
+priv fn describe_type_budgeted(c: Checker, id: u64, depth: u64, method: bool, structural: bool, visiting: u64, mut budget: u64) -> str {
+    if id == BAD { let _ = spend_budget(mut budget, 3); return "any" }
     let t = c.arena[id]
     if !structural {
         let te = type_extra(c, t)
         if te.generic_origin != BAD && !te.arguments.is_empty() && !t.name.is_empty() &&
             t.name == c.arena[te.generic_origin].name {
-            if depth > 12 || (visiting != BAD && id == visiting) { return "..." }
-            return generic_display_at(c, te.generic_origin, te.arguments, depth)
+            if depth > 12 || budget == 0 || (visiting != BAD && id == visiting) { return "..." }
+            return generic_display_budgeted(c, te.generic_origin, te.arguments, depth, mut budget)
         }
-        if !t.name.is_empty() { return t.name.clone() }
+        if !t.name.is_empty() {
+            let _ = spend_budget(mut budget, t.name.len())
+            return t.name.clone()
+        }
     }
     if visiting != BAD && id == visiting && t.form == .Function {
         let self_name = type_extra(c, t).self_fn_name
-        if !self_name.is_empty() { return "typeof $self_name" }
-    }
-    if depth > 12 || (visiting != BAD && id == visiting) { return "..." }
-    if t.form == .Alias { return describe_type(c, t.base, depth+1) }
-    if t.form == .Awaited { return "Awaited<${describe_type(c,t.base,depth+1)}>" }
-    if t.form == .KeySet { return "keyof ${describe_type(c, t.base, depth + 1)}" }
-    if t.form == .Indexed {
-        let base_str = describe_type(c, t.parts[0], depth + 1)
-        if c.arena[t.parts[0]].form == .Array && type_flag(c.arena[t.parts[0]], TF_READONLY_COLLECTION) {
-            return "($base_str)[${describe_type(c, t.parts[1], depth + 1)}]"
+        if !self_name.is_empty() {
+            let _ = spend_budget(mut budget, self_name.len() + 7)
+            return "typeof $self_name"
         }
-        return "$base_str[${describe_type(c, t.parts[1], depth + 1)}]"
     }
-    let items: Vec<str> = []
-    for part in t.parts { items.push(describe_type(c, part, depth + 1)) }
+    if depth > 12 || budget == 0 || (visiting != BAD && id == visiting) { return "..." }
+    if t.form == .Alias { return describe_type_budgeted(c, t.base, depth+1, false, false, BAD, mut budget) }
+    if t.form == .Awaited {
+        let _ = spend_budget(mut budget, 9)
+        return "Awaited<${describe_type_budgeted(c,t.base,depth+1,false,false,BAD,mut budget)}>"
+    }
+    if t.form == .KeySet {
+        let _ = spend_budget(mut budget, 6)
+        return "keyof ${describe_type_budgeted(c, t.base, depth + 1, false, false, BAD, mut budget)}"
+    }
+    if t.form == .Indexed {
+        let base_str = describe_type_budgeted(c, t.parts[0], depth + 1, false, false, BAD, mut budget)
+        let idx_str = describe_type_budgeted(c, t.parts[1], depth + 1, false, false, BAD, mut budget)
+        if c.arena[t.parts[0]].form == .Array && type_flag(c.arena[t.parts[0]], TF_READONLY_COLLECTION) {
+            return "($base_str)[$idx_str]"
+        }
+        return "$base_str[$idx_str]"
+    }
     match t.form {
         .Conditional => {
-            let pattern = items[1].clone()
+            let p0 = describe_type_budgeted(c, t.parts[0], depth + 1, false, false, BAD, mut budget)
+            let pattern = describe_type_budgeted(c, t.parts[1], depth + 1, false, false, BAD, mut budget)
             if type_extra(c, t).generics.contains(t.parts[1]) {
                 let constraint = c.arena[t.parts[1]].base
                 pattern = "infer $pattern"
-                if constraint != BAD { pattern.push(" extends ${describe_type(c,constraint,depth+1)}") }
+                if constraint != BAD { pattern.push(" extends ${describe_type_budgeted(c,constraint,depth+1,false,false,BAD,mut budget)}") }
             }
-            "${items[0]} extends $pattern ? ${items[2]} : ${items[3]}"
+            let p2 = describe_type_budgeted(c, t.parts[2], depth + 1, false, false, BAD, mut budget)
+            let p3 = describe_type_budgeted(c, t.parts[3], depth + 1, false, false, BAD, mut budget)
+            "$p0 extends $pattern ? $p2 : $p3"
         },
         .Union | .Intersection => {
+            let items: Vec<str> = Vec.with_capacity(t.parts.len())
             let nested = if t.form == .Union { Form.Intersection } else { Form.Union }
             for i in 0..t.parts.len() {
+                if budget == 0 { items.push("..."); break }
                 let part = c.arena[t.parts[i]]
+                let text = describe_type_budgeted(c, t.parts[i], depth + 1, false, false, BAD, mut budget)
+                let _ = spend_budget(mut budget, 3)
                 if (part.form == .Function || part.form == .Conditional || part.form == nested) && part.name.is_empty() {
-                    let wrapped = "(${items[i]})"
-                    items[i] = move wrapped
-                }
+                    items.push("($text)")
+                } else { items.push(move text) }
             }
             std.text.join(items, if t.form == .Union { " | " } else { " & " })
         },
         .Tuple => {
+            let items: Vec<str> = Vec.with_capacity(t.parts.len())
             let slots = type_extra(c, t).tuple_slots
-            for i in 0..slots.len() {
-                let slot = slots[i]
-                let prefix = if slot.rest { "..." } else { "" }
-                let suffix = if slot.optional { "?" } else { "" }
-                let add_undef = slot.optional && c.options.strict_nulls && !c.options.exact_optional && !accepts(c, t.parts[i], UNDEFINED)
-                let item_text = if add_undef { "${items[i]} | undefined" } else { items[i].clone() }
-                let display = if slot.optional && slot.label.is_empty() && (add_undef || c.arena[t.parts[i]].form == .Union) {
-                    "($item_text)?"
-                } else if slot.label.is_empty() { "$prefix$item_text$suffix" }
-                    else { "$prefix${slot.label}$suffix: $item_text" }
-                items[i] = move display
+            for i in 0..t.parts.len() {
+                if budget == 0 { items.push("..."); break }
+                let base_item = describe_type_budgeted(c, t.parts[i], depth + 1, false, false, BAD, mut budget)
+                let _ = spend_budget(mut budget, 2)
+                if i < slots.len() {
+                    let slot = slots[i]
+                    let prefix = if slot.rest { "..." } else { "" }
+                    let suffix = if slot.optional { "?" } else { "" }
+                    let add_undef = slot.optional && c.options.strict_nulls && !c.options.exact_optional && !accepts(c, t.parts[i], UNDEFINED)
+                    let item_text = if add_undef { "$base_item | undefined" } else { move base_item }
+                    let display = if slot.optional && slot.label.is_empty() && (add_undef || c.arena[t.parts[i]].form == .Union) {
+                        "($item_text)?"
+                    } else if slot.label.is_empty() { "$prefix$item_text$suffix" }
+                        else { "$prefix${slot.label}$suffix: $item_text" }
+                    items.push(move display)
+                } else {
+                    items.push(move base_item)
+                }
             }
             let prefix = if type_flag(t, TF_READONLY_COLLECTION) { "readonly " } else { "" }
             "$prefix[${std.text.join(items, ", ")}]"
         },
         .Array => {
-            let item = describe_type(c, t.base, depth + 1)
+            let item = describe_type_budgeted(c, t.base, depth + 1, false, false, BAD, mut budget)
             let prefix = if type_flag(t, TF_READONLY_COLLECTION) { "readonly " } else { "" }
             if c.arena[t.base].form is .Union | .Intersection | .Function | .ClassValue { return "$prefix($item)[]" }
             "$prefix$item[]"
         },
         .Function => {
+            let items: Vec<str> = Vec.with_capacity(t.parameters.len() + 1)
             let prefix = if type_flag(t, TF_ABSTRACT_CONSTRUCTOR) { "abstract new " } else if t.construct { "new " } else { "" }
             let te = type_extra(c, t)
             if !te.generics.is_empty() {
                 let names: Vec<str> = []
                 for g in te.generics {
-                    let display = describe_type(c, g, depth + 1)
+                    if budget == 0 { names.push("..."); break }
+                    let display = describe_type_budgeted(c, g, depth + 1, false, false, BAD, mut budget)
                     if c.arena[g].base != BAD {
                         display.push(" extends ")
                         let constraint = c.arena[g].base
                         if type_flag(c.arena[g], TF_CONSTRAINT_ARRAY) && c.arena[constraint].form == .Array {
-                            display.push("Array<${describe_type(c, c.arena[constraint].base, depth + 1)}>")
-                        } else { display.push(describe_type(c, constraint, depth + 1)) }
+                            display.push("Array<${describe_type_budgeted(c, c.arena[constraint].base, depth + 1, false, false, BAD, mut budget)}>")
+                        } else { display.push(describe_type_budgeted(c, constraint, depth + 1, false, false, BAD, mut budget)) }
                     }
                     names.push(move display)
                 }
@@ -858,10 +1101,12 @@ priv fn describe_type(c: Checker, id: u64, depth: u64, method: bool = false, str
                 prefix.push(std.text.join(names, ", "))
                 prefix.push(">")
             }
-            if te.receiver != BAD { items.push("this: ${describe_type(c, te.receiver, depth + 1)}") }
+            if te.receiver != BAD { items.push("this: ${describe_type_budgeted(c, te.receiver, depth + 1, false, false, BAD, mut budget)}") }
             for param in t.parameters {
+                if budget == 0 { items.push("..."); break }
                 let mark = if param.optional { "?" } else { "" }
-                let display = describe_type(c, param.ty, depth + 1)
+                let _ = spend_budget(mut budget, param.name.len() + 2)
+                let display = describe_type_budgeted(c, param.ty, depth + 1, false, false, BAD, mut budget)
                 if param.optional && c.options.strict_nulls && !accepts(c, param.ty, UNDEFINED) { display.push(" | undefined") }
                 items.push("${param.name}$mark: $display")
             }
@@ -869,17 +1114,17 @@ priv fn describe_type(c: Checker, id: u64, depth: u64, method: bool = false, str
             let separator = if method { ": " } else { " => " }
             let next_visiting = if visiting == BAD { id } else { visiting }
             let result = if te.predicate != BAD || type_flag(t, TF_ASSERTS_PREDICATE) { predicate_text(c,t,depth) }
-                else { describe_type(c,t.base,depth+1,false,false,next_visiting) }
+                else { describe_type_budgeted(c,t.base,depth+1,false,false,next_visiting,mut budget) }
             "$prefix($args)$separator$result"
         },
         .Mapped => {
             if t.parts.len() >= 2 {
                 let ro = if t.readonly_mode == 1 { "readonly " } else if t.readonly_mode == 2 { "-readonly " } else { "" }
                 let opt = if t.optional_mode == 1 { "?" } else if t.optional_mode == 2 { "-?" } else { "" }
-                let param = describe_type(c, t.parts[0], depth + 1)
-                let keys = describe_type(c, t.base, depth + 1)
-                let as_part = if t.parts.len() == 3 { " as ${describe_type(c, t.parts[1], depth + 1)}" } else { "" }
-                let body = describe_type(c, t.parts[t.parts.len() - 1], depth + 1)
+                let param = describe_type_budgeted(c, t.parts[0], depth + 1, false, false, BAD, mut budget)
+                let keys = describe_type_budgeted(c, t.base, depth + 1, false, false, BAD, mut budget)
+                let as_part = if t.parts.len() == 3 { " as ${describe_type_budgeted(c, t.parts[1], depth + 1, false, false, BAD, mut budget)}" } else { "" }
+                let body = describe_type_budgeted(c, t.parts[t.parts.len() - 1], depth + 1, false, false, BAD, mut budget)
                 return "{ $ro[$param in $keys$as_part]$opt: $body; }"
             }
             "{}"
@@ -887,15 +1132,18 @@ priv fn describe_type(c: Checker, id: u64, depth: u64, method: bool = false, str
         _ => {
             if t.fields.is_empty() { return "{}" }
             let result = "{ "
+            let has_displays = c.field_display_owners.contains(id)
             for f in t.fields {
+                if budget == 0 { result.push("... "); break }
                 if f.readonly { result.push("readonly ") }
-                let custom: Option<str> = if !c.field_displays.is_empty() { c.field_displays.lookup((id, f.name.clone())) } else { .None }
+                let custom: Option<str> = if has_displays { c.field_displays.lookup((id, f.name.clone())) } else { .None }
                 if custom is .Some(display) && !display.is_empty() { result.push(display) }
                 else if f.method && f.name == "new" { result.push("\"new\"") }
                 else if f.name.contains(" ") { result.push(std.json.encode(f.name)) }
                 else { result.push(f.name) }
                 if f.optional { result.push("?") }
-                let value = describe_type(c, f.ty, depth + 1, f.method)
+                let _ = spend_budget(mut budget, f.name.len() + 4)
+                let value = describe_type_budgeted(c, f.ty, depth + 1, f.method, false, BAD, mut budget)
                 if f.method && c.arena[f.ty].form == .Function {
                     result.push(value)
                 } else {

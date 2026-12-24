@@ -223,9 +223,80 @@ priv fn record_fields(c: Checker, id: u64) -> Vec<Field> {
     move collected
 }
 
+priv fn has_uncompleted_base(c: Checker, base: u64, depth: u64 = 0) -> bool {
+    if depth >= 16 { return false }
+    let parent = identity_type(c, base)
+    if parent == BAD { return false }
+    let t = c.arena[parent]
+    if type_flag(t, TF_DEFERRED_SHAPE) || type_flag(t, TF_LAZY_MEMBERS) { return false }
+    if type_flag(t, TF_IS_SHELL) {
+        let origin = extra_of(c, parent).generic_origin
+        return origin != BAD && c.arena[origin].fields.is_empty() && !c.completed_records.contains(origin)
+    }
+    if t.form == .Intersection {
+        for part in t.parts {
+            if has_uncompleted_base(c, part, depth + 1) { return true }
+        }
+        return false
+    }
+    if t.form != .Record { return false }
+    let origin = extra_of(c, parent).generic_origin
+    let check_id = if origin != BAD { origin } else { parent }
+    c.arena[parent].fields.is_empty() && !c.completed_records.contains(check_id)
+}
+
+priv fn flush_pending_inherits(mut c: Checker) {
+    let items = std.mem.take(mut c.pending_inherits)
+    if items.is_empty() { return }
+    let touched: Set<u64> = Set.new()
+    for _ in 0..4 {
+        let changed = false
+        for pair in items {
+            let child = pair.0
+            let base = pair.1
+            let parent = identity_type(c, base)
+            if parent == BAD || parent == child { continue }
+            let pe = extra_of(c, parent)
+            let target_base = base
+            if pe.generic_origin != BAD && c.arena[parent].fields.is_empty() &&
+                !c.arena[pe.generic_origin].fields.is_empty() {
+                let origin = pe.generic_origin
+                let args = pe.arguments.clone()
+                let orig_gens = extra_of(c, origin).generics.clone()
+                if args.len() == orig_gens.len() {
+                    let repl: Map<u64,u64> = Map.new()
+                    for i in 0..args.len() { repl.insert(orig_gens[i], args[i]) }
+                    let fresh = substitute(mut c, origin, repl, 0)
+                    if fresh != BAD {
+                        target_base = fresh
+                        let ex = c.arena[child].extra.to_u64()
+                        if ex != 0 {
+                            for b in mut c.extras[ex].bases {
+                                if b == base { b = fresh }
+                            }
+                        }
+                    }
+                }
+            }
+            let before = c.arena[child].fields.len()
+            inherit_members(mut c, child, target_base)
+            if c.arena[child].fields.len() > before {
+                order_fields(mut c.arena[child].fields)
+                touched.insert(child)
+                changed = true
+            }
+        }
+        if !changed { break }
+    }
+    for id in touched.items_view() {
+        invalidate_origin(mut c, id)
+    }
+}
+
 priv fn inherit_members(mut c: Checker, id: u64, base: u64) {
     let parent = identity_type(c, base)
     if parent == BAD || parent == id { return }
+    if type_flag(c.arena[parent], TF_IS_SHELL) { materialize_shell(mut c, parent) }
     if type_flag(c.arena[parent], TF_DEFERRED_SHAPE) || type_flag(c.arena[parent], TF_LAZY_MEMBERS) { return }
     if c.arena[parent].form == .Intersection {
         let parts = c.arena[parent].parts.clone()
@@ -333,7 +404,9 @@ priv fn check_override_kind(mut c: Checker, n: Node, before: Field, after: Field
 priv fn check_abstract_members_for(mut c: Checker, n: Node, id: u64, anchor: Span, anonymous: bool) {
     let base = c.pending_abstract.remove(id) ?? { return }
     let missing: Vec<str> = []
-    for required in c.arena[underlying(c,base)].fields {
+    let base_id = underlying(c, base)
+    if type_flag(c.arena[base_id], TF_IS_SHELL) { materialize_shell(mut c, base_id) }
+    for required in c.arena[base_id].fields {
         if !required.abstract_member || missing.contains(required.name) { continue }
         let supplied = for f in c.arena[id].fields {
             if f.name == required.name && !f.abstract_member { break true }
@@ -387,7 +460,16 @@ priv fn check_base(mut c: Checker, n: Node, id: u64, base: u64, implements_inter
     let base_mismatch = false
     let member_error = false
     let concrete = n.kind is .ClassDeclaration | .ClassExpression && !has_child(n,.AbstractKeyword)
+    let is_iface = n.kind == .InterfaceDeclaration
+    let single_base = is_iface && extra_of(c, id).bases.len() <= 1
     for required in required_fields {
+        if is_iface {
+            if own_mismatch { break }
+            if base_mismatch && (single_base || reported_2320) { break }
+            if base_mismatch && !c.interface_own_members.contains((id, required.name.clone())) { continue }
+        } else if implements_interface && mismatch && !weak {
+            break
+        }
         // A derived private identifier introduces its own slot even when
         // the base class has a private identifier with the same spelling.
         if !implements_interface && required.private_owner != 0 && required.name.starts_with("@#") { continue }
@@ -437,7 +519,7 @@ priv fn check_base(mut c: Checker, n: Node, id: u64, base: u64, implements_inter
                 } else { mismatch = true }
                 continue
             }
-            if signature_fits(mut c, required.ty, actual.ty) { continue }
+            if required.ty == actual.ty || signature_fits(mut c, required.ty, actual.ty) { continue }
             if required.name.is_empty() || required.method {
                 let choices = [f.ty for f in c.arena[id].fields if f.name == required.name && f.ty != actual.ty]
                 let matched = for sig in choices {
@@ -521,13 +603,53 @@ priv fn check_static_base(mut c: Checker, n: Node, id: u64, static_id: u64, base
     }
 }
 
+priv fn derived_from_walk(c: Checker, child: u64, base: u64, depth: u64, mut visited: Vec<u64>) -> bool {
+    let ce = extra_of(c, child)
+    if child == base || ce.generic_origin == base { return true }
+    if depth >= 24 { return false }
+    if visited.contains(child) { return false }
+    visited.push(child)
+    require_shape(c, child)
+    if !ce.bases.is_empty() {
+        for parent in ce.bases {
+            if derived_from_walk(c, parent, base, depth + 1, mut visited) { return true }
+        }
+        return false
+    }
+    if type_flag(c.arena[child], TF_IS_SHELL) && ce.generic_origin != BAD {
+        for parent in extra_of(c, ce.generic_origin).bases {
+            if derived_from_walk(c, parent, base, depth + 1, mut visited) { return true }
+        }
+    }
+    false
+}
+
 priv fn derived_from(c: Checker, child: u64, base: u64, depth: u64) -> bool {
     let ce = extra_of(c, child)
     if child == base || ce.generic_origin == base { return true }
     if depth >= 24 { return false }
-    require_shape(c,child)
-    for parent in ce.bases {
-        if derived_from(c, parent, base, depth + 1) { return true }
+    require_shape(c, child)
+    if !ce.bases.is_empty() {
+        if ce.bases.len() == 1 {
+            return derived_from(c, ce.bases[0], base, depth + 1)
+        }
+        let visited: Vec<u64> = [child]
+        for parent in ce.bases {
+            if derived_from_walk(c, parent, base, depth + 1, mut visited) { return true }
+        }
+        return false
+    }
+    if type_flag(c.arena[child], TF_IS_SHELL) && ce.generic_origin != BAD {
+        let origin_bases = extra_of(c, ce.generic_origin).bases
+        if origin_bases.len() == 1 {
+            return derived_from(c, origin_bases[0], base, depth + 1)
+        }
+        if !origin_bases.is_empty() {
+            let visited: Vec<u64> = [child]
+            for parent in origin_bases {
+                if derived_from_walk(c, parent, base, depth + 1, mut visited) { return true }
+            }
+        }
     }
     false
 }
