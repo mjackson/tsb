@@ -1,4 +1,4 @@
-# Appendix C: Verification & Compatibility
+# Verification & Compatibility
 
 `tsb` is verified differentially against [Microsoft TypeScript 7.1.2](https://github.com/microsoft/TypeScript/tree/715a8bf8d11b6ffac48be74167ea8caefa09e7a7)
 (`tsgo`, commit `715a8bf8d11b6ffac48be74167ea8caefa09e7a7`). Go and Node.js are
@@ -69,4 +69,4 @@ npm oracle version lives in [`Makefile`](../Makefile).
 
 ---
 
-← Previous: [Appendix B: Blood API & Versioning](api-stability.md) · [Table of Contents](README.md)
+← Previous: [Blood API & Versioning](09_api_stability.md) · [Table of Contents](README.md)

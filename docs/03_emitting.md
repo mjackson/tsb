@@ -1,4 +1,4 @@
-# Chapter 3: Emitting JavaScript, JSX & Declarations
+# Emitting JavaScript, JSX & Declarations
 
 Beyond type-checking, `tsb` emits modern or downleveled JavaScript, JSX,
 declaration files (`.d.ts`), and Source Map v3 files directly from the checked
@@ -100,4 +100,4 @@ files are left untouched.
 
 ---
 
-← Previous: [Chapter 2: Configuring Projects & Modules](configuration.md) · [Table of Contents](README.md) · Next: [Chapter 4: Projects, Monorepos & CI](projects.md) →
+← Previous: [Configuring Projects & Modules](02_configuration.md) · [Table of Contents](README.md) · Next: [Projects, Monorepos & CI](04_projects.md) →

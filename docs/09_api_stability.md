@@ -1,4 +1,4 @@
-# Appendix B: Blood API & Versioning
+# Blood API & Versioning
 
 `tsb` follows Semantic Versioning (`MAJOR.MINOR.PATCH`) for its CLI and public
 Blood compiler APIs.
@@ -54,4 +54,4 @@ the `tsb` namespace (`priv`) and may change between releases without notice.
 
 ---
 
-← Previous: [Appendix A: CLI & `tsconfig.json` Reference](reference.md) · [Table of Contents](README.md) · Next: [Appendix C: Verification & Compatibility](testing.md) →
+← Previous: [CLI & `tsconfig.json` Reference](08_reference.md) · [Table of Contents](README.md) · Next: [Verification & Compatibility](10_testing.md) →

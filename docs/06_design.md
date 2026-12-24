@@ -1,4 +1,4 @@
-# Chapter 6: How `tsb` Works
+# How `tsb` Works
 
 You do not need to know `tsb`'s internals to use it, but understanding how the
 compiler is structured helps explain its performance characteristics and where
@@ -88,4 +88,4 @@ Several architectural choices keep both cold and incremental builds quick:
 
 ---
 
-← Previous: [Chapter 5: Migrating from `tsc` and `tsgo`](migration.md) · [Table of Contents](README.md) · Next: [Chapter 7: Security & Safety](security.md) →
+← Previous: [Migrating from `tsc` and `tsgo`](05_migration.md) · [Table of Contents](README.md) · Next: [Security & Safety](07_security.md) →

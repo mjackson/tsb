@@ -3,18 +3,15 @@
 Documentation for `tsb`, a native TypeScript compiler written in Blood
 targeting Microsoft TypeScript 7.1.2 (`tsgo`) compatibility.
 
-## Chapters
+## Contents
 
-1. [Chapter 1: Getting Started](getting-started.md) — Installing `tsb`, setting up a project, everyday commands, and diagnosing issues.
-2. [Chapter 2: Configuring Projects & Modules](configuration.md) — Module resolution (`nodenext`, `bundler`), `extends` and `${configDir}`, `paths`, libraries, and JSDoc checking.
-3. [Chapter 3: Emitting JavaScript, JSX & Declarations](emitting.md) — Targets and downlevel transforms, JSX runtimes, `.d.ts` publishing, source maps, and atomic output writes.
-4. [Chapter 4: Projects, Monorepos & CI](projects.md) — Incremental caching, project references (`-b`), native watch mode, response files, and CI pipelines.
-5. [Chapter 5: Migrating from `tsc` and `tsgo`](migration.md) — Switching an existing codebase to `tsb`, TypeScript 7.0 changes, and intentional differences.
-6. [Chapter 6: How `tsb` Works](design.md) — A tour of the compiler pipeline, standard library indexing, and what makes `tsb` fast.
-7. [Chapter 7: Security & Safety](security.md) — Threat model, capability bounds, output containment, cache recovery, and resource limits.
-
-## Appendices
-
-- [Appendix A: CLI & `tsconfig.json` Reference](reference.md) — Supported compiler options, CLI flags, exit codes, and environment variables.
-- [Appendix B: Blood API & Versioning](api-stability.md) — Semantic versioning policy and public Blood embedding APIs.
-- [Appendix C: Verification & Compatibility](testing.md) — Differential testing against TypeScript 7.1.2 and verification targets.
+1. [Getting Started](01_getting_started.md) — Installing `tsb`, setting up a project, everyday commands, and diagnosing issues.
+2. [Configuring Projects & Modules](02_configuration.md) — Module resolution (`nodenext`, `bundler`), `extends` and `${configDir}`, `paths`, libraries, and JSDoc checking.
+3. [Emitting JavaScript, JSX & Declarations](03_emitting.md) — Targets and downlevel transforms, JSX runtimes, `.d.ts` publishing, source maps, and atomic output writes.
+4. [Projects, Monorepos & CI](04_projects.md) — Incremental caching, project references (`-b`), native watch mode, response files, and CI pipelines.
+5. [Migrating from `tsc` and `tsgo`](05_migration.md) — Switching an existing codebase to `tsb`, TypeScript 7.0 changes, and intentional differences.
+6. [How `tsb` Works](06_design.md) — A tour of the compiler pipeline, standard library indexing, and what makes `tsb` fast.
+7. [Security & Safety](07_security.md) — Threat model, capability bounds, output containment, cache recovery, and resource limits.
+8. [CLI & `tsconfig.json` Reference](08_reference.md) — Supported compiler options, CLI flags, exit codes, and environment variables.
+9. [Blood API & Versioning](09_api_stability.md) — Semantic versioning policy and public Blood embedding APIs.
+10. [Verification & Compatibility](10_testing.md) — Differential testing against TypeScript 7.1.2 and verification targets.

@@ -1,4 +1,4 @@
-# Chapter 7: Security & Safety
+# Security & Safety
 
 `tsb` is engineered to handle malformed source files, broken caches, and
 deeply recursive types without crashing or corrupting your workspace. This
@@ -68,4 +68,4 @@ property tests (`make verify-blood`).
 
 ---
 
-← Previous: [Chapter 6: How `tsb` Works](design.md) · [Table of Contents](README.md) · Next: [Appendix A: CLI & `tsconfig.json` Reference](reference.md) →
+← Previous: [How `tsb` Works](06_design.md) · [Table of Contents](README.md) · Next: [CLI & `tsconfig.json` Reference](08_reference.md) →

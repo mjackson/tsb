@@ -1,4 +1,4 @@
-# Chapter 5: Migrating from `tsc` and `tsgo`
+# Migrating from `tsc` and `tsgo`
 
 `tsb` is designed as a drop-in replacement for `tsc` and `tsgo`. Most modern
 TypeScript projects switch by replacing the executable name in `package.json`
@@ -96,9 +96,9 @@ errors, and compiler limits using `tsb`'s exit codes:
 | `2` | One or more TypeScript syntax or type diagnostics were reported. |
 | `3` | A parser/checker safety limit was hit or an unsupported construct was encountered. |
 
-See [Appendix A: CLI & `tsconfig.json` Reference](reference.md) for the
+See [CLI & `tsconfig.json` Reference](08_reference.md) for the
 complete list of supported options.
 
 ---
 
-← Previous: [Chapter 4: Projects, Monorepos & CI](projects.md) · [Table of Contents](README.md) · Next: [Chapter 6: How `tsb` Works](design.md) →
+← Previous: [Projects, Monorepos & CI](04_projects.md) · [Table of Contents](README.md) · Next: [How `tsb` Works](06_design.md) →

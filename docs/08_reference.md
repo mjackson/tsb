@@ -1,6 +1,6 @@
-# Appendix A: CLI & `tsconfig.json` Reference
+# CLI & `tsconfig.json` Reference
 
-This appendix lists the CLI commands, supported `tsconfig.json` options, exit
+This reference lists the CLI commands, supported `tsconfig.json` options, exit
 codes, and environment variables accepted by `tsb`.
 
 ## CLI modes
@@ -79,4 +79,4 @@ Boolean CLI flags accept `--flag`, `--flag=true`, `--flag=false`,
 
 ---
 
-← Previous: [Chapter 7: Security & Safety](security.md) · [Table of Contents](README.md) · Next: [Appendix B: Blood API & Versioning](api-stability.md) →
+← Previous: [Security & Safety](07_security.md) · [Table of Contents](README.md) · Next: [Blood API & Versioning](09_api_stability.md) →

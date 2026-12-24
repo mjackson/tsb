@@ -1,4 +1,4 @@
-# Chapter 2: Configuring Projects & Modules
+# Configuring Projects & Modules
 
 Most `tsb` behavior is controlled through `tsconfig.json`. This chapter covers
 how to configure module resolution, path aliases, standard libraries, and
@@ -139,4 +139,4 @@ tsb --traceResolution    # log every candidate path tried for each import
 
 ---
 
-← Previous: [Chapter 1: Getting Started](getting-started.md) · [Table of Contents](README.md) · Next: [Chapter 3: Emitting JavaScript, JSX & Declarations](emitting.md) →
+← Previous: [Getting Started](01_getting_started.md) · [Table of Contents](README.md) · Next: [Emitting JavaScript, JSX & Declarations](03_emitting.md) →

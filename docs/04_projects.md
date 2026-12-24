@@ -1,4 +1,4 @@
-# Chapter 4: Projects, Monorepos & CI
+# Projects, Monorepos & CI
 
 `tsb` is built to stay fast as codebases grow — from incremental single-package
 rebuilds to multi-package monorepos and automated CI pipelines.
@@ -116,4 +116,4 @@ For fast pull-request feedback on large repositories:
 
 ---
 
-← Previous: [Chapter 3: Emitting JavaScript, JSX & Declarations](emitting.md) · [Table of Contents](README.md) · Next: [Chapter 5: Migrating from `tsc` and `tsgo`](migration.md) →
+← Previous: [Emitting JavaScript, JSX & Declarations](03_emitting.md) · [Table of Contents](README.md) · Next: [Migrating from `tsc` and `tsgo`](05_migration.md) →

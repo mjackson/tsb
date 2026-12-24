@@ -188,5 +188,5 @@ make bench-repeat BENCH_ROUNDS=20
 Inspect remaining mismatches with `node tests/checker.mjs --details`. Record
 reviewed new passes with `--record` on `tests/corpus.mjs`, `tests/checker.mjs`,
 `tests/semantics.mjs`, `tests/corpus-semantics.mjs`, `tests/emit.mjs`, and
-`tests/declarations.mjs`. See [docs/testing.md](docs/testing.md) for the
+`tests/declarations.mjs`. See [docs/10_testing.md](docs/10_testing.md) for the
 upstream pin and regression rules.

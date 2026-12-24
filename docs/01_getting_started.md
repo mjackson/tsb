@@ -1,4 +1,4 @@
-# Chapter 1: Getting Started
+# Getting Started
 
 `tsb` compiles TypeScript projects to JavaScript, declaration files (`.d.ts`),
 and source maps as a single native binary. It targets compatibility with
@@ -128,8 +128,8 @@ target, or a slow step — `tsb` includes built-in inspection flags:
   in Perfetto or Chrome DevTools to profile slow checks.
 
 For the full list of supported CLI flags and `tsconfig.json` options, see
-[Appendix A: CLI & `tsconfig.json` Reference](reference.md).
+[CLI & `tsconfig.json` Reference](08_reference.md).
 
 ---
 
-[Table of Contents](README.md) · Next: [Chapter 2: Configuring Projects & Modules](configuration.md) →
+[Table of Contents](README.md) · Next: [Configuring Projects & Modules](02_configuration.md) →
