@@ -1,6 +1,6 @@
 # tsb Agent Guide
 
-This repository contains `tsb`, a native TypeScript compiler written in Blood and distributed via GitHub Releases and npm (`@mjackson/tsb`).
+This repository contains `tsb`, a small, fast TypeScript compiler written in Blood and distributed via GitHub Releases and npm (`@mjackson/tsb`).
 
 ## Development Commands
 
