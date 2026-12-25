@@ -1683,6 +1683,59 @@ export const twice = async n => n * 2;`,
   assert.equal(q.run(tsb, ['-p', '.'], 2).stderr, q.run(tsc, ['-p', '.', '--pretty', 'false'], 2).stdout)
 })
 
+for (const strict of [true, false]) {
+  test(`nullable JSDoc types agree with tsc when strict is ${strict}`, t => {
+    const p = project(t, {
+      'tsconfig.json': {compilerOptions: {strict, allowJs: true, checkJs: true, module: 'esnext', target: 'esnext',
+        rootDir: '.', outDir: 'dist', declaration: true}, files: ['api.js']},
+      'api.js': `/** @param {?Object} a
+ * @param {Object[]} b */
+export function objects(a, b) { return b.length }
+/** @type {{a: 1} & ?{b: 1}} */
+export let both = {a: 1, b: 1};
+/** @type {keyof ?{a: 1}} */
+export let key = /** @type {never} */ (0);
+/** @type {(?{a: 1})[]} */
+export let list = [null];
+/** @type {[?string, string?]} */
+export let pair = [null];
+/** @type {[string?, ?number]} */
+export let required = ['a', null];
+/** @type {!Array<!string>} */
+export let present = [''];
+/** @type {string extends string ? 1? : 2} */
+export let one = 1;
+/** @param {Object} a */
+export function open(a) { a.b }${strict ? `
+/** @typedef {{ parent: Item?, name: string }} Item */
+/** @param {Item} i @returns {Item?} */
+export function up(i) { return i.parent }
+export class Items {
+  /** @param {Item} i @returns {Item?} */
+  up(i) { return i.parent }
+  /** @returns {Promise<Item?>} */
+  async load() { return null }
+}
+/** @param {Array<Item?>} a */
+export function loop(a) { for (const x of a) { x.name; if (x) x.parent.name } }
+/** @param {unknown} e */
+export async function cast(e) {
+  const i = /** @type {Item?} */ (e)
+  const j = await new Items().load()
+  i.name; j.name
+  return i && i.name
+}` : ''}`
+    })
+    p.run(tsc, ['-p', '.', '--outDir', 'ref', '--pretty', 'false'], 2)
+    p.run(tsb, ['-p', '.', '--pretty', 'false'], 2)
+    const api = dir => p.read(dir + '/api.d.ts').replace(/\/\*\*[^]*?\*\/\s*/g, '').replace(/[\s;]+/g, '')
+    assert.equal(api('dist'), api('ref'))
+    const errors = output => output.split('\n').filter(line => line.startsWith('api.js')).sort()
+    assert.deepEqual(errors(p.run(tsb, ['-p', '.', '--noEmit'], 2).stderr),
+      errors(p.run(tsc, ['-p', '.', '--noEmit', '--pretty', 'false'], 2).stdout))
+  })
+}
+
 test('incremental rebuild prunes verified stale outputs and preserves edited or unrelated files', t => {
   const p = project(t, {
     'tsconfig.json': {compilerOptions: {strict: true, incremental: true, declaration: true,
