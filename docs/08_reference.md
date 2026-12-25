@@ -58,7 +58,7 @@ Boolean CLI flags accept `--flag`, `--flag=true`, `--flag=false`,
 
 ### Linting (`tsb lint`)
 - `tsb lint [options] [files...]` — run type-aware, binder-aware, and syntax lint rules over a project (`-p tsconfig.json` or auto-discovered `tsconfig.json`) or explicit source files
-- `--fix` — apply non-overlapping autofixes to disk (writing through symlinks) and re-lint to report any remaining diagnostics. Only edits that keep behavior are applied: `eqeqeq` is rewritten only when an operand is a `typeof` expression or both are literals of the same type, the `debugger` keyword becomes `;`, and the type-aware rules never rewrite code. Comments are always kept
+- `--fix` — apply non-overlapping autofixes to disk (writing through symlinks) and re-lint to report any remaining diagnostics. Only edits that keep behavior are applied: `eqeqeq` is rewritten only when an operand is a `typeof` expression or both are literals of the same type, a `debugger` statement becomes `;` (`{}` as the body of an `if`), and the type-aware rules never rewrite code. Comments are always kept. Each file is replaced in one step and keeps its mode, but a hard link to it keeps the old text. Read-only files are not changed
 - `--format <pretty|compact|json|sarif>`, `--diagnosticsFormat <pretty|compact|json|sarif>` — choose human-readable output on stderr or structured JSON / SARIF 2.1.0 on stdout
 - `--pretty [true|false]` — toggle ANSI colors in `pretty` mode (honors `NO_COLOR`)
 - `--rule <name>=<off|warn|error>` — override the severity of individual rules (repeatable)
@@ -75,9 +75,10 @@ Boolean CLI flags accept `--flag`, `--flag=true`, `--flag=false`,
   - results of functions without a return type annotation, and of overloaded or generic calls (except calls that always return `any`)
   - optional chains, comparisons, and the operands of `!`, `&&`, and `||` as conditions
   - class members without a type annotation, variables imported from another file, array destructuring, destructuring with defaults, destructured properties that are not certain to be there, and callback parameters outside a direct call
-  - for `no-unsafe-return`: values that a `typeof`, `instanceof`, or type guard test anywhere in the file may narrow, generators, `any` nested in type arguments such as `Set<any>`, and callbacks whose expected return type is `any` or `void`
+  - for `no-unsafe-return`: values that a `typeof`, `instanceof`, or type guard test anywhere in the file may narrow, generators, `any` nested in type arguments such as `Set<any>`, callbacks whose expected return type is `any` or `void`, and `any` that comes from an operand: `x + 1`, `[x]`, and `new x()` where `x` is `any`, or an untyped `this`
   - for `no-floating-promises`: arrays of promises, overloaded callees where only some signatures return a promise, and callees whose promise is only inferred, such as a function without a return type that is not `async` but returns a promise
 - A file with a construct that `--check` does not support is linted as far as possible, with a warning and exit code `3`. A fix that cannot be written is reported with exit code `1`
+- Declaration files (`.d.ts`) and `.json` files are not linted. Naming one on the command line prints a note and does not change the exit code
 - Files with syntax errors report `syntax-error` diagnostics (exit code `2`), cannot be suppressed, and are never rewritten by `--fix`
 - Inline suppression: `// tsb-disable-next-line [rule1, rule2] [-- reason]` (or `/* tsb-disable-next-line ... */`) suppresses listed rules (or all rules when omitted) on the following line
 

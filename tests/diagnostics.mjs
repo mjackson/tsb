@@ -434,6 +434,14 @@ test('CLI tsb lint reports failed writes and incomplete checks, and includes .ts
       assert.equal(statSync(join(dir, 'mode.ts')).mode & 0o777, mode)
     }
 
+    // Named files that are never linted are mentioned
+    writeFileSync(join(dir, 'data.json'), '{}\n')
+    writeFileSync(join(dir, 'types.d.ts'), 'export {};\n')
+    const skipped = lint('data.json', 'types.d.ts')
+    assert.equal(skipped.status, 0)
+    assert.equal(skipped.stderr, ['data.json', 'types.d.ts']
+      .map(f => `tsb lint: skipped ${f}: declaration and JSON files are not linted\n`).join(''))
+
     // 2 ** 8 spread combinations are more than the checker supports
     const names = [...'abcdefgh']
     writeFileSync(join(dir, 'spread.ts'), [
