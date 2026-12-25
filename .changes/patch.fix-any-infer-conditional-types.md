@@ -1,1 +1,1 @@
-Fix conditional types that use `infer` when the tested type is `any`. `Parameters<any>` is now `unknown[]`, so arrays are assignable to it, and `any extends unknown ? A : B` is `A`.
+Fix conditional types that use `infer` when the tested type is `any`. `Parameters<any>` is now `unknown[]`, so arrays are assignable to it, and `any extends unknown ? A : B` is `A`. An `infer` type that collects rest parameters or rest elements is now always treated as an array, wherever it appears in the pattern.
