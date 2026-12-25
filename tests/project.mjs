@@ -3150,3 +3150,43 @@ test('legacy parameter decorators run with their method or class', t => {
   p.run(tsb, ['-p', 'drop.json'])
   assert.doesNotMatch(p.read('drop/a.js'), /__param|v0/)
 })
+
+test('an alias without the needed meaning does not hide an outer name', t => {
+  const star = 'import * as P from "./p.js"; ', named = names => `import { ${names} } from "./p.js"; `
+  const files = {
+    exported:star+'export import Event = P.K.Event; export const type = new Event("x").type;',
+    array:star+'export import Array = P.K.Only; export const is = Array.isArray(1);',
+    type:star+'export import Partial = P.top; export const z: Partial<{ a: 1 }> = {}, n = Partial;',
+    internal:star+'import Event = P.K.Event; export const type = new Event("x").type; export const own: Event = { a: 1 };',
+    imported:named('Event')+'export const type = new Event("x").type; export const own: Event = { a: 1 };',
+    renamed:named('Only as Array, top')+'export const is = Array.isArray([]), n = top; export const own: Array = { a: 1 };',
+    defaulted:'import Event from "./p.js"; export const type = new Event("x").type;',
+    forwarded:'import { Event } from "./re.js"; export const type = new Event("x").type;',
+    whole:'import * as Partial from "./p.js"; export const z: Partial<{ a: 1 }> = {}, n = Partial.top;',
+    nested:star+'class Foo { z = 5 } export namespace N { export import Foo = P.K.Only; export const z = new Foo().z; }',
+    property:named('Event')+'export const o = { Event }, kind = typeof Event; export class X extends Event {}',
+    chain:star+'export import K = P.K; export import C = K.C;'
+  }
+  for (const module of ['esnext','commonjs']) for (const minify of [false,true]) {
+    // An exported alias of a value next to import declarations has no CommonJS output yet.
+    if (module === 'commonjs') { delete files.type; delete files.chain }
+    const p = project(t,{'package.json':{type:module === 'esnext' ? 'module' : 'commonjs'},
+      'tsconfig.json':{compilerOptions:{module,moduleResolution:'bundler',target:'es2022',lib:['es2022','dom'],types:[],strict:true,rootDir:'src',outDir:'dist'},include:['src']},
+      'src/p.ts':`export namespace K { export interface Event { a: 1 } export interface Only { a: 1 } export class C {} }
+        export const top = 1; export interface Event { a: 1 } export interface Only { a: 1 } export default interface D {}`,
+      'src/re.ts':'export * from "./p.js";',
+      ...(module === 'commonjs' ? {'src/required.ts':'import P = require("./p"); export import K = P.K; export import C = K.C;'} : {}),
+      ...Object.fromEntries(Object.entries(files).map(([name,text]) => ['src/'+name+'.ts',text]))})
+    p.run(tsc,['-p','.','--outDir','ref'])
+    p.run(tsb,['-p','.',...(minify ? ['--minify'] : [])])
+    const names = Object.keys(files).concat(module === 'commonjs' ? 'required' : [])
+    const load = module === 'esnext' ? 'await import' : 'require'
+    const show = dir => spawnSync(process.execPath,['-e',`(async () => {
+      for (const name of ${JSON.stringify(names)}) console.log(name, { ...${load}('./${dir}/' + name + '.js') })
+    })()`],{cwd:p.cwd,encoding:'utf8'})
+    const want = show('ref'), got = show('dist')
+    assert.equal(want.status,0,want.stderr)
+    assert.equal(got.status,0,`${module} ${minify} ${got.stderr}`)
+    if (!minify) assert.equal(got.stdout,want.stdout,module)
+  }
+})
