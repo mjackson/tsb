@@ -772,6 +772,53 @@ suspended().then(v => log('await', v));
       entry: 'main.js',
     })),
     {
+      name: 'downlevel-receivers-callees-and-using-against-native',
+      options: { target: 'es2015', module: 'commonjs', strict: false, allowJs: true },
+      oracleOptions: { target: 'esnext', module: 'commonjs', strict: false, allowJs: true },
+      pkg: { type: 'commonjs' },
+      files: {
+        'sloppy.js': `// A script keeps its directive first, whatever the lowering declares.
+'use strict' // strict
+'another directive'
+globalThis.strict = [globalThis.nothing?.x?.y ?? 'none', (function () { return this === undefined })()]
+`,
+        'main.ts': `import './sloppy.js'
+const log = (...items: any[]) => console.log(JSON.stringify(items))
+log('directive', (globalThis as any).strict)
+const order: any[] = []
+const open = (name: string) => ({ [Symbol.dispose]() { order.push('close ' + name) } })
+{
+  using a = open('a')
+  using b = open('b'), c = open('c')
+  using d = (() => null)()
+  order.push('body')
+}
+{ using e = open('e') }
+log('using', order.splice(0))
+let calls = 0
+class Private {
+  #x = 1; #flag: any = 0; #none: any = null
+  #K = class { args: any; constructor(...args: any[]) { this.args = args } }; #held = { K: this.#K }
+  #tag(strings: any) { return this.#held.K }
+  #self() { return this instanceof Private }
+  static writes(p: Private) {
+    const get = () => (calls++, p)
+    const seen = [get().#x += 5, get().#x++, --get().#x, get().#x **= 2, get().#x <<= 1, get().#flag ||= 3, get().#flag &&= 4, get().#none ??= 5]
+    return [seen, p.#x, calls]
+  }
+  made() { return [new this.#K(1), new this.#held.K(2), new this.#K, new (this.#tag\`t\`)(3), new this.#held['K'](4)] }
+  parens() { return [(this.#self)(), ((this as any).#self as any)()] }
+}
+const p = new Private()
+log('private writes', Private.writes(p))
+log('new', p.made(), p.parens())
+const parts = { F: class { f = 1 } }
+log('new spread', new { ...parts, G: class { g = 2 } }.G(), new { ...parts }.F, new { ...parts }['F']())
+`,
+      },
+      entry: 'main.js',
+    },
+    {
       name: 'downlevel-commonjs-live-bindings-against-native',
       options: { target: 'es2015', module: 'commonjs', strict: false },
       oracleOptions: { target: 'esnext', module: 'commonjs', strict: false },
