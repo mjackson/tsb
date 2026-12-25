@@ -541,6 +541,47 @@ test('options that contradict each other are reported as tsc does, and output is
   }
 })
 
+test('an output directory needs a rootDir unless the inputs are next to the configuration', t => {
+  const compilerOptions = {lib:['es5'], types:[], outDir:'out'}
+  const p = project(t, { 'app/src/a.ts': 'export const n: number = "";', 'app/src/x/b.ts': 'export {}', 'app/bin/c.d.ts': 'export {}' })
+  const write = (options, rest = {}) => p.write('app/tsconfig.json', {compilerOptions:{...compilerOptions, ...options}, ...rest})
+  // `here` has the project in the current directory.
+  const here = {...p, run: (binary, args, status) => {
+    const r = spawnSync(binary, args, { cwd: join(p.cwd,'app'), timeout: 20000, encoding: 'utf8', env: {...process.env, TSB_LIB_DIR: libs} })
+    assert.equal(r.status, status, r.stderr + r.stdout)
+    return r
+  }}
+  const outside = () => {
+    const actual = p.run(tsb, ['-p','app'], 2).stderr
+    assert.equal(actual, p.run(tsc, ['-p','app', '--pretty','false'], 2).stdout)
+  }
+  for (const options of [{}, {outDir:undefined, declaration:true, declarationDir:'types'}, {declaration:true, declarationDir:'types'}, {baseUrl:'.'}]) {
+    write(options)
+    sameErrors(here, [], /^tsconfig\.json\(1,\d+\): error TS5011: .* is '\.\/src'/)
+    outside()
+  }
+  p.run(tsb, ['-p','app'], 2)
+  assert.ok(existsSync(join(p.cwd,'app/out/src/a.js')))
+  p.write('app/base.json', {compilerOptions})
+  p.write('app/tsconfig.json', {extends:'./base.json', include:['src']})
+  sameErrors(here, [], /^error TS5011/)
+  write({outDir:undefined})
+  sameErrors(here, ['--outDir','out'], /TS5011/)
+
+  // The type error is reported again when there is nothing to say about the options.
+  for (const options of [{rootDir:'.'}, {rootDir:'src'}, {composite:true}, {noEmit:true}]) {
+    write(options, {include:['src']})
+    sameErrors(here, [], /^src\/a\.ts\(1,14\): error TS2322.*\n$/)
+  }
+  p.write('app/top.ts', 'export {}')
+  write({}, {include:['src','top.ts']})
+  sameErrors(here, [], /^src\/a\.ts\(1,14\): error TS2322.*\n$/)
+  p.write('app/src/a.ts', 'import x from "../x.json"; export const n: number = x;')
+  p.write('app/x.json', '{}')
+  write({resolveJsonModule:true}, {include:['src']})
+  sameErrors(here, [], /^src\/a\.ts\(1,41\): error TS2322.*\n$/)
+})
+
 test('reactNamespace names the object that creates elements', t => {
   const p = project(t, {
     'tsconfig.json': {compilerOptions:{lib:['es5'], jsx:'react', reactNamespace:'View'}, files:['app.tsx']},
@@ -2695,7 +2736,7 @@ test('Milestone 8: drop-in CLI ergonomics (--help, --init, @rsp, boolean flags, 
     'tsconfig.json': {
       compilerOptions: {
         target: 'es2022', module: 'esnext', moduleResolution: 'bundler',
-        strict: true, lib: ['es2022'], skipLibCheck: true, outDir: 'dist', declaration: true
+        strict: true, lib: ['es2022'], skipLibCheck: true, rootDir: '.', outDir: 'dist', declaration: true
       },
       include: ['src/*.ts']
     },

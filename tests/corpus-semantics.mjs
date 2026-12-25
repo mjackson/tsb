@@ -69,7 +69,7 @@ function runOracleBatch(oracle, batchProjects) {
 }
 
 function encodeCandidateBatch(batchProjects) {
-  return JSON.stringify(batchProjects.map(({ config, files, links }) => ({ config, files, links: links ?? {} })))
+  return JSON.stringify(batchProjects.map(({ config, files, links, noConfig }) => ({ config, files, links: links ?? {}, noConfig: noConfig ?? false })))
 }
 
 function runCandidateBatchSync(binary, work, tag, batchProjects) {
