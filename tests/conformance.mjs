@@ -85,10 +85,10 @@ for (const path of [...required, ...pending]) {
     const diagnostics = oracle ? run.stdout : run.stderr
     const js = oracle ? readFileSync(join(cwd, expected.file.slice(0, -3) + '.js'), 'utf8') : run.stdout
     let summary = expected.diagnostics
-    if (oracle && expected.file === 'scannerUnexpectedNullCharacter1.ts') {
-      // CLI stops after syntax errors here. The compiler harness also reports unresolved names.
-      // Keep the full committed expectation for tsb.
-      t.diagnostic('tsc CLI omits the two TS2304 diagnostics in this upstream baseline')
+    if (expected.file === 'scannerUnexpectedNullCharacter1.ts') {
+      // Both CLIs stop after syntax errors. Upstream's compiler harness also reports unresolved names;
+      // the semantic corpus compares those.
+      t.diagnostic('the CLI omits the two TS2304 diagnostics in this upstream baseline')
       summary = summary.replace(/^.*: error TS2304: .*\n/gm, '')
     }
     assert.equal(diagnostics.replaceAll('\r\n', '\n'), summary)
