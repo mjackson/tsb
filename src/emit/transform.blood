@@ -30,6 +30,12 @@ priv struct Transform {
     // Starts of the identifiers in text that was rendered to be emitted elsewhere.
     moved_refs: Set<u64> = Set.new()
     metadata: MetadataFacts = MetadataFacts {}
+    // Imported names without a runtime value.
+    type_imports: Set<str> = Set.new()
+    // Start of a labeled statement to the start of its first label.
+    labels: Map<u64, u64> = Map.new()
+    // End of a loop with `using` in its head to the edit that closes it.
+    loop_ends: Map<u64, u64> = Map.new()
 }
 
 priv fn erase(mut plan: Transform, start: u64, end: u64) {
@@ -134,6 +140,7 @@ priv fn erase_parameter(mut plan: Transform, source: str, n: Node) -> bool {
 
 priv fn type_only_statement(n: Node, preserve_enums: bool = true) -> bool {
     if n.kind == .ModuleDeclaration && !module_value(n,preserve_enums) { return true }
+    if n.kind == .ImportEqualsDeclaration { return n.operator == .Type }
     if n.kind is .InterfaceDeclaration | .TypeAliasDeclaration | .JSTypeAliasDeclaration |
         .JSImportDeclaration | .NamespaceExportDeclaration | .IndexSignature { return true }
     if n.kind is .FunctionDeclaration | .MethodDeclaration | .Constructor | .GetAccessor | .SetAccessor {
@@ -215,14 +222,15 @@ priv fn transform_block_child(mut plan: Transform, mut ns: NamespaceEmit, mut en
 priv fn terminate_statement(mut plan: Transform, source: str, n: Node) {
     if !(n.kind is .VariableStatement | .ExpressionStatement | .ReturnStatement | .ThrowStatement |
         .PropertyDeclaration | .ExportAssignment) { return }
-    if n.span.end > n.start && source.byte(n.span.end - 1) != ';' {
+    if n.span.end > n.start && source.byte(n.span.end - 1) != ';' && !plan.loop_ends.contains(n.span.end) {
         plan.edits.push(Edit { start: n.span.end, end: n.span.end, replacement: ";" })
     }
 }
 
 priv fn transforms(source: str, root: Node, bindings: Bindings, jsx: JsxEmit, commonjs: bool, facts: EmitFacts,
     downlevel: DownlevelOptions = DownlevelOptions {}, rewrite_extensions: bool = false) -> Transform fails { Unsupported } {
-    let plan = Transform { replacements: facts.values.clone(), metadata: facts.metadata.clone() }
+    let plan = Transform { replacements: facts.values.clone(), type_imports: type_only_imports(source, root, facts), metadata: facts.metadata.clone(),
+        moved_refs: facts.metadata.uses.clone() }
     let imports = if commonjs { commonjs_imports(mut plan, source, root, bindings, downlevel) } else { CommonJS {} }
     let ns = NamespaceEmit { receivers: namespace_receivers(source, root) }
     if !ns.receivers.is_empty() { namespace_replacements(mut plan, ns, bindings, downlevel.emit_decorator_metadata) }
@@ -236,13 +244,14 @@ priv fn transforms(source: str, root: Node, bindings: Bindings, jsx: JsxEmit, co
             terminate_statement(mut plan, source, n)
             continue
         }
-        if lower_jsx && n.kind is .JsxElement | .JsxFragment | .JsxSelfClosingElement {
-            jsx_edits(mut plan, source, n, jsx)?
+        if n.kind is .JsxElement | .JsxFragment | .JsxSelfClosingElement {
+            if lower_jsx { jsx_edits(mut plan, source, n, jsx)? } else { preserved_jsx_use(mut plan, n, jsx) }
         }
         if (commonjs || !ns.receivers.is_empty()) && n.kind == .ShorthandPropertyAssignment && !n.children.is_empty() {
             plan.shorthand.insert(n.children[0].start)
         }
         if bindings.javascript {
+            terminate_statement(mut plan, source, n)
             for i in 0..n.children.len() {
                 let child: view Node = n.children[i]
                 pending.push(child)
@@ -254,27 +263,23 @@ priv fn transforms(source: str, root: Node, bindings: Bindings, jsx: JsxEmit, co
             plan.edits.push(Edit { start: n.start, end: n.span.end, replacement: move literal })
             continue
         }
-        if type_only_statement(n,facts.preserve_enums) {
+        if type_only_statement(n,facts.preserve_enums) || exports_type_import(plan, source, n) {
             erase(mut plan, n.start, n.span.end)
             continue
         }
         terminate_statement(mut plan, source, n)
         let skipped_children: Set<u64> = Set.new()
         if downlevel.downlevel_using && n.kind is .Block | .SourceFile | .ModuleBlock {
-            using_block_edits(mut plan, n)
+            using_block_edits(mut plan, source, n)
+        } else if downlevel.downlevel_using && n.kind is .ForStatement | .ForOfStatement | .LabeledStatement {
+            using_loop_edits(mut plan, source, n)
         }
         match n.kind {
             .ClassDeclaration | .ClassExpression => {
                 skipped_children = class_downlevel_edits(mut plan, source, n, jsx, downlevel)?
             },
-            .ImportDeclaration | .ExportDeclaration | .Decorator => continue,
-            .ImportEqualsDeclaration => {
-                if commonjs { continue }
-                let js = internal_alias(source, n)?
-                if has_child(n, .ExportKeyword) { plan.has_module_syntax = true }
-                plan.edits.push(Edit { start: n.start, end: n.span.end, replacement: move js })
-                continue
-            },
+            // Import aliases wait until every other use is known.
+            .ImportDeclaration | .ExportDeclaration | .ImportEqualsDeclaration | .Decorator => continue,
             .EnumDeclaration | .ModuleDeclaration | .AccessorKeyword => fail Unsupported { at: n.start },
             .ExportAssignment => {
                 if !commonjs && n.operator == .ExportEquals { fail Unsupported { at: n.start } }
@@ -299,7 +304,7 @@ priv fn transforms(source: str, root: Node, bindings: Bindings, jsx: JsxEmit, co
             if skipped_children.contains(i) { i += 1; continue }
             let child: view Node = n.children[i]
             if parameter_property(child) && n.kind != .Constructor { fail Unsupported { at: child.start } }
-            if (child.kind == .ImportEqualsDeclaration && facts.erased_aliases.contains(child.start)) ||
+            if (child.kind == .ImportEqualsDeclaration && type_alias(facts, child)) ||
                 (child.kind == .EnumDeclaration && has_child(child, .ConstKeyword) && !facts.preserve_enums) {
                 erase(mut plan, child.start, child.span.end)
                 i += 1
@@ -318,6 +323,7 @@ priv fn transforms(source: str, root: Node, bindings: Bindings, jsx: JsxEmit, co
         }
     }
     plan.edits.sort_by_key { edit => edit_order(edit) }
+    if !bindings.javascript { import_equals_edits(mut plan, source, root, bindings, facts, commonjs)? }
     if !ns.receivers.is_empty() {
         namespace_references(mut plan, ns, bindings)
         plan.edits.sort_by_key { edit => edit_order(edit) }
