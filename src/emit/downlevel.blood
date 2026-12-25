@@ -219,6 +219,11 @@ priv struct ClassDownlevel {
     // Statements after the class. Methods and names come before initializers.
     setup: str = ""
     post_class: str = ""
+    // Public fields are assigned in the constructor, so every other field that
+    // could stay in the class follows them there to keep its turn.
+    late_fields: bool = false
+    // Applied member decorators. Each group runs before the next.
+    decorated: Vec<str> = ["", "", "", ""]
     // How statements after the class refer to it.
     name: str = ""
     tag: str = ""
@@ -513,6 +518,10 @@ priv fn name_property(key: str) -> str {
     if (quoted && !key.contains("__proto__")) || (key.len() > 0 && digit(key.byte(0))) { key.clone() } else { "[$key]" }
 }
 
+// Static initializers run in source order. As long as some of them stay in the
+// class, the assigned ones have to stay there too.
+priv fn stays_in_class(downlevel: DownlevelOptions) -> bool { !downlevel.downlevel_static_blocks && !downlevel.downlevel_private }
+
 // `key` names an anonymous function or class, as the field would.
 priv fn member_initializer(mut plan: Transform, mut ctx: LowerCtx, scope_id: u64, ctor_scope: u64, source: str,
     part: Node, key: str, is_static: bool, state: ClassDownlevel) -> str fails { Unsupported } {
@@ -525,7 +534,7 @@ priv fn member_initializer(mut plan: Transform, mut ctx: LowerCtx, scope_id: u64
     let js = render_lowered(mut plan, mut ctx, source, init, if is_static { scope_id } else { ctor_scope }, .PropertyDeclaration)?
     let assigned = !ctx.downlevel.define_fields && part.children[name_index(part)].kind != .PrivateIdentifier && !has_child(part, .AccessorKeyword)
     if anonymous && !wrapped && !assigned { js = "{ ${name_property(strip_marks(key, ctx.mark))}: $js }[$key]" }
-    if is_static && contains_kind(init, .ThisKeyword, .SuperKeyword) { return call_on_class(state, init, "() { return $js; }") }
+    if is_static && !stays_in_class(ctx.downlevel) && contains_kind(init, .ThisKeyword, .SuperKeyword) { return call_on_class(state, init, "() { return $js; }") }
     move js
 }
 
@@ -584,7 +593,12 @@ priv fn emit_auto_accessor(mut plan: Transform, mut ctx: LowerCtx, scope_id: u64
         }
     } else {
         let store = "#${temp_binding(mut ctx, source, "${prop_name}_accessor_storage")}"
-        repl = "${static_kw}$store = $init_js; ${static_kw}get $raw_key() { return this.$store; } ${static_kw}set $raw_key(value) { this.$store = value; }"
+        let init = " = $init_js"
+        if !is_static && state.late_fields {
+            state.ctor_inits.push("${at}this.$store$init; ")
+            init = ""
+        }
+        repl = "${static_kw}$store$init; ${static_kw}get $raw_key() { return this.$store; } ${static_kw}set $raw_key(value) { this.$store = value; }"
     }
     plan.edits.push(Edit { start: part.start, end: part.span.end, replacement: move repl })
 }
@@ -630,86 +644,124 @@ priv fn emit_downlevel_private_member(mut plan: Transform, mut ctx: LowerCtx, sc
     erase(mut plan, part.start, part.span.end)
 }
 
-priv fn emit_member_decorators(mut plan: Transform, source: str, part: Node, key_expr: str,
-    cls_name: str, is_static: bool, downlevel: DownlevelOptions,
-    mut mdecs: Vec<str>, mut post_class: str) {
-    let target = if is_static { "$cls_name" } else { "$cls_name.prototype" }
-    let at = source_mark(plan.mark, part.start)
-    if downlevel.experimental_decorators {
-        plan.helpers.decorate = true
-        if downlevel.emit_decorator_metadata {
-            plan.helpers.metadata = true
-            if part.kind == .PropertyDeclaration {
-                let ty = if node_type_annotation(part) is .Some(ann) { metadata_type_expr(source, ann) } else { "Object" }
-                mdecs.push("__metadata(\"design:type\", $ty)")
-            } else if part.kind == .MethodDeclaration {
-                mdecs.push("__metadata(\"design:type\", Function)")
-                mdecs.push("__metadata(\"design:paramtypes\", ${param_metadata_list(source, part)})")
-                let ret = if node_type_annotation(part) is .Some(ann) { metadata_type_expr(source, ann) } else { "void 0" }
-                mdecs.push("__metadata(\"design:returntype\", $ret)")
-            }
+priv fn emit_legacy_member_decorators(mut plan: Transform, source: str, part: Node, key_expr: str,
+    is_static: bool, metadata: bool, mut mdecs: Vec<str>, mut state: ClassDownlevel) {
+    let target = if is_static { state.name.clone() } else { "${state.name}.prototype" }
+    plan.helpers.decorate = true
+    if metadata {
+        plan.helpers.metadata = true
+        if part.kind == .PropertyDeclaration {
+            let ty = if node_type_annotation(part) is .Some(ann) { metadata_type_expr(source, ann) } else { "Object" }
+            mdecs.push("__metadata(\"design:type\", $ty)")
+        } else if part.kind == .MethodDeclaration {
+            mdecs.push("__metadata(\"design:type\", Function)")
+            mdecs.push("__metadata(\"design:paramtypes\", ${param_metadata_list(source, part)})")
+            let ret = if node_type_annotation(part) is .Some(ann) { metadata_type_expr(source, ann) } else { "void 0" }
+            mdecs.push("__metadata(\"design:returntype\", $ret)")
         }
-        let desc = if part.kind == .PropertyDeclaration { "void 0" } else { "null" }
-        post_class.push("\n${at}__decorate([${std.text.join(mdecs, ", ")}], $target, $key_expr, $desc);")
-        return
     }
-    let kind_name = match part.kind {
+    let desc = if part.kind == .PropertyDeclaration { "void 0" } else { "null" }
+    let at = source_mark(plan.mark, part.start)
+    let group: u64 = if is_static { 1 } else { 0 }
+    state.decorated[group].push("\n${at}__decorate([${std.text.join(mdecs, ", ")}], $target, $key_expr, $desc);")
+}
+
+// Every decorator is evaluated with the class heritage and keys. They are
+// applied later: methods and accessors before fields, static before instance.
+priv fn emit_member_decorators(mut plan: Transform, mut ctx: LowerCtx, source: str, part: Node, key_expr: str,
+    is_static: bool, list: str, mut state: ClassDownlevel) {
+    let owner = if stays_in_class(ctx.downlevel) { "this" } else { state.name.clone() }
+    let target = if is_static { move owner } else { "$owner.prototype" }
+    let is_field = part.kind == .PropertyDeclaration && !has_child(part, .AccessorKeyword)
+    let kind = match part.kind {
         .MethodDeclaration => "method",
         .GetAccessor => "getter",
         .SetAccessor => "setter",
-        _ => if has_child(part, .AccessorKeyword) { "accessor" } else { "field" },
+        _ => if is_field { "field" } else { "accessor" },
     }
-    let static_lit = if is_static { "true" } else { "false" }
-    let idx_d = mdecs.len()
-    while idx_d > 0 {
-        idx_d -= 1
-        let d = mdecs[idx_d]
-        // Names here must not look like temps (`_a`), which `d` may use.
-        let apply = if part.kind == .MethodDeclaration {
-            "const _result = ($d)($target[$key_expr], _ctx); if (typeof _result === \"function\") $target[$key_expr] = _result;"
-        } else {
-            "($d)(undefined, _ctx);"
-        }
-        post_class.push("\n$at(() => { const _inits = []; const _ctx = { kind: \"$kind_name\", name: $key_expr, static: $static_lit, private: false, addInitializer(fn) { _inits.push(fn); } }; $apply for (const _fn of _inits) _fn.call($target); })();")
-    }
+    let is_method = part.kind == .MethodDeclaration
+    let value = if is_method { "$target[$key_expr]" } else { "undefined" }
+    let result = if is_method { "const _result = " } else { "" }
+    let replace = if is_method { " if (typeof _result === \"function\") $value = _result;" } else { "" }
+    let group: u64 = (if is_field { 2 } else { 0 }) + (if is_static { 0 } else { 1 })
+    state.decorated[group].push("\n${source_mark(plan.mark, part.start)}for (const _dec of $list.reverse()) { const _inits = []; ${result}_dec($value, { kind: \"$kind\", name: $key_expr, static: $is_static, private: false, addInitializer(fn) { _inits.push(fn); } });$replace for (const _fn of _inits) _fn.call($target); }")
 }
 
-priv fn emit_class_decorators(mut plan: Transform, source: str, cls: Node, ctor_idx: u64,
-    cls_name: str, downlevel: DownlevelOptions, mut class_decs: Vec<str>, mut post_class: str) {
+priv fn emit_legacy_class_decorators(mut plan: Transform, source: str, cls: Node, ctor_idx: u64,
+    metadata: bool, mut class_decs: Vec<str>, state: ClassDownlevel) -> str {
+    plan.helpers.decorate = true
+    if metadata && ctor_idx < cls.children.len() {
+        plan.helpers.metadata = true
+        class_decs.push("__metadata(\"design:paramtypes\", ${param_metadata_list(source, cls.children[ctor_idx])})")
+    }
+    "\n${source_mark(plan.mark, cls.start)}${state.name} = __decorate([${std.text.join(class_decs, ", ")}], ${state.name});"
+}
+
+// Returns the code that applies the decorators and the code that puts the
+// result in place, which has to wait for the static initializers.
+priv fn emit_class_decorators(mut plan: Transform, mut ctx: LowerCtx, source: str, cls: Node, class_name: str,
+    list: str, mut state: ClassDownlevel) -> (str, str) {
     let at = source_mark(plan.mark, cls.start)
-    if downlevel.experimental_decorators {
-        plan.helpers.decorate = true
-        if downlevel.emit_decorator_metadata && ctor_idx < cls.children.len() {
-            plan.helpers.metadata = true
-            class_decs.push("__metadata(\"design:paramtypes\", ${param_metadata_list(source, cls.children[ctor_idx])})")
-        }
-        post_class.push("\n$at$cls_name = __decorate([${std.text.join(class_decs, ", ")}], $cls_name);")
-        return
-    }
-    let idx_d = class_decs.len()
-    while idx_d > 0 {
-        idx_d -= 1
-        let d = class_decs[idx_d]
-        post_class.push("\n$at(() => { const _inits = []; const _ctx = { kind: \"class\", name: ${std.json.encode(cls_name)}, addInitializer(fn) { _inits.push(fn); } }; const _result = ($d)($cls_name, _ctx); if (typeof _result === \"function\") $cls_name = _result; for (const _fn of _inits) _fn.call($cls_name); })();")
-    }
+    let result = temp_binding(mut ctx, source, "_${state.tag}_decorated")
+    let inits = temp_binding(mut ctx, source, "_${state.tag}_inits")
+    state.pre_class.push("let $result; const $inits = [];\n")
+    let owner = if stays_in_class(ctx.downlevel) { "this" } else { state.name.clone() }
+    let apply = "\n$at$result = $owner; for (const _dec of $list.reverse()) { const _result = _dec($result, { kind: \"class\", name: $class_name, addInitializer(fn) { $inits.push(fn); } }); if (typeof _result === \"function\") $result = _result; }"
+    (move apply, "\n$at${state.name} = $result; for (const _fn of $inits) _fn.call(${state.name});")
 }
 
+// A decorator read from an object is called on that object.
+priv fn decorator_value(mut plan: Transform, mut ctx: LowerCtx, scope_id: u64, source: str, expr: Node) -> str fails { Unsupported } {
+    let callee = unwrap_ts_expr(expr)
+    if callee.kind is .PropertyAccessExpression | .ElementAccessExpression {
+        let recv = ""
+        let value = render_callee(mut plan, mut ctx, source, callee, scope_id, mut recv)?
+        return "$value.bind($recv)"
+    }
+    render_lowered(mut plan, mut ctx, source, expr, scope_id, .CallExpression, .EndOfFile, false)?
+}
+
+// Whether `root` uses a private name that `cls` declares.
+priv fn uses_private_name(source: str, cls: Node, root: Node) -> bool {
+    if root.kind == .PrivateIdentifier {
+        for part in cls.children {
+            let i = name_index(part)
+            if i < part.children.len() && part.children[i].kind == .PrivateIdentifier &&
+                spelling(source, part.children[i]) == spelling(source, root) { return true }
+        }
+    }
+    for child in root.children { if uses_private_name(source, cls, child) { return true } }
+    false
+}
+
+// The decorators of a class or a member. Standard ones become a list that is
+// evaluated before the class, and only the name of that list is returned.
 priv fn collect_decorators(mut plan: Transform, mut ctx: LowerCtx, scope_id: u64, source: str,
-    parent: Node, mut skipped: Set<u64>) -> Vec<str> fails { Unsupported } {
+    cls: Node, parent: Node, mut state: ClassDownlevel, mut skipped: Set<u64>) -> Vec<str> fails { Unsupported } {
     let decs: Vec<str> = []
+    let legacy = ctx.downlevel.experimental_decorators
     for i in 0..parent.children.len() {
         let sub = parent.children[i]
         if sub.kind != .Decorator { continue }
-        if !sub.children.is_empty() {
-            decs.push(render_lowered(mut plan, mut ctx, source, sub.children[0], scope_id, .Decorator, .EndOfFile, false)?)
-        }
         skipped.insert(i)
+        if sub.children.is_empty() { continue }
+        let expr = sub.children[0]
+        if legacy { decs.push(render_lowered(mut plan, mut ctx, source, expr, scope_id, .Decorator, .EndOfFile, false)?) }
+        else {
+            // The list is outside of the class, where native private names do not reach.
+            if !ctx.downlevel.downlevel_private && uses_private_name(source, cls, expr) { fail Unsupported { at: sub.start } }
+            decs.push(decorator_value(mut plan, mut ctx, scope_id, source, expr)?)
+        }
     }
-    move decs
+    if legacy || decs.is_empty() { return move decs }
+    let list = temp_binding(mut ctx, source, "_${state.tag}_decorators")
+    state.hoisted.push((list.clone(), "[${std.text.join(decs, ", ")}]"))
+    [move list]
 }
 
 priv fn downlevel_class_member(mut plan: Transform, mut ctx: LowerCtx, scope_id: u64, ctor_scope: u64,
-    source: str, part: Node, idx: u64, mut state: ClassDownlevel, mut skipped: Set<u64>) fails { Unsupported } {
+    source: str, cls: Node, idx: u64, mut state: ClassDownlevel, mut skipped: Set<u64>) fails { Unsupported } {
+    let part = cls.children[idx]
     let downlevel = ctx.downlevel
     if part.kind == .ClassStaticBlockDeclaration && downlevel.downlevel_static_blocks {
         if !part.children.is_empty() {
@@ -729,7 +781,7 @@ priv fn downlevel_class_member(mut plan: Transform, mut ctx: LowerCtx, scope_id:
     let name_node = part.children[nidx]
     let is_private = name_node.kind == .PrivateIdentifier
     let decorators: Set<u64> = Set.new()
-    let mdecs = collect_decorators(mut plan, mut ctx, scope_id, source, part, mut decorators)?
+    let mdecs = collect_decorators(mut plan, mut ctx, scope_id, source, cls, part, mut state, mut decorators)?
     let is_accessor = part.kind == .PropertyDeclaration && has_child(part, .AccessorKeyword)
     let has_init = part.operator == .Equals && !part.children.is_empty()
     // Native fields need the class syntax of the same edition as private names.
@@ -754,17 +806,26 @@ priv fn downlevel_class_member(mut plan: Transform, mut ctx: LowerCtx, scope_id:
     } else if is_private && downlevel.downlevel_private {
         emit_downlevel_private_member(mut plan, mut ctx, scope_id, ctor_scope, source, part, name_node, is_static, mut state)?
         skipped.insert(idx)
+    } else if is_private && part.kind == .PropertyDeclaration && has_init && !is_static && state.late_fields {
+        let name = source[name_node.start..name_node.span.end].clone()
+        let value = member_initializer(mut plan, mut ctx, scope_id, ctor_scope, source, part, std.json.encode(name), is_static, state)?
+        state.ctor_inits.push("${source_mark(ctx.mark, part.start)}this.$name = $value; ")
+        plan.edits.push(Edit { start: part.start, end: part.span.end, replacement: "$name;" })
+        skipped.insert(idx)
     } else if lower_field {
+        let in_place = ""
         if has_init || downlevel.define_fields {
             let value = member_initializer(mut plan, mut ctx, scope_id, ctor_scope, source, part, key, is_static, state)?
-            let target = if is_static { state.name.clone() } else { "this" }
+            let target = if is_static && !stays_in_class(downlevel) { state.name.clone() } else { "this" }
             let write = if downlevel.define_fields {
                 "Object.defineProperty($target, $key, { enumerable: true, configurable: true, writable: true, value: $value });"
             } else { "$target$access = $value;" }
             let at = source_mark(ctx.mark, part.start)
-            if is_static { state.post_class.push("\n$at$write") } else { state.ctor_inits.push("$at$write ") }
+            if !is_static { state.ctor_inits.push("$at$write ") }
+            else if stays_in_class(downlevel) { in_place = "static { $at$write }" }
+            else { state.post_class.push("\n$at$write") }
         }
-        erase(mut plan, part.start, part.span.end)
+        plan.edits.push(Edit { start: part.start, end: part.span.end, replacement: move in_place })
         skipped.insert(idx)
     } else if computed && !key.is_empty() {
         plan.edits.push(Edit { start: name_node.start, end: name_node.span.end, replacement: "[$key]" })
@@ -773,7 +834,9 @@ priv fn downlevel_class_member(mut plan: Transform, mut ctx: LowerCtx, scope_id:
 
     if !mdecs.is_empty() {
         if is_private { fail Unsupported { at: part.start } }
-        emit_member_decorators(mut plan, source, part, key, state.name, is_static, downlevel, mut mdecs, mut state.post_class)
+        if downlevel.experimental_decorators {
+            emit_legacy_member_decorators(mut plan, source, part, key, is_static, downlevel.emit_decorator_metadata, mut mdecs, mut state)
+        } else { emit_member_decorators(mut plan, mut ctx, source, part, key, is_static, mdecs[0], mut state) }
     }
 }
 
@@ -839,11 +902,13 @@ priv fn suspends_class(cls: Node) -> bool {
     false
 }
 
-// Whether a computed key outlives the member it names. Then the heritage and
-// every other key have to move with it to keep their order.
+// Whether a computed key outlives the member it names, or a decorator is
+// evaluated among the keys. Then the heritage and every key move together to
+// keep their order.
 priv fn hoists_class_keys(cls: Node, downlevel: DownlevelOptions) -> bool {
     for part in cls.children {
         if !(part.kind is .PropertyDeclaration | .MethodDeclaration | .GetAccessor | .SetAccessor) || type_only_statement(part, true) { continue }
+        if !downlevel.experimental_decorators && has_child(part, .Decorator) { return true }
         let i = name_index(part)
         if i >= part.children.len() { continue }
         let name = part.children[i]
@@ -851,6 +916,15 @@ priv fn hoists_class_keys(cls: Node, downlevel: DownlevelOptions) -> bool {
         if has_child(part, .Decorator) || has_child(part, .AccessorKeyword) { return true }
         if part.kind == .PropertyDeclaration && (!downlevel.define_fields || downlevel.downlevel_private) &&
             (downlevel.define_fields || part.operator == .Equals || !(unwrap_ts_expr(name.children[0]).kind is .Identifier | .PropertyAccessExpression)) { return true }
+    }
+    false
+}
+
+// Whether the class initializes a public field of its instances.
+priv fn assigns_fields(cls: Node) -> bool {
+    for part in cls.children {
+        if part.kind == .PropertyDeclaration && part.operator == .Equals && !has_child(part, .StaticKeyword) && !has_child(part, .AccessorKeyword) &&
+            part.children[name_index(part)].kind != .PrivateIdentifier { return true }
     }
     false
 }
@@ -882,9 +956,6 @@ priv fn class_keyword_pos(source: str, cls: Node) -> u64 {
 // expression fits goes into a function of its own.
 priv fn wrap_class_expression(mut plan: Transform, source: str, cls: Node, anonymous: bool, inferred: Option<str>,
     is_lhs: bool, hoisted: Vec<(str, str)>, before: str, after: str, name: str) fails { Unsupported } {
-    for part in cls.children {
-        if part.kind == .Decorator && contains_kind(part, .YieldExpression, .AwaitExpression) { fail Unsupported { at: part.start } }
-    }
     // The function takes the hoisted values as arguments, because `yield` and
     // `await` cannot cross into it.
     let params: Vec<str> = []
@@ -938,13 +1009,14 @@ priv fn class_downlevel_edits(mut plan: Transform, mut ctx: LowerCtx, scope_id: 
         }
     }
 
-    let class_decs = collect_decorators(mut plan, mut ctx, scope_id, source, cls, mut skipped)?
+    let class_decs = collect_decorators(mut plan, mut ctx, scope_id, source, cls, cls, mut state, mut skipped)?
     for i in 0..cls.children.len() { if skipped.contains(i) { erase(mut plan, cls.children[i].start, cls.children[i].span.end) } }
     state.hoist = hoists_class_keys(cls, downlevel) || ((anonymous || cls.kind == .ClassExpression) && suspends_class(cls))
     if state.hoist { hoist_heritage(mut plan, mut ctx, scope_id, source, cls, mut state)? }
     if downlevel.downlevel_private { register_private_members(mut ctx, source, cls, mut state) }
+    state.late_fields = !downlevel.define_fields && assigns_fields(cls)
     for i in 0..cls.children.len() {
-        downlevel_class_member(mut plan, mut ctx, scope_id, ctor_scope, source, cls.children[i], i, mut state, mut skipped)?
+        downlevel_class_member(mut plan, mut ctx, scope_id, ctor_scope, source, cls, i, mut state, mut skipped)?
     }
 
     if ctor_idx == cls.children.len() && !ctx.scopes[ctor_scope].temps.is_empty() {
@@ -953,13 +1025,31 @@ priv fn class_downlevel_edits(mut plan: Transform, mut ctx: LowerCtx, scope_id: 
     }
     inject_ctor_inits(mut plan, cls, ctor_idx, derived, open_brace, state.ctor_inits)?
 
-    if !class_decs.is_empty() {
-        emit_class_decorators(mut plan, source, cls, ctor_idx, state.name, downlevel, mut class_decs, mut state.post_class)
+    let inferred: Option<str> = if cls.kind == .ClassDeclaration { Option.Some("\"default\"") } else { ctx.class_names.lookup(cls.start) }
+    let decorated = std.text.join(state.decorated, "")
+    let after = ""
+    if downlevel.experimental_decorators {
+        after = "${state.setup}${state.post_class}$decorated"
+        if !class_decs.is_empty() {
+            after.push(emit_legacy_class_decorators(mut plan, source, cls, ctor_idx, downlevel.emit_decorator_metadata, mut class_decs, state))
+        }
+    } else {
+        let finish = ""
+        if !class_decs.is_empty() {
+            let class_name = if !anonymous { std.json.encode(state.name) } else if inferred is .Some(key) { key.clone() } else { "\"\"" }
+            let (apply, last) = emit_class_decorators(mut plan, mut ctx, source, cls, class_name, class_decs[0], mut state)
+            decorated.push(apply)
+            finish = move last
+        }
+        // Static initializers see the class with its decorators applied.
+        if !decorated.is_empty() && stays_in_class(downlevel) {
+            insert_at(mut plan, open_brace + 1, "\nstatic {$decorated\n}")
+            decorated = ""
+        }
+        after = "${state.setup}$decorated${state.post_class}$finish"
     }
-    let after = "${state.setup}${state.post_class}"
     if state.pre_class.is_empty() && state.hoisted.is_empty() && after.is_empty() { return move skipped }
     if cls.kind == .ClassExpression || anonymous {
-        let inferred: Option<str> = if cls.kind == .ClassDeclaration { Option.Some("\"default\"") } else { ctx.class_names.lookup(cls.start) }
         wrap_class_expression(mut plan, source, cls, anonymous, inferred, is_lhs, state.hoisted, state.pre_class, after, state.name)?
         return move skipped
     }
