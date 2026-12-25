@@ -106,6 +106,16 @@ priv struct ProjectConfig {
     extended_diagnostics: bool = false
     trace_types: bool = false
     trace_resolution: bool = false
+    // The text of the project's own configuration file, for positions in it.
+    text: str = ""
+    // Every option that is set, with its value if that is true or false.
+    given: Map<str,bool> = Map.new()
+    react_namespace: str = ""
+    base_url: str = ""
+    // `paths` as written. `lookup.paths` has absolute targets.
+    path_settings: Vec<PathMapping> = []
+    errors: Vec<Diagnostic> = []
+    // Why tsb cannot check the project at all.
     error: str = ""
 }
 
@@ -201,11 +211,29 @@ priv fn config_paths(config_dir: str, dir: str, field: std.json.Cursor) -> Vec<s
     [config_path(config_dir, dir, path) for path in raw]
 }
 
-priv fn config_settings(mut config: ProjectConfig, dir: str, options: std.json.Cursor) fails { std.json.Bad } {
+// The last value of a repeated pattern counts, at the place of the first.
+priv fn put_mapping(mut mappings: Vec<PathMapping>, move mapping: PathMapping) {
+    for i in 0..mappings.len() {
+        if mappings[i].pattern == mapping.pattern {
+            mappings[i] = move mapping
+            return
+        }
+    }
+    mappings.push(move mapping)
+}
+
+// `unset` has the options that a deriving configuration sets to null.
+priv fn config_settings(mut config: ProjectConfig, dir: str, options: std.json.Cursor, unset: Set<str>) fails { std.json.Bad } {
     let fields = options
     while fields.next_field()? is .Some(field) {
         let key = field.key_str()?
         let value = field.value
+        let setting = value
+        if setting.kind()? == .Null || unset.contains(key) {
+            value.skip_value()?
+            continue
+        }
+        config.given.insert(key.clone(), setting.kind()? != .Bool || setting.as_bool()?)
         match key {
             "resolveJsonModule" => config.resolve_json = .Some(value.as_bool()?),
             "allowJs" => config.allow_js = .Some(value.as_bool()?),
@@ -246,20 +274,14 @@ priv fn config_settings(mut config: ProjectConfig, dir: str, options: std.json.C
             "paths" => {
                 let paths = value
                 config.lookup.paths = []
+                config.path_settings = []
                 while paths.next_field()? is .Some(mapping) {
                     let pattern = mapping.key_str()?
+                    let written = mapping.value
+                    put_mapping(mut config.path_settings, PathMapping { pattern: pattern.clone(), targets: written.decode()? })
                     let targets = config_paths(config.directory, dir, mapping.value)?
-                    if pattern.split("*").len() > 2 || targets.is_empty() {
-                        config.error = "Invalid path mapping '$pattern'."
-                        return
-                    }
-                    for target in targets {
-                        if target.split("*").len() > 2 {
-                            config.error = "Invalid substitution '$target'."
-                            return
-                        }
-                    }
-                    config.lookup.paths.push(PathMapping { pattern: move pattern, targets: move targets })
+                    if many_stars(pattern) { continue }
+                    put_mapping(mut config.lookup.paths, PathMapping { pattern: move pattern, targets: move targets })
                 }
             },
             "rootDir" => config.root_dir = config_path(config.directory, dir, value.as_str()?),
@@ -272,6 +294,7 @@ priv fn config_settings(mut config: ProjectConfig, dir: str, options: std.json.C
             },
             "jsxImportSource" => config.jsx_import_source = value.as_str()?,
             "jsxFactory" => config.jsx_factory = value.as_str()?,
+            "reactNamespace" => config.react_namespace = value.as_str()?,
             "jsxFragmentFactory" => config.jsx_fragment = value.as_str()?,
             "jsx" => config.jsx = case_text(.Lowercase, value.as_str()?),
             "module" => {
@@ -306,11 +329,10 @@ priv fn config_settings(mut config: ProjectConfig, dir: str, options: std.json.C
             "skipDefaultLibCheck" => config.skip_default_lib_check = value.as_bool()?,
             "ignoreDeprecations" => config.ignore_deprecations = value.as_str()?,
             "newLine" => config.new_line = case_text(.Lowercase, value.as_str()?),
-            "baseUrl" => {
-                value.skip_value()?
-                config.error = "Option 'baseUrl' has been removed in TypeScript 7.0. Use 'paths' with relative paths instead."
-            },
-            "outFile" | "out" | "charset" | "keyofStringsOnly" | "noImplicitUseStrict" |
+            // Reported by check_removed_options.
+            "baseUrl" => config.base_url = config_path(config.directory, dir, value.as_str()?),
+            "outFile" => value.skip_value()?,
+            "out" | "charset" | "keyofStringsOnly" | "noImplicitUseStrict" |
             "suppressExcessPropertyErrors" | "suppressImplicitAnyIndexErrors" |
             "importsNotUsedAsValues" | "preserveValueImports" | "prepend" => {
                 value.skip_value()?
@@ -343,12 +365,12 @@ priv fn config_settings(mut config: ProjectConfig, dir: str, options: std.json.C
     }
 }
 
-priv fn apply_config(mut config: ProjectConfig, json: str, dir: str) fails { std.json.Bad } {
+priv fn apply_config(mut config: ProjectConfig, json: str, dir: str, unset: Set<str> = Set.new()) fails { std.json.Bad } {
     let obj = std.json.Cursor.new(json)
     while obj.next_field()? is .Some(field) {
         let key = field.key_str()?
         match key {
-            "compilerOptions" => config_settings(mut config, dir, field.value)?,
+            "compilerOptions" => config_settings(mut config, dir, field.value, unset)?,
             "files" => config.files = .Some(config_paths(config.directory, dir, field.value)?),
             "include" => config.include = .Some(config_paths(config.directory, dir, field.value)?),
             "exclude" => config.exclude = .Some(config_paths(config.directory, dir, field.value)?),
@@ -372,7 +394,17 @@ priv fn config_bases(json: str) -> Vec<str> fails { std.json.Bad } {
     value.decode()?
 }
 
-priv fn read_config_with_extends(mut config: ProjectConfig, path: str, mut stack: Set<str>, depth: u64, mut extends: Vec<str>)
+// Add the options that a configuration sets to null, which unsets inherited ones.
+priv fn add_null_options(json: str, mut names: Set<str>) fails { std.json.Bad } {
+    let root = std.json.Cursor.new(json)
+    let .Some(fields) = root.get_field("compilerOptions")? else { return }
+    while fields.next_field()? is .Some(field) {
+        let value = field.value
+        if value.kind()? == .Null { let _ = names.insert(field.key_str()?) }
+    }
+}
+
+priv fn read_config_with_extends(mut config: ProjectConfig, path: str, mut stack: Set<str>, depth: u64, mut extends: Vec<str>, unset: Set<str>)
     needs { std.sys.Fs } fails { std.sys.IoError } {
     if depth >= 64 || !stack.insert(path.clone()) {
         config.error = "Circular or excessively deep configuration inheritance at '$path'."
@@ -382,6 +414,7 @@ priv fn read_config_with_extends(mut config: ProjectConfig, path: str, mut stack
         config.error = "Cannot read project configuration '$path'."
         return
     }
+    if depth == 0 { config.text = source.clone() }
     let json = strip_json_comments(source) ?? {
         config.error = "Invalid comment or comma in '$path'."
         return
@@ -391,15 +424,22 @@ priv fn read_config_with_extends(mut config: ProjectConfig, path: str, mut stack
         return
     }
     let dir = std.path.parent(path) ?? "."
-    for base in bases {
-        let resolved = config_extends(path, base)
-        read_config_with_extends(mut config, resolved, mut stack, depth + 1, mut extends)?
+    for i in 0..bases.len() {
+        let resolved = config_extends(path, bases[i])
+        let base_unset = unset.clone()
+        // Errors in these files are reported when they are applied.
+        add_null_options(json, mut base_unset) ?? {}
+        for later in bases[i + 1..bases.len()] {
+            let text = std.sys.Fs.read_text(config_extends(path, later)) ?? { continue }
+            add_null_options(strip_json_comments(text) ?? { continue }, mut base_unset) ?? {}
+        }
+        read_config_with_extends(mut config, resolved, mut stack, depth + 1, mut extends, base_unset)?
         if !config.error.is_empty() { return }
         if !extends.contains(resolved) { extends.push(move resolved) }
     }
     // Project references do not propagate through extends.
     config.references = []
-    try { apply_config(mut config, json, dir)? } catch {
+    try { apply_config(mut config, json, dir, unset)? } catch {
         std.json.Bad { .. } => config.error = "Invalid JSON or compiler option value in '$path'.",
     }
     let _ = stack.remove(path)
@@ -408,7 +448,7 @@ priv fn read_config_with_extends(mut config: ProjectConfig, path: str, mut stack
 priv fn read_config(mut config: ProjectConfig, path: str, mut stack: Set<str>, depth: u64)
     needs { std.sys.Fs } fails { std.sys.IoError } {
     let ignored: Vec<str> = []
-    read_config_with_extends(mut config, path, mut stack, depth, mut ignored)?
+    read_config_with_extends(mut config, path, mut stack, depth, mut ignored, Set.new())?
 }
 
 priv fn native_class_target(target: str) -> bool {
@@ -627,20 +667,9 @@ pub struct ParsedTsConfig {
 // bandage-ignore-next-line test-only-definition -- helper for public tsconfig API
 priv fn finalize_parsed_tsconfig(move config: ProjectConfig, move extends: Vec<str>) -> ParsedTsConfig {
     if config.error.is_empty() {
-        if !config.explicit_resolution {
-            if config.module_kind == "nodenext" { config.resolution = "nodenext" }
-            else if is_node_module_kind(config.module_kind) { config.resolution = "node16" }
-        }
-        if config.exact_optional && !(config.strict_nulls ?? config.strict) {
-            config.error = "Option 'exactOptionalPropertyTypes' requires 'strictNullChecks'."
-        } else {
-            if config.composite {
-                config.declaration = true
-                config.incremental = true
-            }
-            populate_lookup_options(mut config)
-            validate_project_config(mut config)
-        }
+        complete_config(mut config)
+        // This API has one message for whatever is wrong.
+        if config.error.is_empty() && !config.errors.is_empty() { config.error = config.errors[0].message.clone() }
     }
     let emit = EmitOptions {
         commonjs: config.module_kind == "commonjs",
@@ -688,7 +717,7 @@ priv fn finalize_parsed_tsconfig(move config: ProjectConfig, move extends: Vec<s
 pub fn parse_tsconfig(jsonc: str, dir: str = ".") -> ParsedTsConfig {
     let base_dir = std.path.normalize(dir)
     let file = project_path(base_dir, "tsconfig.json")
-    let config = ProjectConfig { directory: base_dir.clone(), file: file.clone() }
+    let config = ProjectConfig { directory: base_dir.clone(), file: file.clone(), text: jsonc.clone() }
     let json = config_json(jsonc) ?? {
         return ParsedTsConfig { file: move file, directory: move base_dir, error: "Invalid comment or comma in tsconfig.json." }
     }
@@ -720,6 +749,6 @@ pub fn load_tsconfig(path: str) -> ParsedTsConfig needs { std.sys.Fs } fails { s
     let config = ProjectConfig { directory: move dir, file: target.clone() }
     let stack: Set<str> = Set.new()
     let extends: Vec<str> = []
-    read_config_with_extends(mut config, target, mut stack, 0, mut extends)?
+    read_config_with_extends(mut config, target, mut stack, 0, mut extends, Set.new())?
     finalize_parsed_tsconfig(move config, move extends)
 }
