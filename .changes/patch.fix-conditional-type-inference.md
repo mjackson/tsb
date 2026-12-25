@@ -1,1 +1,1 @@
-Infer type arguments through conditional parameter types. With `declare function f<T>(x: T extends string ? never : T): T`, the call `f(1)` no longer reports an argument error and returns `number`.
+Infer type arguments through conditional parameter types. With `declare function f<T>(x: T extends string ? never : T): T`, the call `f(1)` no longer reports an argument error and returns `number`. Another argument that names the type parameter directly takes precedence, as in tsc.
