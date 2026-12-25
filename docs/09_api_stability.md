@@ -84,15 +84,19 @@ pub fn exported_functions(source: str, offset: u64) -> (Vec<str>, Option<tsb.Syn
 }
 ```
 
-### 2. Single-file compilation, transpilation, `.d.ts` emit & source patching
+### 2. Single-file compilation, transpilation, AST codegen, `.d.ts` emit & source patching
 Defined in `src/compiler.blood`, `src/emit/modern.blood`,
-`src/emit/source_map.blood`, `src/emit/source_map_decode.blood`, and
+`src/emit/codegen.blood`, `src/emit/source_map.blood`,
+`src/emit/source_map_decode.blood`, and
 `src/emit/declarations.blood`:
 
 - `compile(source: str) -> Output fails { Unsupported }`
 - `transpile(source: str, options: EmitOptions = EmitOptions {}) -> JavaScript fails { Unsupported }`
 - `emit_parsed(source: str, file: Parsed, bindings: Bindings, options: EmitOptions = EmitOptions {}) -> JavaScript fails { Unsupported }`
 - `emit_checked(source: str, file: Parsed, bindings: Bindings, checked: Checked, options: EmitOptions = EmitOptions {}, preserve_const_enums: bool = false) -> JavaScript fails { Unsupported }`
+- Direct AST-to-source printing (JS, TS, JSX, operator precedence, ASI safety,
+  comment preservation, and Source Map v3 VLQ mappings): `CodegenOptions`,
+  `default_codegen_options`, `print_ast(source: str, root: Node, options: CodegenOptions = CodegenOptions {}) -> JavaScript`
 - Source Map v3 JSON & custom source patching: `SourceMapOptions`,
   `source_map_json`, `SourceEdit`, `apply_source_edits`
 - Source Map v3 decoding, binary-search lookup, re-encoding & remapping
@@ -138,6 +142,16 @@ pub fn dts_for_file(source: str) -> tsb.DeclarationResult fails { tsb.Unsupporte
         strip_internal: true,
         isolated_declarations: true,
     })?
+}
+
+// Print a parsed, mutated, or constructed AST directly with Source Map v3 mappings.
+pub fn reprint_compact(source: str) -> tsb.JavaScript fails { tsb.Unsupported } {
+    let parsed = tsb.parse(source)?
+    tsb.print_ast(source, parsed.root, tsb.CodegenOptions {
+        compact: true,
+        single_quote: true,
+        source_map: true,
+    })
 }
 ```
 
