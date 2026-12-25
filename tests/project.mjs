@@ -4307,3 +4307,86 @@ test('a local value that shares the name of an imported type is used and exporte
     assert.equal(show('dist'),show('ref'),`${module} ${minify}`)
   }
 })
+
+test('ambient module patterns match like tsc across files', t => {
+  const p = project(t, {
+    'tsconfig.json': {compilerOptions:{target:'es2022',module:'esnext',moduleResolution:'bundler',strict:true,types:[],declaration:true,rootDir:'src',outDir:'dist'},include:['src']},
+    // The first of two equally long patterns wins, in the order of the files.
+    'src/patterns.d.ts': `declare module "*.svg" { const url: "svg"; export default url }
+declare module "icons/*.svg" { const url: "icon"; export default url; export interface Size { w: number } }
+declare module "icons/*" { const url: "any icon"; export default url }
+declare module "icons/exact.svg" { const url: "exact"; export default url }
+declare module "tie*" { const v: 1; export default v }
+declare module "*.raw";`,
+    'src/early.d.ts': 'declare module "tie*.x" { const v: 2; export default v }',
+    'src/real.svg.ts': 'const url = "file" as const; export default url;',
+    // Each `0` makes an error that names the type of the module found.
+    'src/uses.ts': `import plain from "./logo.svg"
+import icon, { type Size } from "icons/a.svg"
+import folder from "icons/a.png"
+import exact from "icons/exact.svg"
+import file from "./real.svg"
+import tie from "tie.x"
+import raw, { anything } from "./text.raw"
+import { missing } from "icons/b.svg"
+import none from "./logo.png"
+import short from "icons/.sv"
+export const a: 0 = plain, b: 0 = icon, c: 0 = folder, d: 0 = exact, e: 0 = file, f: 0 = tie
+export const size: Size = { w: "" }
+export const texts: string[] = [raw, anything, missing, none, short]
+export type Found = import("icons/c.svg").Size
+export const lazy: Promise<{ default: 0 }> = import("icons/d.svg")`,
+    'src/again.ts': 'export { default as icon, type Size } from "icons/a.svg"; export * as all from "./other.svg";',
+    'src/last.ts': 'import { icon, all, type Size } from "./again"; const n: 0 = icon, m: 0 = all.default; export const s: Size = { w: n + m }',
+  })
+  const places = text => text.split('\n').flatMap(line => line.match(/^\S+\(\d+,\d+\): error TS\d+/) ?? []).sort()
+  const actual = p.run(tsb, ['-p','.','--noEmit'], 2).stderr
+  const expected = p.run(tsc, ['-p','.','--noEmit','--pretty','false'], 2).stdout
+  assert.deepEqual(places(actual), places(expected))
+  for (const value of ['"svg"','"icon"','"any icon"','"exact"','"file"','2'])
+    for (const output of [actual, expected]) assert.ok(output.includes(`Type '${value}' is not assignable to type '0'`), value + '\n' + output)
+
+  // Declarations keep the import and name the pattern of a whole module.
+  const good = project(t, {
+    'tsconfig.json': p.read('tsconfig.json'),
+    'src/patterns.d.ts': p.read('src/patterns.d.ts'),
+    'src/a.ts': 'import { type Size } from "icons/a.svg"; export const size = (s: Size) => s; export const lazy = import("icons/b.svg");',
+  })
+  good.run(tsc, ['-p','.','--outDir','ref'])
+  good.run(tsb, ['-p','.'])
+  assert.equal(good.read('dist/a.d.ts'), good.read('ref/a.d.ts'))
+
+  // Shorthand ambient module forms and attributed/plain pattern coexistence match tsc.
+  const sh = project(t, {
+    'tsconfig.json': {compilerOptions:{target:'es2022',module:'commonjs',strict:true,types:[],noEmit:true},include:['src']},
+    'src/a.d.ts': `declare module "*.raw";
+declare module "*.json" /* comment */ with { type: "json" } { const v: "attr"; export default v }
+declare module "*.json" { const v: "plain"; export default v }
+declare module "sh-first";
+declare module "body-first" { export const n: number }`,
+    'src/b.d.ts': `declare module "sh-first" { export const n: number }
+declare module "body-first";`,
+    'src/use.ts': `import * as ns from "./a.raw"
+import req = require("./b.raw")
+import json from "./data.json"
+import shDef, { n as shN, missing as shMissing } from "sh-first"
+import { n as bodyN, missing as bodyMissing } from "body-first"
+export * as reNs from "./c.raw"
+export const dyn: Promise<number> = import("./d.raw")
+export type Bad = import("./e.raw")
+export type Ok = typeof import("./f.raw")
+export type Missing = import("./g.raw").Nope
+export const vals: string[] = [ns, req, shDef, shN, shMissing]
+export const j: 0 = json
+export const b: string = bodyN
+export const m = bodyMissing`,
+  })
+  const shActual = sh.run(tsb, ['-p','.','--noEmit'], 2).stderr
+  const shExpected = sh.run(tsc, ['-p','.','--noEmit','--pretty','false'], 2).stdout
+  assert.deepEqual(places(shActual), places(shExpected))
+  for (const output of [shActual, shExpected]) {
+    assert.ok(output.includes("Type '\"plain\"' is not assignable to type '0'"), output)
+    assert.ok(output.includes('TS1340'), output)
+    assert.ok(output.includes('TS2694'), output)
+  }
+})
