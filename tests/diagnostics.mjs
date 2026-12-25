@@ -338,21 +338,22 @@ test('CLI tsb lint --rule overrides, warning-only exit 0, and --fix rewrite', ()
       compilerOptions: { strict: true, noEmit: true, target: 'ES2022', module: 'ESNext' },
     }))
     writeFileSync(join(dir, 'fixme.ts'), [
-      'export async function run(a: number, b: number): Promise<boolean> {',
+      'export async function run(a: number, b: number): Promise<boolean | string> {',
       '  debugger;',
       '  let v = await a;',
-      '  return v == b;',
+      '  return typeof v == "number" || v == b;',
       '}',
       '',
     ].join('\n'))
     const fixRes = spawnSync(tsb, ['lint', '--fix', '-p', 'tsconfig.json', '--format', 'json'], { encoding: 'utf8', cwd: dir })
     assert.equal(fixRes.status, 2, fixRes.stderr + fixRes.stdout)
-    // Fixed findings disappear; the redundant await is reported but never rewritten.
-    assert.deepEqual(JSON.parse(fixRes.stdout).map(d => d.rule), ['await-thenable'])
+    // Fixed findings disappear; the redundant await and the comparison that
+    // only declared types make safe are reported but not rewritten.
+    assert.deepEqual(JSON.parse(fixRes.stdout).map(d => d.rule), ['await-thenable', 'eqeqeq'])
     const updated = readFileSync(join(dir, 'fixme.ts'), 'utf8')
     assert.ok(!updated.includes('debugger'))
     assert.ok(updated.includes('const v = await a;'))
-    assert.ok(updated.includes('return v === b;'))
+    assert.ok(updated.includes('return typeof v === "number" || v == b;'))
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
@@ -385,7 +386,7 @@ test('CLI tsb lint rejects syntax errors, writes through symlinks, and honors th
     symlinkSync('target.ts', join(dir, 'link.ts'))
     assert.equal(lint('--fix', 'link.ts').status, 0)
     assert.ok(lstatSync(join(dir, 'link.ts')).isSymbolicLink())
-    assert.equal(readFileSync(join(dir, 'target.ts'), 'utf8'), 'export const ok = 1;\n')
+    assert.equal(readFileSync(join(dir, 'target.ts'), 'utf8'), ';\nexport const ok = 1;\n')
 
     // The classic runtime reads React; the automatic runtime does not
     writeFileSync(join(dir, 'react.ts'), 'export default {} as any;\n')
@@ -395,6 +396,42 @@ test('CLI tsb lint rejects syntax errors, writes through symlinks, and honors th
       const res = lint('--project=tsconfig.json', '--format', 'json')
       assert.equal(JSON.parse(res.stdout).filter(d => d.rule === 'no-unused-vars').length, count, jsx)
     }
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('CLI tsb lint --fix keeps what a program does', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'tsb-lint-behavior-'))
+  try {
+    const source = [
+      'const seen = []',
+      'const log = v => { seen.push(v); return log }',
+      'let picked = log',
+      'debugger;',
+      'debugger',
+      '(1)',
+      'let list = log',
+      'debugger;',
+      'debugger;',
+      '[0].forEach(log)',
+      'let spaced = log',
+      'debugger',
+      '\u00a0(2)',
+      'const { d = "1" } = {}',
+      'const n = JSON.parse(\'"1"\')',
+      'seen.push(d == 1, n == 1, typeof n == "string", 1 == 1, [picked, list, spaced].length)',
+      'console.log(JSON.stringify(seen))',
+      '',
+    ].join('\n')
+    writeFileSync(join(dir, 'main.js'), source)
+    const run = () => spawnSync(process.execPath, ['main.js'], { encoding: 'utf8', cwd: dir }).stdout
+    const before = run()
+    assert.match(before, /^\[/)
+    spawnSync(tsb, ['lint', '--fix', 'main.js'], { encoding: 'utf8', cwd: dir })
+    const fixed = readFileSync(join(dir, 'main.js'), 'utf8')
+    assert.ok(!fixed.includes('debugger') && fixed.includes('typeof n === "string", 1 === 1'))
+    assert.equal(run(), before)
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
