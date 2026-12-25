@@ -1,0 +1,418 @@
+namespace tsb
+
+// How a CommonJS module publishes its exports. Every name starts as undefined,
+// functions are published first, and each other value where it is declared. A
+// module that is loaded in a cycle then reads undefined instead of failing.
+priv struct ExportNames {
+    // In source order, without functions and default declarations.
+    names: Vec<str> = []
+    // Names that a top-level symbol is published under, besides `variables`.
+    aliases: Map<u64,Vec<str>> = Map.new()
+    // Variables declared with `export` have no binding of their own.
+    variables: Set<u64> = Set.new()
+    functions: Vec<(str, u64)> = []
+}
+
+priv fn member_access(object: str, key: str) -> str {
+    let name = jsx_property(key)
+    if name == key { "$object.$key" } else { "$object[$name]" }
+}
+
+// `exports.b = exports.a = `
+priv fn export_prefix(names: [str]) -> str {
+    let out = ""
+    let i = names.len()
+    while i > 0 {
+        i -= 1
+        out.push("${member_access("exports", names[i])} = ")
+    }
+    move out
+}
+
+priv fn export_as(mut out: ExportNames, symbol: u64, name: str, listed: bool) {
+    let names = out.aliases.lookup(symbol) ?? []
+    if names.contains(name) { return }
+    names.push(name.clone())
+    out.aliases.insert(symbol, move names)
+    if listed && !out.names.contains(name) { out.names.push(name.clone()) }
+}
+
+// The name given to a default function or class that has none.
+priv fn unnamed_default(source: str) -> str {
+    let i: u64 = 1
+    while source.contains("default_$i") { i += 1 }
+    "default_$i"
+}
+
+priv fn collect_exported_declaration(mut out: ExportNames, source: str, n: Node, b: Bindings) fails { Unsupported } {
+    if n.kind == .VariableStatement {
+        for name in exported_names(source, n)? {
+            out.variables.insert(runtime_symbol_by_name(b, name))
+            if !out.names.contains(name) { out.names.push(name.clone()) }
+        }
+        return
+    }
+    let i = name_index(n)
+    let named = i < n.children.len() && n.children[i].kind == .Identifier
+    let is_default = has_child(n, .DefaultKeyword)
+    if !named && !is_default { fail Unsupported { at: n.start } }
+    if n.kind == .ImportEqualsDeclaration {
+        let name = spelling(source, n.children[i])
+        out.variables.insert(runtime_symbol_by_name(b, name))
+        // tsc does not start the export of an `import x = require()`.
+        if !has_child(n, .ExternalModuleReference) && !out.names.contains(name) { out.names.push(move name) }
+        return
+    }
+    let local = if named { spelling(source, n.children[i]) } else { unnamed_default(source) }
+    // An unnamed default has no symbol that a reference could name.
+    let symbol = if named { runtime_symbol_by_name(b, local) } else { 0 }
+    let is_function = n.kind == .FunctionDeclaration
+    export_as(mut out, symbol, if is_default { "default" } else { local.clone() }, !is_function && !is_default)
+    if is_function { out.functions.push((move local, symbol)) }
+}
+
+priv fn commonjs_exports(source: str, root: Node, b: Bindings, facts: EmitFacts, types: Set<str>) -> ExportNames fails { Unsupported } {
+    let out = ExportNames {}
+    let functions: Set<u64> = Set.new()
+    for n in root.children {
+        if n.kind != .FunctionDeclaration || type_only_statement(n) { continue }
+        let i = name_index(n)
+        if i < n.children.len() && n.children[i].kind == .Identifier {
+            functions.insert(runtime_symbol(b, source, n.children[i]))
+        }
+    }
+    for n in root.children {
+        if n.kind == .ExportDeclaration {
+            if n.operator == .Type || n.children.is_empty() { continue }
+            let group = n.children[0]
+            let external = has_child(n, .StringLiteral)
+            if group.kind == .NamespaceExport && !group.children.is_empty() {
+                let name = spelling(source, group.children[0])
+                if !out.names.contains(name) { out.names.push(move name) }
+            }
+            if group.kind != .NamedExports { continue }
+            for item in group.children {
+                if item.operator == .Type || item.children.is_empty() || erased_enum_export(facts, source, item) { continue }
+                let name = spelling(source, item.children[item.children.len()-1])
+                if external {
+                    if !out.names.contains(name) { out.names.push(move name) }
+                    continue
+                }
+                let local = spelling(source, item.children[0])
+                let id = runtime_symbol_by_name(b, local)
+                if id != 0 && ((b.symbols[id].flags.to_u64() & (VALUES | ALIAS)) == 0 || types.contains(local)) { continue }
+                if id == 0 {
+                    if !out.names.contains(name) { out.names.push(move name) }
+                    continue
+                }
+                if functions.contains(id) {
+                    export_as(mut out, id, name, false)
+                    out.functions.push((move local, id))
+                } else { export_as(mut out, id, name, true) }
+            }
+        } else if has_child(n, .ExportKeyword) && !type_only_statement(n, facts.preserve_enums) &&
+            !type_alias(facts, n) &&
+            !(n.kind == .EnumDeclaration && has_child(n, .ConstKeyword) && !facts.preserve_enums) {
+            collect_exported_declaration(mut out, source, n, b)?
+        } else if n.kind == .VariableStatement && has_child(n, .ExportKeyword) {
+            // An ambient variable is defined elsewhere, but is still read from `exports`.
+            for name in exported_names(source, n)? { out.variables.insert(runtime_symbol_by_name(b, name)) }
+        }
+    }
+    move out
+}
+
+priv fn export_header(exports: ExportNames) -> str {
+    let out = ""
+    let first: u64 = 0
+    while first < exports.names.len() {
+        // tsc splits the statement here too, so that it does not nest too deeply.
+        let end = std.num.min(first + 50, exports.names.len())
+        out.push("${export_prefix(exports.names[first..end])}void 0;\n")
+        first = end
+    }
+    let done: Set<str> = Set.new()
+    for (local, symbol) in exports.functions {
+        for name in exports.aliases.lookup(symbol) ?? [] {
+            if done.insert(name.clone()) { out.push("${member_access("exports", name)} = $local;\n") }
+        }
+    }
+    move out
+}
+
+// The expression that a cast or parentheses wrap.
+priv fn unwrapped(n: Node) -> view Node from { n } {
+    let out: view Node = n
+    loop {
+        if out.kind is .ParenthesizedExpression | .NonNullExpression | .AsExpression | .SatisfiesExpression | .ExpressionWithTypeArguments {
+            out = out.children[0]
+        } else if out.kind == .TypeAssertionExpression { out = out.children[1] }
+        else { return out }
+    }
+}
+
+// Calling `exports.f()` would pass the exports object as `this`.
+priv fn called_names(root: Node) -> Set<u64> {
+    let out: Set<u64> = Set.new()
+    let pending: Vec<view Node> = []
+    let first: view Node = root
+    pending.push(first)
+    while !pending.is_empty() {
+        let n = pending.pop() ?? { break }
+        if n.kind is .CallExpression | .TaggedTemplateExpression && !n.children.is_empty() {
+            let callee = unwrapped(n.children[0])
+            if callee.kind == .Identifier { out.insert(callee.start) }
+        }
+        for i in 0..n.children.len() {
+            let child: view Node = n.children[i]
+            pending.push(child)
+        }
+    }
+    move out
+}
+
+// Record what the transforms need before they run: the text of each reference to
+// an exported variable, and the assignment that must accompany each write.
+// Decorator metadata also reads the names of types.
+priv fn plan_exports(mut plan: Transform, source: str, root: Node, b: Bindings, exports: ExportNames, called: Set<u64>, metadata: bool) {
+    for n in root.children {
+        if !(n.kind is .ClassDeclaration | .EnumDeclaration | .ModuleDeclaration) { continue }
+        let i = name_index(n)
+        let named = i < n.children.len() && n.children[i].kind == .Identifier
+        if !named && !has_child(n, .DefaultKeyword) { continue }
+        let symbol = if named { runtime_symbol(b, source, n.children[i]) } else { 0 }
+        if exports.aliases.lookup(symbol) is .Some(names) { plan.exported.insert(n.start, export_prefix(names)) }
+    }
+    for r in b.references {
+        let id = r.symbol.to_u64()
+        let value = r.meaning.to_u64() == VALUES
+        if id == 0 || !(value || metadata) { continue }
+        let start = r.span.start.to_u64()
+        if exports.variables.contains(id) {
+            let access = "exports.${b.symbols[id].name}"
+            plan.replacements.insert((start, r.span.end.to_u64()), if called.contains(start) { "(0, $access)" } else { move access })
+        }
+        if !value { continue }
+        if exports.aliases.lookup(id) is .Some(names) { plan.exported.insert(start, export_prefix(names)) }
+    }
+}
+
+// Declared variables become assignments to `exports`. A function or class keeps
+// its variable, which gives it its name. Returns the declarations with a value.
+priv fn export_variables(mut plan: Transform, source: str, n: Node, b: Bindings, exports: ExportNames) -> Vec<view Node> from { n } fails { Unsupported } {
+    let visit: Vec<view Node> = []
+    let start = n.start
+    let close = ""
+    // Whether the next assignment can follow a comma.
+    let joined = false
+    for i in 0..n.children.len() {
+        let list: view Node = n.children[i]
+        if list.kind != .VariableDeclarationList { continue }
+        for j in 0..list.children.len() {
+            let decl: view Node = list.children[j]
+            if decl.operator != .Equals { continue }
+            let target = decl.children[0]
+            let is_function = target.kind == .Identifier &&
+                unwrapped(decl.children[decl.children.len()-1]).kind is .ArrowFunction | .FunctionExpression | .ClassExpression
+            if !visit.is_empty() { close.push(if joined && !is_function { ", " } else { ";\n" }) }
+            let first = visit.is_empty() || !joined
+            joined = !is_function
+            if is_function {
+                let name = spelling(source, target)
+                plan.edits.push(Edit { start, end: decl.start, replacement: "${close}const " })
+                close = ";\nexports.$name = $name"
+            } else {
+                let grouped = first && target.kind == .ObjectBindingPattern
+                if grouped { close.push("(") }
+                plan.edits.push(Edit { start, end: decl.start, replacement: move close })
+                namespace_pattern(mut plan, source, "exports", target, false)?
+                close = if grouped { ")" } else { "" }
+            }
+            let names: Vec<str> = []
+            collect_export_binding_names(source, target, mut names)?
+            for name in names {
+                let others = exports.aliases.lookup(runtime_symbol_by_name(b, name)) ?? { continue }
+                close.push(";\n${export_prefix(others)}exports.$name")
+                joined = false
+            }
+            start = decl.span.end
+            visit.push(decl)
+        }
+    }
+    plan.edits.push(Edit { start, end: n.span.end, replacement: if visit.is_empty() { "" } else { "$close;" } })
+    move visit
+}
+
+// The assignments that publish the variables of a declaration, if any.
+priv fn publications(source: str, decl: Node, b: Bindings, exports: ExportNames) -> Vec<(str, str)> from {} fails { Unsupported } {
+    let out: Vec<(str, str)> = []
+    let names: Vec<str> = []
+    // The declaration in a `for-in` or `for-of` head can be the name itself.
+    let declared = decl.kind == .VariableDeclaration && !decl.children.is_empty()
+    collect_export_binding_names(source, if declared { decl.children[0] } else { decl }, mut names)?
+    for name in names {
+        let id = runtime_symbol_by_name(b, name)
+        let prefix = export_prefix(exports.aliases.lookup(id) ?? [])
+        if exports.variables.contains(id) { prefix.push("exports.$name = ") }
+        if !prefix.is_empty() { out.push((name.clone(), "$prefix$name")) }
+    }
+    move out
+}
+
+// Publish variables that are exported by a list. A nested `var` can stand
+// where only one statement fits, so it repeats the variable with its own value.
+priv fn publish_variables(mut plan: Transform, source: str, root: Node, b: Bindings, exports: ExportNames) fails { Unsupported } {
+    let pending: Vec<view Node> = []
+    for i in 0..root.children.len() {
+        let n: view Node = root.children[i]
+        if n.kind != .VariableStatement {
+            pending.push(n)
+            continue
+        }
+        if has_child(n, .ExportKeyword) || has_child(n, .DeclareKeyword) { continue }
+        for list in n.children {
+            if list.kind != .VariableDeclarationList { continue }
+            let assigned = ""
+            for decl in list.children {
+                if decl.operator != .Equals { continue }
+                for (_, text) in publications(source, decl, b, exports)? { assigned.push("\n$text;") }
+            }
+            if !assigned.is_empty() { insert_at(mut plan, n.span.end, move assigned, CLOSE_LOOP) }
+        }
+    }
+    while !pending.is_empty() {
+        let n = pending.pop() ?? { break }
+        match n.kind {
+            .VariableDeclarationList if n.operator == .Var => {
+                for decl in n.children {
+                    if decl.operator != .Equals { continue }
+                    let repeated = ""
+                    for (name, text) in publications(source, decl, b, exports)? { repeated.push(", $name = $text") }
+                    if !repeated.is_empty() { insert_at(mut plan, decl.span.end, move repeated, CLOSE_EXPR) }
+                }
+            },
+            .ForInStatement | .ForOfStatement => {
+                let body: view Node = n.children[n.children.len()-1]
+                pending.push(body)
+                for list in n.children {
+                    if list.kind != .VariableDeclarationList || list.operator != .Var { continue }
+                    let assigned = ""
+                    for decl in list.children {
+                        for (_, text) in publications(source, decl, b, exports)? { assigned.push("$text; ") }
+                    }
+                    if assigned.is_empty() { continue }
+                    insert_at(mut plan, body.start, "{ $assigned", OPEN_BODY)
+                    insert_at(mut plan, body.span.end, " }", CLOSE_LOOP)
+                }
+            },
+            .VariableStatement | .Block | .IfStatement | .ForStatement | .WhileStatement | .DoStatement | .LabeledStatement |
+            .TryStatement | .CatchClause | .SwitchStatement | .CaseBlock | .CaseClause | .DefaultClause => {
+                for i in 0..n.children.len() {
+                    let child: view Node = n.children[i]
+                    pending.push(child)
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+priv fn exported_write(plan: Transform, target: Node) -> Option<str> {
+    let name = unwrapped(target)
+    if name.kind == .Identifier { plan.exported.lookup(name.start) } else { .None }
+}
+
+// A target inside a pattern has no expression to extend, so it becomes a
+// property that forwards what it is set to.
+priv fn publish_target(mut plan: Transform, source: str, target: Node) {
+    let pending: Vec<view Node> = []
+    let first: view Node = target
+    pending.push(first)
+    while !pending.is_empty() {
+        let next = pending.pop() ?? { break }
+        let n = unwrapped(next)
+        match n.kind {
+            .Identifier | .ShorthandPropertyAssignment => {
+                let name: view Node = if n.kind == .Identifier { n } else { let own: view Node = n.children[0]; own }
+                let .Some(prefix) = plan.exported.remove(name.start) else { continue }
+                let key = (name.start, name.span.end)
+                let local = plan.replacements.lookup(key) ?? spelling(source, name)
+                let value = "${spelling(source, name)}_"
+                plan.replacements.insert(key, "({ set value($value) { $prefix$local = $value; } }).value")
+            },
+            .BinaryExpression => {
+                let left: view Node = n.children[0]
+                pending.push(left)
+            },
+            .PropertyAssignment | .SpreadElement | .SpreadAssignment => {
+                let value: view Node = n.children[n.children.len()-1]
+                pending.push(value)
+            },
+            .ObjectLiteralExpression | .ArrayLiteralExpression => {
+                for i in 0..n.children.len() {
+                    let child: view Node = n.children[i]
+                    pending.push(child)
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+// Every write to a variable that is exported by a list also updates `exports`.
+priv fn publish_writes(mut plan: Transform, source: str, n: Node) {
+    if plan.exported.is_empty() || n.children.is_empty() { return }
+    match n.kind {
+        .BinaryExpression if is_assignment(n.children[binary_op_index(n)].kind) => {
+            if exported_write(plan, n.children[0]) is .Some(prefix) { insert_at(mut plan, n.start, move prefix, OPEN_STMT) }
+            else if n.children[binary_op_index(n)].kind == .EqualsToken { publish_target(mut plan, source, n.children[0]) }
+        },
+        .ForInStatement | .ForOfStatement => {
+            let head = if n.children[0].kind == .AwaitKeyword { 1 } else { 0 }
+            if n.children[head].kind != .VariableDeclarationList { publish_target(mut plan, source, n.children[head]) }
+        },
+        .ExpressionStatement if n.children[0].kind == .PostfixUnaryExpression => {
+            // Nothing reads the old value.
+            publish_step(mut plan, source, n.children[0], true)
+        },
+        .PostfixUnaryExpression => publish_step(mut plan, source, n, false),
+        .PrefixUnaryExpression if n.operator is .Increment | .Decrement => {
+            let .Some(prefix) = exported_write(plan, n.children[0]) else { return }
+            insert_at(mut plan, n.start, "($prefix", OPEN_STMT)
+            insert_at(mut plan, n.span.end, ")", CLOSE_EXPR)
+        },
+        _ => {},
+    }
+}
+
+priv fn publish_step(mut plan: Transform, source: str, n: Node, discarded: bool) {
+    let name = unwrapped(n.children[0])
+    let .Some(prefix) = exported_write(plan, name) else { return }
+    plan.exported.remove(name.start)
+    let local = plan.replacements.lookup((name.start, name.span.end)) ?? spelling(source, name)
+    insert_at(mut plan, n.start, if discarded { "$prefix(" } else { "[" }, OPEN_STMT)
+    insert_at(mut plan, n.span.end, if discarded { ", $local)" } else { ", $prefix$local][0]" }, CLOSE_EXPR)
+}
+
+// Give a default function or class a name to publish it under.
+priv fn name_default(source: str, n: Node) -> Edit {
+    let at = n.start
+    for child in n.children {
+        if child.kind is .DefaultKeyword | .Decorator { at = child.span.end }
+    }
+    let scanner = Scanner { pos: at }
+    let token = scan(mut scanner, source)
+    while token.kind != .EndOfFile && token.value != "class" && token.value != "(" && token.value != "<" {
+        token = scan(mut scanner, source)
+    }
+    at = if token.value == "class" { token.span.end } else { token.span.start }
+    Edit { start: at, end: at, replacement: " ${unnamed_default(source)}" }
+}
+
+priv fn publish_class(mut plan: Transform, source: str, cls: Node) {
+    let publish = plan.exported.lookup(cls.start) ?? { return }
+    let i = name_index(cls)
+    let named = i < cls.children.len() && cls.children[i].kind == .Identifier
+    let name = if named { spelling(source, cls.children[i]) } else { unnamed_default(source) }
+    insert_at(mut plan, cls.span.end, "\n$publish$name;")
+}
