@@ -14,8 +14,9 @@ Blood compiler APIs.
 
 ## Public Blood API surfaces
 
-External Blood tooling, build systems, and language servers can embed `tsb` by
-adding it to `package.blood` and calling into the `tsb` namespace directly:
+External Blood tooling, build systems, bundlers, linters, and language servers
+can embed `tsb` by adding it to `package.blood` and calling into the `tsb`
+namespace directly:
 
 ```rust
 Package {
@@ -31,44 +32,100 @@ Package {
 ```
 
 Although `tsb`'s package manifest declares host capabilities for its CLI entry
-point, all three public API layers below are pure and operate strictly on
-in-memory strings—functions that call them do not require `needs { ... }`
-effects. Front-end entry points report parser nesting limits or unsupported
-constructs through `fails { tsb.Unsupported }`.
+point, all public API layers below are pure and operate strictly on in-memory
+strings—functions that call them do not require `needs { ... }` effects.
+Front-end entry points report parser nesting limits or unsupported constructs
+through `fails { tsb.Unsupported }`.
 
-### 1. Single-file front end & transpilation
-Defined in `src/compiler.blood`, `src/emit/modern.blood`, `src/syntax/`, and
-`src/binder.blood`:
+### 1. Lexing, parsing, syntax utilities & line positions
+Defined in `src/syntax/`, `src/binder.blood`, and `src/diagnostics.blood`:
 
-- `compile(source: str) -> Output fails { Unsupported }`
-- `transpile(source: str, options: EmitOptions = EmitOptions {}) -> JavaScript fails { Unsupported }`
-- `scan(mut s: Scanner, text: str) -> Token`
-- `parse(source: str, options: ParseOptions = ParseOptions {}) -> Parsed fails { Unsupported }`
-- `bind_file(text: str, file: Parsed, options: BindOptions = BindOptions {}) -> Bindings`
+- Scanning & contextual rescanning: `scan`, `rescan_greater`, `rescan_template`,
+  `rescan_regex`, `token_text`
+- Lexical classification: `WordClass`, `word_class`, `is_keyword`,
+  `is_reserved_word`, `is_identifier_start`, `is_identifier_continue`,
+  `operator_text`
+- Parsing, binding & AST inspection: `parse`, `bind_file`, `format_tree`
+- UTF-8 byte offset ↔ one-based UTF-16 `(line, column)` mapping:
+  `LineIndex`, `SourcePosition`, `line_index`, `line_count`, `position_at`,
+  `offset_at`
 
 ```rust
 namespace my_tool
 
-// Type-check and emit a single TypeScript file in memory.
-pub fn compile_snippet(source: str) -> (str, Vec<str>) fails { tsb.Unsupported } {
-    let out = tsb.compile(source)?
-    let messages = ["TS${d.code} (${d.span.start}..${d.span.end}): ${d.message}" for d in out.diagnostics]
-    (out.js, messages)
+// Map a diagnostic byte span to 1-based UTF-16 line/column coordinates.
+pub fn diagnostic_location(source: str, span: tsb.Span) -> tsb.SourcePosition {
+    let idx = tsb.line_index(source)
+    tsb.position_at(idx, source, span.start)
 }
+```
 
-// Fast type-erasure with automatic JSX lowering and Source Map v3 mappings.
-pub fn transpile_tsx(source: str) -> tsb.JavaScript fails { tsb.Unsupported } {
-    tsb.transpile(source, tsb.EmitOptions {
+### 2. Single-file compilation, transpilation, `.d.ts` emit & source patching
+Defined in `src/compiler.blood`, `src/emit/modern.blood`,
+`src/emit/source_map.blood`, and `src/emit/declarations.blood`:
+
+- `compile(source: str) -> Output fails { Unsupported }`
+- `transpile(source: str, options: EmitOptions = EmitOptions {}) -> JavaScript fails { Unsupported }`
+- `emit_parsed(source: str, file: Parsed, bindings: Bindings, options: EmitOptions = EmitOptions {}) -> JavaScript fails { Unsupported }`
+- `emit_checked(source: str, file: Parsed, bindings: Bindings, checked: Checked, options: EmitOptions = EmitOptions {}, preserve_const_enums: bool = false) -> JavaScript fails { Unsupported }`
+- Source Map v3 JSON & custom source patching: `SourceMapOptions`,
+  `source_map_json`, `SourceEdit`, `apply_source_edits`
+- Declaration & isolated-declarations emit: `DeclarationOptions`,
+  `DeclarationResult`, `emit_declarations`, `validate_isolated_declarations`
+
+```rust
+namespace my_tool
+
+// Fast type-erasure with automatic JSX lowering and complete Source Map v3 JSON.
+pub fn transpile_tsx(source: str) -> (str, str) fails { tsb.Unsupported } {
+    let out = tsb.transpile(source, tsb.EmitOptions {
         jsx: tsb.JsxEmit { mode: "react-jsx" },
         source_map: true,
+    })?
+    let map = tsb.source_map_json(source, out.mappings, tsb.SourceMapOptions {
+        file: "app.js",
+        source: "app.tsx",
+        inline_sources: true,
+    })
+    (out.js, map)
+}
+
+// Emit `.d.ts` declarations and validate `isolatedDeclarations` in memory.
+pub fn dts_for_file(source: str) -> tsb.DeclarationResult fails { tsb.Unsupported } {
+    tsb.emit_declarations(source, tsb.DeclarationOptions {
+        source_map: true,
+        strip_internal: true,
+        isolated_declarations: true,
     })?
 }
 ```
 
-### 2. Multi-file program checking
+### 3. Module resolution & `tsconfig.json` parsing
+Defined in `src/program/resolution.blood`, `src/program/path_mappings.blood`,
+`src/project/config.blood`, and `src/project/discovery.blood`:
+
+- Module request extraction & in-memory resolution (`exports`, `imports`,
+  `typesVersions`, `paths`, `rootDirs`, `@types/*`):
+  `extract_module_requests`, `resolve_module_candidates`, `resolve_module`
+- Pure `tsconfig.json` (JSONC) parsing & glob matching:
+  `strip_json_comments`, `ParsedTsConfig`, `parse_tsconfig`,
+  `match_tsconfig_glob`
+
+```rust
+pub fn load_options(tsconfig_text: str) -> tsb.ParsedTsConfig {
+    tsb.parse_tsconfig(tsconfig_text, "/workspace/app")
+}
+
+pub fn resolve_in_memory(program: tsb.Program) -> Option<u64> {
+    tsb.resolve_module(program, "/workspace/app/src/index.ts", "@acme/math/sub")
+}
+```
+
+### 4. Multi-file program checking
 Defined in `src/program.blood` and `src/program/packages.blood`:
 
 - `new_program(move resolution: ResolutionOptions = ResolutionOptions {}) -> Program`
+- `parse_and_bind_source(name: str, move text: str, resolution: ResolutionOptions) -> SourceFile fails { Unsupported }`
 - `add_source(mut program: Program, path: str, move text: str) -> u64 fails { Unsupported }`
 - `add_library(mut program: Program, path: str, move text: str) -> u64 fails { Unsupported }`
 - `add_package_json(mut program: Program, path: str, move json: str) fails { std.json.Bad }`
@@ -99,25 +156,29 @@ pub fn check_virtual_project() -> Vec<tsb.Diagnostic> fails { tsb.Unsupported, s
 }
 ```
 
-### 3. Read-only semantic query API
+### 5. Read-only semantic & type-checker query API
 Defined in `src/semantic.blood`, designed as the foundation for language
-servers, linters, and documentation generators:
+servers, type-aware linters, codemods, and documentation generators:
 
 - `check_program_semantic(mut program: Program, options: CheckOptions = CheckOptions {}) -> SemanticProgram`
-- Query helpers: `semantic_node_text`, `semantic_symbol_declarations`,
-  `semantic_scope_locals`, `semantic_reference_at`, `semantic_type_at`,
-  `semantic_type_of_node`, `semantic_symbol_type`, `semantic_widen_type`, and
-  `semantic_type_name`
+- Binder & scope helpers: `semantic_node_text`, `semantic_symbol_declarations`,
+  `semantic_symbol_is_merged`, `semantic_scope_locals`,
+  `semantic_scope_members`, `semantic_scope_exports`, `semantic_find_in_scope`,
+  `semantic_reference_at`, `semantic_resolve_reference`
+- Type & relation queries: `semantic_type_at`, `semantic_type_of_node`,
+  `semantic_symbol_type`, `semantic_widen_type`, `semantic_type_name`,
+  `semantic_is_assignable`, `semantic_same_type`, `semantic_field_of`,
+  `semantic_type_generics`, `semantic_type_arguments`, `semantic_type_bases`
+- Cross-file dependencies: `SemanticFile.dependencies` (resolved file IDs)
 - Intrinsic type constants: `TYPE_BAD` through `TYPE_OBJECT`
 
 ```rust
-pub fn inspect_types() -> (Vec<str>, str) fails { tsb.Unsupported } {
-    let source = "export function measure(x: number | string): number {\n  if (typeof x === \"number\") return x * 2;\n  return x.length;\n}\n"
+pub fn inspect_types() -> (Vec<str>, str, bool) fails { tsb.Unsupported } {
+    let source = "export interface Base { id: number; }\nexport interface User extends Base { name: string; }\nexport function greet(u: User): string { return u.name; }\n"
     let program = tsb.new_program()
-    let id = tsb.add_source(mut program, "/measure.ts", source.clone())?
+    let id = tsb.add_source(mut program, "/user.ts", source.clone())?
     let sem = tsb.check_program_semantic(mut program)
 
-    // Inspect top-level symbols in file scope (scope 0).
     let file = program.files[id]
     let exports: Vec<str> = []
     for sym_id in tsb.semantic_scope_locals(file.bindings, 0) {
@@ -126,20 +187,21 @@ pub fn inspect_types() -> (Vec<str>, str) fails { tsb.Unsupported } {
         exports.push("${file.bindings.symbols[sid].name}: ${tsb.semantic_type_name(sem, ty)}")
     }
 
-    // Query the flow-narrowed type of `x` inside `return x * 2`.
-    let at = source.find("x * 2") ?? 0
-    let ty = tsb.semantic_type_at(sem, id, at, at + 1) ?? tsb.TYPE_BAD
-    let widened = tsb.semantic_widen_type(sem, ty) // equals tsb.TYPE_NUMBER
-    let narrowed = tsb.semantic_type_name(sem, widened) // "number"
+    let fn_sym = tsb.semantic_find_in_scope(file.bindings, 0, "greet") ?? 0
+    let fn_ty = tsb.semantic_symbol_type(sem, id, fn_sym) ?? tsb.TYPE_BAD
+    let sig = tsb.semantic_type_name(sem, fn_ty) // "(u: User) => string"
+    let assignable = tsb.semantic_is_assignable(sem, tsb.TYPE_STRING, tsb.TYPE_NUMBER) // false
 
-    (exports, narrowed)
+    (exports, sig, assignable)
 }
 ```
 
 ## Internal modules
 
-Modules under `src/checker/`, `src/emit/`, and `src/project/` are private to
-the `tsb` namespace (`priv`) and may change between releases without notice.
+Unexported (`priv`) symbols under `src/checker/`, `src/emit/`, `src/program/`,
+and `src/project/` are internal to `tsb` and may change between releases
+without notice. Only the documented `pub` APIs above are covered by the
+versioning policy.
 
 ---
 
