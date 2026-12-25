@@ -80,7 +80,7 @@ export function buildReference(name) {
   if (['parser', 'binder', 'corpus'].includes(name)) adapters.push('traces.go')
   const extra = name === 'corpus' ? ['projects.go'] : []
   const h = createHash('sha256')
-  h.update(`${process.platform}:${process.arch}:${revision}\n`)
+  h.update(`${process.platform}:${process.arch}:${revision}:${cwd}\n`)
   for (const source of [...adapters, ...extra]) {
     h.update(source + '\0')
     h.update(readFileSync(join('tests', source)))
@@ -88,9 +88,15 @@ export function buildReference(name) {
   const digest = h.digest('hex')
   const stamp = binary + '.sha256'
   if (existsSync(binary) && existsSync(stamp) && readFileSync(stamp, 'utf8').trim() === digest) {
+    // Upstream's internal/repo/paths.go walks up from its compile-time source
+    // path looking for tsc/go.mod at init time, even when running a cached binary.
+    if (!existsSync(join(cwd, 'go.mod'))) {
+      mkdirSync(cwd, { recursive: true })
+      writeFileSync(join(cwd, 'go.mod'), git('show', revision + ':tsc/go.mod'))
+    }
     return binary
   }
-  if (!existsSync(join(cwd, 'go.mod'))) {
+  if (!existsSync(join(cwd, 'internal'))) {
     mkdirSync(root, { recursive: true })
     const archive = join(root, 'reference.tar')
     git('archive', '--output=' + archive, revision, 'tsc/internal', 'tsc/go.mod', 'tsc/go.sum',
