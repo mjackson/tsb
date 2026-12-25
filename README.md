@@ -26,8 +26,6 @@ embedded directly in Blood programs as an in-memory compiler library.
 
 ## Quick Start
 
-### Command Line
-
 Install via npm:
 
 ```sh
@@ -47,62 +45,9 @@ tsb -w             # watch for changes
 tsb -b             # build a project-reference monorepo in parallel
 ```
 
-### Programmatic API
-
-Embed `tsb` in Blood build tools, bundlers, linters, or language servers by
-adding it to `package.blood`:
-
-```rust
-Package {
-    name: "my_tool"
-    deps: [
-        Dep {
-            name: "tsb",
-            source: .Git { url: "https://github.com/mjackson/tsb.git", tag: "v0.1.0" },
-            caps: [.Fs, .Env, .Stdio, .Clock, .Process, .Scheduler],
-        }
-    ]
-}
-```
-
-All public APIs are pure and operate strictly on in-memory strings (no
-`needs { ... }` I/O effects required):
-
-```rust
-namespace my_tool
-
-// Fast single-file transpilation (type erasure, JSX, and Source Map v3).
-pub fn transpile_tsx(source: str) -> tsb.JavaScript fails { tsb.Unsupported } {
-    tsb.transpile(source, tsb.EmitOptions {
-        jsx: tsb.JsxEmit { mode: "react-jsx" },
-        source_map: true,
-    })?
-}
-
-// Single-file type-checking and JavaScript emit.
-pub fn compile_ts(source: str) -> tsb.Output fails { tsb.Unsupported } {
-    tsb.compile(source)?
-}
-
-// Multi-file in-memory type-checking and semantic type queries.
-pub fn check_and_inspect() -> (Vec<tsb.Diagnostic>, str) fails { tsb.Unsupported } {
-    let program = tsb.new_program()
-    tsb.add_source(mut program, "/math.ts", "export function add(a: number, b: number): number { return a + b; }")?
-    let entry_src = "import { add } from './math';\nexport const total = add(1, 2);\n"
-    let entry = tsb.add_source(mut program, "/index.ts", entry_src.clone())?
-
-    let sem = tsb.check_program_semantic(mut program)
-    let at = entry_src.find("add(1, 2)") ?? 0
-    let ty = tsb.semantic_type_at(sem, entry, at, at + 9) ?? tsb.TYPE_BAD
-    let type_name = tsb.semantic_type_name(sem, tsb.semantic_widen_type(sem, ty)) // "number"
-
-    (std.mem.take(mut sem.files[entry].diagnostics), type_name)
-}
-```
-
-See [Blood API & Versioning](docs/09_api_stability.md) for the full library
-reference, including `parse`, `bind_file`, `add_library`, `add_package_json`,
-`check_program`, and semantic scope/symbol queries.
+`tsb` also exposes a programmatic Blood API for in-memory transpilation,
+type-checking, and semantic queries — see [Blood API & Versioning](docs/09_api_stability.md)
+for setup and examples.
 
 ## Learn More
 
