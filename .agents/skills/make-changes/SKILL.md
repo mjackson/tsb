@@ -33,10 +33,12 @@ Write concise release notes that match this repository's root `.changes/` conven
 ## Note Content
 
 - Write final changelog copy from the user's perspective, not an internal implementation log.
+- Write all change files in simple, plain language that is easy to understand.
 - Skip change files for purely internal refactors, test-only changes, or CI tweaks with no user-visible impact.
 - Do not start the file with `- ` or `* `; bullets are added automatically in `CHANGELOG.md`.
 - Do not include PR or issue numbers/links; release tooling adds PR/commit attribution automatically.
 - Only use heading levels 4–6 (`####`–`######`) if headings are needed inside a multi-paragraph note.
 - Keep paragraphs on single unwrapped source lines.
+- For new features or behavior changes, include a small code snippet to help users understand the change better.
 - For bug fixes, describe the user-visible symptom or failing scenario rather than only the internal fix.
 - For breaking changes, state what changed, who is affected, and how to migrate (including a fenced `diff` or before/after example when helpful).
