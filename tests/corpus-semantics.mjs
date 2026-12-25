@@ -6,7 +6,7 @@ import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { availableParallelism } from 'node:os'
 import { join, resolve } from 'node:path'
-import { buildReference, git, read, revision } from './upstream.mjs'
+import { buildReference, git, read, revision, writeLedger } from './upstream.mjs'
 import { bounds, buildDriver, sources } from './virtual.mjs'
 
 const root = 'tsc/testdata/tests/cases/'
@@ -352,7 +352,7 @@ try {
       }
       assert.deepEqual(regressions, [], 'Corpus semantic regressions: ' + JSON.stringify(regressions.slice(0, 15)))
     }
-    if (record) writeFileSync(manifest, JSON.stringify({ revision, digest, pending }, null, 2) + '\n')
+    if (record) writeLedger(manifest, digest, pending)
   }
 } finally {
   rmSync(work, { recursive: true, force: true })

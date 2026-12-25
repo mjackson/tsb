@@ -5,7 +5,7 @@ import {execFileSync, spawnSync} from 'node:child_process'
 import {createHash} from 'node:crypto'
 import {existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs'
 import {join, resolve} from 'node:path'
-import {buildReference, git, read, revision} from './upstream.mjs'
+import {buildReference, git, read, revision, writeLedger} from './upstream.mjs'
 import {bounds, buildDriver, sources} from './virtual.mjs'
 
 const suites = {classes:468,controlFlow:61,interfaces:69,enums:14,internalModules:77,async:185,asyncGenerators:3,generators:15}
@@ -186,7 +186,7 @@ try {
     }
     assert.deepEqual(failures,[],'Semantic regressions '+JSON.stringify(failures.slice(0,10)))
   }
-  if (record) writeFileSync(manifest,JSON.stringify({revision,digest,pending},null,2)+'\n')
+  if (record) writeLedger(manifest,digest,pending)
 } finally {
   rmSync(work,{recursive:true,force:true})
 }

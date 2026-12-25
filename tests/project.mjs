@@ -1744,6 +1744,31 @@ const n: number = 1;`
   assert.match(bActual, /a\.ts\(2,23\): error TS2688: Cannot find type definition file for 'missing_pkg'\./)
   assert.match(bExpected, /a\.ts\(1,21\): error TS2726: Cannot find lib definition for 'not_a_lib'\./)
   assert.match(bExpected, /a\.ts\(2,23\): error TS2688: Cannot find type definition file for 'missing_pkg'\./)
+
+  const roots = project(t, {
+    'tsconfig.json': {compilerOptions: {target: 'es2015', lib: ['es5'], noEmit: true, typeRoots: ['ambient'], types: []},
+      files: ['a.ts']},
+    'ambient/@team/globals/index.d.ts': 'declare const team: number;',
+    'node_modules/installed/index.d.ts': 'declare const installed: number;',
+    'styles.d.css.ts': 'declare const styles: number;',
+    'a.ts': `/// <reference types="@team/globals" />
+/// <reference types="installed" />
+/// <reference types="./styles.css" />
+const sum: number = team + installed + styles;`
+  })
+  assert.deepEqual(projectInputs(roots, tsb), projectInputs(roots, tsc))
+  roots.run(tsb, ['-p', '.'], 0)
+
+  // A missing type root is skipped, even when `../x` leads back out of it.
+  const missing = project(t, {
+    'tsconfig.json': {compilerOptions: {target: 'es2015', lib: ['es5'], noEmit: true, typeRoots: ['types'], types: []},
+      files: ['src/sub/a.ts']},
+    'x.d.ts': 'declare const outer: number;',
+    'src/x.d.ts': 'declare const inner: number;',
+    'src/sub/a.ts': '/// <reference types="../x" />\nconst n: number = inner;'
+  })
+  assert.deepEqual(projectInputs(missing, tsb), projectInputs(missing, tsc))
+  missing.run(tsb, ['-p', '.'], 0)
 })
 
 test('libReplacement resolves @typescript/lib-* overrides only when enabled matching tsgo', t => {
@@ -2345,6 +2370,34 @@ test('Milestone 7: declaration maps, CJS JS declarations, JSDoc @implements/@thi
   assert.ok(!jsxErr.includes('app.tsx(15,'))
 })
 
+test('await using disposes resources like tsc on targets without it', t => {
+  const p = project(t, {
+    'src/a.ts': `export {};\n const make = (name: string) => ({ name, [Symbol.dispose]() { console.log("sync", name) },
+      async [Symbol.asyncDispose]() { console.log("start", name); await 0; console.log("end", name) } });
+    async function f() { await using a = make("a"), b = make("b"); using c = make("c"); console.log("body", a.name); return c.name }
+    async function g() { for (const i of [1, 2]) { await using /* note */ d = make("d" + i); if (i === 1) continue; console.log("loop", d.name) } }
+    async function h() { try { await using e = make("e"); throw new Error("thrown") } catch (error) { console.log(String(error)) } }
+    class K { async m() { await using k = make("k"); console.log(k.name) } }
+    const arrow = async () => { await using r = make("r"); console.log(r.name) };
+    async function* gen() { await using y = make("y"); yield y.name }
+    console.log(await f()); await g(); await h(); await new K().m(); await arrow();
+    for await (const name of gen()) console.log(name);
+    await using top = make("top");
+    console.log("done");\n`,
+    'package.json': { type: 'module' }
+  })
+  for (const target of ['es2020', 'es2022']) {
+    const outputs = [tsc, tsb].map(binary => {
+      const out = `${binary === tsc ? 'tsc' : 'tsb'}-${target}`
+      p.write(`${out}.json`, { compilerOptions: { target, module: 'esnext', moduleResolution: 'bundler', strict: true,
+        lib: ['esnext', 'dom'], types: [], skipLibCheck: true, rootDir: 'src', outDir: out }, include: ['src'] })
+      p.run(binary, ['-p', `${out}.json`])
+      return p.run(process.execPath, [`${out}/a.js`]).stdout
+    })
+    assert.equal(outputs[1], outputs[0], target)
+  }
+})
+
 test('Milestone 8: drop-in CLI ergonomics (--help, --init, @rsp, boolean flags, --pretty, --explainFiles, --listEmittedFiles, --generateTrace)', t => {
   const p = project(t, {})
   const help = p.run(tsb, ['--help'], 0)
@@ -2405,4 +2458,122 @@ test('Milestone 8: drop-in CLI ergonomics (--help, --init, @rsp, boolean flags, 
   assert.ok(prettyErr.includes('const n: number = "oops";'))
   assert.ok(prettyErr.includes('~'))
   assert.match(prettyErr, /Found 1 error in 1 file\./)
+})
+
+// Run each module from both compilers, for every target and module format.
+function assertSameRun(p, cases, options) {
+  for (const [name, text] of Object.entries(cases)) p.write(`src/${name}.${options.jsx ? 'tsx' : 'ts'}`, `${text}\nexport {};\n`)
+  p.write('run.mjs', 'for (const n of process.argv.slice(2)) { console.log(n); await import(n) }\n')
+  for (const module of ['esnext', 'commonjs']) {
+    for (const target of ['es2015', 'es2020', 'es2022']) {
+      const outputs = [tsc, tsb].map(binary => {
+        const out = `${binary === tsc ? 'tsc' : 'tsb'}-${module}-${target}`
+        p.write(`${out}.json`, {
+          compilerOptions: { target, module, moduleResolution: 'bundler', strict: true, lib: ['es2022', 'dom'], types: [],
+            skipLibCheck: true, rootDir: 'src', outDir: out, ...options },
+          include: ['src']
+        })
+        p.run(binary, ['-p', `${out}.json`])
+        p.write(`${out}/package.json`, { type: module === 'esnext' ? 'module' : 'commonjs' })
+        return p.run(process.execPath, ['run.mjs', ...Object.keys(cases).map(name => `./${out}/${name}.js`)])
+          .stdout.replaceAll(out, '')
+      })
+      assert.equal(outputs[1], outputs[0], `${module} ${target}`)
+    }
+  }
+}
+
+test('moved class members keep exactly the imports they use', t => {
+  // Each file reads its import only from text that downleveling moves.
+  const cases = {
+    instance: 'import * as N from "./ns.js"; class P { x = N.C.z }\nconsole.log(new P().x);',
+    computed: 'import { key } from "./ns.js"; class P { [key] = 1; static [key] = 2 }\nconsole.log(JSON.stringify(new P()), P[key]);',
+    static: 'import { C } from "./ns.js"; class P { static y = C.z }\nconsole.log(P.y);',
+    renamed: 'import { C as D } from "./ns.js"; class P { y = { D }.D.z; z = D["z"] }\nconsole.log(new P().y, new P().z);',
+    private: 'import { C } from "./ns.js"; class P { #x = C.z; get() { return this.#x } }\nconsole.log(new P().get());',
+    privateStatic: 'import { C } from "./ns.js"; class P { static #x = C.z; static get() { return P.#x } }\nconsole.log(P.get());',
+    privateAssign: 'import { C } from "./ns.js"; class P { #x = 0; get() { this.#x = C.z; return this.#x } }\nconsole.log(new P().get());',
+    privateMethod: 'import { C } from "./ns.js"; class P { #x = 1; #m(n: number = C.z) { const s: number = C.z + n; return s + this.#x } get() { return this.#m() } }\nconsole.log(new P().get());',
+    privateArgument: 'import { C } from "./ns.js"; class P { #m(n: number) { return n } get() { return this.#m(C.z as number) } }\nconsole.log(new P().get());',
+    block: 'import { C } from "./ns.js"; class P { static y: number; static { P.y = C.z } }\nconsole.log(P.y);',
+    accessor: 'import { C, key } from "./ns.js"; class P { accessor x = C.z; static accessor y = C.z; accessor [key] = 1 }\nconsole.log(new P().x, P.y, new P()[key]);',
+    expression: 'import { C } from "./ns.js"; const P = class { x = C.z };\nconsole.log(new P().x);',
+    call: 'import { f } from "./ns.js"; class P { x = f() }\nconsole.log(new P().x);',
+    namespace: 'import { C } from "./ns.js"; namespace O { export let q = 2; export namespace I { export class P { static y = C.z + q; x = { q } } } }\nconsole.log(O.I.P.y, new O.I.P().x.q);',
+    constEnum: 'const enum E { A = 5 } class P { static y = E.A; x = E["A"] }\nconsole.log(P.y, new P().x);',
+    typeNamedKey: 'import { T } from "./ns.js"; class P { static y = { T: 1 }.T; z: T = 2 }\nconsole.log(P.y, new P().z);',
+    typeNamedParameter: 'import { T } from "./ns.js"; class P { static y = ((T: number) => T + 1)(1); z: T = 2 }\nconsole.log(P.y, new P().z);',
+    typeNamedLocal: 'import { T } from "./ns.js"; class P { static y = (() => { const T = 3; return T })(); z: T = 2 }\nconsole.log(P.y, new P().z);'
+  }
+  const p = project(t, {
+    'src/ns.ts': 'export class C { static z = 7 }\nexport type T = number;\nexport const key: unique symbol = Symbol.for("key");\nexport function f(this: unknown) { return this === undefined }\n'
+  })
+  assertSameRun(p, cases, { useDefineForClassFields: false })
+})
+
+test('statements in moved text end before a replaced name', t => {
+  // A replacement starts with a parenthesis, so without a semicolon the line before would call `cb`.
+  const head = 'import { C, dec, h } from "./ns.js"\nconst cb: any = () => { throw new Error("joined") }\n'
+  const cases = {
+    staticBlock: '@dec(C) class P { static {\n const g = cb\n C.f()\n} }\nvoid P',
+    plainStaticBlock: 'class P { static {\n const g = cb\n C.f()\n} }\nvoid P',
+    decoratorArgument: '@dec(() => {\n const g = cb\n C.f()\n}) class P {}\nvoid P',
+    memberDecorator: 'class P { @dec(() => {\n const g = cb\n C.f()\n}) m() {} }\nvoid P',
+    field: 'class P { a = () => {\n let g = cb\n g = cb\n C.f()\n return g\n } }\nnew P().a()',
+    staticField: 'class P { static a = () => {\n const g = cb\n C.f()\n return g\n } }\nP.a()',
+    jsxTag: 'class P { a = () => {\n const g = cb\n C.f()\n return <C>{() => {\n const g = cb\n C.f()\n return g\n }}</C>\n } }\nnew P().a()',
+    privateMethod: 'class P { #m() {\n const g = cb\n C.f()\n return g\n } n() { this.#m() } }\nnew P().n()',
+    privateArgument: 'class P { #m(f: () => void) { f() } n() { this.#m(() => {\n const g = cb\n C.f()\n }) } }\nnew P().n()',
+    privateAssignment: 'class P { #n: any = 1; n() {\n this.#n = cb\n C.f()\n this.#n\n C.f()\n this.#n = cb\n } }\nnew P().n()',
+    privateCall: 'class P { #m() { return cb } n() {\n this.#m()\n C.f()\n } }\nnew P().n()',
+    nestedClass: 'class P { a = () => class {\n b = cb;\n c = () => {\n const g = cb\n C.f()\n }\n } }\nnew (new P().a())().c()',
+    cast: 'class P { a = () => {\n const g = cb as unknown\n C.f()\n return g!\n } }\nnew P().a()',
+    branches: 'class P { a = (n: number) => {\n if (n) cb\n else cb\n C.f()\n for (;;) { if (n) break\n C.f()\n n++ }\n do cb; while (!n)\n C.f()\n } }\nnew P().a(0)',
+    constEnum: 'const enum E { A = 5 }\nclass P { a = () => {\n const n = 1\n E.A.toFixed()\n return n\n } }\nconsole.log(new P().a())',
+    constEnumBlock: 'const enum E { A = 5 }\nclass P { static {\n const g = cb\n E.A.toFixed()\n} }\nvoid P'
+  }
+  for (const name in cases) cases[name] = head + cases[name]
+  const p = project(t, {
+    'src/ns.ts': 'export class C { constructor(props?: any) {} static f() { console.log("f") } }\nexport function dec(arg: any): any { if (!arg.f) arg(); return () => {} }\nexport function h(...args: any[]): any { args[2]?.() }\n',
+    'src/jsx.d.ts': 'declare namespace JSX { interface ElementClass {} interface ElementChildrenAttribute { children: {} } interface IntrinsicElements { [name: string]: any } }\n'
+  })
+  assertSameRun(p, cases, { useDefineForClassFields: false, experimentalDecorators: true, preserveConstEnums: true, jsx: 'react', jsxFactory: 'h' })
+})
+
+test('decorator metadata names only types that exist at runtime', t => {
+  const head = 'import { d } from "./lib.js";\n'
+  const cases = {
+    imported: 'import { Req, Klass, Abstract, Alias, Text, Both, Choice } from "./types.js"; class P { @d m(r: Req, k: Klass): Abstract { return k } @d n(a: Alias, t: Text, b: Both, c: Choice) {} }',
+    qualified: 'import * as N from "./types.js"; class P { @d m(a: N.Klass, b: N.Req, c: N.Space.Inner, e: N.Space.Shape, f: N.Choice.A) {} }',
+    typeOnly: 'import type { Klass as K, Req, Choice } from "./types.js"; import { type Klass } from "./types.js"; import type * as N from "./types.js"; class P { @d m(a: K, b: Req, c: Choice, e: Klass, f: N.Klass, g: N.Req) {} }',
+    reexported: 'import { Renamed, Star, Hidden } from "./barrel.js"; class P { @d m(a: Renamed, b: Star.Klass, c: Star.Req, e: Hidden) {} }',
+    defaulted: 'import Def from "./types.js"; @d class P { constructor(public a: Def, ...rest: Def[]) {} }',
+    parameters: 'import { Klass } from "./types.js"; class P<T, S extends string, K extends Klass> { @d m(a: T, b: S, c: K, ...rest: Klass[]) {} @d async n() {} @d async *v() {} @d *w() {} @d o(this: P<T, S, K>, x = 1): asserts x {} }',
+    combined: 'import { Klass, Req } from "./types.js"; class P { @d m(a: Klass | null, b: Klass | Req, c: string | "x", e: Klass | Klass, f: number | string, g: undefined | null) {} }',
+    library: 'class P<T> { @d m(a: Date, b: Request, c: Promise<string>, e: Map<string, Date>, f: ReadonlyArray<string>, g: Partial<Date>, h: PropertyKey, i: Iterable<string>, j: Intl.NumberFormat, k: Function, l: PromiseLike<T>) {} }',
+    keywords: 'class P { @d m(a: "a", b: -1, c: true, e: null, f: 1n, g: `a${string}`, h: object, i: never, j: symbol, k: () => void, l: readonly string[], m: [string], n: { a: 1 }, o: any) {} }',
+    local: 'interface Shape { a: 1 } class Before { a = 1 } namespace O { export class In { a = 1 } export interface II { a: 1 } class Q { @d m(a: In, b: II, c: Before) {} } void Q } class P { @d m(a: Shape, b: Before, c: O.In, e: O.II, f: P) {} }'
+  }
+  for (const name in cases) cases[name] = head + cases[name]
+  const p = project(t, {
+    'src/lib.ts': `const show = (v: any): string => Array.isArray(v) ? "[" + v.map(show) + "]" : typeof v === "function" ? v.name : String(v);
+      (Reflect as any).metadata = (key: string, value: any) => (_: any, name: any) => { console.log(key, String(name), show(value)) };
+      export function d(...args: any[]): any {}\n`,
+    'src/types.ts': `export interface Req { url: string }
+      export class Klass { a = 1 }
+      export abstract class Abstract { a = 1 }
+      export type Alias = Klass;
+      export type Text = "a" | "b";
+      export interface Both { x: 1 }
+      export const Both = class { x = 1 as const };
+      export enum Choice { A, B }
+      export namespace Space { export class Inner { a = 1 } export interface Shape { a: 1 } }
+      export default class Def { b = 1 }\n`,
+    'src/barrel.ts': 'export { Klass as Renamed } from "./types.js"; export * as Star from "./types.js"; export type { Klass as Hidden } from "./types.js";\n'
+  })
+  const options = { experimentalDecorators: true, emitDecoratorMetadata: true }
+  assertSameRun(p, cases, options)
+  p.write('src/interface.ts', 'import { d } from "./lib.js"; import { Req } from "./types.js"; export class P { @d m(r: Req) {} }\n')
+  p.run(tsb, ['-p', 'tsb-esnext-es2022.json'])
+  assert.doesNotMatch(p.read('tsb-esnext-es2022/interface.js'), /types\.js/)
 })

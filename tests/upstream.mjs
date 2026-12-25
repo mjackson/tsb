@@ -1,7 +1,7 @@
 import { basename, join, resolve } from 'node:path'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { copyFileSync, existsSync, mkdirSync, rmSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 
 export const version = '7.1.2'
 export const revision = '715a8bf8d11b6ffac48be74167ea8caefa09e7a7'
@@ -20,6 +20,23 @@ assert.equal(git('rev-parse', 'HEAD').trim(), revision, 'unexpected TypeScript c
 
 export function read(path) {
   return git('show', revision + ':tsc/testdata/' + path).replaceAll('\r\n', '\n')
+}
+
+// Sort the fixtures so that a ledger's diff shows only what changed, whatever
+// order parallel workers finished in.
+export function writeLedger(path, digest, pending) {
+  const sorted = Object.fromEntries(Object.keys(pending).sort().map(name => [name, pending[name]]))
+  writeFileSync(path, JSON.stringify({ revision, digest, pending: sorted }, null, 2) + '\n')
+}
+
+// Both emit runners use the codes S (no reference output), I (incomplete),
+// F (different files) and D (different text). Recording also accepts a fixture
+// that got further than before without matching yet.
+export function emitRegressions(prior, pending, record) {
+  const progress = record ? ['ID', 'IF', 'FD'] : ['ID']
+  return Object.entries(pending)
+    .map(([path, code]) => [path, prior[path] ?? '.', code])
+    .filter(([, old, code]) => code !== old && old !== 'S' && !progress.includes(old + code))
 }
 
 function cases(...dirs) {
