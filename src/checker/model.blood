@@ -89,6 +89,13 @@ priv const TF_VARIANCE_IN: u32 = 1u32 << 18
 priv const TF_VARIANCE_OUT: u32 = 1u32 << 19
 // A JavaScript function without parameter types can omit any argument.
 priv const TF_UNTYPED_ARITY: u32 = 1u32 << 20
+// A declaration which mentions a `typeof` that had no type when it was read.
+priv const TF_WAITING: u32 = 1u32 << 21
+// A declaration computed from such a `typeof`, which doesn't follow it later.
+priv const TF_UNSETTLED: u32 = 1u32 << 22
+// A generic function made by putting types into another. One of those types can
+// be a type parameter of the function itself, which it then shares.
+priv const TF_SUBSTITUTED: u32 = 1u32 << 23
 
 @inline(always)
 priv fn type_flag(t: Type, bit: u32) -> bool { (t.flags & bit) != 0u32 }
@@ -606,6 +613,9 @@ priv struct Checker {
     readonly_array_interface: u64
     defaults: Map<u64,u64>
     pending_keys: Vec<(u64,u64)>
+    // Aliases that join every member of a library interface, with the interface
+    // and the alias's name.
+    pending_member_unions: Vec<(u64,u64,str)>
     completed_records: Set<u64>
     merged_origins: Set<u64>
     pending_inherits: Vec<(u64,u64)>
@@ -620,6 +630,7 @@ priv struct Checker {
     implicit_receiver: bool
     last_stmt_never: bool
     last_call_explicit_never: bool
+    open_call_hints: bool
     returns: Vec<u64>
     async_site: Span
     generators: Vec<GeneratorBody>
@@ -627,10 +638,14 @@ priv struct Checker {
     await_context: AwaitContext
     module_file: bool
     active_signature: u64
+    // The signatures of the functions around the current expression.
+    open_signatures: Vec<u64>
     expected_return: u64
     return_context: u64
     truthy: Set<u64>
     inferred_params: Vec<InferredParameter>
+    // Calls that inferred their own type arguments, by file and end position.
+    open_calls: Set<(u64,u64)>
     refined_indexes: Vec<(u64,u64)>
     refined_params: Vec<(u64,u64)>
     current_alias: u64
@@ -640,13 +655,25 @@ priv struct Checker {
     // Types of the block whose members are still to be read (JavaScript only).
     unread_types: Set<u64> = Set.new()
     pending_fn_queries: Vec<(u64,u64)>
+    // While printing declarations, the functions a `typeof` can name there.
+    printing_declarations: bool
+    declared_functions: Vec<(u64,str)>
     pending_var_queries: Vec<(u64,u64)>
+    // How many annotations read so far mention a `typeof` without a type yet,
+    // and how many were computed from one instead of keeping it.
+    waiting_reads: u64
+    unsettled_reads: u64
+    // How many mention the function whose signature holds them.
+    self_reads: u64
     deferred_var_types: Vec<u64>
     field_key_types: Map<(u64,str),u64>
     last_computed_key_type: u64
     last_computed_key_symbol: bool
     completed_nodes: Set<(u64,u64)>
     published_overloads: Set<u64>
+    // Overload sets that miss a signature until a variable has its type, with
+    // where each declaration starts.
+    late_overloads: Map<u64,Vec<(u64,u64)>>
     depth: u64
     unsupported: Option<u64>
 }
@@ -1573,6 +1600,7 @@ priv fn new_checker(move text: str, capacity: u64, options: CheckOptions, librar
         readonly_array_interface: BAD,
         defaults: Map.new(),
         pending_keys: [],
+        pending_member_unions: [],
         completed_records: Set.new(),
         merged_origins: Set.new(),
         pending_inherits: [],
@@ -1587,6 +1615,7 @@ priv fn new_checker(move text: str, capacity: u64, options: CheckOptions, librar
         implicit_receiver: false,
         last_stmt_never: false,
         last_call_explicit_never: false,
+        open_call_hints: false,
         returns: [],
         async_site: Span { start: 0, end: 0 },
         generators: [],
@@ -1594,10 +1623,12 @@ priv fn new_checker(move text: str, capacity: u64, options: CheckOptions, librar
         await_context: .TopLevel,
         module_file: false,
         active_signature: BAD,
+        open_signatures: [],
         expected_return: 0,
         return_context: 0,
         truthy: Set.new(),
         inferred_params: [],
+        open_calls: Set.new(),
         refined_indexes: [],
         refined_params: [],
         current_alias: BAD,
@@ -1605,13 +1636,19 @@ priv fn new_checker(move text: str, capacity: u64, options: CheckOptions, librar
         uncompleted_alias_id: BAD,
         call_receiver: BAD,
         pending_fn_queries: [],
+        printing_declarations: false,
+        declared_functions: [],
         pending_var_queries: [],
+        waiting_reads: 0,
+        unsettled_reads: 0,
+        self_reads: 0,
         deferred_var_types: [],
         field_key_types: Map.new(),
         last_computed_key_type: BAD,
         last_computed_key_symbol: false,
         completed_nodes: Set.new(),
         published_overloads: Set.new(),
+        late_overloads: Map.new(),
         depth: 0,
         unsupported: .None,
     }
@@ -1916,6 +1953,7 @@ priv fn new_leaf_checker(c: Checker, frozen: view FrozenChecker) -> Checker from
         completed_records: Set.new(),
         field_key_types: Map.new(),
         completed_nodes: Set.new(),
+        open_calls: Set.new(),
         published_overloads: Set.new(),
         // Copied: settings and small tables.
         jsx_namespace: c.jsx_namespace,
@@ -1948,6 +1986,7 @@ priv fn new_leaf_checker(c: Checker, frozen: view FrozenChecker) -> Checker from
         has_shells: c.has_shells,
         has_const_params: c.has_const_params,
         guards: c.guards.clone(),
+        late_overloads: c.late_overloads.clone(),
         object_interface: c.object_interface,
         wrapper_boolean: c.wrapper_boolean,
         wrapper_number: c.wrapper_number,
@@ -1967,6 +2006,9 @@ priv fn new_leaf_checker(c: Checker, frozen: view FrozenChecker) -> Checker from
         this_type: c.this_type,
         truthy: c.truthy.clone(),
         pending_var_queries: c.pending_var_queries.clone(),
+        waiting_reads: 0,
+        unsettled_reads: 0,
+        self_reads: 0,
         deferred_var_types: c.deferred_var_types.clone(),
         // Swapped in for each file by exchange_file.
         text: "",
@@ -2056,6 +2098,7 @@ priv fn new_leaf_checker(c: Checker, frozen: view FrozenChecker) -> Checker from
         enclosing_classes: [],
         static_names: Set.new(),
         pending_keys: [],
+        pending_member_unions: [],
         pending_inherits: [],
         // bandage-ignore-next-line code-duplication -- both constructors list every field
         inline_iife: false,
@@ -2065,6 +2108,7 @@ priv fn new_leaf_checker(c: Checker, frozen: view FrozenChecker) -> Checker from
         implicit_receiver: false,
         last_stmt_never: false,
         last_call_explicit_never: false,
+        open_call_hints: false,
         returns: [],
         async_site: Span { start: 0, end: 0 },
         generators: [],
@@ -2072,6 +2116,7 @@ priv fn new_leaf_checker(c: Checker, frozen: view FrozenChecker) -> Checker from
         await_context: .TopLevel,
         module_file: false,
         active_signature: BAD,
+        open_signatures: [],
         expected_return: 0,
         return_context: 0,
         inferred_params: [],
@@ -2082,6 +2127,8 @@ priv fn new_leaf_checker(c: Checker, frozen: view FrozenChecker) -> Checker from
         uncompleted_alias_id: BAD,
         call_receiver: BAD,
         pending_fn_queries: [],
+        printing_declarations: false,
+        declared_functions: [],
         last_computed_key_type: BAD,
         last_computed_key_symbol: false,
         depth: 0,
@@ -2193,6 +2240,17 @@ priv fn matches_any_template(c: Checker, templates: [u64], id: u64) -> bool {
     for other in templates { if template_matches(c, other, text) { break true } } else { false }
 }
 
+// A generic type whose members aren't filled in yet has none for a primitive to
+// lack, so it says nothing about whether the alias already covers it.
+priv fn alias_takes(c: Checker, target: u64, id: u64, depth: u64 = 0) -> bool {
+    if type_flag(type_at(c, target), TF_IS_SHELL) { return false }
+    if depth > 4 || type_at(c, target).form != .Union { return accepts(c, target, id) }
+    for part in type_at(c, target).parts {
+        if alias_takes(c, identity_type(c, part), id, depth + 1) { return true }
+    }
+    false
+}
+
 priv fn union_member_redundant(c: Checker, id: u64, all: Vec<u64>, templates: Vec<u64>, has_alias: bool, primitives: u32) -> bool {
     let form = type_at(c, id).form
     if has_primitive_bit(primitives, NUMBER) && form == .Enum && type_at(c, id).base == NUMBER { return true }
@@ -2213,8 +2271,7 @@ priv fn union_member_redundant(c: Checker, id: u64, all: Vec<u64>, templates: Ve
             if target != id && type_at(c, alias).base != BAD &&
                 !type_flag(type_at(c, target), TF_DEFERRED_SHAPE) && !type_flag(type_at(c, target), TF_LAZY_MEMBERS) &&
                 !type_flag(type_at(c, id), TF_DEFERRED_SHAPE) && !type_flag(type_at(c, id), TF_LAZY_MEMBERS) &&
-                !has_deferred_part(c, target) &&
-                accepts(c, alias, id) { return true }
+                !has_deferred_part(c, target) && alias_takes(c, target, id) { return true }
         }
     }
     false
@@ -2722,6 +2779,11 @@ priv fn describe_type_budgeted(c: Checker, id: u64, depth: u64, method: bool, st
             return generic_display_budgeted(c, te.generic_origin, te.arguments, depth, mut budget)
         }
         if !t.name.is_empty() {
+            if t.form == .Alias && c.printing_declarations && t.name.starts_with("typeof ") {
+                let _ = spend_budget(mut budget, t.name.len())
+                for item in c.declared_functions { if item.0 == t.base { return "typeof ${item.1}" } }
+                return "any"
+            }
             let name = local_type_name(c, id, t)
             let _ = spend_budget(mut budget, name.len())
             return move name

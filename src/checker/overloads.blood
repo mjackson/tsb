@@ -17,10 +17,22 @@ priv fn function_symbol(c: Checker, n: Node) -> u64 {
 priv fn publish_signatures(mut c: Checker, block_node: Node) {
     let groups: Map<u64,u64> = Map.new()
     let lists: Vec<Vec<u64>> = []
+    let awaited: Set<u64> = Set.new()
+    // The declarations of overloads whose types wait for a variable, with the
+    // others of their set in source order.
+    let late: Map<u64,Vec<(u64,u64)>> = late_overloads(c, block_node)
     for n in block_node.children {
         if n.kind != .FunctionDeclaration || ((c.standard || c.skip_declaration_checks) && !c.omitted.is_empty() && c.omitted.contains(n.start)) || signature_needs_values(c, n, n) { continue }
-        let ty = signature_type(mut c, n, BAD)
         let sym = function_symbol(c, n)
+        if sym != 0 && !awaited.contains(sym) && names_function(c, n, sym) {
+            // `typeof f` in the signature of `f` stands for all of its overloads.
+            // It is printed by name, since the signature contains itself.
+            let whole = add_type(mut c, Type { form: .Alias, base: BAD, name: "typeof ${spelling(c.text, n.children[name_index(n)])}" })
+            c.pending_fn_queries.push((whole, sym))
+            publish_value(mut c, sym, whole)
+            awaited.insert(sym)
+        }
+        let ty = signature_type(mut c, n, BAD)
         if lookup_type(c, sym) is .Some(namespace_id) && type_at(c, namespace_id).form == .Namespace {
             let name = type_at(c, namespace_id).name.clone()
             set_type_name(mut c, ty, move name)
@@ -32,17 +44,24 @@ priv fn publish_signatures(mut c: Checker, block_node: Node) {
         }
         // Only overloads and anonymous functions need a span-keyed entry.
         c.signatures.insert(n.start, ty)
-        if sym == 0 { continue }
+        if sym == 0 || (has_child(n, .Block) && late.contains(sym)) { continue }
         let slot = groups.lookup(sym) ?? lists.len()
         if slot == lists.len() {
             groups.insert(sym, slot)
             lists.push([])
             // Make the first signature visible to subsequent type queries.
             // The completed group replaces this provisional value below.
-            publish_value(mut c, sym, ty)
+            if !awaited.contains(sym) { publish_value(mut c, sym, ty) }
         }
         // The implementation is checked separately and is not a public overload.
         if lists[slot].is_empty() || !has_child(n, .Block) { lists[slot].push(ty) }
+    }
+    for sym in late.keys_view() {
+        let set = late.lookup(sym) ?? { continue }
+        for item in mut set { item.1 = c.signatures.lookup(item.0) ?? BAD }
+        c.late_overloads.insert(sym, move set)
+        // The implementation, checked last, doesn't replace the set.
+        c.published_overloads.insert(sym)
     }
     if groups.is_empty() { return }
     for sym in groups.keys_view() {
@@ -69,6 +88,44 @@ priv fn publish_signatures(mut c: Checker, block_node: Node) {
             break
         }
     }
+}
+
+priv fn names_function(c: Checker, n: Node, sym: u64) -> bool {
+    if n.kind == .TypeQuery { return !n.children.is_empty() && n.children[0].kind == .Identifier && symbol_at(c, n.children[0]) == sym }
+    if n.kind == .Block { return false }
+    for child in n.children { if names_function(c, child, sym) { return true } }
+    false
+}
+
+priv fn late_overloads(c: Checker, block_node: Node) -> Map<u64,Vec<(u64,u64)>> {
+    let waiting: Set<u64> = Set.new()
+    for n in block_node.children {
+        if n.kind != .FunctionDeclaration || has_child(n, .Block) || is_omitted_node(c, n) { continue }
+        let sym = function_symbol(c, n)
+        if sym != 0 && decl_at(c, sym).merged && signature_needs_values(c, n, n) { waiting.insert(sym) }
+    }
+    let sets: Map<u64,Vec<(u64,u64)>> = Map.new()
+    if waiting.is_empty() { return sets }
+    for n in block_node.children {
+        if n.kind != .FunctionDeclaration || has_child(n, .Block) || is_omitted_node(c, n) { continue }
+        let sym = function_symbol(c, n)
+        if !waiting.contains(sym) { continue }
+        let set = sets.lookup(sym) ?? []
+        set.push((n.start, BAD))
+        sets.insert(sym, move set)
+    }
+    sets
+}
+
+// Add an overload that waited for a variable to its set.
+priv fn publish_late_overload(mut c: Checker, sym: u64, start: u64, ty: u64) -> bool {
+    let .Some(found) = c.late_overloads.lookup(sym) else { return false }
+    let set = found.clone()
+    for item in mut set { if item.0 == start { item.1 = ty } }
+    let group = callable_set(mut c, [item.1 for item in set if item.1 != BAD])
+    c.late_overloads.insert(sym, move set)
+    publish_value(mut c, sym, group)
+    true
 }
 
 priv fn implementation_fits(c: Checker, sig: u64, implementation: u64) -> bool {
@@ -111,6 +168,8 @@ priv fn overload_array(mut c: Checker, n: Node) -> u64 {
         if element.kind == .SpreadElement { return BAD }
         let ty = if element.kind == .Identifier { value_at(c, symbol_at(c,element)) ?? BAD }
             else if element.kind == .OmittedExpression { UNDEFINED }
+            else if element.kind == .NewExpression { new_instance_hint(mut c, element) }
+            else if element.kind == .CallExpression { overload_arg_hint(mut c, element, 1) }
             else { constant_tag(mut c, element) }
         items.push(ty)
     }
@@ -193,13 +252,20 @@ priv fn overload_access_hint(mut c: Checker, arg: Node, depth: u64 = 0) -> u64 {
         value_at(c, symbol_at(c, obj)) ?? BAD
     } else if obj.kind == .ThisKeyword {
         c.this_type
-    } else if obj.kind is .PropertyAccessExpression | .ElementAccessExpression {
-        overload_access_hint(mut c, obj, depth + 1)
+    } else if obj.kind == .NewExpression {
+        new_instance_hint(mut c, obj)
+    } else if obj.kind == .NonNullExpression {
+        let inner = overload_link_hint(mut c, obj.children[0], depth + 1)
+        if inner == BAD { BAD } else { without_null(mut c, inner) }
+    } else if obj.kind is .CallExpression | .PropertyAccessExpression | .ElementAccessExpression | .ParenthesizedExpression |
+        .StringLiteral | .NoSubstitutionTemplateLiteral | .TemplateExpression {
+        overload_link_hint(mut c, obj, depth + 1)
     } else { BAD }
     if receiver == BAD { return BAD }
+    if has_child(arg, .QuestionDotToken) { receiver = without_null(mut c, receiver) }
     let key = if arg.kind == .ElementAccessExpression {
         if arg.children.len() < 2 { return BAD }
-        let idx = arg.children[1]
+        let idx = arg.children[arg.children.len() - 1]
         if idx.kind is .StringLiteral | .NumericLiteral | .NoSubstitutionTemplateLiteral {
             spelling(c.text, idx)
         } else if idx.kind == .Identifier {
@@ -211,7 +277,36 @@ priv fn overload_access_hint(mut c: Checker, arg: Node, depth: u64 = 0) -> u64 {
     } else {
         spelling(c.text, arg.children[arg.children.len() - 1])
     }
-    if member_type(mut c, receiver, key) is .Some(f) { f.ty } else { BAD }
+    if member_type(mut c, receiver, key) is .Some(f) { specialize_this(mut c, f.ty, receiver) } else { BAD }
+}
+
+// An optional chain adds undefined once, at its end, when a link in it may be
+// missing.
+priv fn overload_chain_hint(mut c: Checker, arg: Node, depth: u64) -> u64 {
+    let value = overload_link_hint(mut c, arg, depth)
+    if value == BAD || !c.options.strict_nulls || !optional_chain(arg) { return value }
+    if chain_may_stop(mut c, arg, depth) { union_of(mut c, [value, UNDEFINED]) } else { value }
+}
+
+// The type of a chain so far, supposing that it hasn't stopped.
+priv fn overload_link_hint(mut c: Checker, n: Node, depth: u64) -> u64 {
+    match n.kind {
+        .CallExpression => call_result_hint(mut c, n, depth),
+        .PropertyAccessExpression | .ElementAccessExpression => overload_access_hint(mut c, n, depth),
+        _ => overload_arg_hint(mut c, n, depth),
+    }
+}
+
+priv fn chain_may_stop(mut c: Checker, link: Node, depth: u64) -> bool {
+    if link.kind == .NonNullExpression { return chain_may_stop(mut c, link.children[0], depth) }
+    if depth > 6 || !(link.kind is .CallExpression | .PropertyAccessExpression | .ElementAccessExpression) { return false }
+    if link.kind != .CallExpression && narrowed_access_slot(c, link, false) != BAD { return false }
+    let object = link.children[0]
+    if has_child(link, .QuestionDotToken) {
+        let base = overload_link_hint(mut c, object, depth + 1)
+        if contains_nullable(c, base) { return true }
+    }
+    chain_may_stop(mut c, object, depth + 1)
 }
 
 priv fn is_string_hint(c: Checker, id: u64) -> bool {
@@ -258,7 +353,6 @@ priv fn overload_arg_hint(mut c: Checker, arg: Node, depth: u64) -> u64 {
             if !arg.children.is_empty() { overload_arg_hint(mut c, arg.children[0], depth + 1) } else { BAD }
         },
         .Identifier => value_at(c, symbol_at(c, arg)) ?? BAD,
-        .PropertyAccessExpression | .ElementAccessExpression => overload_access_hint(mut c, arg, 0),
         .ArrayLiteralExpression => overload_array(mut c, arg),
         .TypeAssertionExpression | .AsExpression => {
             let index: u64 = if arg.kind == .TypeAssertionExpression { 0 } else { 1 }
@@ -267,7 +361,15 @@ priv fn overload_arg_hint(mut c: Checker, arg: Node, depth: u64) -> u64 {
                 overload_array(mut c, expr)
             } else { primitive_keyword(arg.children[index].kind) }
         },
-        .CallExpression => call_result_hint(mut c, arg),
+        .CallExpression | .PropertyAccessExpression | .ElementAccessExpression => overload_chain_hint(mut c, arg, depth),
+        .AwaitExpression => {
+            let value = if arg.children.is_empty() { BAD } else { overload_arg_hint(mut c, arg.children[arg.children.len() - 1], depth + 1) }
+            if value == BAD { BAD } else { awaited_type(mut c, value) }
+        },
+        .NonNullExpression => {
+            let value = overload_arg_hint(mut c, arg.children[0], depth + 1)
+            if value == BAD { BAD } else { without_null(mut c, value) }
+        },
         .TemplateExpression | .TypeOfExpression => STRING,
         .VoidExpression => UNDEFINED,
         .DeleteExpression => BOOLEAN,
@@ -286,7 +388,7 @@ priv fn overload_arg_hint(mut c: Checker, arg: Node, depth: u64) -> u64 {
             .BitNot | .Increment | .Decrement => unary_numeric_hint(mut c, arg, depth),
             _ => BAD,
         },
-        .BigIntLiteral => infer(mut c, arg, BAD),
+        .BigIntLiteral | .NoSubstitutionTemplateLiteral => infer(mut c, arg, BAD),
         .PostfixUnaryExpression => unary_numeric_hint(mut c, arg, depth),
         .ConditionalExpression => {
             if arg.children.len() < 5 { return BAD }
@@ -368,6 +470,85 @@ priv fn cannot_accept_function(c: Checker, id: u64, depth: u64 = 0) -> bool {
     false
 }
 
+// Hints leave object literals open. Rule a candidate out when a literal's own
+// shape can't meet the constraint of the type parameter in its place.
+priv fn literal_breaks_constraint(mut c: Checker, target: u64, node: Node, bounded: bool = false, depth: u64 = 0) -> bool {
+    if depth > 6 { return false }
+    let id = underlying(c, target)
+    let t = type_at(c, id).to_owned()
+    if t.form == .Parameter {
+        return t.base != BAD && !bounded && !deferred(c, t.base) && !unsettled_constraint(c, id) &&
+            literal_breaks_constraint(mut c, t.base, node, true, depth + 1)
+    }
+    // A value is held against the whole target: each member of its own union may
+    // meet a different one.
+    if bounded && node.kind is .Identifier | .PropertyAccessExpression | .CallExpression | .AwaitExpression | .TemplateExpression {
+        let value = overload_arg_hint(mut c, node, depth + 1)
+        if value == BAD { return false }
+        materialize_for_relation(mut c, id, value)
+        return !accepts_demand(mut c, id, value)
+    }
+    if t.form == .Union && !t.parts.is_empty() {
+        return for part in t.parts { if !literal_breaks_constraint(mut c, part, node, bounded, depth + 1) { break false } } else { true }
+    }
+    match node.kind {
+        .ArrayLiteralExpression => {
+            if t.form != .Array { return false }
+            for child in node.children {
+                if child.kind != .SpreadElement && literal_breaks_constraint(mut c, t.base, child, bounded, depth + 1) { break true }
+            } else { false }
+        },
+        .ObjectLiteralExpression => {
+            if bounded { return cannot_accept_function(c, id) }
+            if t.form != .Record { return false }
+            for prop in node.children {
+                if prop.kind != .PropertyAssignment || prop.children.len() != 2 || prop.children[0].kind != .Identifier { continue }
+                let .Some(field) = field_of(c, id, spelling(c.text, prop.children[0])) else { continue }
+                if literal_breaks_constraint(mut c, field.ty, prop.children[1], false, depth + 1) { break true }
+            } else { false }
+        },
+        .StringLiteral | .NumericLiteral | .TrueKeyword | .FalseKeyword => {
+            if !bounded { return false }
+            let value = constant_tag(mut c, node)
+            !accepts(c, id, value)
+        },
+        .ArrowFunction => {
+            // Only a body that depends on no parameter of its own is known here.
+            if t.form != .Function || t.base == BAD { return false }
+            if type_at(c, underlying(c, t.base)).form == .Parameter && underlying(c, type_at(c, underlying(c, t.base)).base) == VOID { return false }
+            let last = node.children.len() - 1
+            for i in 0..last { if node.children[i].kind != .EqualsGreaterThanToken { return false } }
+            node.children[last].kind != .Block && literal_breaks_constraint(mut c, t.base, node.children[last], false, depth + 1)
+        },
+        .ParenthesizedExpression => !node.children.is_empty() && literal_breaks_constraint(mut c, id, node.children[0], bounded, depth + 1),
+        _ => false,
+    }
+}
+priv fn new_instance_hint(mut c: Checker, n: Node) -> u64 {
+    if n.children.is_empty() || n.children[0].kind != .Identifier { return BAD }
+    let class_type = underlying(c, value_at(c, symbol_at(c, n.children[0])) ?? BAD)
+    let explicit: Vec<u64> = []
+    for i in 1..n.children.len() {
+        if !annotation_node(n.children[i].kind) { break }
+        explicit.push(annotation_hint(mut c, n.children[i]))
+    }
+    let result = BAD
+    for sig in record_call_sigs(c, class_type, true) {
+        let generics = extra_of(c, sig).generics.clone()
+        let base = type_at(c, sig).base
+        if explicit.is_empty() && !generics.is_empty() { return BAD }
+        if generics.len() != explicit.len() { continue }
+        if !generics.is_empty() {
+            let env: Map<u64,u64> = Map.new()
+            for i in 0..generics.len() { env.insert(generics[i], explicit[i]) }
+            base = substitute(mut c, base, env, 0)
+        }
+        if result != BAD && result != base { return BAD }
+        result = base
+    }
+    result
+}
+
 priv fn candidate_matches_args(mut c: Checker, id: u64, n: Node, first: u64,
     known: Vec<u64>, expected: u64, infer_rest: bool, mut failing: u64) -> Option<bool> {
     let sig = type_at(c, id).to_owned()
@@ -403,9 +584,14 @@ priv fn candidate_matches_args(mut c: Checker, id: u64, n: Node, first: u64,
             let shape = type_at(c, underlying(c, slot.ty))
             if infer_rest && shape.form is .Function | .Tuple && shape.rest { infer_rest_tuple(mut c, slot.ty, value, sig_generics, mut env) }
             infer_arguments_demand(mut c, slot.ty, value, sig_generics, mut env, true)
+            restrict_inferred_types(mut c, id, sig_generics.len(), slot.ty, mut env)
         }
         let want = substitute(mut c, slot.ty, env, 0)
         let arg_node = n.children[first + i]
+        if !sig_generics.is_empty() && literal_breaks_constraint(mut c, slot.ty, arg_node) {
+            failing = i
+            return .None
+        }
         if arg_node.kind is .ArrowFunction | .FunctionExpression {
             if value == BAD && !sig_generics.is_empty() && !sig_generics.contains(identity_type(c, want)) {
                 let probe_env = env.clone()
@@ -438,12 +624,18 @@ priv fn candidate_matches_args(mut c: Checker, id: u64, n: Node, first: u64,
                 }
             }
         }
+        fill_early_instance(mut c, value)
+        // A type whose members aren't filled in yet has none for a primitive to
+        // lack, so it would take the argument.
+        if value >= BOOLEAN && value <= OBJECT &&
+            (sig_generics.is_empty() || !mentions_unbound_generic(c, want, sig_generics, env)) { materialize_shells_in(mut c, want) }
         if !signature_fits(mut c, want, value) {
             failing = i
             return .None
         }
     }
-    if infer_rest && !inferred_rest_fits(c, sig, sig_generics, env, known.len()) {
+    let (count, open) = given_count(mut c, n, first)
+    if infer_rest && !inferred_rest_fits(c, sig, sig_generics, env, count, open) {
         failing = known.len()
         return .None
     }
@@ -452,7 +644,8 @@ priv fn candidate_matches_args(mut c: Checker, id: u64, n: Node, first: u64,
 
 // Inferring a rest parameter as a tuple gives the signature a new arity, as in
 // `setTimeout<A extends any[]>(run: (...args: A) => void, ms?: number, ...args: A)`.
-priv fn inferred_rest_fits(c: Checker, sig: Type, generics: Vec<u64>, env: Map<u64,u64>, count: u64) -> bool {
+// `open` says that a spread of unknown length follows the first `count` arguments.
+priv fn inferred_rest_fits(c: Checker, sig: Type, generics: Vec<u64>, env: Map<u64,u64>, count: u64, open: bool) -> bool {
     if !sig.rest || sig.parameters.is_empty() { return true }
     let prefix = sig.parameters.len() - 1
     let rest = sig.parameters[prefix].ty
@@ -460,12 +653,41 @@ priv fn inferred_rest_fits(c: Checker, sig: Type, generics: Vec<u64>, env: Map<u
     let inferred = env.lookup(rest) ?? { return true }
     let tuple = type_at(c, underlying(c, inferred))
     if tuple.form != .Tuple { return true }
-    count >= prefix + tuple_min(c, tuple) && (tuple.rest || count <= prefix + tuple.parts.len())
+    count >= prefix + tuple_min(c, tuple) && (tuple.rest || count + (if open { 1 } else { 0 }) <= prefix + tuple.parts.len())
+}
+
+// How many arguments a call passes when it spreads fixed tuples, and whether
+// an array or another list of unknown length comes after them.
+priv fn given_count(mut c: Checker, n: Node, first: u64) -> (u64, bool) {
+    let count: u64 = 0
+    for i in first..n.children.len() {
+        let arg = n.children[i]
+        if arg.kind != .SpreadElement || arg.children.is_empty() { count += 1; continue }
+        let given = overload_arg_hint(mut c, arg.children[0], 0)
+        let list = type_at(c, underlying(c, given))
+        if list.form != .Tuple || list.rest || tuple_min(c, list) != list.parts.len() { return (count, true) }
+        count += list.parts.len()
+    }
+    (count, false)
 }
 
 // Select the candidate before checking context-sensitive expressions. Avoid
 // evaluating an argument twice or reporting errors from rejected candidates.
 priv fn select_signature(mut c: Checker, group: u64, n: Node, first: u64, explicit: u64, expected: u64 = BAD) -> u64 {
+    // A call's hint chooses between the candidates. When none takes it, the
+    // choice is made without it, and checking the argument reports on it.
+    let before = c.errors.len()
+    let chosen = choose_signature(mut c, group, n, first, explicit, expected, true)
+    if chosen != BAD { return chosen }
+    while c.errors.len() > before { let _ = c.errors.pop() ?? { break } }
+    let prev = c.open_call_hints
+    c.open_call_hints = true
+    chosen = choose_signature(mut c, group, n, first, explicit, expected, false)
+    c.open_call_hints = prev
+    chosen
+}
+
+priv fn choose_signature(mut c: Checker, group: u64, n: Node, first: u64, explicit: u64, expected: u64, must_match: bool) -> u64 {
     let construct = n.kind == .NewExpression || n.children[0].kind == .SuperKeyword
     let choices: Vec<u64> = []
     for f in type_at(c, group).fields {
@@ -477,7 +699,7 @@ priv fn select_signature(mut c: Checker, group: u64, n: Node, first: u64, explic
     if choices.len() <= 1 { return type_at(c, group).base }
     let count = n.children.len() - first
     let known = overload_arg_hints(mut c, n, first)
-    let infer_rest = explicit == 0 && !has_child(n, .SpreadElement)
+    let infer_rest = explicit == 0
     // Literal overloads precede the general signatures, retaining source
     // order within each group.
     let specialized: Vec<u64> = []
@@ -512,6 +734,7 @@ priv fn select_signature(mut c: Checker, group: u64, n: Node, first: u64, explic
         viable += 1
     }
     if loose != BAD { return loose }
+    if must_match { return BAD }
     if viable > 1 && failing < count {
         let arg = n.children[first + failing]
         if arg.kind != .ArrayLiteralExpression || !array_overload_errors(mut c, arg, known[failing], specialized, failing, construct, count) {
@@ -809,26 +1032,75 @@ priv fn union_call(mut c: Checker, n: Node, id: u64, first: u64, explicit: Vec<u
     union_of(mut c, returns)
 }
 
-// Inspect a declared result shape without evaluating the call or its
-// callbacks. In particular a mapped array remains an array, even when its
-// precise element type depends on overload selection at the outer call.
-priv fn call_result_hint(mut c: Checker, call: Node) -> u64 {
+// The type of a call that is itself an argument, read from the declared
+// signatures and the hints for its own arguments. Nothing is evaluated or
+// reported, and a result that isn't certain stays unknown.
+priv fn call_result_hint(mut c: Checker, call: Node, depth: u64) -> u64 {
+    if depth > 6 { return BAD }
     let callee = call.children[0]
-    let signature = BAD
-    if callee.kind == .Identifier { signature = value_at(c, symbol_at(c,callee)) ?? BAD }
-    if callee.kind == .PropertyAccessExpression && callee.children.len() == 2 {
+    if callee.kind == .PropertyAccessExpression && callee.children[0].kind is .Identifier | .ArrayLiteralExpression {
         let object = callee.children[0]
-        let name = spelling(c.text,callee.children[1])
-        let receiver = if object.kind == .Identifier { value_at(c, symbol_at(c,object)) ?? BAD }
-            else if object.kind == .ArrayLiteralExpression { overload_array(mut c,object) } else { BAD }
+        let name = spelling(c.text, callee.children[callee.children.len() - 1])
+        let receiver = if object.kind == .Identifier { value_at(c, symbol_at(c,object)) ?? BAD } else { overload_array(mut c,object) }
         if type_at(c, receiver).form is .Array | .Tuple && (name == "map" || name == "slice" || name == "filter") {
             return array_of(mut c,BAD)
         }
-        if c.libraries_ready { request_member(mut c, receiver, name) }
-        if field_of(c,receiver,name) is .Some(f) { signature = f.ty }
     }
-    if type_at(c, signature).form != .Function { return BAD }
-    let result = type_at(c, signature).base
-    if type_at(c, result).form == .Array { return array_of(mut c,BAD) }
-    BAD
+    if c.open_call_hints { return BAD }
+    let target = overload_link_hint(mut c, callee, depth + 1)
+    if target != BAD && has_child(call, .QuestionDotToken) { target = without_null(mut c, target) }
+    let callable = underlying(c, target)
+    if callable == BAD { return BAD }
+    load_all_members(mut c, callable)
+    let first: u64 = 1
+    let explicit: Vec<u64> = []
+    while first < call.children.len() && (annotation_node(call.children[first].kind) || call.children[first].kind == .QuestionDotToken) {
+        if call.children[first].kind != .QuestionDotToken { explicit.push(annotation_hint(mut c, call.children[first])) }
+        first += 1
+    }
+    let choices = record_call_sigs(c, callable, false)
+    if choices.is_empty() { return BAD }
+    if choices.len() == 1 && extra_of(c, choices[0]).generics.is_empty() { return type_at(c, underlying(c, choices[0])).base }
+    if has_child(call, .SpreadElement) { return BAD }
+    let known: Vec<u64> = []
+    for i in first..call.children.len() { known.push(overload_arg_hint(mut c, call.children[i], depth + 1)) }
+    let result = BAD
+    for choice in choices {
+        let id = underlying(c, choice)
+        let sig = type_at(c, id).to_owned()
+        let generics = extra_of(c, id).generics.clone()
+        if known.len() < required_args(sig) || (!sig.rest && known.len() > sig.parameters.len()) { continue }
+        if !explicit.is_empty() && explicit.len() != generics.len() { continue }
+        let failing: u64 = 0
+        let .Some(needs_any) = candidate_matches_args(mut c, id, call, first, known, BAD, explicit.is_empty(), mut failing) else { continue }
+        let env: Map<u64,u64> = Map.new()
+        for i in 0..explicit.len() { env.insert(generics[i], explicit[i]) }
+        if explicit.is_empty() && !generics.is_empty() {
+            for i in 0..known.len() {
+                if argument_slot(c, sig, i) is .Some(slot) && known[i] != BAD {
+                    infer_arguments_demand(mut c, slot.ty, known[i], generics, mut env, sig.base != slot.ty)
+                }
+            }
+        }
+        if sig.base == BAD || mentions_unbound_generic(c, sig.base, generics, env) { return BAD }
+        let returned = substitute(mut c, sig.base, env, 0)
+        if result != BAD && !same_type(c, underlying(c, result), underlying(c, returned)) { return BAD }
+        result = returned
+        // Without a type for every argument a later signature may be the one.
+        if !needs_any && !known.contains(BAD) { break }
+    }
+    result
+}
+
+priv fn optional_chain(n: Node) -> bool {
+    if n.children.is_empty() || !(n.kind is .CallExpression | .PropertyAccessExpression | .ElementAccessExpression | .NonNullExpression) { return false }
+    has_child(n, .QuestionDotToken) || optional_chain(n.children[0])
+}
+
+// Checking the argument itself reads the annotation again and reports its errors.
+priv fn annotation_hint(mut c: Checker, n: Node) -> u64 {
+    let before = c.errors.len()
+    let ty = read_type(mut c, n)
+    while c.errors.len() > before { let _ = c.errors.pop() ?? { break } }
+    ty
 }
