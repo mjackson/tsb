@@ -9,6 +9,7 @@ codes, and environment variables accepted by `tsb`.
 tsb [options]                              # compile using ./tsconfig.json
 tsb -p, --project <path> [options]         # compile project at <path>
 tsb -b, --build [projects...] [options]    # build composite project references
+tsb fmt [options] <files-or-dirs...>       # format JS/TS/JSX/TSX source files
 tsb --init                                 # create a starter tsconfig.json
 tsb @<file>                                # read CLI arguments from a response file
 tsb -v, --version                          # print version
@@ -54,6 +55,24 @@ Boolean CLI flags accept `--flag`, `--flag=true`, `--flag=false`,
 - `incremental`, `composite`, `tsBuildInfoFile` (defaults to `.tsbbuildinfo`)
 - `-b` / `--build`: `--force`, `--verbose`, `--dry`, `--clean`, `--stopBuildOnErrors`, `-w` / `--watch`
 - `-w` / `--watch`: native OS file watching (macOS FSEvents, Linux `inotify` + `epoll`)
+
+### Code formatting (`tsb fmt`)
+- `-c`, `--check` — check formatting without modifying files; print each unformatted file path and exit `1` if any differ, or exit `0` when all files are formatted
+- `-w`, `--write` — rewrite modified files in place
+- `--print-width <N>` — preferred maximum line width (default: `80`)
+- `--tab-width <N>` — columns per indentation level (default: `2`)
+- `--use-tabs` — indent with tabs instead of spaces
+- `--semi` / `--no-semi` — emit semicolons (default) or omit them with ASI-safe leading semicolons
+- `--single-quote` — prefer single quotes for string literals
+- `--trailing-comma <none|es5|all>` — trailing comma style (default: `all`)
+
+Without `--check` or `--write`, passing a single file prints formatted output to
+stdout without modifying the file; passing multiple files requires `--check` or
+`--write`. Directory arguments recursively discover `.ts`, `.tsx`, `.mts`,
+`.cts`, `.js`, `.jsx`, `.mjs`, and `.cjs` files while skipping `node_modules`
+and `.git`. JSX parsing is enabled automatically for `.tsx` and `.jsx` files.
+Files containing syntax errors are returned unchanged so formatting never
+corrupts unparseable input.
 
 ## Options removed in TypeScript 7.0
 

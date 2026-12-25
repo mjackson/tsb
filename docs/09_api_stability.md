@@ -290,12 +290,36 @@ pub fn inspect_types() -> (Vec<str>, str, bool) fails { tsb.Unsupported } {
 }
 ```
 
+### 6. Code formatter
+Defined in `src/format/mod.blood`:
+
+- `TrailingComma`: `.None`, `.Es5`, `.All`
+- `FormatOptions`: `print_width`, `tab_width`, `use_tabs`, `semi`,
+  `single_quote`, `trailing_comma`, `jsx`
+- `default_format_options() -> FormatOptions`
+- `format_source(source: str, options: FormatOptions = FormatOptions {}) -> str`
+  (returns `source` unchanged if parsing reports syntax errors or exceeds the
+  parser nesting limit)
+- `format_parsed(source: str, file: Parsed, options: FormatOptions = FormatOptions {}) -> str`
+
+```rust
+pub fn format_tsx(source: str) -> str {
+    tsb.format_source(source, tsb.FormatOptions {
+        print_width: 100,
+        single_quote: true,
+        semi: false,
+        trailing_comma: .Es5,
+        jsx: true,
+    })
+}
+```
+
 ## Internal modules
 
-Unexported (`priv`) symbols under `src/checker/`, `src/emit/`, `src/program/`,
-and `src/project/` are internal to `tsb` and may change between releases
-without notice. Only the documented `pub` APIs above are covered by the
-versioning policy.
+Unexported (`priv`) symbols under `src/checker/`, `src/emit/`, `src/format/`,
+`src/program/`, and `src/project/` are internal to `tsb` and may change between
+releases without notice. Only the documented `pub` APIs above are covered by
+the versioning policy.
 
 ---
 

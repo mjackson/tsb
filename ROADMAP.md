@@ -139,7 +139,7 @@ Items are ordered by user-facing impact and how cleanly each builds on existing
   and passes `make test && make bandage`.
 
 ### 6. Code formatter (`tsb fmt` & Blood API)
-- [ ] **Goal:** Provide a fast, deterministic, Prettier-style formatter for
+- [x] **Goal:** Provide a fast, deterministic, Prettier-style formatter for
   JS/TS/JSX/TSX that preserves comments and directives.
 - **User-facing API & CLI:**
   - Pure Blood API: `FormatOptions` (`print_width`, `tab_width`, `use_tabs`,
