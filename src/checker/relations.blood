@@ -740,6 +740,7 @@ priv fn compare_function_target(c: Checker, mut path: Vec<(u64,u64)>, to: u64, a
             if type_at(c, rest).form == .Tuple { positions = std.num.max(positions, prefix + type_at(c, rest).parts.len()) }
         }
     }
+    let returns_input = false
     for i in 0..positions {
         let input = argument_slot(c, a, i)
         let output = argument_slot(c, b, i)
@@ -750,7 +751,15 @@ priv fn compare_function_target(c: Checker, mut path: Vec<(u64,u64)>, to: u64, a
         }
         if given.optional && !given.repeated && !want.optional && !type_flag(a, TF_METHOD_SIGNATURE) && c.options.strict_nulls &&
             !compatible(c, mut path, want.ty, UNDEFINED, next_depth) { return false }
-        if ae.generics.is_empty() && be.generics.contains(want.ty) && type_at(c, want.ty).base == BAD && !be.generics.contains(b.base) { continue }
+        if ae.generics.is_empty() && be.generics.contains(want.ty) && type_at(c, want.ty).base == BAD {
+            if !be.generics.contains(b.base) { continue }
+            // The source's parameter stands for the target's input, so a
+            // source that returns it gives back that input.
+            if want.ty == b.base && (a.base == VOID || compatible(c, mut path, a.base, given.ty, next_depth)) {
+                returns_input = true
+                continue
+            }
+        }
         if ae.generics.contains(given.ty) && be.generics.contains(want.ty) { continue }
         // A method may accept a narrower input. For an explicit callback
         // its inputs instead describe values supplied by the method.
@@ -779,7 +788,7 @@ priv fn compare_function_target(c: Checker, mut path: Vec<(u64,u64)>, to: u64, a
             return false
         }
     }
-    if ae.generics.contains(a.base) && be.generics.contains(b.base) { return true }
+    if returns_input || (ae.generics.contains(a.base) && be.generics.contains(b.base)) { return true }
     a.base == VOID || compatible(c, mut path, a.base, b.base, next_depth) ||
         (method_callback && compatible(c, mut path, b.base, a.base, next_depth))
 }
@@ -1584,7 +1593,88 @@ priv fn accepts_by_arity(mut c: Checker, target: u64, source: u64, strict_arity:
     ok
 }
 
+// The walk before a comparison skips members with many fields of their own.
+// Read those once a comparison fails, before it counts as an error.
 priv fn accepts_demand(mut c: Checker, target: u64, source: u64, strict_arity: bool = false) -> bool {
+    if accepts_loaded(mut c, target, source, strict_arity) { return true }
+    let missed = demand_missed(c)
+    (materialize_wide_members(mut c, target, source) || (!c.leaf_worker && !missed && demand_missed(c))) &&
+        accepts_loaded(mut c, target, source, strict_arity)
+}
+
+priv fn materialize_wide_members(mut c: Checker, target: u64, source: u64, depth: u64 = 0) -> bool {
+    let to = identity_type(c, target)
+    let from = identity_type(c, source)
+    if !c.has_shells || to <= OBJECT || from <= OBJECT || depth > 3 { return false }
+    let epoch = c.cache_epoch
+    let walked = false
+    if type_at(c, to).form != .Record || type_at(c, from).form != .Record {
+        // The items of a union, an array or a tuple.
+        let targets = relation_items(c, to)
+        for item in relation_items(c, from) {
+            for want in targets {
+                if want == to && item == from { continue }
+                let records = type_at(c, identity_type(c, want)).form == .Record &&
+                    type_at(c, identity_type(c, item)).form == .Record
+                if records {
+                    if lacks_required_member(c, want, item) { continue }
+                    materialize_for_relation(mut c, want, item)
+                }
+                walked = materialize_wide_members(mut c, want, item, depth + 1) || walked || c.cache_epoch != epoch
+            }
+        }
+        return walked
+    }
+    for pair in collect_record_walk_pairs(c, to, from) {
+        if type_at(c, identity_type(c, pair.0)).fields.len() <= 16 { continue }
+        materialize_for_relation(mut c, pair.0, pair.1)
+        walked = walked || c.cache_epoch != epoch
+    }
+    walked
+}
+
+priv fn has_all_members(c: Checker, id: u64, depth: u64 = 0) -> bool {
+    let t = type_at(c, id)
+    if depth > 8 || t.form != .Record || type_flag(t, TF_IS_SHELL) || type_flag(t, TF_LAZY_MEMBERS) ||
+        type_flag(t, TF_DEFERRED_SHAPE) || is_stale_record(c, id) { return false }
+    let origin = extra_of(c, id).generic_origin
+    if t.fields.is_empty() && origin != BAD && !type_at(c, origin).fields.is_empty() { return false }
+    for base in extra_of(c, id).bases {
+        if !has_all_members(c, identity_type(c, base), depth + 1) { return false }
+    }
+    true
+}
+
+// A comparison that fails whatever the members turn out to be.
+priv fn lacks_required_member(c: Checker, target: u64, source: u64) -> bool {
+    let from = identity_type(c, source)
+    if !has_all_members(c, from) { return false }
+    for field in type_at(c, identity_type(c, target)).fields {
+        if field.optional || field.name.is_empty() || is_index_name(field.name) { continue }
+        if field_meta_of(c, from, field.name) is .None { return true }
+    }
+    false
+}
+
+priv fn relation_items(c: Checker, id: u64) -> Vec<u64> {
+    let t = type_at(c, id)
+    let items: Vec<u64> = []
+    if t.form == .Record {
+        items.push(id)
+    } else if t.form == .Array {
+        items.push(t.base)
+    } else if t.form is .Union | .Tuple && t.parts.len() <= 16 {
+        // Long unions and tuples would make a failed comparison slow.
+        for part in t.parts {
+            // Only these can have members left to load.
+            let form = type_at(c, identity_type(c, part)).form
+            if form is .Record | .Array | .Tuple | .Union { items.push(part) }
+        }
+    }
+    items
+}
+
+priv fn accepts_loaded(mut c: Checker, target: u64, source: u64, strict_arity: bool) -> bool {
     if !c.libraries_ready || c.leaf_worker || (demand_missed(c) && !try_load_missed(mut c)) {
         return accepts_by_arity(mut c, target, source, strict_arity)
     }
@@ -1618,18 +1708,18 @@ priv fn overlaps_demand(mut c: Checker, a: u64, b: u64, strict: bool = false) ->
 }
 
 priv fn infer_arguments_demand(mut c: Checker, param: u64, actual: u64, generics: Vec<u64>,
-    mut env: Map<u64,u64>, widening: bool) {
+    mut env: Map<u64,u64>, widening: bool, single: bool = false) {
     if !c.libraries_ready || c.leaf_worker || (demand_missed(c) && !try_load_missed(mut c)) {
-        infer_arguments(c, param, actual, generics, mut env, widening, 0)
+        infer_arguments(mut c, param, actual, generics, mut env, widening, 0, single)
         return
     }
     let saved = env.clone()
     for _ in 0..32 {
-        infer_arguments(c, param, actual, generics, mut env, widening, 0)
+        infer_arguments(mut c, param, actual, generics, mut env, widening, 0, single)
         if !try_load_missed(mut c) { return }
         env = saved.clone()
     }
-    infer_arguments(c, param, actual, generics, mut env, widening, 0)
+    infer_arguments(mut c, param, actual, generics, mut env, widening, 0, single)
 }
 
 priv fn report_missing_properties(mut c: Checker, target: u64, source: u64, to: str, from: str, at_node: Node) -> bool {
@@ -2382,6 +2472,18 @@ priv fn materialize_shells_in(mut c: Checker, id: u64, depth: u64 = 0) {
     }
 }
 
+// Fills an instance that was made before the members of its generic interface
+// were read, so that an overload isn't refused for members it does have.
+priv fn fill_early_instance(mut c: Checker, id: u64) {
+    let u = identity_type(c, id)
+    if u <= OBJECT || type_at(c, u).form != .Record || !type_at(c, u).fields.is_empty() || type_flag(type_at(c, u), TF_IS_SHELL) { return }
+    let origin = extra_of(c, u).generic_origin
+    if origin == BAD || type_at(c, origin).fields.is_empty() || !c.completed_records.contains(origin) ||
+        c.instantiating_origins.contains(origin) { return }
+    with_type_mut(mut c, u) { mut _t => set_type_flag(mut _t, TF_IS_SHELL, true) }
+    materialize_shell(mut c, u)
+}
+
 priv fn is_stale_record(c: Checker, id: u64) -> bool {
     if id <= OBJECT || c.merged_origins.is_empty() || type_at(c, id).form != .Record ||
         type_flag(type_at(c, id), TF_IS_SHELL) || type_at(c, id).fields.is_empty() { return false }
@@ -2790,6 +2892,12 @@ priv fn materialize_relation_walk(mut c: Checker, target: u64, source: u64, dept
     }
     if !materialize_shell_budgeted(mut c, to, mut shell_budget) { return }
     if !materialize_shell_budgeted(mut c, from, mut shell_budget) { return }
+    if ff == .Parameter && type_at(c, from).base != BAD {
+        // A type parameter relates through the bases of its constraint.
+        let bound = type_at(c, from).base
+        ensure_shell_bases(mut c, bound)
+        if !(tf is .Union | .Intersection) { return }
+    }
     if tf is .Union | .Intersection {
         let parts = type_at(c, to).parts.clone()
         for p in parts {
@@ -3144,6 +3252,20 @@ priv fn instantiate(mut c: Checker, id: u64, args: Map<u64,u64>, mut memo: Map<u
         }
     }
     let te0 = extra_of(c, id)
+    if tag == .Function && depth > 0 && !te0.generics.is_empty() && !type_flag(type_at(c, id), TF_SUBSTITUTED) {
+        // The type parameters of an inner function hide those of the same
+        // name outside, as in `function f<T>(x: T): typeof f`.
+        let outer: Map<u64,u64> = Map.new()
+        for key in args.keys_view() {
+            if !te0.generics.contains(key) && args.lookup(key) is .Some(ty) { outer.insert(key, ty) }
+        }
+        if outer.len() != args.len() {
+            let inner: Map<u64,u64> = Map.new()
+            let out = instantiate(mut c, id, outer, mut inner, depth)
+            memo.insert(id, out)
+            return out
+        }
+    }
     if tag == .Record && te0.generics.is_empty() &&
         te0.generic_origin == 0 && !type_at(c, id).name.is_empty() { return id }
     let check_unchanged = te0.generic_origin != BAD ||
@@ -3248,6 +3370,7 @@ priv fn instantiate(mut c: Checker, id: u64, args: Map<u64,u64>, mut memo: Map<u
         let eidx = add_extra(mut c, move te)
         t.extra = eidx.to_u32()
     }
+    if tag == .Function { set_type_flag(mut t, TF_SUBSTITUTED, true) }
     set_type_at(mut c, result, move t)
     if !keep_origin_display { copy_field_displays(mut c, id, result) }
     if allow_rec_cache && c.instantiating_origins.is_empty() &&

@@ -763,7 +763,12 @@ priv fn call_arg_context(mut c: Checker, arg: Node, want: u64, explicit_empty: b
     if !env.is_empty() && (!explicit_empty || arg.kind is .ArrowFunction | .FunctionExpression |
         .ObjectLiteralExpression | .ArrayLiteralExpression | .StringLiteral | .NumericLiteral |
         .NoSubstitutionTemplateLiteral | .TemplateExpression | .TrueKeyword | .FalseKeyword) {
-        substitute(mut c, want, env, 0)
+        // An empty array infers never, which a later argument still replaces.
+        let known = env.clone()
+        if explicit_empty && arg.kind == .ArrayLiteralExpression {
+            for k in env.keys_view() { if env.lookup(k) == .Some(NEVER) { known.remove(k) } }
+        }
+        substitute(mut c, want, known, 0)
     } else { want }
 }
 
@@ -983,7 +988,232 @@ priv fn mentions_unbound_generic_walk(c: Checker, id: u64, generics: [u64], env:
     false
 }
 
-priv fn finish_call_arg_check(mut c: Checker, arg: Node, owner: u64, generic_count: u64, want: u64, got: u64, optional: bool, implicit: bool, mut env: Map<u64,u64>, mut argument_error: bool) {
+priv fn inferred_constraint(mut c: Checker, owner: u64, generic_count: u64, target: u64, env: Map<u64, u64>) -> u64 {
+    let ctx = env.clone()
+    for j in 0..generic_count {
+        let g = extra_of(c, owner).generics[j]
+        if !ctx.contains(g) && type_at(c, g).base != BAD { ctx.insert(g, type_at(c, g).base) }
+    }
+    substitute(mut c, type_at(c, target).base, ctx, 0)
+}
+// A literal takes its context from the constraint of the type parameter it is
+// for. When that names other parameters, use what earlier arguments gave them.
+priv fn open_constraint_context(mut c: Checker, context: u64, owner: u64, generic_count: u64, env: Map<u64, u64>) -> u64 {
+    let gens = extra_of(c, owner).generics.clone()
+    let parts: Vec<u64> = if type_at(c, context).form == .Intersection { type_at(c, context).parts.clone() } else { [context] }
+    let known: Map<u64, u64> = Map.new()
+    for part in parts {
+        if !gens.contains(part) || env.contains(part) || type_at(c, part).base == BAD { continue }
+        if mentions_unbound_generic(c, type_at(c, part).base, gens, known) { known.insert(part, inferred_constraint(mut c, owner, generic_count, part, env)) }
+    }
+    if known.is_empty() { context } else { substitute(mut c, context, known, 0) }
+}
+priv fn meets_constraint(mut c: Checker, constraint: u64, ty: u64) -> bool {
+    if c.libraries_ready { request_for_relation(mut c, constraint, ty) }
+    materialize_for_relation(mut c, constraint, ty)
+    accepts_demand(mut c, constraint, ty)
+}
+// Whether a parameter's type holds a type parameter itself, rather than a
+// mapped, conditional or index type over it. Those only give a guess.
+priv fn takes_directly(c: Checker, want: u64, generic: u64, depth: u64 = 0) -> bool {
+    if want == generic { return true }
+    if depth > 6 { return false }
+    let id = underlying(c, want)
+    let t = type_at(c, id)
+    let named = if extra_of(c, want).generic_origin != BAD { want } else { id }
+    match t.form {
+        .Union | .Intersection | .Tuple => {
+            for part in t.parts { if takes_directly(c, part, generic, depth + 1) { break true } } else { false }
+        },
+        .Array => takes_directly(c, t.base, generic, depth + 1),
+        .Function => {
+            if takes_directly(c, t.base, generic, depth + 1) { return true }
+            for p in t.parameters { if takes_directly(c, p.ty, generic, depth + 1) { break true } } else { false }
+        },
+        .Record => {
+            if extra_of(c, named).generic_origin != BAD {
+                if type_at(c, extra_of(c, named).generic_origin).name == "ThisType" { return false }
+                return for a in extra_of(c, named).arguments { if takes_directly(c, a, generic, depth + 1) { break true } } else { false }
+            }
+            for f in t.fields { if takes_directly(c, f.ty, generic, depth + 1) { break true } } else { false }
+        },
+        _ => false,
+    }
+}
+// Whether a type parameter's constraint can't be held against an inferred type,
+// since it isn't known yet or was read before a `typeof` in it had a type.
+priv fn unsettled_constraint(c: Checker, param: u64) -> bool {
+    let bound = type_at(c, param).base
+    type_flag(type_at(c, param), TF_UNSETTLED) || waits_for_value(c, bound) || identity_type(c, bound) == NEVER
+}
+
+// Whether an inferred type has to give way to a constraint, written for the
+// parameter and with the other arguments in place.
+priv fn breaks_constraint(mut c: Checker, param: u64, constraint: u64, ty: u64) -> bool {
+    !unsettled_constraint(c, param) && !unevaluated(c, constraint) && !meets_constraint(mut c, constraint, ty)
+}
+
+// Whether a type is an operator which couldn't be computed.
+priv fn unevaluated(c: Checker, id: u64, depth: u64 = 0) -> bool {
+    if depth > 8 { return false }
+    let ty = identity_type(c, id)
+    let t = type_at(c, ty)
+    t.form == .Conditional || (t.form is .KeySet | .Indexed && t.base != BAD && unevaluated(c, t.base, depth + 1)) ||
+        (t.form is .Union | .Intersection | .Indexed && t.parts.any(|part| unevaluated(c, part, depth + 1)))
+}
+
+// Inside a generic function, a call to the function itself can pass on the
+// function's own type parameters. Such a call infers for a copy of them.
+priv fn own_signature(mut c: Checker, id: u64) -> u64 {
+    let generics = extra_of(c, id).generics.clone()
+    let inside = if generics.is_empty() { false } else {
+        c.open_signatures.any(|open| extra_of(c, open).generics.contains(generics[0]))
+    }
+    if !inside { return id }
+    let renamed: Map<u64,u64> = Map.new()
+    let copies: Vec<u64> = []
+    for g in generics {
+        let copy = clone_type(mut c, g)
+        let fresh = add_type(mut c, move copy)
+        renamed.insert(g, fresh)
+        copies.push(fresh)
+    }
+    for i in 0..generics.len() {
+        let bound = type_at(c, generics[i]).base
+        if bound != BAD {
+            let base = substitute(mut c, bound, renamed, 0)
+            with_type_mut(mut c, copies[i]) { mut t => t.base = base }
+        }
+        if lookup_default(c, generics[i]) is .Some(value) {
+            let default_ty = substitute(mut c, value, renamed, 0)
+            c.defaults.insert(copies[i], default_ty)
+        }
+    }
+    let out = specialize_signature(mut c, id, renamed)
+    let extra = ensure_extra(mut c, out)
+    set_extra_generics(mut c, extra, move copies)
+    let predicate = extra_of(c, id).predicate
+    let receiver = extra_of(c, id).receiver
+    if predicate != BAD { predicate = substitute(mut c, predicate, renamed, 0) }
+    if receiver != BAD { receiver = substitute(mut c, receiver, renamed, 0) }
+    with_extra_mut(mut c, extra) { mut e =>
+        e.predicate = predicate
+        e.receiver = receiver
+    }
+    out
+}
+
+// Whether a type names a variable or function which has no type yet, as
+// `keyof typeof icons` does in a call above `icons`.
+priv fn waits_for_value(c: Checker, id: u64, depth: u64 = 0) -> bool {
+    if id == BAD || id <= OBJECT || depth > 6 { return false }
+    let t = type_at(c, id)
+    let extra = extra_of(c, id)
+    if t.form == .Alias && t.base == BAD { return true }
+    if t.form is .Alias | .Array | .KeySet | .Mapped | .Indexed && waits_for_value(c, t.base, depth + 1) { return true }
+    if t.form == .Mapped && waits_for_value(c, extra.mapped_source, depth + 1) { return true }
+    for part in t.parts { if waits_for_value(c, part, depth + 1) { return true } }
+    for argument in extra.arguments { if waits_for_value(c, argument, depth + 1) { return true } }
+    if t.form == .Record && !type_flag(t, TF_STANDARD) {
+        for f in t.fields { if waits_for_value(c, f.ty, depth + 1) { return true } }
+    }
+    false
+}
+// Whether a type an inner call inferred could have met the constraint, had the
+// call known it. A literal could have kept its type, but a primitive type
+// doesn't turn into another one.
+priv fn could_meet_constraint(c: Checker, constraint: u64, inferred: u64, depth: u64 = 0) -> bool {
+    let kind = identity_type(c, inferred)
+    if !(kind is BOOLEAN | NUMBER | STRING | BIGINT | SYMBOL) || depth > 8 { return true }
+    let id = identity_type(c, constraint)
+    let t = type_at(c, id)
+    match t.form {
+        .Literal => t.base == kind || t.base == BAD
+        .Union | .Intersection => t.parts.any(|part| could_meet_constraint(c, part, inferred, depth + 1))
+        .Record | .Array | .Tuple | .Function => false
+        _ => id > OBJECT
+    }
+}
+// An inferred type that breaks its constraint gives way to the constraint
+// before the argument is checked, as getInferredType does. `open` marks an
+// argument whose inner call doesn't infer from the constraint yet.
+priv fn restrict_inferred_types(mut c: Checker, owner: u64, generic_count: u64, want: u64, mut env: Map<u64, u64>, open: bool = false) {
+    if extra_of(c, owner).generics.contains(want) { return }
+    let gens = extra_of(c, owner).generics.clone()
+    for i in 0..generic_count {
+        let g = gens[i]
+        if type_at(c, g).base == BAD { continue }
+        let .Some(inferred) = env.lookup(g) else { continue }
+        if inferred == BAD || !takes_directly(c, want, g) { continue }
+        let bound = type_at(c, g).base
+        if unsettled_constraint(c, g) { continue }
+        let unsure = for other in gens {
+            let cache: Map<u64, bool> = Map.new()
+            if other != g && extra_of(c, env.lookup(other) ?? BAD).generic_origin != BAD &&
+                mentions_any_generic(c, bound, [other], mut cache) { break true }
+        } else { false }
+        if unsure { continue }
+        let constraint = inferred_constraint(mut c, owner, generic_count, g, env)
+        let empty: Map<u64, u64> = Map.new()
+        if mentions_unbound_generic(c, constraint, gens, empty) { continue }
+        if open && could_meet_constraint(c, constraint, inferred) { continue }
+        if breaks_constraint(mut c, g, constraint, inferred) { env.insert(g, constraint) }
+    }
+}
+// Whether a type read ahead of checking an argument has unknown parts.
+priv fn open_hint(c: Checker, id: u64, depth: u64 = 0) -> bool {
+    if id == BAD { return true }
+    if depth > 4 { return false }
+    match type_at(c, id).form {
+        .Array => open_hint(c, type_at(c, id).base, depth + 1),
+        .Tuple => for part in type_at(c, id).parts { if open_hint(c, part, depth + 1) { break true } } else { false },
+        _ => false,
+    }
+}
+// Whether an argument's value, or what it returns, comes from a call that
+// inferred its own type arguments.
+priv fn holds_open_call(c: Checker, n: Node) -> bool {
+    if c.open_calls.is_empty() || n.children.is_empty() { return false }
+    let last = n.children[n.children.len() - 1]
+    match n.kind {
+        .CallExpression | .NewExpression => c.open_calls.contains((c.file_index, n.span.end)) ||
+            (n.children[0].kind == .PropertyAccessExpression && holds_open_call(c, n.children[0].children[0]))
+        // The type arguments of a tag aren't inferred yet.
+        .TaggedTemplateExpression => true
+        .ParenthesizedExpression | .NonNullExpression | .SatisfiesExpression => holds_open_call(c, n.children[0])
+        .AwaitExpression | .SpreadElement | .SpreadAssignment | .PropertyAssignment => holds_open_call(c, last)
+        .ConditionalExpression => n.children.len() == 5 && (holds_open_call(c, n.children[2]) || holds_open_call(c, n.children[4]))
+        .BinaryExpression => n.children.len() == 3 && match n.children[1].kind {
+            .QuestionQuestionToken | .BarBarToken => holds_open_call(c, n.children[0]) || holds_open_call(c, last)
+            .AmpersandAmpersandToken | .CommaToken => holds_open_call(c, last)
+            _ => false
+        }
+        .ArrayLiteralExpression | .ObjectLiteralExpression => n.children.any(|child| holds_open_call(c, child))
+        .ArrowFunction | .FunctionExpression | .MethodDeclaration =>
+            if last.kind == .Block { returns_open_call(c, last) } else { n.kind == .ArrowFunction && holds_open_call(c, last) }
+        _ => false
+    }
+}
+
+priv fn returns_open_call(c: Checker, n: Node) -> bool {
+    if n.kind == .ReturnStatement { return !n.children.is_empty() && holds_open_call(c, n.children[0]) }
+    if !(n.kind is .Block | .IfStatement | .ForStatement | .ForOfStatement | .ForInStatement |
+        .WhileStatement | .DoStatement | .TryStatement | .CatchClause | .LabeledStatement |
+        .SwitchStatement | .CaseBlock | .CaseClause | .DefaultClause | .WithStatement) { return false }
+    n.children.any(|child| returns_open_call(c, child))
+}
+
+priv fn finish_call_arg_check(mut c: Checker, arg: Node, owner: u64, generic_count: u64, want: u64, got: u64, optional: bool, implicit: bool, overloaded: bool, mut env: Map<u64,u64>, mut argument_error: bool) {
+    // An inner generic call doesn't infer from the context a union gives it
+    // yet, so its type arguments can't be held against the constraint.
+    let open_call = arg.kind is .CallExpression | .NewExpression && extra_of(c, got).generic_origin != BAD
+    // An overload chosen before the argument's type was known may be the wrong
+    // one, so its constraint says nothing about the argument.
+    let guessed = overloaded && {
+        let hint = overload_arg_hint(mut c, arg, 0)
+        open_hint(c, hint)
+    }
+    if implicit && !open_call && !guessed { restrict_inferred_types(mut c, owner, generic_count, want, mut env, holds_open_call(c, arg)) }
     let param = substitute(mut c, want, env, 0)
     check_call_arg_assignment(mut c, arg, param, got, optional, mut argument_error)
     if implicit {
@@ -1112,16 +1342,8 @@ priv fn check_callback_escaping_generics(mut c: Checker, owner: u64, generic_cou
 priv fn check_inferred_param_constraint(mut c: Checker, owner: u64, generic_count: u64, want: u64,
     got: u64, arg: Node, mut env: Map<u64, u64>, mut argument_error: bool) {
     if !extra_of(c, owner).generics.contains(want) || type_at(c, want).base == BAD { return }
-    let bound = type_at(c, want).base
-    let ctx = env.clone()
-    for j in 0..generic_count {
-        let g = extra_of(c, owner).generics[j]
-        if !ctx.contains(g) && type_at(c, g).base != BAD { ctx.insert(g, type_at(c, g).base) }
-    }
-    let constraint = substitute(mut c, bound, ctx, 0)
-    if c.libraries_ready { request_for_relation(mut c, constraint, got) }
-    materialize_for_relation(mut c, constraint, got)
-    if !accepts_demand(mut c, constraint, got) {
+    let constraint = inferred_constraint(mut c, owner, generic_count, want, env)
+    if !meets_constraint(mut c, constraint, got) {
         // Failed inference falls back to the constraint. Keep the
         // diagnostic on the argument and avoid cascading result errors.
         if !argument_error {
@@ -1146,6 +1368,15 @@ priv fn check_call_rest_tuple_arity(mut c: Checker, n: Node, callee: Node, id: u
         let extra = Node { kind: .Identifier, start: n.children[first + max_args].start, span: n.children[n.children.len() - 1].span }
         problem(mut c, extra, 2554, "Expected $max_args arguments, but got $count.")
     }
+}
+
+priv fn record_open_call(mut c: Checker, n: Node, owner: u64, implicit: bool, result: u64) {
+    let key = (c.file_index, n.span.end)
+    let generics = extra_of(c, owner).generics.clone()
+    let cache: Map<u64, bool> = Map.new()
+    if implicit && !generics.is_empty() && (result == owner || mentions_any_generic(c, result, generics, mut cache)) {
+        let _ = c.open_calls.insert(key)
+    } else { let _ = c.open_calls.remove(key) }
 }
 
 priv fn check_call(mut c: Checker, n: Node, super_call: bool, expected: u64) -> u64 {
@@ -1208,7 +1439,10 @@ priv fn check_call(mut c: Checker, n: Node, super_call: bool, expected: u64) -> 
         infer_call_args(mut c, n, first)
         return BAD
     }
-    if type_at(c, id).form == .Union { return union_call(mut c, n, id, first, explicit) }
+    if type_at(c, id).form == .Union {
+        if explicit.is_empty() { let _ = c.open_calls.insert((c.file_index, n.span.end)) }
+        return union_call(mut c, n, id, first, explicit)
+    }
     let mixin_result = BAD
     if type_at(c, id).form == .Intersection {
         if resolve_intersection_callee(mut c, n, mut id, construct, super_call, first, mut mixin_result) is .Some(early) {
@@ -1227,12 +1461,15 @@ priv fn check_call(mut c: Checker, n: Node, super_call: bool, expected: u64) -> 
             return early
         }
     }
+    let overloaded = false
     if type_at(c, id).form == .Record && type_at(c, id).base != 0 {
+        overloaded = true
         id = select_signature(mut c, id, n, first, explicit.len(), expected)
     }
     if type_at(c, id).form != .Function {
         return check_non_callable(mut c, n, callee, mut id, first, explicit, construct, was_getter, result)
     }
+    if !is_class && !construct { id = own_signature(mut c, id) }
     // Retain IDs and scalar metadata across recursive inference. Arena
     // growth can move a signature but does not change its parameter slots.
     let owner = if is_class && result != BAD { result } else { id }
@@ -1246,6 +1483,7 @@ priv fn check_call(mut c: Checker, n: Node, super_call: bool, expected: u64) -> 
         problem(mut c, n, 2348, "Value is not callable. Did you mean to include 'new'?")
         return ANY
     }
+    record_open_call(mut c, n, owner, explicit.is_empty(), if result != BAD { result } else { output })
     let env: Map<u64,u64> = Map.new()
     for i in 0..std.num.min(explicit.len(), generic_count) { env.insert(extra_of(c, owner).generics[i], explicit[i]) }
     let sig_receiver = extra_of(c, id).receiver
@@ -1308,6 +1546,7 @@ priv fn check_call(mut c: Checker, n: Node, super_call: bool, expected: u64) -> 
             if type_flag(type_at(c, g), TF_CONST_PARAM) { break true }
         } else { false }
     let deferred_checks: Vec<(u64, u64, u64, bool, Vec<u64>)> = []
+    let given: Vec<(u64, u64)> = []
     for i in 0..count {
         let arg = n.children[i + first]
         let want = call_parameter_want(mut c, id, i, parameters, rest_parameter, env)
@@ -1315,6 +1554,7 @@ priv fn check_call(mut c: Checker, n: Node, super_call: bool, expected: u64) -> 
         if expected != BAD && generic_count != 0 && explicit.is_empty() {
             context = contextual_argument(mut c, arg, context, output, expected, owner)
         }
+        if explicit.is_empty() && generic_count > 1 && arg.kind == .ObjectLiteralExpression { context = open_constraint_context(mut c, context, owner, generic_count, env) }
         if promise && i == 0 && arg.kind is .FunctionExpression | .ArrowFunction {
             executor_context(mut c, context, promised)
         }
@@ -1337,7 +1577,7 @@ priv fn check_call(mut c: Checker, n: Node, super_call: bool, expected: u64) -> 
         }
         if implicit_tuple(c, got) { got = inferred_value(mut c, got) }
         let track_context_generics = !promise && explicit.is_empty() && generic_count > 0 && env.len() < generic_count &&
-            arg.kind is .ArrowFunction | .FunctionExpression
+            arg.kind is .ArrowFunction | .FunctionExpression | .ObjectLiteralExpression
         let prior_env_len = env.len()
         let prior_env_keys: Vec<u64> = []
         if track_context_generics && prior_env_len > 0 {
@@ -1363,8 +1603,9 @@ priv fn check_call(mut c: Checker, n: Node, super_call: bool, expected: u64) -> 
                     added.insert(g, v)
                 }
             }
-            if !added.is_empty() { got = substitute(mut c, got, added, 0) }
+            if !added.is_empty() && mentions_unbound_generic(c, got, gens, empty_env) { got = substitute(mut c, got, added, 0) }
         }
+        if !promise && explicit.is_empty() && env.len() < generic_count { given.push((want, got)) }
         let should_defer = !deferred_checks.is_empty() || (
             explicit.is_empty() && generic_count > 0 && env.len() < generic_count &&
             (i + 1 < count || (expected != BAD && arg.kind is .ObjectLiteralExpression | .ArrayLiteralExpression)) &&
@@ -1378,10 +1619,37 @@ priv fn check_call(mut c: Checker, n: Node, super_call: bool, expected: u64) -> 
             deferred_checks.push((i + first, want, got, optional, move had))
             continue
         }
-        finish_call_arg_check(mut c, arg, owner, generic_count, want, got, optional, explicit.is_empty(), mut env, mut argument_error)
+        finish_call_arg_check(mut c, arg, owner, generic_count, want, got, optional, explicit.is_empty(), overloaded, mut env, mut argument_error)
     }
     if rest_parameter && parameters > 0 {
         check_call_rest_tuple_arity(mut c, n, callee, id, first, count, required, parameters, env)
+    }
+    // No argument gave these a candidate, so what their unions left over does.
+    if !given.is_empty() && env.len() < generic_count {
+        let gens = extra_of(c, owner).generics.clone()
+        for pair in given {
+            if !mentions_unbound_generic(c, pair.0, gens, env) { continue }
+            let weak = env.clone()
+            infer_arguments_demand(mut c, pair.0, pair.1, gens, mut weak, true, true)
+            let none: Map<u64, u64> = Map.new()
+            for g in gens {
+                // A callback's context can hold the parameter itself.
+                let ty = weak.lookup(g) ?? { continue }
+                if env.contains(g) || mentions_unbound_generic(c, ty, gens, none) { continue }
+                // A member that breaks the constraint gives way to it, before
+                // a default or the call's context is considered.
+                let bound = if type_at(c, g).base == BAD { BAD } else { inferred_constraint(mut c, owner, generic_count, g, env) }
+                if bound == BAD || meets_constraint(mut c, bound, ty) { env.insert(g, ty) }
+                else if breaks_constraint(mut c, g, bound, ty) { env.insert(g, bound) }
+            }
+        }
+    }
+    // Without strictNullChecks an inferred null or undefined widens to any.
+    if !c.options.strict_nulls && explicit.is_empty() && !promise {
+        for i in 0..generic_count {
+            let g = extra_of(c, owner).generics[i]
+            if env.lookup(g) is .Some(ty) && nullable(underlying(c, ty)) { env.insert(g, ANY) }
+        }
     }
     if expected != BAD && explicit.is_empty() && generic_count > 0 && env.len() < generic_count {
         let ret_ty = if result != BAD { result } else { output }
@@ -1401,13 +1669,20 @@ priv fn check_call(mut c: Checker, n: Node, super_call: bool, expected: u64) -> 
                 if resolved != val { env.insert(g, resolved) }
             }
         }
+        // A callback sees the constraint in place of a candidate that breaks it,
+        // whichever argument gave the candidate.
+        for item in deferred_checks {
+            if !explicit.is_empty() || !gens.contains(item.1) || type_at(c, item.1).base == BAD { continue }
+            let constraint = inferred_constraint(mut c, owner, generic_count, item.1, env)
+            if breaks_constraint(mut c, item.1, constraint, item.2) { env.insert(item.1, constraint) }
+        }
         for item in deferred_checks {
             let added: Map<u64,u64> = Map.new()
             for g in gens {
                 if !item.4.contains(g) && env.lookup(g) is .Some(v) { added.insert(g, v) }
             }
             let actual = if !added.is_empty() { substitute(mut c, item.2, added, 0) } else { item.2 }
-            finish_call_arg_check(mut c, n.children[item.0], owner, generic_count, item.1, actual, item.3, explicit.is_empty(), mut env, mut argument_error)
+            finish_call_arg_check(mut c, n.children[item.0], owner, generic_count, item.1, actual, item.3, explicit.is_empty(), overloaded, mut env, mut argument_error)
         }
     }
     if predicate != BAD || type_flag(type_at(c, id), TF_ASSERTS_PREDICATE) {
@@ -1484,21 +1759,12 @@ priv fn unwrap_nullable_single(c: Checker, ty: u64) -> u64 {
     if single != BAD { single } else { u }
 }
 
-priv fn infer_call_argument(mut c: Checker, param: u64, actual: u64, generics: Vec<u64>,
-    mut env: Map<u64,u64>, widening: bool) {
-    if c.libraries_ready { request_for_relation(mut c, param, actual) }
-    let s_param = unwrap_nullable_single(c, param)
-    let s_actual = unwrap_nullable_single(c, actual)
-    if !generics.contains(param) {
-        let po = extra_of(c, s_param).generic_origin
-        let ao = extra_of(c, s_actual).generic_origin
-        if po == BAD || po != ao {
-            ensure_shell_bases(mut c, s_actual)
-        }
-    }
+// Reads the members that inference between two instantiations compares.
+priv fn fill_inference_pair(mut c: Checker, s_param: u64, s_actual: u64) {
+    let po = extra_of(c, s_param).generic_origin
+    let ao = extra_of(c, s_actual).generic_origin
+    if po == BAD || po != ao { ensure_shell_bases(mut c, s_actual) }
     if (type_flag(type_at(c, s_actual), TF_IS_SHELL) || type_flag(type_at(c, s_param), TF_IS_SHELL)) && type_at(c, s_param).form == .Record && type_at(c, s_actual).form == .Record {
-        let po = extra_of(c, s_param).generic_origin
-        let ao = extra_of(c, s_actual).generic_origin
         let actual_derived = po != BAD && (derived_from(c, s_actual, po, 0) || (ao != BAD && derived_from(c, ao, po, 0)))
         if po == BAD || (po != ao && type_at(c, po).fields.len() <= 16 && !actual_derived) {
             if type_flag(type_at(c, s_param), TF_IS_SHELL) { materialize_shell(mut c, s_param) }
@@ -1512,6 +1778,34 @@ priv fn infer_call_argument(mut c: Checker, param: u64, actual: u64, generics: V
             }
         }
     }
+}
+
+// Inference also compares each pair of union members, and what callbacks return.
+priv fn fill_inference_members(mut c: Checker, param: u64, actual: u64, generics: Vec<u64>, depth: u64 = 0) {
+    if depth > 4 || param == BAD || actual == BAD || generics.contains(param) { return }
+    let s_param = unwrap_nullable_single(c, param)
+    let s_actual = unwrap_nullable_single(c, actual)
+    if type_at(c, s_param).form == .Function && type_at(c, s_actual).form == .Function {
+        fill_inference_members(mut c, type_at(c, s_param).base, type_at(c, s_actual).base, generics, depth + 1)
+        return
+    }
+    fill_inference_pair(mut c, s_param, s_actual)
+    if type_at(c, s_param).form != .Union { return }
+    let sources: Vec<u64> = if type_at(c, s_actual).form == .Union { type_at(c, s_actual).parts.clone() } else { [s_actual] }
+    for target in type_at(c, s_param).parts.clone() {
+        let t = identity_type(c, target)
+        if type_at(c, t).form != .Record { continue }
+        for source in sources {
+            let s = identity_type(c, source)
+            if type_at(c, s).form == .Record { fill_inference_pair(mut c, t, s) }
+        }
+    }
+}
+
+priv fn infer_call_argument(mut c: Checker, param: u64, actual: u64, generics: Vec<u64>,
+    mut env: Map<u64,u64>, widening: bool) {
+    if c.libraries_ready { request_for_relation(mut c, param, actual) }
+    fill_inference_members(mut c, param, actual, generics)
     let u_actual = identity_type(c, actual)
     let u_param = identity_type(c, param)
     let same_origin = extra_of(c, param).generic_origin != BAD &&
@@ -1546,12 +1840,62 @@ priv fn infer_call_argument(mut c: Checker, param: u64, actual: u64, generics: V
 
 priv const INFER_PAIR_BUDGET: u64 = 4096
 
-priv fn infer_arguments(c: Checker, param: u64, actual: u64, generics: Vec<u64>,
-    mut env: Map<u64,u64>, widening: bool, depth: u64) {
-    let seen: Map<(u64,u64),u64> = Map.new()
-    let has_generic: Map<u64,bool> = Map.new()
-    let budget = INFER_PAIR_BUDGET
-    infer_pair(c, mut seen, mut has_generic, mut budget, param, actual, generics, mut env, widening, depth)
+priv struct InferenceState {
+    seen: Map<(u64,u64),u64>
+    has_generic: Map<u64,bool>
+    budget: u64
+    // Candidates bound so far, including repeats for a bound parameter.
+    inferences: u64
+    // Parameters whose candidate is a union of several source types. The
+    // walk cannot build types, so the union is made when it finishes.
+    unions: Vec<(u64,Vec<u64>)>
+    // Target members left over when every source member matched another one.
+    // They only count for a parameter with no other candidate.
+    leftovers: Vec<(u64,u64)>
+    rests: Vec<(u64,u64)>
+    literals: Vec<(u64,u64)>
+    parameters: u64
+    // How many mapped templates the walk is inside.
+    templates: u64
+}
+
+priv fn infer_arguments(mut c: Checker, param: u64, actual: u64, generics: Vec<u64>,
+    mut env: Map<u64,u64>, widening: bool, depth: u64, single: bool = false) {
+    let state = InferenceState { seen: Map.new(), has_generic: Map.new(), budget: INFER_PAIR_BUDGET, inferences: 0, unions: [], leftovers: [], rests: [], literals: [], parameters: 0, templates: 0 }
+    infer_pair(c, mut state, param, actual, generics, mut env, widening, depth)
+    for pair in std.mem.take(mut state.rests) {
+        infer_rest_tuple(mut c, pair.0, pair.1, generics, mut env)
+        // A generic callback's own parameters mean nothing outside it, so
+        // their constraints stand in for them, as in getBaseSignature.
+        let own = extra_of(c, underlying(c, pair.1)).generics.clone()
+        if own.is_empty() { continue }
+        let bases: Map<u64,u64> = Map.new()
+        for g in own { bases.insert(g, if type_at(c, g).base == BAD { UNKNOWN } else { type_at(c, g).base }) }
+        for g in generics {
+            if env.lookup(g) is .Some(bound) { env.insert(g, substitute(mut c, bound, bases, 0)) }
+        }
+    }
+    for entry in state.unions {
+        let joined = union_of(mut c, entry.1)
+        let bound = env.lookup(entry.0) ?? NEVER
+        if bound != NEVER && literal_kind(c, bound) != BAD && literal_kind(c, bound) == literal_kind(c, joined) {
+            joined = union_of(mut c, [bound, joined])
+        }
+        if bound == NEVER || (!accepts(c, bound, joined) && accepts(c, joined, bound)) { env.insert(entry.0, joined) }
+    }
+    for entry in state.literals {
+        if env.lookup(entry.0) is .Some(bound) {
+            let joined = union_of(mut c, [bound, entry.1])
+            env.insert(entry.0, joined)
+        }
+    }
+    // A call has other arguments that can still give a better candidate.
+    if !single { return }
+    for pair in std.mem.take(mut state.leftovers) {
+        let weak: Map<u64,u64> = Map.new()
+        infer_pair(c, mut state, pair.0, pair.1, generics, mut weak, widening, depth)
+        for g in generics { if weak.lookup(g) is .Some(ty) && !env.contains(g) { env.insert(g, ty) } }
+    }
 }
 
 priv fn mentions_generic_in_args(c: Checker, ty: u64, args: Vec<u64>, generics: Vec<u64>,
@@ -1625,73 +1969,181 @@ priv fn mentions_any_generic(c: Checker, ty: u64, generics: Vec<u64>, mut cache:
 
 priv fn bind_inferred_generic(c: Checker, target: u64, actual: u64, widening: bool, respect_const: bool, mut env: Map<u64, u64>) {
     if env.lookup(target) is .Some(existing) && !(existing == NEVER && actual != NEVER) { return }
+    env.insert(target, inference_candidate(c, target, actual, widening, respect_const))
+}
+
+priv fn keeps_literals(c: Checker, target: u64) -> bool {
+    let constraint = type_at(c, target).base
+    if constraint == BAD { return false }
+    let id = underlying(c, constraint)
+    type_at(c, id).form == .Union || can_be_primitive(c, id)
+}
+
+// Whether a constraint allows a primitive value: literals inferred for its type
+// parameter then keep their types. A type that is still computed counts by the
+// parts its result comes from.
+priv fn can_be_primitive(c: Checker, constraint: u64, depth: u64 = 0) -> bool {
+    let id = identity_type(c, constraint)
+    if id is BOOLEAN | NUMBER | STRING | BIGINT | SYMBOL { return true }
+    if id <= OBJECT || depth > 8 { return false }
+    let t = type_at(c, id)
+    match t.form {
+        .Literal | .KeySet | .Template | .Uppercase | .Lowercase | .Capitalize | .Uncapitalize | .Enum => true
+        .Union | .Intersection => t.parts.any(|part| can_be_primitive(c, part, depth + 1))
+        .Conditional => t.parts.len() == 4 &&
+            (can_be_primitive(c, t.parts[2], depth + 1) || can_be_primitive(c, t.parts[3], depth + 1))
+        .Parameter => can_be_primitive(c, t.base, depth + 1)
+        .Exclude | .Extract => can_be_primitive(c, t.base, depth + 1) || t.parts.any(|part| can_be_primitive(c, part, depth + 1))
+        _ => false
+    }
+}
+// The primitive type of a literal, or of every literal in a union. The union
+// can also hold null and undefined.
+priv fn literal_kind(c: Checker, id: u64) -> u64 {
+    let t = type_at(c, underlying(c, id))
+    if t.form == .Literal { return if extra_of(c, id).enum_owner == BAD { t.base } else { BAD } }
+    if t.form != .Union { return BAD }
+    let kind = BAD
+    for part in t.parts {
+        if nullable(underlying(c, part)) { continue }
+        let own = if type_at(c, underlying(c, part)).form == .Literal { literal_kind(c, part) } else { BAD }
+        if own == BAD || (kind != BAD && own != kind) { return BAD }
+        kind = own
+    }
+    kind
+}
+// A literal, or a union of them, that later literals of its primitive type can
+// still join. Without a primitive constraint, a single one is already widened.
+priv fn open_literal(c: Checker, state: InferenceState, target: u64, bound: u64) -> bool {
+    if literal_kind(c, bound) == BAD { return false }
+    if keeps_literals(c, target) || type_at(c, underlying(c, bound)).form == .Union { return true }
+    for entry in state.unions { if entry.0 == target { break true } } else { false }
+}
+// Upstream keeps every candidate and getCommonSupertype joins literals of one
+// primitive type. Later candidates join the first one here in the same way.
+priv fn joins_literal(c: Checker, state: InferenceState, target: u64, actual: u64, env: Map<u64, u64>) -> bool {
+    if state.parameters > 0 { return false }
+    let .Some(bound) = env.lookup(target) else { return false }
+    if !open_literal(c, state, target, bound) || accepts(c, bound, actual) { return false }
+    let kind = literal_kind(c, bound)
+    kind == actual || kind == literal_kind(c, actual)
+}
+priv fn inference_candidate(c: Checker, target: u64, actual: u64, widening: bool, respect_const: bool) -> u64 {
     let constraint = type_at(c, target).base
     let cu = if constraint != BAD { underlying(c, constraint) } else { BAD }
     let keep_literal = respect_const && type_flag(type_at(c, target), TF_CONST_PARAM)
-    let preserve = keep_literal || cu == STRING || (cu != BAD && type_at(c, cu).form is .Union | .Literal | .KeySet | .Template)
+    let preserve = keep_literal || keeps_literals(c, target)
     let candidate = if widening && !preserve && type_flag(type_at(c, actual), TF_FRESH) { widen(c, actual) } else { actual }
-    env.insert(target, if cu != BAD && type_at(c, cu).form == .Literal && !accepts(c, cu, candidate) { cu } else { candidate })
+    if cu != BAD && type_at(c, cu).form == .Literal && !accepts(c, cu, candidate) { cu } else { candidate }
 }
 
-priv fn infer_union_pair(c: Checker, mut seen: Map<(u64, u64), u64>, mut has_generic: Map<u64, bool>, mut budget: u64,
-    a: Type, b: Type, actual: u64, generics: Vec<u64>, mut env: Map<u64, u64>, widening: bool, depth: u64) {
-    let a_non_null: Vec<u64> = [p for p in a.parts if !nullable(underlying(c, p))]
-    if a_non_null.len() == 1 {
-        if b.form == .Union {
-            let b_non_null: Vec<u64> = [p for p in b.parts if !nullable(underlying(c, p))]
-            if b_non_null.len() == 1 {
-                infer_pair(c, mut seen, mut has_generic, mut budget, a_non_null[0], b_non_null[0], generics, mut env, widening, depth + 1)
-            }
-        } else if !nullable(underlying(c, actual)) {
-            infer_pair(c, mut seen, mut has_generic, mut budget, a_non_null[0], actual, generics, mut env, widening, depth + 1)
-        }
+// How deeply type arguments nest: string[][] is deeper than string[].
+priv fn argument_depth(c: Checker, id: u64, limit: u64 = 3) -> u64 {
+    if limit == 0 { return 0 }
+    let t = type_at(c, id)
+    if t.form == .Array { return 1 + argument_depth(c, t.base, limit - 1) }
+    let deepest: u64 = 0
+    for arg in extra_of(c, id).arguments { deepest = std.num.max(deepest, 1 + argument_depth(c, arg, limit - 1)) }
+    deepest
+}
+
+priv fn identical_member(c: Checker, target: u64, source: u64) -> bool {
+    let t = underlying(c, target)
+    let s = underlying(c, source)
+    // Aliases from a file that is not prepared yet have no type to compare.
+    if t == BAD || s == BAD { return target == source }
+    if same_type(c, t, s) { return true }
+    (t == STRING || t == NUMBER) && type_at(c, s).form == .Literal && type_at(c, s).base == t
+}
+
+// Instantiations of the same generic type or of the same alias.
+priv fn closely_matched_member(c: Checker, target: u64, source: u64) -> bool {
+    let origin = extra_of(c, target).generic_origin
+    if origin != BAD && origin == extra_of(c, source).generic_origin { return true }
+    let t = underlying(c, target)
+    let s = underlying(c, source)
+    if type_at(c, t).form == .Array { return type_at(c, s).form == .Array }
+    let shape = extra_of(c, t).generic_origin
+    shape != BAD && shape == extra_of(c, s).generic_origin
+}
+
+// The members of a union, with those of the unions that its aliases name.
+// An alias with type arguments is kept unless `instances` is set.
+priv fn union_members(c: Checker, parts: Vec<u64>, instances: bool, depth: u64 = 0) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for part in parts {
+        let t = type_at(c, underlying(c, part))
+        if t.form == .Union && depth < 8 && (instances || extra_of(c, part).generic_origin == BAD) {
+            for inner in union_members(c, t.parts.clone(), instances, depth + 1) { out.push(inner) }
+        } else { out.push(part) }
+    }
+    out
+}
+
+// Members that match exactly, then members that instantiate the same generic
+// type, only infer to each other. What is left of the source goes to the other
+// target members, and a bare type parameter gets the parts they did not use.
+priv fn infer_union_pair(c: Checker, mut state: InferenceState,
+    members: Vec<u64>, b: Type, actual: u64, generics: Vec<u64>, mut env: Map<u64, u64>, widening: bool, depth: u64) {
+    // A source member made of a parameter being inferred says nothing about it.
+    let given: Vec<u64> = if b.form == .Union { b.parts.clone() } else { [actual] }
+    let all: Vec<u64> = [s for s in given if !generics.contains(s) &&
+        (for g in extra_of(c, s).arguments { if generics.contains(g) { break false } } else { true })]
+    if all.is_empty() { return }
+    let expanded = union_members(c, members, false)
+    let named: Vec<u64> = [t for t in expanded if !mentions_any_generic(c, t, generics, mut state.has_generic)]
+    let targets: Vec<u64> = [t for t in expanded if !named.contains(t)]
+    let fixed = union_members(c, named, true)
+    let rest: Vec<u64> = [s for s in all if (for t in fixed { if identical_member(c, t, s) { break false } } else { true })]
+    if rest.is_empty() {
+        for t in targets { state.leftovers.push((t, actual)) }
         return
     }
-    if a_non_null.len() <= 1 { return }
-    let b_parts: Vec<u64> = if b.form == .Union { b.parts.clone() } else { [actual] }
-    let b_non_null: Vec<u64> = [bp for bp in b_parts if !nullable(underlying(c, bp))]
-    for ap in a_non_null {
-        if generics.contains(ap) || !mentions_any_generic(c, ap, generics, mut has_generic) { continue }
-        for bp in b_non_null {
-            if ap == bp || (seen.lookup((ap, bp)) ?? 13) <= depth + 1 || conflicting_pair(c, ap, bp) { continue }
-            infer_pair(c, mut seen, mut has_generic, mut budget, ap, bp, generics, mut env, widening, depth + 1)
+    let close: Vec<u64> = [t for t in targets if !generics.contains(t) &&
+        (for s in rest { if closely_matched_member(c, t, s) { break true } } else { false })]
+    close.sort_by_key { t => 4 - argument_depth(c, t) }
+    for t in close {
+        for s in rest {
+            if closely_matched_member(c, t, s) { infer_pair(c, mut state, t, s, generics, mut env, widening, depth + 1) }
         }
     }
-    for ap in a_non_null {
-        if !generics.contains(ap) || env.contains(ap) { continue }
-        let bare: Vec<u64> = []
-        for bp in b_parts {
-            let bu = underlying(c, bp)
-            if nullable(bu) { continue }
-            let matched_struct = for other in a_non_null {
-                if generics.contains(other) { continue }
-                let ou = underlying(c, other)
-                if same_type(c, ou, bu) ||
-                    (extra_of(c, ou).generic_origin != BAD && extra_of(c, ou).generic_origin == extra_of(c, bu).generic_origin) ||
-                    (!mentions_any_generic(c, ou, generics, mut has_generic) && accepts(c, ou, bu)) {
-                    break true
-                }
-            } else { false }
-            if !matched_struct { bare.push(bp) }
+    let sources: Vec<u64> = [s for s in rest if (for t in close { if closely_matched_member(c, t, s) { break false } } else { true })]
+    let unused: Vec<u64> = sources.clone()
+    let bare: Vec<u64> = []
+    for t in targets {
+        if close.contains(t) { continue }
+        if generics.contains(t) { bare.push(t); continue }
+        for s in sources {
+            if conflicting_pair(c, t, s) { continue }
+            let before = state.inferences
+            infer_pair(c, mut state, t, s, generics, mut env, widening, depth + 1)
+            if state.inferences > before { unused = [u for u in unused if u != s] }
         }
-        if !bare.is_empty() {
-            let chosen = bare[0]
-            if bare.len() > 1 {
-                let bound = type_at(c, ap).base
-                if bound != BAD {
-                    for cand in bare {
-                        if accepts(c, bound, cand) { chosen = cand; break }
-                    }
-                }
-            }
-            infer_pair(c, mut seen, mut has_generic, mut budget, ap, chosen, generics, mut env, widening, depth + 1)
-        } else if c.options.strict_nulls && b_parts.len() == 1 && underlying(c, b_parts[0]) == UNDEFINED && !a.parts.contains(UNDEFINED) {
-            infer_pair(c, mut seen, mut has_generic, mut budget, ap, UNDEFINED, generics, mut env, widening, depth + 1)
+    }
+    if bare.len() > 1 { unused = sources.clone() }
+    if !c.options.strict_nulls && unused.len() > 1 { unused = [s for s in unused if !nullable(underlying(c, s))] }
+    if unused.is_empty() { return }
+    // A parameter that another member bound still gains null and undefined.
+    let empty: Vec<u64> = [s for s in unused if nullable(underlying(c, s))]
+    for t in bare {
+        if c.options.strict_nulls && empty.len() == unused.len() && env.lookup(t) is .Some(bound) && bound != NEVER {
+            let parts: Vec<u64> = [bound]
+            for s in empty { parts.push(s) }
+            state.unions.push((t, move parts))
+            continue
         }
+        if unused.len() == 1 {
+            infer_pair(c, mut state, t, unused[0], generics, mut env, widening, depth + 1)
+            continue
+        }
+        state.inferences += 1
+        let parts: Vec<u64> = [inference_candidate(c, t, s, widening, true) for s in unused]
+        if (env.lookup(t) ?? NEVER) == NEVER { env.insert(t, parts[0]) }
+        state.unions.push((t, move parts))
     }
 }
 
-priv fn infer_record_pair(c: Checker, mut seen: Map<(u64, u64), u64>, mut has_generic: Map<u64, bool>, mut budget: u64,
+priv fn infer_record_pair(c: Checker, mut state: InferenceState,
     a: Type, b: Type, actual: u64, generics: Vec<u64>, mut env: Map<u64, u64>, depth: u64) {
     let call_idx: u64 = 0
     let ctor_idx: u64 = 0
@@ -1715,7 +2167,7 @@ priv fn infer_record_pair(c: Checker, mut seen: Map<(u64, u64), u64>, mut has_ge
                     found
                 } else { BAD }
             if target_sig != BAD {
-                infer_pair(c, mut seen, mut has_generic, mut budget, f.ty, target_sig, generics, mut env, true, depth + 1)
+                infer_pair(c, mut state, f.ty, target_sig, generics, mut env, true, depth + 1)
             }
             continue
         }
@@ -1732,47 +2184,63 @@ priv fn infer_record_pair(c: Checker, mut seen: Map<(u64, u64), u64>, mut has_ge
             }
             if count > 0 {
                 let inferred_ty = if count > 1 && domains == 0 { NEVER } else { found_ty }
-                infer_pair(c, mut seen, mut has_generic, mut budget, f.ty, inferred_ty, generics, mut env, true, depth + 1)
+                infer_pair(c, mut state, f.ty, inferred_ty, generics, mut env, true, depth + 1)
             }
             continue
         }
         let field = field_of(c, actual, f.name)
         if field.is_none() && f.name == "[number]" { field = field_of(c, actual, "[string]") }
         if field is .Some(other) {
-            infer_pair(c, mut seen, mut has_generic, mut budget, f.ty, other.ty, generics, mut env, true, depth + 1)
+            let source = type_at(c, underlying(c, other.ty))
+            let given_undefined = underlying(c, other.ty) == UNDEFINED || (source.form == .Union && source.parts.contains(UNDEFINED))
+            if f.optional && c.options.strict_nulls && given_undefined {
+                // The property's own undefined takes the source's, so the parameter doesn't.
+                let target = type_at(c, underlying(c, f.ty))
+                let members: Vec<u64> = if target.form == .Union { target.parts.clone() } else { [f.ty] }
+                if !members.contains(UNDEFINED) { members.push(UNDEFINED) }
+                infer_union_pair(c, mut state, members, source, other.ty, generics, mut env, true, depth + 1)
+                continue
+            }
+            infer_pair(c, mut state, f.ty, other.ty, generics, mut env, true, depth + 1)
         }
     }
 }
 
-priv fn infer_pair(c: Checker, mut seen: Map<(u64,u64),u64>, mut has_generic: Map<u64,bool>, mut budget: u64, param: u64, actual: u64, generics: Vec<u64>,
+priv fn infer_pair(c: Checker, mut state: InferenceState, param: u64, actual: u64, generics: Vec<u64>,
     mut env: Map<u64,u64>, widening: bool, depth: u64) {
-    if depth > 12 || budget == 0 || param == BAD || actual == BAD || param == actual { return }
-    budget -= 1
+    if depth > 12 || state.budget == 0 || param == BAD || actual == BAD || param == actual { return }
+    state.budget -= 1
     if env.len() >= generics.len() {
         let done = for g in generics {
-            if !(env.lookup(g) is .Some(v) && v != NEVER) { break false }
+            let .Some(v) = env.lookup(g) else { break false }
+            if v == NEVER { break false }
+            if state.parameters == 0 && open_literal(c, state, g, v) { break false }
         } else { true }
         if done { return }
     }
     if type_at(c, param).form == .Alias && type_at(c, param).name.starts_with("NoInfer<") { return }
     if generics.contains(param) && param != actual {
+        state.inferences += 1
+        if joins_literal(c, state, param, actual, env) { state.literals.push((param, actual)) }
         bind_inferred_generic(c, param, actual, widening, true, mut env)
         return
     }
-    if !mentions_any_generic(c, param, generics, mut has_generic) { return }
-    if (seen.lookup((param, actual)) ?? 13) <= depth { return }
-    seen.insert((param, actual), depth)
+    if !mentions_any_generic(c, param, generics, mut state.has_generic) { return }
+    if (state.seen.lookup((param, actual)) ?? 13) <= depth { return }
+    state.seen.insert((param, actual), depth)
     let raw_ae = extra_of(c, param)
     let raw_be = extra_of(c, actual)
     if raw_ae.generic_origin != BAD && raw_ae.generic_origin == raw_be.generic_origin {
         for i in 0..std.num.min(raw_ae.arguments.len(), raw_be.arguments.len()) {
-            infer_pair(c, mut seen, mut has_generic, mut budget, raw_ae.arguments[i], raw_be.arguments[i], generics, mut env, widening, depth + 1)
+            infer_pair(c, mut state, raw_ae.arguments[i], raw_be.arguments[i], generics, mut env, widening, depth + 1)
         }
         return
     }
     let a_id = underlying(c, param)
     let b_id = underlying(c, actual)
     if generics.contains(a_id) && a_id != actual {
+        state.inferences += 1
+        if joins_literal(c, state, a_id, actual, env) { state.literals.push((a_id, actual)) }
         bind_inferred_generic(c, a_id, actual, widening, false, mut env)
         return
     }
@@ -1782,7 +2250,7 @@ priv fn infer_pair(c: Checker, mut seen: Map<(u64,u64),u64>, mut has_generic: Ma
     let be = type_extra(c, b)
     if ae.generic_origin != BAD && ae.generic_origin == be.generic_origin {
         for i in 0..std.num.min(ae.arguments.len(), be.arguments.len()) {
-            infer_pair(c, mut seen, mut has_generic, mut budget, ae.arguments[i], be.arguments[i], generics, mut env, widening, depth + 1)
+            infer_pair(c, mut state, ae.arguments[i], be.arguments[i], generics, mut env, widening, depth + 1)
         }
         return
     }
@@ -1790,7 +2258,7 @@ priv fn infer_pair(c: Checker, mut seen: Map<(u64,u64),u64>, mut has_generic: Ma
         for base_id in be.bases {
             let bu = underlying(c, base_id)
             if extra_of(c, bu).generic_origin == ae.generic_origin {
-                infer_pair(c, mut seen, mut has_generic, mut budget, param, bu, generics, mut env, widening, depth + 1)
+                infer_pair(c, mut state, param, bu, generics, mut env, widening, depth + 1)
                 return
             }
         }
@@ -1799,31 +2267,31 @@ priv fn infer_pair(c: Checker, mut seen: Map<(u64,u64),u64>, mut has_generic: Ma
         let oname = type_at(c, ae.generic_origin).name
         if oname == "Iterable" || oname == "ArrayLike" || oname == "ConcatArray" {
             if b.form == .Array {
-                infer_pair(c, mut seen, mut has_generic, mut budget, ae.arguments[0], b.base, generics, mut env, true, depth + 1)
+                infer_pair(c, mut state, ae.arguments[0], b.base, generics, mut env, true, depth + 1)
             } else {
                 for i in 0..b.parts.len() {
-                    infer_pair(c, mut seen, mut has_generic, mut budget, ae.arguments[0], tuple_part(c, b, i), generics, mut env, true, depth + 1)
+                    infer_pair(c, mut state, ae.arguments[0], tuple_part(c, b, i), generics, mut env, true, depth + 1)
                 }
             }
             return
         }
     }
     if a.form == .Union {
-        infer_union_pair(c, mut seen, mut has_generic, mut budget, a, b, actual, generics, mut env, widening, depth)
+        infer_union_pair(c, mut state, a.parts, b, actual, generics, mut env, widening, depth)
     } else if a.form == .Intersection {
         let has_non_null = for p in a.parts { if is_non_null_marker(c, p) { break true } } else { false }
         for part in a.parts {
             if has_non_null && generics.contains(underlying(c, part)) { continue }
-            infer_pair(c, mut seen, mut has_generic, mut budget, part, actual, generics, mut env, widening, depth + 1)
+            infer_pair(c, mut state, part, actual, generics, mut env, widening, depth + 1)
         }
     } else if is_mapping(a.form) && b.form == a.form {
-        infer_pair(c, mut seen, mut has_generic, mut budget, a.base, b.base, generics, mut env, false, depth + 1)
+        infer_pair(c, mut state, a.base, b.base, generics, mut env, false, depth + 1)
     } else if a.form == .Template && b.form == .Template && a.parts.len() == b.parts.len() {
         for i in 0..a.parts.len() {
             if i % 2 == 0 && !same_type(c, a.parts[i], b.parts[i]) { return }
         }
         for i in 0..a.parts.len() {
-            if i % 2 != 0 { infer_pair(c, mut seen, mut has_generic, mut budget, a.parts[i], b.parts[i], generics, mut env, false, depth + 1) }
+            if i % 2 != 0 { infer_pair(c, mut state, a.parts[i], b.parts[i], generics, mut env, false, depth + 1) }
         }
     } else if a.form == .Tuple && b.form == .Tuple {
         let rest_pos = a.parts.len()
@@ -1833,18 +2301,18 @@ priv fn infer_pair(c: Checker, mut seen: Map<(u64,u64),u64>, mut has_generic: Ma
             }
         }
         for i in 0..std.num.min(rest_pos, b.parts.len()) {
-            infer_pair(c, mut seen, mut has_generic, mut budget, a.parts[i], b.parts[i], generics, mut env, false, depth + 1)
+            infer_pair(c, mut state, a.parts[i], b.parts[i], generics, mut env, false, depth + 1)
         }
         if rest_pos < a.parts.len() {
             let suffix = a.parts.len() - rest_pos - 1
             if suffix > 0 && b.parts.len() >= rest_pos + suffix {
                 for j in 0..suffix {
-                    infer_pair(c, mut seen, mut has_generic, mut budget, a.parts[rest_pos + 1 + j], b.parts[b.parts.len() - suffix + j], generics, mut env, false, depth + 1)
+                    infer_pair(c, mut state, a.parts[rest_pos + 1 + j], b.parts[b.parts.len() - suffix + j], generics, mut env, false, depth + 1)
                 }
             }
         }
     } else if a.form == .Array && b.form == .Array {
-        infer_pair(c, mut seen, mut has_generic, mut budget, a.base, b.base, generics, mut env, true, depth + 1)
+        infer_pair(c, mut state, a.base, b.base, generics, mut env, true, depth + 1)
     } else if a.form == .Array && b.form == .Tuple && !b.parts.is_empty() {
         let uniform = BAD
         let ok = for part in b.parts {
@@ -1854,34 +2322,58 @@ priv fn infer_pair(c: Checker, mut seen: Map<(u64,u64),u64>, mut has_generic: Ma
             else if uniform != w { break false }
         } else { true }
         if ok && uniform != BAD {
-            infer_pair(c, mut seen, mut has_generic, mut budget, a.base, uniform, generics, mut env, true, depth + 1)
+            infer_pair(c, mut state, a.base, uniform, generics, mut env, true, depth + 1)
         }
     } else if a.form == .Function && b.form == .Function {
         if !a.rest && !be.generics.is_empty() && required_args(b) > a.parameters.len() && !b.construct { return }
         if ae.receiver != BAD && be.receiver != BAD {
-            infer_pair(c, mut seen, mut has_generic, mut budget, ae.receiver, be.receiver, generics, mut env, false, depth + 1)
+            infer_pair(c, mut state, ae.receiver, be.receiver, generics, mut env, false, depth + 1)
         }
+        // A bare rest parameter stands for the list of the remaining parameters.
+        let bare = a.rest && !a.parameters.is_empty() && generics.contains(a.parameters[a.parameters.len() - 1].ty)
+        let listed = bare && !b.rest
+        if listed { state.rests.push((a_id, b_id)) }
+        let single_count = if listed { a.parameters.len() - 1 } else { a.parameters.len() }
+        state.parameters += 1
         // A rest parameter that is a tuple gives one type per position.
         let spread = !b.parameters.is_empty() && b.rest &&
             type_at(c, underlying(c, b.parameters[b.parameters.len() - 1].ty)).form == .Tuple
-        let listed = a.rest && !a.parameters.is_empty() && generics.contains(a.parameters[a.parameters.len() - 1].ty)
-        for i in 0..(if spread { a.parameters.len() } else { std.num.min(a.parameters.len(), b.parameters.len()) }) {
-            if !spread || (listed && i + 1 == a.parameters.len()) {
-                if i < b.parameters.len() { infer_pair(c, mut seen, mut has_generic, mut budget, a.parameters[i].ty, b.parameters[i].ty, generics, mut env, false, depth + 1) }
+        for i in 0..(if spread { single_count } else { std.num.min(single_count, b.parameters.len()) }) {
+            if !spread || (bare && i + 1 == a.parameters.len()) {
+                if i < b.parameters.len() { infer_pair(c, mut state, a.parameters[i].ty, b.parameters[i].ty, generics, mut env, false, depth + 1) }
                 continue
             }
             let .Some(want) = argument_slot(c, a, i) else { break }
             let .Some(given) = argument_slot(c, b, i) else { break }
-            infer_pair(c, mut seen, mut has_generic, mut budget, want.ty, given.ty, generics, mut env, false, depth + 1)
+            infer_pair(c, mut state, want.ty, given.ty, generics, mut env, false, depth + 1)
         }
+        state.parameters -= 1
         if ae.predicate != BAD && be.predicate != BAD {
-            infer_pair(c, mut seen, mut has_generic, mut budget, ae.predicate, be.predicate, generics, mut env, true, depth + 1)
+            infer_pair(c, mut state, ae.predicate, be.predicate, generics, mut env, true, depth + 1)
         }
-        infer_pair(c, mut seen, mut has_generic, mut budget, a.base, b.base, generics, mut env, true, depth + 1)
+        // A callback widens a single literal result, never a union of them.
+        let single = type_at(c, underlying(c, b.base)).form != .Union
+        infer_pair(c, mut state, a.base, b.base, generics, mut env, single, depth + 1)
     } else if a.form == .Mapped && ae.mapped_source != BAD {
-        infer_pair(c, mut seen, mut has_generic, mut budget, ae.mapped_source, actual, generics, mut env, widening, depth + 1)
+        // Inside a mapped template this only counts when no other argument gives a
+        // candidate, which is not known yet.
+        if state.templates > 0 && generics.contains(ae.mapped_source) { return }
+        infer_pair(c, mut state, ae.mapped_source, actual, generics, mut env, widening, depth + 1)
+    } else if a.form == .Mapped && a.parts.len() == 2 && b.form == .Record && generics.contains(a.base) {
+        // Every property of the source is a candidate for the template type.
+        let template = a.parts[1]
+        if generics.contains(template) && b.fields.len() > 1 {
+            state.inferences += 1
+            let parts: Vec<u64> = [inference_candidate(c, template, f.ty, true, true) for f in b.fields]
+            if (env.lookup(template) ?? NEVER) == NEVER { env.insert(template, parts[0]) }
+            state.unions.push((template, move parts))
+        } else {
+            state.templates += 1
+            for f in b.fields { infer_pair(c, mut state, template, f.ty, generics, mut env, widening, depth + 1) }
+            state.templates -= 1
+        }
     } else if a.form == .Record && b.form is .Record | .Intersection {
-        infer_record_pair(c, mut seen, mut has_generic, mut budget, a, b, actual, generics, mut env, depth)
+        infer_record_pair(c, mut state, a, b, actual, generics, mut env, depth)
     }
 }
 
