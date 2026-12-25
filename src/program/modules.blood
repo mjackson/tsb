@@ -35,6 +35,9 @@ priv struct ModuleLinks {
     entities: Map<u64,u64> = Map.new()
     namespaces: Map<u64,u64> = Map.new()
     ambient_namespaces: Map<u64,u64> = Map.new()
+    // Aliases of the default export of a CommonJS file, imported by an ES
+    // module under Node's rules. They stand for `module.exports`.
+    node_defaults: Set<u64> = Set.new()
 }
 
 priv fn resolve_module_request(
@@ -373,6 +376,27 @@ priv fn connect_named_exports(
     }
 }
 
+// Node gives an ES module `module.exports` as the default of a CommonJS file.
+priv fn imports_node_commonjs(program: Program, from: str, to: str) -> bool {
+    let kind = program.resolution.mode
+    is_node_module_kind(kind) && !file_is_commonjs(from, kind, program.manifests) && file_is_commonjs(to, kind, program.manifests)
+}
+
+// The names that an import or export gives to the default export of a module.
+priv fn default_specifiers(source: str, n: Node) -> Vec<Node> {
+    let found: Vec<Node> = []
+    let groups = if n.kind == .ExportDeclaration { n.children.view_of() } else { n.children[0].children.view_of() }
+    for group in groups {
+        if group.kind == .Identifier { found.push(group.clone()) }
+        if !(group.kind is .NamedImports | .NamedExports) { continue }
+        for spec in group.children {
+            if spec.children.is_empty() || spelling(source, spec.children[0]) != "default" { continue }
+            found.push(spec.children[spec.children.len() - 1].clone())
+        }
+    }
+    move found
+}
+
 priv fn connect_file(c: Checker, program: Program, tables: Vec<ModuleTable>, index: u64, mut state: FileState, mut links: ModuleLinks, synthetic_default: bool = false) {
     let file = program.files[index]
     let table = tables[index]
@@ -401,6 +425,12 @@ priv fn connect_file(c: Checker, program: Program, tables: Vec<ModuleTable>, ind
             target = .None
             state.errors.push(Diagnostic { code: 2306, span: name_span(last),
                 message: "File '${program.files[dest].path}' is not a module." })
+        }
+        if target is .Some(dest) && imports_node_commonjs(program, file.path, program.files[dest].path) {
+            for spec in default_specifiers(file.text, n) {
+                let name = spelling(file.text, spec)
+                links.node_defaults.insert(if n.kind == .ExportDeclaration { table.exports.lookup(name) ?? 0 } else { alias_name(file, state, spec) })
+            }
         }
         if n.kind == .ImportDeclaration {
             if n.children[0].kind == .ImportClause {
@@ -524,6 +554,60 @@ priv fn alias_has_meaning(tables: Vec<ModuleTable>, decls: [DeclarationInfo], li
         current = edge.symbol
     }
     true
+}
+
+priv enum ExportKind { Value, ConstEnum, Type }
+
+// What an exported alias stands for at run time. A type-only declaration on the
+// way hides a value behind it. An alias that cannot be resolved may be a value.
+priv fn export_kind(decls: [DeclarationInfo], links: ModuleLinks, alias: u64) -> ExportKind {
+    let current = alias
+    let visited: Set<u64> = Set.new()
+    while visited.insert(current) {
+        if current == 0 || current >= decls.len() { return .Value }
+        let flags = decls[current].flags
+        if (flags & VALUES) != 0 {
+            return if (flags & CONST_ENUM_ONLY_MODULE) != 0 || (flags & VALUES & ~CONST_ENUM) == 0 { .ConstEnum } else { .Value }
+        }
+        if links.entities.lookup(current) is .Some(target) {
+            current = target
+            continue
+        }
+        let edge = links.aliases.lookup(current) ?? links.module_edges.lookup(current) ?? {
+            return if (flags & ALIAS) != 0 { .Value } else { .Type }
+        }
+        if edge.type_only != .No { return .Type }
+        if links.node_defaults.contains(current) { return .Value }
+        current = edge.symbol
+    }
+    .Value
+}
+
+// The exports that the emitted file leaves out, because they have no value.
+priv fn collect_erased_exports(file: SourceFile, table: ModuleTable, decls: [DeclarationInfo], links: ModuleLinks, mut state: FileState) {
+    if file.bindings.javascript || skip_output(file) { return }
+    for n in file.tree.root.children {
+        if n.children.is_empty() || n.operator == .Type { continue }
+        if n.kind == .ExportAssignment && n.children[0].kind == .Identifier {
+            let id = state.export_value
+            record_erased_export(decls, links, if n.operator == .ExportEquals { "export=" } else { "default" }, id, mut state)
+        }
+        if n.kind != .ExportDeclaration || n.children[0].kind != .NamedExports { continue }
+        for spec in n.children[0].children {
+            if spec.children.is_empty() || spec.operator == .Type { continue }
+            let name = spelling(file.text, spec.children[spec.children.len() - 1])
+            let id = table.exports.lookup(name) ?? 0
+            record_erased_export(decls, links, move name, id, mut state)
+        }
+    }
+}
+
+priv fn record_erased_export(decls: [DeclarationInfo], links: ModuleLinks, move name: str, id: u64, mut state: FileState) {
+    match export_kind(decls, links, id) {
+        .Value => {},
+        .ConstEnum => { let _ = state.erased_enum_exports.insert(move name) },
+        .Type => { let _ = state.erased_type_exports.insert(move name) },
+    }
 }
 
 // Every `import x = ...` of a file, including those inside namespaces.
@@ -1119,6 +1203,7 @@ priv fn finish_file_module_links(
         }
     }
     index_alias_references(file, tables, decls, globals, aliases, links, mut state)
+    collect_erased_exports(file, tables[i], decls, links, mut state)
 }
 
 priv fn index_module_namespaces(mut c: Checker, program: Program, mut states: Vec<FileState>) {
@@ -1197,19 +1282,6 @@ priv fn resolve_module_links(
                 let target = aliases.lookup(id) ?? AliasTarget { symbol: id }
                 if target.symbol != 0 && seen_exports.insert(target.symbol) {
                     c.exported_symbols.push(target.symbol)
-                }
-            }
-        }
-    }
-    // Re-exports have their own alias symbols. Follow the same chains as
-    // imported values before deciding which specifiers have no runtime value.
-    if c.has_const_enums {
-        for i in 0..tables.len() {
-            for name in tables[i].exports.keys_view() {
-                let id = tables[i].exports.lookup(name) ?? 0
-                let target = aliases.lookup(id) ?? AliasTarget { symbol: id }
-                if (decl_at(c, target.symbol).flags & CONST_ENUM) != 0 {
-                    states[i].erased_enum_exports.insert(name.clone())
                 }
             }
         }
