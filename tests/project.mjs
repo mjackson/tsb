@@ -2379,6 +2379,34 @@ test('Milestone 7: declaration maps, CJS JS declarations, JSDoc @implements/@thi
   assert.ok(!jsxErr.includes('app.tsx(15,'))
 })
 
+test('await using disposes resources like tsc on targets without it', t => {
+  const p = project(t, {
+    'src/a.ts': `export {};\n const make = (name: string) => ({ name, [Symbol.dispose]() { console.log("sync", name) },
+      async [Symbol.asyncDispose]() { console.log("start", name); await 0; console.log("end", name) } });
+    async function f() { await using a = make("a"), b = make("b"); using c = make("c"); console.log("body", a.name); return c.name }
+    async function g() { for (const i of [1, 2]) { await using /* note */ d = make("d" + i); if (i === 1) continue; console.log("loop", d.name) } }
+    async function h() { try { await using e = make("e"); throw new Error("thrown") } catch (error) { console.log(String(error)) } }
+    class K { async m() { await using k = make("k"); console.log(k.name) } }
+    const arrow = async () => { await using r = make("r"); console.log(r.name) };
+    async function* gen() { await using y = make("y"); yield y.name }
+    console.log(await f()); await g(); await h(); await new K().m(); await arrow();
+    for await (const name of gen()) console.log(name);
+    await using top = make("top");
+    console.log("done");\n`,
+    'package.json': { type: 'module' }
+  })
+  for (const target of ['es2020', 'es2022']) {
+    const outputs = [tsc, tsb].map(binary => {
+      const out = `${binary === tsc ? 'tsc' : 'tsb'}-${target}`
+      p.write(`${out}.json`, { compilerOptions: { target, module: 'esnext', moduleResolution: 'bundler', strict: true,
+        lib: ['esnext', 'dom'], types: [], skipLibCheck: true, rootDir: 'src', outDir: out }, include: ['src'] })
+      p.run(binary, ['-p', `${out}.json`])
+      return p.run(process.execPath, [`${out}/a.js`]).stdout
+    })
+    assert.equal(outputs[1], outputs[0], target)
+  }
+})
+
 test('Milestone 8: drop-in CLI ergonomics (--help, --init, @rsp, boolean flags, --pretty, --explainFiles, --listEmittedFiles, --generateTrace)', t => {
   const p = project(t, {})
   const help = p.run(tsb, ['--help'], 0)
