@@ -58,21 +58,26 @@ Boolean CLI flags accept `--flag`, `--flag=true`, `--flag=false`,
 
 ### Linting (`tsb lint`)
 - `tsb lint [options] [files...]` — run type-aware, binder-aware, and syntax lint rules over a project (`-p tsconfig.json` or auto-discovered `tsconfig.json`) or explicit source files
-- `--fix` — apply non-overlapping autofixes to disk (writing through symlinks) and re-lint to report any remaining diagnostics. Only edits that keep behavior are applied: `eqeqeq` is rewritten only when an operand is a `typeof` expression or both are literals of the same type, `debugger` statements become `;`, and the type-aware rules never rewrite code
+- `--fix` — apply non-overlapping autofixes to disk (writing through symlinks) and re-lint to report any remaining diagnostics. Only edits that keep behavior are applied: `eqeqeq` is rewritten only when an operand is a `typeof` expression or both are literals of the same type, the `debugger` keyword becomes `;`, and the type-aware rules never rewrite code. Comments are always kept
 - `--format <pretty|compact|json|sarif>`, `--diagnosticsFormat <pretty|compact|json|sarif>` — choose human-readable output on stderr or structured JSON / SARIF 2.1.0 on stdout
 - `--pretty [true|false]` — toggle ANSI colors in `pretty` mode (honors `NO_COLOR`)
 - `--rule <name>=<off|warn|error>` — override the severity of individual rules (repeatable)
 - `-p` / `--project <path>`, `--lib <name,...>`, `--libDir <dir>`, `--noLib`, `--skipLibCheck`
 - Starter rules: `no-floating-promises`, `await-thenable`, `no-unnecessary-condition`, `no-unsafe-return`, `eqeqeq`, `no-debugger`, `no-unused-vars`, `prefer-const`
 - `eqeqeq` allows `== null` and `!= null`; `no-unused-vars` ignores `_`-prefixed names, parameters before the last used one, and the classic JSX factory import; `no-floating-promises` checks `Promise` and its subtypes, not other thenables
+- `prefer-const` can narrow the type of a variable to its literal (`let n = 1` is a `number`, `const n = 1` is `1`), so check the types again after `--fix`. A direct call of `eval` can assign variables without `tsb` seeing it: `prefer-const` still reports in such files, but does not rewrite them
+- `no-floating-promises` reports a call when it names an `async` function, wherever that is declared, or when every signature of the callee is known to return a promise
+- `no-unnecessary-condition` allows `true`, `false`, `0`, and `1` as loop conditions
+- `-p` lints `.tsx` files even when the project does not set `jsx`
 - `await-thenable`, `no-unnecessary-condition`, and `no-unsafe-return` judge declared types and stay silent where a type depends on control flow or could not be inferred
 - `no-unsafe-return` reports `any` that the source states (an annotation, an assertion, or a declared member or signature such as `JSON.parse`), from functions with and without a return type. It reports `any[]` when the function has no return type or returns an array of another type
 - Known gaps, where these three rules report less than their typescript-eslint counterparts:
   - results of functions without a return type annotation, and of overloaded or generic calls (except calls that always return `any`)
   - optional chains, comparisons, and the operands of `!`, `&&`, and `||` as conditions
-  - class members without a type annotation, variables imported from another file, array destructuring, destructuring with defaults, and callback parameters outside a direct call
+  - class members without a type annotation, variables imported from another file, array destructuring, destructuring with defaults, destructured properties that are not certain to be there, and callback parameters outside a direct call
   - for `no-unsafe-return`: values that a `typeof`, `instanceof`, or type guard test anywhere in the file may narrow, generators, `any` nested in type arguments such as `Set<any>`, and callbacks whose expected return type is `any` or `void`
-  - `no-floating-promises` does not check arrays of promises
+  - for `no-floating-promises`: arrays of promises, overloaded callees where only some signatures return a promise, and callees whose promise is only inferred, such as a function without a return type that is not `async` but returns a promise
+- A file with a construct that `--check` does not support is linted as far as possible, with a warning and exit code `3`. A fix that cannot be written is reported with exit code `1`
 - Files with syntax errors report `syntax-error` diagnostics (exit code `2`), cannot be suppressed, and are never rewritten by `--fix`
 - Inline suppression: `// tsb-disable-next-line [rule1, rule2] [-- reason]` (or `/* tsb-disable-next-line ... */`) suppresses listed rules (or all rules when omitted) on the following line
 

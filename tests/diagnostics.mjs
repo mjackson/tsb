@@ -2,7 +2,7 @@
 // and relatedInformation chains against the pinned TypeScript 7.1.2 oracle.
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { lstatSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import test from 'node:test'
@@ -396,6 +396,50 @@ test('CLI tsb lint rejects syntax errors, writes through symlinks, and honors th
       const res = lint('--project=tsconfig.json', '--format', 'json')
       assert.equal(JSON.parse(res.stdout).filter(d => d.rule === 'no-unused-vars').length, count, jsx)
     }
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('CLI tsb lint reports failed writes and incomplete checks, and includes .tsx files', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'tsb-lint-denied-'))
+  const lint = (...args) => spawnSync(tsb, ['lint', ...args], { encoding: 'utf8', cwd: dir })
+  try {
+    // A denied write is an ordinary error and leaves the file alone
+    mkdirSync(join(dir, 'locked'))
+    writeFileSync(join(dir, 'locked', 'a.ts'), 'debugger;\n')
+    chmodSync(join(dir, 'locked', 'a.ts'), 0o444)
+    chmodSync(join(dir, 'locked'), 0o555)
+    if (process.getuid?.() !== 0) {
+      const denied = lint('--fix', 'locked/a.ts')
+      assert.equal(denied.status, 1)
+      assert.equal(denied.stderr, 'tsb lint: could not write locked/a.ts\n')
+      assert.equal(readFileSync(join(dir, 'locked', 'a.ts'), 'utf8'), 'debugger;\n')
+    }
+    chmodSync(join(dir, 'locked'), 0o755)
+
+    // 2 ** 8 spread combinations are more than the checker supports
+    const names = [...'abcdefgh']
+    writeFileSync(join(dir, 'spread.ts'), [
+      'type U = { x: 1 } | { y: 2 };',
+      `export function f(${names.map(n => `${n}: U`).join(', ')}) {`,
+      '  debugger;',
+      `  return { ${names.map(n => `...${n}`).join(', ')} };`,
+      '}',
+      '',
+    ].join('\n'))
+    const partial = lint('--format', 'json', 'spread.ts')
+    assert.equal(partial.status, 3)
+    assert.match(partial.stderr, /^tsb lint: checking is incomplete in spread\.ts at byte \d+\n$/)
+    assert.deepEqual(JSON.parse(partial.stdout).map(d => d.rule), ['no-debugger'])
+
+    // Projects without `jsx` still have their .tsx files linted
+    mkdirSync(join(dir, 'src'))
+    writeFileSync(join(dir, 'src', 'view.tsx'), 'debugger;\n')
+    writeFileSync(join(dir, 'tsconfig.json'), JSON.stringify({ compilerOptions: { noEmit: true }, include: ['src'] }))
+    const project = lint('--format', 'json')
+    assert.equal(project.status, 2)
+    assert.deepEqual(JSON.parse(project.stdout).map(d => d.rule), ['no-debugger'])
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

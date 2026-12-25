@@ -116,7 +116,7 @@ priv fn accessed_name(text: str, n: Node) -> Option<str> {
     .None
 }
 
-/// Class and interface members by name, across the program's own source files.
+/// Class and interface members and functions by name, across the program's own source files.
 @derive(Default)
 priv struct MemberNames {
     // Members whose types are inferred from code.
@@ -124,6 +124,9 @@ priv struct MemberNames {
     // Members whose annotations do and do not mention `any`.
     spelled_any: Set<str> = Set.new()
     spelled_other: Set<str> = Set.new()
+    // Functions that are `async` or have a return type annotation, and the others.
+    stated_functions: Set<str> = Set.new()
+    inferred_functions: Set<str> = Set.new()
 }
 
 /// Inputs for judging an expression by types that do not depend on control flow.
@@ -135,6 +138,10 @@ priv struct StaticTypes {
     declared: Map<u64, u64> = Map.new()
     // Variables and parameters whose inferred type cannot be depended on.
     unreliable: Set<u64> = Set.new()
+    // Variables whose type may come from a guess; see `is_guess`.
+    guesses: Set<u64> = Set.new()
+    // Callees known to be `async`; see `collect_async_callees`.
+    async_callees: Set<u64> = Set.new()
     // References some test in the file may narrow; see `reference_key`.
     narrowed: Set<str> = Set.new()
 }
@@ -147,12 +154,13 @@ priv fn build_static_types(
     move members: MemberNames,
 ) -> StaticTypes {
     let types = StaticTypes { symbols: move symbols, members: move members }
+    types.async_callees = collect_async_callees(file, types.symbols)
     collect_narrowed_references(file, sem, file_id, mut types)
     // A closure can read a variable declared after it, so repeat until stable.
     loop {
-        let known = types.declared.len() + types.unreliable.len()
+        let known = types.declared.len() + types.unreliable.len() + types.guesses.len()
         collect_variable_origins(file, sem, file_id, file.tree.root, false, mut types)
-        if types.declared.len() + types.unreliable.len() == known { break }
+        if types.declared.len() + types.unreliable.len() + types.guesses.len() == known { break }
     }
     move types
 }
@@ -229,6 +237,13 @@ priv fn collect_member_names(program: Program) -> MemberNames {
     for file in program.files {
         if file.library || declaration_file(file.path) { continue }
         walk_ast(file.tree.root) { n, _ =>
+            let value: view Node = if n.kind is .VariableDeclaration | .PropertyDeclaration | .PropertyAssignment && !n.children.is_empty() {
+                unwrap_parens_node(n.children[n.children.len() - 1])
+            } else { n }
+            if function_like(value.kind) && node_name(n) is .Some(name) {
+                let text = spelling(file.text, name)
+                let _ = if is_async_function(value) || annotated_member(value) { out.stated_functions.insert(text) } else { out.inferred_functions.insert(text) }
+            }
             // A parameter with a modifier such as `public` is also a member.
             let member = n.kind is .PropertyDeclaration | .PropertySignature | .GetAccessor || (n.kind == .Parameter && name_index(n) > 0)
             if member && node_name(n) is .Some(name) {
@@ -296,10 +311,32 @@ priv fn collect_variable_origins(
                 let init = n.children[n.children.len() - 1]
                 unreliable = !type_is_dependable(file, sem, file_id, types, init) || has_type_error(sem, file_id, init)
                 stated = stated_type_of(file, sem, file_id, types, init)
+                // `new C(...)` is a `C` whatever is wrong with its arguments.
+                let judged: view Node = if init.kind == .NewExpression { init.children[0] } else { init }
+                if is_guess(file, sem, file_id, types, init, false) || has_type_error(sem, file_id, judged) { mark_guesses(name, mut types) }
             } else if !annotated && n.kind == .Parameter {
                 unreliable = !known_call
             }
             mark_bound_names(name, stated, unreliable, mut types)
+            if name.kind != .Identifier && n.kind == .VariableDeclaration {
+                let owner: Option<u64> = if n.operator == .Equals {
+                    static_type_of(file, sem, file_id, types, n.children[n.children.len() - 1])
+                } else { .None }
+                mark_uncertain_names(file, sem, file_id, name, owner, mut types)
+            }
+        }
+    }
+    if function_like(n.kind) {
+        let signature = function_type(sem, file_id, n, types.symbols)
+        let index: u64 = 0
+        for param in n.children {
+            if param.kind != .Parameter { continue }
+            if node_name(param) is .Some(name) && name.kind != .Identifier {
+                mark_uncertain_names(file, sem, file_id, name, parameter_type(sem, signature, index), mut types)
+            }
+            // A `this` parameter is not among those of the signature.
+            if node_name(param) is .Some(name) && spelling(file.text, name) == "this" { continue }
+            index += 1
         }
     }
     if n.kind == .ForOfStatement && n.children.len() >= 2 && n.children[0].kind == .VariableDeclarationList {
@@ -309,7 +346,9 @@ priv fn collect_variable_origins(
         let unreliable = !type_is_dependable(file, sem, file_id, types, iterable) || has_type_error(sem, file_id, iterable)
         for decl in n.children[0].children {
             if node_name(decl) is .Some(name) {
+                if is_guess(file, sem, file_id, types, iterable, false) { mark_guesses(name, mut types) }
                 mark_bound_names(name, element, unreliable, mut types)
+                if name.kind != .Identifier { mark_uncertain_names(file, sem, file_id, name, element, mut types) }
             }
         }
     }
@@ -334,27 +373,82 @@ priv fn mark_bound_names(name: Node, stated: Option<u64>, unreliable: bool, mut 
         if stated is .Some(ty) && (name.kind == .Identifier || ty == TYPE_ANY) { types.declared.insert(sid, ty) }
         if unreliable { types.unreliable.insert(sid) }
     }
-    mark_uncertain_names(name, mut types)
 }
 
-/// A destructuring default adds its own type to the bound name's, and an element
-/// taken out of an array may be missing.
-priv fn mark_uncertain_names(pattern: Node, mut types: StaticTypes) {
-    for i in 0..pattern.children.len() {
-        let element: view Node = pattern.children[i]
+priv fn mark_guesses(name: Node, mut types: StaticTypes) {
+    let names: Vec<Span> = []
+    collect_pattern_ident_spans(name, mut names)
+    for span in names {
+        if types.symbols.declarations.lookup(span.start) is .Some(sid) { types.guesses.insert(sid) }
+    }
+}
+
+/// Mark the names `pattern` takes out of a value of the type `owner`, unless
+/// they are properties that are certain to be there. The checker loses the
+/// `undefined` of optional properties and tuple elements when it destructures
+/// them, and a default adds its own type to the bound name's.
+priv fn mark_uncertain_names(
+    file: SourceFile,
+    sem: SemanticProgram,
+    file_id: u64,
+    pattern: Node,
+    owner: Option<u64>,
+    mut types: StaticTypes,
+) {
+    for element in pattern.children {
         if element.kind != .BindingElement { continue }
         let idx = name_index(element)
         if idx >= element.children.len() { continue }
-        if idx + 1 < element.children.len() || pattern.kind == .ArrayBindingPattern {
-            let names: Vec<Span> = []
-            collect_pattern_ident_spans(element.children[idx], mut names)
-            for span in names {
-                if types.symbols.declarations.lookup(span.start) is .Some(sid) { types.unreliable.insert(sid) }
+        let name: view Node = element.children[idx]
+        let taken: Option<u64> = .None
+        if pattern.kind == .ObjectBindingPattern && idx + 1 == element.children.len() && !has_child(element, .DotDotDotToken) {
+            let key: view Node = element.children[if element.operator == .Colon { idx - 1 } else { idx }]
+            if owner is .Some(ty) && key_name(file.text, key) is .Some(property) {
+                taken = required_field_type(sem, types, ty, property)
             }
-        } else {
-            mark_uncertain_names(element.children[idx], mut types)
         }
+        if name.kind != .Identifier {
+            mark_uncertain_names(file, sem, file_id, name, taken, mut types)
+            continue
+        }
+        let .Some(sid) = types.symbols.declarations.lookup(name.start) else { continue }
+        let bound = sem.files[file_id].declared_types.lookup(sid)
+        if taken is .Some(ty) && bound is .Some(known) && semantic_same_type(sem, ty, known) { continue }
+        types.unreliable.insert(sid)
     }
+}
+
+/// The declared type of the property `name`, when every part of `owner` that
+/// has it agrees that it is always there.
+priv fn required_field_type(sem: SemanticProgram, types: StaticTypes, owner: u64, name: str) -> Option<u64> {
+    let c: view Checker = sem.checker[0]
+    let id = identity_type(c, owner)
+    if id >= c.arena.len() { return .None }
+    if type_at(c, id).form == .Intersection {
+        let found: Option<u64> = .None
+        for part in type_at(c, id).parts {
+            if semantic_field_of(sem, part, name).is_none() { continue }
+            let ty = required_field_type(sem, types, part, name)?
+            if found.is_none() { found = .Some(ty) }
+        }
+        return found
+    }
+    let field = semantic_field_of(sem, owner, name)?
+    if field.optional || field.index_signature || field.ty == TYPE_BAD || is_inferred_member(sem, types, owner, field) { return .None }
+    .Some(field.ty)
+}
+
+priv fn parameter_type(sem: SemanticProgram, signature: Option<u64>, index: u64) -> Option<u64> {
+    let c: view Checker = sem.checker[0]
+    let id = identity_type(c, signature?)
+    if id >= c.arena.len() || type_at(c, id).form != .Function || index >= type_at(c, id).parameters.len() { return .None }
+    .Some(type_at(c, id).parameters[index].ty)
+}
+
+/// The type of the function `n` itself.
+priv fn function_type(sem: SemanticProgram, file_id: u64, n: Node, symbols: SymbolOffsets) -> Option<u64> {
+    if semantic_type_of_node(sem, file_id, n) is .Some(ty) { return .Some(ty) }
+    semantic_symbol_type(sem, file_id, symbols.declarations.lookup(node_name(n)?.start)?)
 }
 
 /// The type of `n` before control-flow narrowing, or `.None` when it cannot be
@@ -388,14 +482,12 @@ priv fn static_type_of(
     if n.kind == .PropertyAccessExpression && n.children.len() == 2 {
         let owner = static_type_of(file, sem, file_id, types, n.children[0])?
         let name = spelling(file.text, n.children[1])
-        let .Some(field) = semantic_field_of(sem, owner, name) else {
+        if semantic_field_of(sem, owner, name).is_none() {
             // Some built-in members exist only as recorded types. Without library
             // files so do the unknown members of an unresolved `Record`.
             return if sem.checker[0].real_lib || array_element_type(sem, owner).is_some() { semantic_type_of_node(sem, file_id, n) } else { .None }
         }
-        if field.optional || field.index_signature || field.ty == TYPE_BAD { return .None }
-        if is_inferred_member(sem, types, owner, field) { return .None }
-        return .Some(field.ty)
+        return required_field_type(sem, types, owner, name)
     }
     if n.kind == .NonNullExpression || !type_is_dependable(file, sem, file_id, types, n) { return .None }
     semantic_type_of_node(sem, file_id, n)
@@ -635,18 +727,161 @@ priv fn is_handled_promise_call(text: str, n: Node) -> bool {
     false
 }
 
+/// Whether `n` is certain to be a promise, at least in some cases.
+priv fn yields_promise(file: SourceFile, sem: SemanticProgram, file_id: u64, types: StaticTypes, n: Node) -> bool {
+    // An `async` function returns a promise whatever the checker made of its body.
+    if n.kind == .CallExpression && calls_async_function(types, n) { return true }
+    // A guess-free call returns a promise whichever overload its arguments fit.
+    let judged: view Node = if n.kind == .CallExpression { n.children[0] } else { n }
+    if is_guess(file, sem, file_id, types, n, true) || has_type_error(sem, file_id, judged) { return false }
+    let .Some(ty) = semantic_type_of_node(sem, file_id, n) else { return false }
+    type_is_promise(sem, ty, false)
+}
+
+priv fn calls_async_function(types: StaticTypes, call: Node) -> bool {
+    let .Some(raw) = call_callee(call) else { return false }
+    let callee = unwrap_parens_node(raw)
+    is_async_function(callee) || types.async_callees.contains(callee.start)
+}
+
+/// Whether the type of `n` rests on something the checker can get wrong. That is
+/// the choice of an overload and, when `n` itself is judged (`verdict`) rather
+/// than a member taken from it, the type inferred for a function's result.
+priv fn is_guess(file: SourceFile, sem: SemanticProgram, file_id: u64, types: StaticTypes, raw: Node, verdict: bool) -> bool {
+    let n = unwrap_parens_node(raw)
+    match n.kind {
+        .Identifier => {
+            let .Some(sid) = types.symbols.references.lookup(n.start) else { return false }
+            types.guesses.contains(sid) || (verdict && types.unreliable.contains(sid))
+        },
+        .CallExpression => {
+            if calls_async_function(types, n) { return false }
+            let callee = call_callee(n) ?? { return true }
+            let signatures = called_signatures(sem, called_type(file, sem, file_id, types, n))
+            if signatures.is_empty() { return true }
+            let c: view Checker = sem.checker[0]
+            for id in signatures {
+                if verdict {
+                    if !type_is_promise(sem, type_at(c, id).base, false) { return true }
+                    if !type_flag(type_at(c, id), TF_ANNOTATED_RETURN) && !names_stated_function(file.text, types, callee) { return true }
+                } else if type_head(c, type_at(c, id).base) != type_head(c, type_at(c, signatures[0]).base) { return true }
+            }
+            is_guess(file, sem, file_id, types, callee, false)
+        },
+        .PropertyAccessExpression | .ElementAccessExpression =>
+            is_guess(file, sem, file_id, types, n.children[0], false),
+        .NonNullExpression | .SatisfiesExpression | .AwaitExpression => is_guess(file, sem, file_id, types, n.children[0], verdict),
+        .ConditionalExpression | .BinaryExpression => {
+            for child in n.children {
+                if is_guess(file, sem, file_id, types, child, verdict) { return true }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+/// The signatures a value of the type `callee` has when it is not nullish.
+priv fn called_signatures(sem: SemanticProgram, callee: Option<u64>) -> Vec<u64> {
+    let c: view Checker = sem.checker[0]
+    let .Some(id) = callee else { return [] }
+    let t = type_at(c, id)
+    if t.form == .Function { return [id] }
+    if t.form == .Union {
+        let present: Vec<u64> = [identity_type(c, part) for part in t.parts if !nullable(part)]
+        return if present.len() == 1 { called_signatures(sem, .Some(present[0])) } else { [] }
+    }
+    // The checker keeps an overload set as unnamed fields of a record.
+    if t.form != .Record { return [] }
+    [f.ty for f in t.fields if f.name.is_empty() && f.ty < c.arena.len() && type_at(c, f.ty).form == .Function]
+}
+
+/// The name of `ty` without its type arguments.
+priv fn type_head(c: Checker, ty: u64) -> str { type_name(c, ty).split("<")[0].clone() }
+
+/// Whether `callee` ends in a name that the program only gives to functions that
+/// are `async` or have a return type annotation. The types of inherited and
+/// generic methods do not always tell.
+priv fn names_stated_function(text: str, types: StaticTypes, callee: Node) -> bool {
+    let n = unwrap_parens_node(callee)
+    let name = if n.kind == .Identifier { spelling(text, n) } else { accessed_name(text, n) ?? "" }
+    types.members.stated_functions.contains(name) && !types.members.inferred_functions.contains(name)
+}
+
+/// Offsets of the callees in `file` that name one `async` function: a function
+/// declaration, a variable without an annotation, or a method called on `this`.
+priv fn collect_async_callees(file: SourceFile, symbols: SymbolOffsets) -> Set<u64> {
+    let b = file.bindings
+    let named: Set<u64> = Set.new()
+    walk_ast(file.tree.root) { n, _ =>
+        let is_async = n.kind == .FunctionDeclaration && is_async_function(n) ||
+            n.kind == .VariableDeclaration && initialized_async(n)
+        if is_async && node_name(n) is .Some(name) { named.insert(name.start) }
+        .Continue
+    }
+    let out: Set<u64> = Set.new()
+    walk_ast(file.tree.root) { n, ancestors =>
+        if n.kind != .CallExpression { return .Continue }
+        let callee = unwrap_parens_node(n.children[0])
+        if callee.kind == .Identifier && symbols.references.lookup(callee.start) is .Some(sid) {
+            let sites = declarations(b, b.symbols[sid])
+            if sites.len() == 1 && named.contains(sites[0].name.start.to_u64()) { out.insert(callee.start) }
+        }
+        if callee.kind == .PropertyAccessExpression && callee.children.len() == 2 && callee.children[0].kind == .ThisKeyword {
+            if calls_async_member(file.text, spelling(file.text, callee.children[1]), ancestors) { out.insert(callee.start) }
+        }
+        .Continue
+    }
+    move out
+}
+
+priv fn is_async_function(n: Node) -> bool {
+    n.kind is .FunctionDeclaration | .FunctionExpression | .ArrowFunction | .MethodDeclaration &&
+        has_modifier(n, .AsyncKeyword) && !has_child(n, .AsteriskToken)
+}
+
+/// Whether the variable or property `n` takes its type from an `async` function.
+priv fn initialized_async(n: Node) -> bool {
+    n.operator == .Equals && !annotated_member(n) && is_async_function(unwrap_parens_node(n.children[n.children.len() - 1]))
+}
+
+/// Whether `this.name` in the innermost class around `ancestors` is `async`.
+priv fn calls_async_member(text: str, name: str, ancestors: [view Node]) -> bool {
+    let i = ancestors.len()
+    while i > 1 {
+        i -= 1
+        let member: view Node = ancestors[i]
+        let owner: view Node = ancestors[i - 1]
+        if owner.kind is .ClassDeclaration | .ClassExpression {
+            let is_static = member.kind == .ClassStaticBlockDeclaration || has_modifier(member, .StaticKeyword)
+            let found = false
+            for other in owner.children {
+                if node_name(other) is .None || has_modifier(other, .StaticKeyword) != is_static { continue }
+                if spelling(text, node_name(other) ?? other) != name { continue }
+                if found || !(is_async_function(other) || (other.kind == .PropertyDeclaration && initialized_async(other))) { return false }
+                found = true
+            }
+            return found
+        }
+        // Other functions bring their own `this`.
+        if function_like(member.kind) && member.kind != .ArrowFunction { return false }
+    }
+    false
+}
+
 priv fn check_floating_expression(
     file: SourceFile,
     sem: SemanticProgram,
     file_id: u64,
+    types: StaticTypes,
     raw_expr: Node,
     mut ctx: LintContext,
 ) {
     let expr = unwrap_parens_node(raw_expr)
     if expr.kind is .VoidExpression | .AwaitExpression { return }
     if expr.kind == .ConditionalExpression && expr.children.len() >= 5 {
-        check_floating_expression(file, sem, file_id, expr.children[2], mut ctx)
-        check_floating_expression(file, sem, file_id, expr.children[4], mut ctx)
+        check_floating_expression(file, sem, file_id, types, expr.children[2], mut ctx)
+        check_floating_expression(file, sem, file_id, types, expr.children[4], mut ctx)
         return
     }
     if expr.kind == .BinaryExpression && expr.children.len() >= 3 {
@@ -655,20 +890,18 @@ priv fn check_floating_expression(
             let op_kind = expr.children[op_idx].kind
             if is_assignment(op_kind) { return }
             if op_kind == .AmpersandAmpersandToken {
-                check_floating_expression(file, sem, file_id, expr.children[op_idx + 1], mut ctx)
+                check_floating_expression(file, sem, file_id, types, expr.children[op_idx + 1], mut ctx)
                 return
             }
             if op_kind is .CommaToken | .BarBarToken | .QuestionQuestionToken {
-                check_floating_expression(file, sem, file_id, expr.children[0], mut ctx)
-                check_floating_expression(file, sem, file_id, expr.children[op_idx + 1], mut ctx)
+                check_floating_expression(file, sem, file_id, types, expr.children[0], mut ctx)
+                check_floating_expression(file, sem, file_id, types, expr.children[op_idx + 1], mut ctx)
                 return
             }
         }
     }
     if is_handled_promise_call(file.text, expr) { return }
-    let ty = if semantic_type_of_node(sem, file_id, expr) is .Some(t) { t }
-        else { semantic_type_of_node(sem, file_id, raw_expr) ?? TYPE_BAD }
-    if type_is_promise(sem, ty, false, 0) {
+    if yields_promise(file, sem, file_id, types, expr) {
         report_lint(
             mut ctx,
             .NoFloatingPromises,
@@ -848,11 +1081,12 @@ priv fn check_truthy_condition(
     file_id: u64,
     types: StaticTypes,
     cond: Node,
-    allow_true_literal: bool,
+    is_loop: bool,
     mut ctx: LintContext,
 ) {
     let inner = unwrap_parens_node(cond)
-    if allow_true_literal && inner.kind == .TrueKeyword { return }
+    if is_loop && (inner.kind is .TrueKeyword | .FalseKeyword ||
+        (inner.kind == .NumericLiteral && spelling(file.text, inner) is "0" | "1")) { return }
     if is_index_access_expr(inner) { return }
     let .Some(ty) = static_type_of(file, sem, file_id, types, cond) else { return }
     if has_type_error(sem, file_id, cond) { return }
@@ -1041,10 +1275,12 @@ priv fn return_type_allows_any(sem: SemanticProgram, ty: u64) -> bool {
         return true
     }
     let t = type_at(c, id)
-    if t.form == .Union {
+    if t.form is .Union | .Intersection {
         for part in t.parts {
             let p = identity_type(c, part)
-            if p == TYPE_ANY || p == TYPE_UNKNOWN { return true }
+            if p == TYPE_BAD || p == TYPE_ANY || p == TYPE_UNKNOWN { return true }
+            // An intersection with a type that could not be resolved.
+            if p < c.arena.len() && type_at(c, p).form == .Intersection && return_type_allows_any(sem, p) { return true }
         }
     }
     false
@@ -1076,15 +1312,7 @@ priv fn resolve_function_return_info(
     let async_fn = has_modifier(n, .AsyncKeyword)
     let annotated = annotated_member(n)
     if !annotated && has_no_contextual_return(n, ancestors) { return FunctionReturnInfo { check: true, async_fn } }
-    let fn_ty: Option<u64> = semantic_type_of_node(sem, file_id, n)
-    if fn_ty.is_none() {
-        if node_name(n) is .Some(name_node) {
-            if symbols.declarations.lookup(name_node.start) is .Some(sid) {
-                fn_ty = semantic_symbol_type(sem, file_id, sid)
-            }
-        }
-    }
-    let .Some(raw_ty) = fn_ty else { return FunctionReturnInfo {} }
+    let .Some(raw_ty) = function_type(sem, file_id, n, symbols) else { return FunctionReturnInfo {} }
     let id = identity_type(c, raw_ty)
     if id == TYPE_BAD || id >= c.arena.len() { return FunctionReturnInfo {} }
     let t = type_at(c, id)
@@ -1178,7 +1406,7 @@ priv fn run_type_aware_rules(file: SourceFile, sem: SemanticProgram, file_id: u6
             check_returned_value(file, sem, file_id, types, n, n.children[0], fn_stack[fn_stack.len() - 1], mut ctx)
         }
         if want_floating && n.kind == .ExpressionStatement && !n.children.is_empty() {
-            check_floating_expression(file, sem, file_id, n.children[0], mut ctx)
+            check_floating_expression(file, sem, file_id, types, n.children[0], mut ctx)
         }
         if want_await && n.kind == .AwaitExpression {
             check_await_thenable_node(file, sem, file_id, types, n, mut ctx)

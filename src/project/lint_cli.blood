@@ -183,6 +183,8 @@ priv fn prepare_lint_plan(parsed: LintCliArgs) -> LintProjectPlan
             else if is_node_module_kind(config.module_kind) { config.resolution = "node16" }
         }
         populate_lookup_options(mut config)
+        // Without `jsx` the compiler leaves .tsx files out. They still need linting.
+        config.lookup.jsx = true
         let roots = if !parsed.files.is_empty() {
             [std.path.normalize(f) for f in parsed.files]
         } else {
@@ -243,18 +245,26 @@ priv fn prepare_lint_plan(parsed: LintCliArgs) -> LintProjectPlan
     }
 }
 
+priv struct LintRun {
+    status: u8 = 0
+    program: Program
+    diagnostics: Vec<LintDiagnostic> = []
+    // Warnings about files that `--check` cannot check to the end.
+    incomplete: Vec<str> = []
+}
+
 priv fn load_and_lint_once(
     plan: LintProjectPlan,
     options: LintOptions,
     target_paths: Set<str>,
-) -> (u8, Program, Vec<LintDiagnostic>)
+) -> LintRun
     needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
     let program = new_program(plan.resolution.clone())
     if plan.config is .Some(cfg) {
         let pkg_err = explicit_type_packages(mut program, cfg)?
         if !pkg_err.is_empty() {
             std.sys.Stdio.eprintln("tsb lint: $pkg_err")
-            return (1, move program, [])
+            return LintRun { status: 1, program: move program }
         }
     }
     let (status, _) = load_program_dts(
@@ -266,7 +276,7 @@ priv fn load_and_lint_once(
         plan.no_lib,
         plan.override_anchor,
     )?
-    if status != 0 { return (status, move program, []) }
+    if status != 0 { return LintRun { status, program: move program } }
     let check_opts = plan.check_options
     if program.libraries > 0 && !plan.no_lib { check_opts.no_lib = false }
     let sem = check_program_semantic(mut program, check_opts)
@@ -275,11 +285,20 @@ priv fn load_and_lint_once(
     for d in move raw {
         if target_paths.contains(d.file) { filtered.push(move d) }
     }
-    (0, move program, move filtered)
+    let incomplete: Vec<str> = []
+    for i in 0..sem.files.len() {
+        let path = program.files[i].path
+        if target_paths.contains(path) && sem.files[i].unsupported is .Some(at) {
+            incomplete.push("tsb lint: checking is incomplete in $path at byte $at")
+        }
+    }
+    LintRun { program: move program, diagnostics: move filtered, incomplete: move incomplete }
 }
 
-priv fn apply_fixes_to_disk(program: Program, diagnostics: [LintDiagnostic]) -> bool
-    needs { std.sys.Fs } fails { std.sys.IoError } {
+/// Writes the fixes and returns whether any file changed, or `.None` when a file
+/// could not be written.
+priv fn apply_fixes_to_disk(program: Program, diagnostics: [LintDiagnostic]) -> Option<bool>
+    needs { std.sys.Fs, std.sys.Stdio } {
     let by_file: Map<str, Vec<LintDiagnostic>> = Map.new()
     for d in diagnostics {
         if d.fixes.is_empty() { continue }
@@ -291,18 +310,26 @@ priv fn apply_fixes_to_disk(program: Program, diagnostics: [LintDiagnostic]) -> 
             by_file.insert(d.file.clone(), [d.clone()])
         }
     }
-    if by_file.is_empty() { return false }
+    if by_file.is_empty() { return .Some(false) }
+    let failed = false
     let changed = false
     for file in program.files {
         let .Some(file_diags) = by_file.lookup(file.path) else { continue }
         let updated = apply_lint_fixes(file.text, file_diags.view_of())
         if updated != file.text {
             // Write through symlinks instead of replacing them with a regular file.
-            std.sys.write_text(std.sys.Fs.resolve(file.path)?, updated)?
-            changed = true
+            try {
+                std.sys.write_text(std.sys.Fs.resolve(file.path)?, updated)?
+                changed = true
+            } catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("tsb lint: could not write ${file.path}")
+                    failed = true
+                },
+            }
         }
     }
-    changed
+    if failed { .None } else { .Some(changed) }
 }
 
 priv fn report_lint_output(
@@ -371,12 +398,16 @@ priv fn run_lint_cli(args: Vec<str>) -> u8
             target_paths.insert(root.clone())
         }
     }
-    let (status, program, diags) = load_and_lint_once(plan, parsed.lint_options, target_paths)?
-    if status != 0 { return status }
-    if parsed.fix && apply_fixes_to_disk(program, diags.view_of())? {
-        let (re_status, re_program, re_diags) = load_and_lint_once(plan, parsed.lint_options, target_paths)?
-        if re_status != 0 { return re_status }
-        return report_lint_output(re_program, re_diags.view_of(), parsed.format, parsed.pretty, no_color)?
+    let run = load_and_lint_once(plan, parsed.lint_options, target_paths)?
+    if run.status != 0 { return run.status }
+    if parsed.fix {
+        let .Some(changed) = apply_fixes_to_disk(run.program, run.diagnostics.view_of()) else { return 1 }
+        if changed {
+            run = load_and_lint_once(plan, parsed.lint_options, target_paths)?
+            if run.status != 0 { return run.status }
+        }
     }
-    report_lint_output(program, diags.view_of(), parsed.format, parsed.pretty, no_color)?
+    let status = report_lint_output(run.program, run.diagnostics.view_of(), parsed.format, parsed.pretty, no_color)?
+    for warning in run.incomplete { std.sys.Stdio.eprintln(warning) }
+    if run.incomplete.is_empty() { status } else { 3 }
 }
