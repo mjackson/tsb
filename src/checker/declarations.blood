@@ -32,6 +32,131 @@ priv fn callable_signature_of(mut c: Checker, id: u64, depth: u64 = 0) -> u64 {
     BAD
 }
 
+priv fn call_signatures(mut c: Checker, id: u64) -> Vec<u64> {
+    if id == BAD { return [] }
+    if c.libraries_ready { load_all_members(mut c, id) }
+    let u = underlying(c, id)
+    let t = type_at(c, u)
+    match t.form {
+        .Function => if t.construct { [] } else { [u] },
+        .Record => [f.ty for f in t.fields if f.name.is_empty() && !type_at(c, f.ty).construct],
+        .Intersection => {
+            let found: Vec<u64> = []
+            let parts = t.parts.clone()
+            for part in parts { for sig in call_signatures(mut c, part) { found.push(sig) } }
+            move found
+        },
+        // Every member of a union has to be callable.
+        .Union => {
+            let found: Vec<u64> = []
+            let parts = t.parts.clone()
+            for part in parts {
+                let signatures = call_signatures(mut c, part)
+                if signatures.is_empty() { return [] }
+                for sig in signatures { found.push(sig) }
+            }
+            move found
+        },
+        _ => [],
+    }
+}
+
+// Whether a name comes from an import that wasn't found.
+priv fn queries_missing_import(c: Checker, name: Node) -> bool {
+    if name.kind == .QualifiedName { return queries_missing_import(c, name.children[0]) }
+    let sym = symbol_at(c, name)
+    (decl_at(c, sym).flags & ALIAS) != 0 && lookup_namespace_type(c, sym).is_none() && value_at(c, sym) == .Some(BAD)
+}
+
+// Whether a type asks for a value whose type, or whose return type, is only
+// known once a function body or a later statement has been checked.
+priv fn asks_unknown_value(mut c: Checker, n: Node) -> bool {
+    if n.kind == .TypeQuery {
+        if queries_missing_import(c, n.children[0]) { return false }
+        let asked = query_type(mut c, n.children[0])
+        let value = underlying(c, asked)
+        return value <= ANY || (type_at(c, value).form == .Function && !type_flag(type_at(c, value), TF_ANNOTATED_RETURN))
+    }
+    for child in n.children { if asks_unknown_value(mut c, child) { return true } }
+    false
+}
+
+// `Parameters<typeof later>[0]` reads a member of a type that isn't known yet.
+priv fn indexes_unknown_value(mut c: Checker, n: Node) -> bool {
+    if n.kind == .IndexedAccessType { return asks_unknown_value(mut c, n) }
+    for child in n.children { if indexes_unknown_value(mut c, child) { return true } }
+    false
+}
+
+priv fn is_unread_type(c: Checker, id: u64) -> bool {
+    let id = id
+    for _ in 0..8 {
+        if c.unread_types.contains(id) { return true }
+        if type_at(c, id).form != .Alias { return false }
+        id = type_at(c, id).base
+    }
+    false
+}
+
+// Whether a type needs the members of a type declared further down, which
+// aren't read yet when a class's methods are declared. `read` is set where
+// the type itself is needed, and not only its name.
+priv fn needs_unread_type(c: Checker, n: Node, read: bool) -> bool {
+    if n.kind == .TypeReference && read && is_unread_type(c, lookup_type(c, symbol_at(c, n.children[0])) ?? BAD) { return true }
+    let inner = n.kind == .IndexedAccessType || (read && !(n.kind is .FunctionType | .TypeLiteral))
+    for child in n.children { if needs_unread_type(c, child, inner) { return true } }
+    false
+}
+
+// The signature that a JSDoc `@type` tag gives a function declaration or
+// method. A type with several signatures, or with properties, gives none.
+// The result is `ANY` while the type is not known.
+priv fn full_signature(mut c: Checker, n: Node) -> u64 {
+    for child in n.children {
+        if child.kind != .FullSignature { continue }
+        if !c.unread_types.is_empty() && needs_unread_type(c, child.children[0], true) { return ANY }
+        let reported = c.errors.len()
+        let ty = read_type(mut c, child.children[0])
+        let failed = c.errors.len() > reported
+        let signatures = call_signatures(mut c, ty)
+        let wanted: u64 = 0
+        for param in n.children {
+            if param.kind != .Parameter || spelling(c.text, param.children[name_index(param)]) == "this" { continue }
+            if param.operator == .Equals || has_child(param, .QuestionToken) || has_child(param, .DotDotDotToken) { break }
+            wanted += 1
+        }
+        let fitting = [s for s in signatures if type_at(c, s).rest || type_at(c, s).parameters.len() >= wanted]
+        let form = type_at(c, underlying(c, ty)).form
+        if signatures.is_empty() && !failed {
+            if asks_unknown_value(mut c, child.children[0]) { return ANY }
+            // The error was reported where the name is declared.
+            if underlying(c, ty) == BAD { return BAD }
+        }
+        if !failed && indexes_unknown_value(mut c, child.children[0]) { return ANY }
+        if fitting.is_empty() || (fitting.len() > 1 && form != .Union && !c.options.implicit_any) {
+            problem(mut c, child.children[0], 8030, "A JSDoc '@type' tag on a function must have a signature with the correct number of arguments.")
+        }
+        if signatures.len() != 1 || !(form is .Function | .Record) || type_at(c, underlying(c, ty)).fields.len() > 1 { return BAD }
+        return signatures[0]
+    }
+    BAD
+}
+
+// Parameters take their types from the full signature by position; callers see
+// the signature itself.
+priv fn use_full_signature(c: Checker, full: u64, mut t: Type, mut te: TypeExtra) {
+    let from = type_at(c, full)
+    let extra = extra_of(c, full)
+    t.parameters = from.parameters.clone()
+    t.rest = from.rest
+    set_type_flag(mut t, TF_METHOD_SIGNATURE, type_flag(from, TF_METHOD_SIGNATURE))
+    set_type_flag(mut t, TF_ASSERTS_PREDICATE, type_flag(from, TF_ASSERTS_PREDICATE))
+    te.generics = extra.generics.clone()
+    te.receiver = extra.receiver
+    te.predicate = extra.predicate
+    te.predicate_index = extra.predicate_index
+}
+
 priv fn contextual_signature(mut c: Checker, expected: u64) -> u64 {
     if c.libraries_ready && expected != BAD { load_all_members(mut c, expected) }
     let contextual = underlying(c, expected)
@@ -162,7 +287,7 @@ priv fn check_default(mut c: Checker, child: Node, ty: u64, initial: u64) {
     assignment(mut c, target, initial, child)
 }
 
-priv fn check_signature_parameter(mut c: Checker, n: Node, child: Node, contextual: u64, body: bool, ambient_member: bool,
+priv fn check_signature_parameter(mut c: Checker, n: Node, child: Node, contextual: u64, full: bool, body: bool, ambient_member: bool,
     defer_body: bool, mut t: Type, mut te: TypeExtra, mut has_extra: bool, mut required_after_optional: bool) {
     let index = name_index(child)
     if index >= child.children.len() { return }
@@ -181,10 +306,13 @@ priv fn check_signature_parameter(mut c: Checker, n: Node, child: Node, contextu
     let optional = has_child(child, .QuestionToken)
     let initialized = child.operator == .Equals
     let position = t.parameters.len()
+    // `@this` puts a parameter in front, which counts as the first one here.
+    if full && te.receiver != BAD { position += 1 }
     let previous_this = c.this_type
     if n.kind == .Constructor { c.this_type = BAD }
     let ty = annotation_id(mut c, child)
     c.this_type = previous_this
+    let omittable = false
     if ty == BAD && type_at(c, contextual).form == .Function {
         let sig = type_at(c, contextual)
         if rest && sig.rest && position + 1 == sig.parameters.len() {
@@ -193,8 +321,10 @@ priv fn check_signature_parameter(mut c: Checker, n: Node, child: Node, contextu
             ty = if slot.optional && c.options.strict_nulls && !optional && !initialized {
                 union_of(mut c, [slot.ty, UNDEFINED])
             } else { slot.ty }
+            omittable = full && slot.optional && c.options.strict_nulls
         }
     }
+    if ty == BAD && full { ty = if rest { array_of(mut c, ANY) } else { ANY } }
     let default_type = BAD
     if initialized {
         let value = child.children[child.children.len() - 1]
@@ -205,7 +335,11 @@ priv fn check_signature_parameter(mut c: Checker, n: Node, child: Node, contextu
             let initial = infer_param_initializer(mut c, n, child, key, name, value, ty)
             default_type = initial
             if ty == BAD { ty = if initial == BAD { ANY } else { widen(c, initial) } }
-            else { check_default(mut c, child, ty, initial) }
+            else {
+                // An optional parameter of the full signature accepts `undefined`.
+                if omittable && contains_undefined(c, initial) { ty = union_of(mut c, [ty, UNDEFINED]) }
+                check_default(mut c, child, ty, initial)
+            }
         }
         // In JavaScript the question mark stands for `@param {T} [name]`.
         if optional && !c.javascript { grammar_error(mut c, key, 1015, "Parameter cannot have question mark and initializer.") }
@@ -287,7 +421,12 @@ priv fn signature_type(mut c: Checker, n: Node, expected: u64, defer_body: bool 
     set_type_flag(mut t, TF_METHOD_SIGNATURE, n.kind is .MethodSignature | .MethodDeclaration)
     set_type_flag(mut t, TF_ABSTRACT_CONSTRUCTOR, n.kind == .ConstructorType && has_child(n, .AbstractKeyword))
     t.construct = n.kind is .ConstructorType | .ConstructSignature | .Constructor
-    let contextual = contextual_signature(mut c, expected)
+    let full = full_signature(mut c, n)
+    let contextual = if full == BAD { contextual_signature(mut c, expected) } else { full }
+    // The full signature can belong to a function whose body isn't checked yet.
+    // The return type then comes from this function's own body.
+    let returned = if type_at(c, full).form != .Function || type_at(c, full).base == VOID && !type_flag(type_at(c, full), TF_ANNOTATED_RETURN) { BAD }
+        else { type_at(c, full).base }
     let body = has_child(n, .Block) || n.kind == .ArrowFunction
     if n.kind == .MethodDeclaration && body && !n.children.is_empty() {
         let block_node = n.children[n.children.len() - 1]
@@ -301,16 +440,20 @@ priv fn signature_type(mut c: Checker, n: Node, expected: u64, defer_body: bool 
     let required_after_optional = false
     for child in n.children {
         if child.kind != .Parameter { continue }
-        check_signature_parameter(mut c, n, child, contextual, body, ambient_member, defer_body, mut t, mut te, mut has_extra, mut required_after_optional)
+        check_signature_parameter(mut c, n, child, contextual, full != BAD, body, ambient_member, defer_body, mut t, mut te, mut has_extra, mut required_after_optional)
     }
-    let result = annotation_id(mut c, n)
+    if type_at(c, full).form == .Function {
+        use_full_signature(c, full, mut t, mut te)
+        has_extra = true
+    }
+    let result = if full == BAD { annotation_id(mut c, n) } else { returned }
     for child in n.children {
         if child.kind == .TypePredicate && child.children.len() > 1 {
             if declared_predicate(mut c, mut t, mut te, n, child) { has_extra = true }
         }
     }
     set_type_flag(mut t, TF_ANNOTATED_RETURN, result != BAD)
-    if result == BAD && type_at(c, contextual).form == .Function {
+    if result == BAD && full == BAD && type_at(c, contextual).form == .Function {
         te.contextual_return = type_at(c, contextual).base
         has_extra = true
     }
@@ -363,7 +506,7 @@ priv fn check_body_return_diagnostics(mut c: Checker, n: Node, last: Node, resul
         }
         if !generator && c.async_body && identity_type(c, result) != BAD && result != VOID && result != UNDEFINED && result != ANY && result != NEVER {
             for child in n.children {
-                if annotation_node(child.kind) {
+                if annotation_node(child.kind) || child.kind == .FullSignature {
                     problem(mut c, child, 2355, "A function whose declared type is neither 'undefined', 'void', nor 'any' must return a value.")
                     break
                 }
@@ -379,7 +522,7 @@ priv fn check_body_return_diagnostics(mut c: Checker, n: Node, last: Node, resul
     }
     if result == NEVER && !exits(last) && !has_child(last, .WhileStatement) && !has_child(last, .ForStatement) {
         for child in n.children {
-            if child.kind == .NeverKeyword { problem(mut c, child, 2534, "A function returning 'never' cannot have a reachable end point.") }
+            if child.kind is .NeverKeyword | .FullSignature { problem(mut c, child, 2534, "A function returning 'never' cannot have a reachable end point.") }
         }
     }
 }
@@ -1130,7 +1273,7 @@ priv fn fill_function_member_type(mut c: Checker, n: Node, part: Node, pos: u64,
             return .None
         }
     }
-    let defer_body = later && has_child(part, .Block) && (annotated_member(part) || part.kind == .SetAccessor ||
+    let defer_body = later && has_child(part, .Block) && (annotated_member(part) || part.kind == .SetAccessor || has_child(part, .FullSignature) ||
         (part.kind == .MethodDeclaration && !has_child(part, .AsteriskToken) && !returns_value(part.children[part.children.len() - 1])) ||
         (class_member && !ambient && (has_deferred_field || references_unpublished_or_outer_var(c, part.children[part.children.len() - 1]))))
     let local_defer = !defer_body && class_member && !ambient && has_child(part, .Block)

@@ -1,0 +1,1 @@
+A JSDoc `@type` tag with a function type now types the whole function declaration or method in JavaScript files: its parameters, its return type and its type parameters. Before, `tsb` read the tag as the return type, reported implicit `any` parameters, and wrote the wrong declaration to `.d.ts` files.
