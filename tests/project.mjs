@@ -2406,3 +2406,50 @@ test('Milestone 8: drop-in CLI ergonomics (--help, --init, @rsp, boolean flags, 
   assert.ok(prettyErr.includes('~'))
   assert.match(prettyErr, /Found 1 error in 1 file\./)
 })
+
+test('moved class members keep exactly the imports they use', t => {
+  // Each file reads its import only from text that downleveling moves.
+  const cases = {
+    instance: 'import * as N from "./ns.js"; class P { x = N.C.z }\nconsole.log(new P().x);',
+    computed: 'import { key } from "./ns.js"; class P { [key] = 1; static [key] = 2 }\nconsole.log(JSON.stringify(new P()), P[key]);',
+    static: 'import { C } from "./ns.js"; class P { static y = C.z }\nconsole.log(P.y);',
+    renamed: 'import { C as D } from "./ns.js"; class P { y = { D }.D.z; z = D["z"] }\nconsole.log(new P().y, new P().z);',
+    private: 'import { C } from "./ns.js"; class P { #x = C.z; get() { return this.#x } }\nconsole.log(new P().get());',
+    privateStatic: 'import { C } from "./ns.js"; class P { static #x = C.z; static get() { return P.#x } }\nconsole.log(P.get());',
+    privateAssign: 'import { C } from "./ns.js"; class P { #x = 0; get() { this.#x = C.z; return this.#x } }\nconsole.log(new P().get());',
+    privateMethod: 'import { C } from "./ns.js"; class P { #x = 1; #m(n: number = C.z) { const s: number = C.z + n; return s + this.#x } get() { return this.#m() } }\nconsole.log(new P().get());',
+    privateArgument: 'import { C } from "./ns.js"; class P { #m(n: number) { return n } get() { return this.#m(C.z as number) } }\nconsole.log(new P().get());',
+    block: 'import { C } from "./ns.js"; class P { static y: number; static { P.y = C.z } }\nconsole.log(P.y);',
+    accessor: 'import { C, key } from "./ns.js"; class P { accessor x = C.z; static accessor y = C.z; accessor [key] = 1 }\nconsole.log(new P().x, P.y, new P()[key]);',
+    expression: 'import { C } from "./ns.js"; const P = class { x = C.z };\nconsole.log(new P().x);',
+    call: 'import { f } from "./ns.js"; class P { x = f() }\nconsole.log(new P().x);',
+    namespace: 'import { C } from "./ns.js"; namespace O { export let q = 2; export namespace I { export class P { static y = C.z + q; x = { q } } } }\nconsole.log(O.I.P.y, new O.I.P().x.q);',
+    constEnum: 'const enum E { A = 5 } class P { static y = E.A; x = E["A"] }\nconsole.log(P.y, new P().x);',
+    typeNamedKey: 'import { T } from "./ns.js"; class P { static y = { T: 1 }.T; z: T = 2 }\nconsole.log(P.y, new P().z);',
+    typeNamedParameter: 'import { T } from "./ns.js"; class P { static y = ((T: number) => T + 1)(1); z: T = 2 }\nconsole.log(P.y, new P().z);',
+    typeNamedLocal: 'import { T } from "./ns.js"; class P { static y = (() => { const T = 3; return T })(); z: T = 2 }\nconsole.log(P.y, new P().z);'
+  }
+  const p = project(t, {
+    'src/ns.ts': 'export class C { static z = 7 }\nexport type T = number;\nexport const key: unique symbol = Symbol.for("key");\nexport function f(this: unknown) { return this === undefined }\n'
+  })
+  for (const [name, text] of Object.entries(cases)) p.write(`src/${name}.ts`, `${text}\nexport {};\n`)
+  const run = 'for (const n of process.argv.slice(2)) { console.log(n); await import(n) }\n'
+  p.write('run.mjs', run)
+  for (const module of ['esnext', 'commonjs']) {
+    for (const target of ['es2015', 'es2020', 'es2022']) {
+      const outputs = [tsc, tsb].map(binary => {
+        const out = `${binary === tsc ? 'tsc' : 'tsb'}-${module}-${target}`
+        p.write(`${out}.json`, {
+          compilerOptions: { target, module, moduleResolution: 'bundler', strict: true, useDefineForClassFields: false,
+            lib: ['es2022', 'dom'], types: [], skipLibCheck: true, rootDir: 'src', outDir: out },
+          include: ['src']
+        })
+        p.run(binary, ['-p', `${out}.json`])
+        p.write(`${out}/package.json`, { type: module === 'esnext' ? 'module' : 'commonjs' })
+        return p.run(process.execPath, ['run.mjs', ...Object.keys(cases).map(name => `./${out}/${name}.js`)])
+          .stdout.replaceAll(out, '')
+      })
+      assert.equal(outputs[1], outputs[0], `${module} ${target}`)
+    }
+  }
+})
