@@ -1,0 +1,1 @@
+Report decorators in places that do not allow them, such as parameters without `experimentalDecorators`, method overloads, functions and object types (TS1206, TS1249), and decorators on both accessors of a property (TS1207)
