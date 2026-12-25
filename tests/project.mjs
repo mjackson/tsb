@@ -1445,6 +1445,10 @@ test('read-only build info and trace files are reported, not replaced', { skip: 
   p.run(tsb, ['-p', '.', '--incremental', 'false', '--generateTrace', 'trace'], 1)
   info()
   trace()
+  // A link to a file that does not exist yet does not stop the build.
+  rmSync(join(p.cwd, 'state.tsbuildinfo'))
+  symlinkSync('missing.tsbuildinfo', join(p.cwd, 'state.tsbuildinfo'))
+  p.run(tsb, ['-p', '.'])
 })
 
 test('namespace import aliases keep constructors across reopenings and erase type references', t => {
