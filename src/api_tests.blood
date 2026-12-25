@@ -1,0 +1,242 @@
+namespace tsb
+
+test "scanner rescan, keyword classification, unicode, token text, and tree formatting" {
+    let text = r#"/[a-z]+/gi `a ${1} b` >>>="#
+    let s = Scanner {}
+    let slash = scan(mut s, text)
+    let regex = rescan_regex(mut s, text, slash)
+    assert regex.kind == .RegularExpressionLiteral
+    assert token_text(text, regex) == "/[a-z]+/gi"
+
+    let head = scan(mut s, text)
+    assert head.kind == .TemplateHead
+    let one = scan(mut s, text)
+    assert token_text(text, one) == "1"
+    let rbrace = scan(mut s, text)
+    let tail = rescan_template(mut s, text, rbrace)
+    assert tail.kind == .TemplateTail
+    assert token_text(text, tail) == "} b`"
+
+    let gt = scan(mut s, text)
+    let shift = rescan_greater(mut s, text, gt)
+    assert token_text(text, shift) == ">>>="
+
+    assert word_class("return") == .Reserved
+    assert word_class("async") == .Contextual
+    assert word_class("widget") == .Ordinary
+    assert is_reserved_word("class")
+    assert !is_reserved_word("type")
+    assert is_keyword("type")
+    assert !is_keyword("widget")
+    assert is_identifier_start(0x03c0u32) // 'π'
+    assert !is_identifier_start('9')
+    assert is_identifier_continue('9')
+
+    let parsed = parse("const x: number = 1;")?
+    let trace = format_tree(parsed.root)
+    assert trace.contains("SourceFile")
+    assert trace.contains("VariableStatement")
+}
+
+test "line index converts between UTF-8 byte offsets and 1-based UTF-16 positions" {
+    // '😀' is 4 UTF-8 bytes and 2 UTF-16 code units.
+    let source = "let a = 1;\r\nconst s = \"😀\";\nconst z = 2;"
+    let idx = line_index(source)
+    assert line_count(idx) == 3
+
+    let after_emoji = (source.find("😀") ?? 0) + 4
+    let pos = position_at(idx, source, after_emoji)
+    assert pos.line == 2 && pos.column == 14
+    assert offset_at(idx, source, pos.line, pos.column) == after_emoji
+
+    let z_at = source.find("const z") ?? 0
+    let z_pos = position_at(idx, source, z_at)
+    assert z_pos.line == 3 && z_pos.column == 1
+    assert offset_at(idx, source, 3, 1) == z_at
+}
+
+test "emit_parsed, emit_checked, source_map_json, and apply_source_edits" {
+    let source = "const enum Mode { Fast = 1 }\nexport const m: Mode = Mode.Fast;\n"
+    let program = new_program()
+    let id = add_source(mut program, "/mode.ts", source.clone())?
+    let checked = check_program(mut program, CheckOptions {}, false)
+    let file = program.files[id]
+
+    let raw = emit_parsed(file.text, file.tree, file.bindings, EmitOptions { source_map: true })?
+    assert raw.js.contains("var Mode")
+    assert !raw.mappings.is_empty()
+
+    let inlined = emit_checked(file.text, file.tree, file.bindings, checked[id], EmitOptions { source_map: true })?
+    assert !inlined.js.contains("var Mode")
+    assert inlined.js.contains("= (1);")
+
+    let map_json = source_map_json(file.text, inlined.mappings, SourceMapOptions {
+        file: "mode.js",
+        source: "mode.ts",
+        inline_sources: true,
+    })
+    assert map_json.contains("\"version\":3")
+    assert map_json.contains("\"file\":\"mode.js\"")
+    assert map_json.contains("\"sources\":[\"mode.ts\"]")
+    assert map_json.contains("\"sourcesContent\":")
+
+    let text = "const foo = 1; const bar = foo + 2;"
+    let foo1 = text.find("foo") ?? 0
+    let foo2 = text.find_from("foo", foo1 + 3) ?? 0
+    let edited = apply_source_edits(text, [
+        SourceEdit { start: foo2, end: foo2 + 3, replacement: "baz" },
+        SourceEdit { start: foo1, end: foo1 + 3, replacement: "baz" },
+    ], true)?
+    assert edited.js == "const baz = 1; const bar = baz + 2;"
+    assert !edited.mappings.is_empty()
+}
+
+test "emit_declarations and validate_isolated_declarations" {
+    let source = "/** @internal */\nexport const secret: number = 1;\nexport function add(a: number, b: number): number { return a + b; }\n"
+    let res = emit_declarations(source, DeclarationOptions {
+        source_map: true,
+        strip_internal: true,
+        isolated_declarations: true,
+    })?
+    assert res.diagnostics.is_empty()
+    let decl = res.declaration ?? { assert false; return }
+    assert decl.text.contains("export declare function add(a: number, b: number): number;")
+    assert !decl.text.contains("secret")
+    assert !decl.mappings.is_empty()
+
+    let bad = "export function add(a: number, b: number) { return a + b; }\n"
+    let parsed = parse(bad)?
+    let bindings = bind_file(bad, parsed)
+    let iso_errors = validate_isolated_declarations(bad, parsed, bindings)
+    assert !iso_errors.is_empty()
+    assert iso_errors[0].code == 9007
+}
+
+test "standalone module request extraction and in-memory resolution" {
+    let source = "/// <reference path=\"./env.d.ts\" />\nimport { add } from \"@acme/math/sub\";\nexport type T = import(\"./types\").Item;\n"
+    let parsed = parse(source)?
+    let bindings = bind_file(source, parsed)
+    let reqs = extract_module_requests("/app/src/index.ts", source, parsed, bindings)
+    assert reqs.len() == 3
+
+    let manifests: Map<str, str> = Map.new()
+    manifests.insert(
+        "/app/node_modules/@acme/math",
+        r#"{"name":"@acme/math","exports":{"./sub":{"types":"./dist/sub.d.ts","import":"./dist/sub.js"}}}"#,
+    )
+    let candidates = resolve_module_candidates("/app/src/index.ts", "@acme/math/sub", manifests)
+    assert candidates.contains("/app/node_modules/@acme/math/dist/sub.d.ts")
+
+    let program = new_program(ResolutionOptions {
+        paths: [PathMapping { pattern: "@/*", targets: ["/app/src/*"] }],
+    })
+    add_package_json(
+        mut program,
+        "/app/node_modules/@acme/math/package.json",
+        r#"{"name":"@acme/math","exports":{"./sub":{"types":"./dist/sub.d.ts"}}}"#,
+    )?
+    let sub_id = add_source(mut program, "/app/node_modules/@acme/math/dist/sub.d.ts", "export declare const x: number;")?
+    let util_id = add_source(mut program, "/app/src/util.ts", "export const ok = true;")?
+    let entry_id = add_source(mut program, "/app/src/index.ts", "import { x } from '@acme/math/sub';\nimport { ok } from '@/util';\nexport const v = ok ? x : 0;")?
+    assert resolve_module(program, "/app/src/index.ts", "@acme/math/sub") == .Some(sub_id)
+    assert resolve_module(program, "/app/src/index.ts", "@/util") == .Some(util_id)
+    assert resolve_module(program, "/app/src/index.ts", "nonexistent").is_none()
+
+    let sem = check_program_semantic(mut program)
+    assert sem.files[entry_id].dependencies.contains(sub_id)
+    assert sem.files[entry_id].dependencies.contains(util_id)
+}
+
+test "parse_tsconfig, strip_json_comments, and match_tsconfig_glob" {
+    let raw = r#"{
+        // base preset
+        "extends": "./tsconfig.base.json",
+        "compilerOptions": {
+            "target": "es2022",
+            "module": "commonjs",
+            "jsx": "react-jsx",
+            "strict": true,
+            "declaration": true,
+            "sourceMap": true,
+            "outDir": "./dist",
+            "rootDir": "./src",
+            "paths": { "@/*": ["./src/*"] },
+        },
+        "include": ["src/**/*"],
+        "exclude": ["dist"],
+    }"#
+    let stripped = strip_json_comments(raw) ?? { assert false; return }
+    assert !stripped.contains("// base preset")
+
+    let cfg = parse_tsconfig(raw, "/repo")
+    assert cfg.error.is_empty()
+    assert cfg.extends.len() == 1 && cfg.extends[0] == "./tsconfig.base.json"
+    assert cfg.out_dir == "/repo/dist"
+    assert cfg.root_dir == "/repo/src"
+    assert cfg.declaration
+    assert cfg.emit.commonjs
+    assert cfg.emit.jsx.mode == "react-jsx"
+    assert cfg.emit.source_map
+    assert cfg.resolution.paths.len() == 1 && cfg.resolution.paths[0].pattern == "@/*"
+
+    assert match_tsconfig_glob("src/**/*.ts", "src/a/b/c.ts")
+    assert !match_tsconfig_glob("src/**/*.ts", "src/node_modules/pkg/a.ts")
+}
+
+test "expanded semantic binder, type relation, field, and generic queries" {
+    let source = "export interface Base { id: number; }\nexport interface Box<T> extends Base { value: T; }\nexport interface Box<T> { label?: string; }\nexport const box: Box<string> = { id: 1, value: \"hi\" };\nexport const n: number = box.id;\n"
+    let program = new_program()
+    let id = add_source(mut program, "/box.ts", source.clone())?
+    let sem = check_program_semantic(mut program)
+    assert sem.files[id].diagnostics.is_empty()
+
+    let file = program.files[id]
+    let box_iface_sym = semantic_find_in_scope(file.bindings, 0, "Box") ?? { assert false; return }
+    assert semantic_symbol_is_merged(file.bindings.symbols[box_iface_sym])
+    assert !semantic_scope_exports(file.bindings, 0).is_empty()
+
+    // Class scope members check
+    let cls_src = "class Point { x: number = 0; move(): void {} }"
+    let cls_tree = parse(cls_src)?
+    let cls_bind = bind_file(cls_src, cls_tree)
+    let found_member = false
+    for sc in 0..cls_bind.scopes.len() {
+        if !semantic_scope_members(cls_bind, sc).is_empty() { found_member = true }
+    }
+    assert found_member
+
+    // Reference resolution
+    let ref_at = source.find("box.id") ?? 0
+    let r = semantic_reference_at(file.bindings, ref_at) ?? { assert false; return }
+    let resolved = semantic_resolve_reference(file.bindings, file.text, r) ?? { assert false; return }
+    assert file.bindings.symbols[resolved].name == "box"
+
+    // Rich type name, field lookup (including inherited Base.id), generics, and assignability
+    let box_val_sym = semantic_find_in_scope(file.bindings, 0, "box") ?? { assert false; return }
+    let box_ty = semantic_symbol_type(sem, id, box_val_sym) ?? TYPE_BAD
+    assert semantic_type_name(sem, box_ty).contains("Box")
+    assert semantic_type_arguments(sem, box_ty).len() == 1
+    assert semantic_same_type(sem, semantic_type_arguments(sem, box_ty)[0], TYPE_STRING)
+
+    let id_field = semantic_field_of(sem, box_ty, "id") ?? { assert false; return }
+    assert semantic_same_type(sem, id_field.ty, TYPE_NUMBER)
+    let val_field = semantic_field_of(sem, box_ty, "value") ?? { assert false; return }
+    assert semantic_same_type(sem, val_field.ty, TYPE_STRING)
+
+    let base_sym = semantic_find_in_scope(file.bindings, 0, "Base") ?? { assert false; return }
+    let _ = base_sym
+    let bases = semantic_type_bases(sem, box_ty)
+    assert !bases.is_empty()
+    assert semantic_is_assignable(sem, bases[0], box_ty)
+    assert !semantic_is_assignable(sem, TYPE_STRING, TYPE_NUMBER)
+
+    // Generic function parameters
+    let g_src = "export function identity<T>(x: T): T { return x; }"
+    let g_prog = new_program()
+    let gid = add_source(mut g_prog, "/g.ts", g_src.clone())?
+    let g_sem = check_program_semantic(mut g_prog)
+    let fn_sym = semantic_find_in_scope(g_prog.files[gid].bindings, 0, "identity") ?? { assert false; return }
+    let fn_ty = semantic_symbol_type(g_sem, gid, fn_sym) ?? TYPE_BAD
+    assert semantic_type_name(g_sem, fn_ty) == "<T>(x: T) => T"
+    assert semantic_type_generics(g_sem, fn_ty).len() == 1
+}
