@@ -19,6 +19,7 @@ priv const OPEN_BODY: u64 = 4
 priv const PLAIN: u64 = 5
 priv const CLOSE_TRY: u64 = 6
 priv const CLOSE_BODY: u64 = 7
+priv const OPEN_STMT: u64 = 8
 
 // Insertions at the end of one statement precede replacement of the next.
 priv fn edit_order(edit: Edit) -> u64 {
@@ -55,6 +56,18 @@ priv struct Transform {
     labels: Map<u64, u64> = Map.new()
     // End of a loop with `using` in its head to the edit that closes it.
     loop_ends: Map<u64, u64> = Map.new()
+    reopened_enums: Set<u64> = Set.new()
+    preserve_enums: bool = false
+    isolated: bool = false
+    enum_references: Map<(u64,u64),EnumConstant> = Map.new()
+    // Statements printed before the one that starts at `moved_after`, and the
+    // text that closes the block which starts there.
+    moved: Vec<Span> = []
+    moved_after: Option<u64> = .None
+    closing: Option<Edit> = .None
+    // Declarations in that block that are assigned to a variable, or exported by a list.
+    assigned_classes: Set<u64> = Set.new()
+    unexported: Set<u64> = Set.new()
 }
 
 priv fn erase(mut plan: Transform, start: u64, end: u64) {
@@ -194,16 +207,12 @@ priv fn transform_block_child(mut plan: Transform, mut ctx: LowerCtx, mut enums:
         return .Some(move visit)
     }
     if child.kind == .EnumDeclaration {
-        let dynamic = enum_edits(mut plan, mut enums, source, child, owner, ctx.commonjs)?
+        let dynamic = enum_edits(mut plan, mut enums, source, child, owner, ctx.commonjs, parent.kind != .SourceFile)?
         let visit: Vec<view Node> = []
-        if !dynamic.is_empty() {
-            ctx.ns.receivers.insert(child.span.start, spelling(source, child.children[name_index(child)]))
-            ctx.ns_changed = true
-            for idx in dynamic {
-                let item: view Node = child.children[idx]
-                let rhs: view Node = item.children[1]
-                visit.push(rhs)
-            }
+        for idx in dynamic {
+            let item: view Node = child.children[idx]
+            let rhs: view Node = item.children[1]
+            visit.push(rhs)
         }
         if exported && owner.is_empty() { plan.has_module_syntax = true }
         return .Some(move visit)
@@ -310,13 +319,18 @@ priv fn walk(mut plan: Transform, mut ctx: LowerCtx, source: str, root: Node, ro
             }
             terminate_statement(mut plan, source, n)
             if downlevel.downlevel_using && n.kind is .Block | .SourceFile | .ModuleBlock {
-                using_block_edits(mut plan, source, n)
+                if n.kind == .SourceFile && bindings is .Some(b) && b.module_file { module_using_edits(mut plan, source, n, ctx.commonjs, ctx.facts)? }
+                else { using_block_edits(mut plan, source, n) }
             } else if downlevel.downlevel_using && n.kind is .ForStatement | .ForOfStatement | .LabeledStatement {
                 using_loop_edits(mut plan, source, n)
             }
             match n.kind {
                 .ClassDeclaration | .ClassExpression => {
+                    let assigned = plan.assigned_classes.contains(n.start) && !(ctx.commonjs && unnamed_class(n))
+                    // The semicolon keeps text that follows the class from continuing it.
+                    if assigned { insert_at(mut plan, n.span.end, ";") }
                     skipped = class_downlevel_edits(mut plan, mut ctx, scope_id, source, n, is_lhs)?
+                    if assigned { assign_class(mut plan, source, n) }
                 },
                 // Import aliases wait until every other use is known.
                 .ImportDeclaration | .ExportDeclaration | .ImportEqualsDeclaration | .Decorator => continue,
@@ -337,6 +351,7 @@ priv fn walk(mut plan: Transform, mut ctx: LowerCtx, source: str, root: Node, ro
             }
         }
         let is_block = !ctx.javascript && n.kind is .SourceFile | .ModuleBlock
+        if !ctx.javascript && n.kind == .CaseBlock { mark_reopened_enums(mut plan, source, n) }
         let enums = EnumScope {}
         let merges = n.kind == .ModuleBlock || (n.kind == .SourceFile && has_child(n, .ModuleDeclaration))
         let owner = if n.kind == .ModuleBlock { ctx.ns.bodies.lookup(n.start) ?? "" } else { "" }
@@ -355,17 +370,14 @@ priv fn walk(mut plan: Transform, mut ctx: LowerCtx, source: str, root: Node, ro
             let child: view Node = n.children[i]
             if parameter_property(child) && n.kind != .Constructor { fail Unsupported { at: child.start } }
             if (child.kind == .ImportEqualsDeclaration && type_alias(ctx.facts, child)) ||
-                (child.kind == .EnumDeclaration && has_child(child, .ConstKeyword) && !preserve_enums) {
+                (child.kind == .EnumDeclaration && omitted_enum(plan, child)) {
                 erase(mut plan, child.start, child.span.end)
                 i += 1
                 continue
             }
-            if is_block && !type_only_statement(child, preserve_enums) {
+            if (is_block || (child.kind == .EnumDeclaration && n.kind is .Block | .CaseClause | .DefaultClause)) &&
+                !type_only_statement(child, preserve_enums) {
                 if transform_block_child(mut plan, mut ctx, mut enums, source, n, child, owner, merges, scope_id)? is .Some(visit) {
-                    if ctx.ns_changed && bindings is .Some(b) {
-                        namespace_replacements(mut plan, ctx.ns, b, downlevel.emit_decorator_metadata)
-                        ctx.ns_changed = false
-                    }
                     for item in move visit { pending.push((move item, scope_id, n.kind, .EndOfFile, false, false)) }
                     i += 1
                     continue
@@ -391,20 +403,22 @@ priv fn transforms(source: str, root: Node, bindings: Bindings, jsx: JsxEmit, co
     downlevel: DownlevelOptions = DownlevelOptions {}, rewrite_extensions: bool = false,
     define: Map<str, str> = Map.new(), typed_javascript: bool = false) -> Transform fails { Unsupported } {
     let plan = Transform { replacements: facts.values.clone(), type_imports: type_only_imports(source, root, facts),
-        metadata: facts.metadata.clone(), moved_refs: facts.metadata.uses.clone() }
+        metadata: facts.metadata.clone(), moved_refs: facts.metadata.uses.clone(),
+        preserve_enums: facts.preserve_enums, isolated: facts.isolated, enum_references: facts.enum_references.clone() }
     let imports = if commonjs { commonjs_imports(mut plan, source, root, bindings, downlevel) } else { CommonJS {} }
     let ctx = new_lower_ctx(source, root, bindings, jsx, facts, downlevel, define)
     plan.mark = ctx.mark.clone()
     ctx.commonjs = commonjs
     ctx.javascript = bindings.javascript && !typed_javascript
     ctx.rewrite_extensions = rewrite_extensions
-    if !ctx.javascript { ctx.ns.receivers = namespace_receivers(source, root) }
+    if !ctx.javascript { ctx.ns.receivers = namespace_receivers(source, root, bindings) }
     if !ctx.ns.receivers.is_empty() { namespace_replacements(mut plan, ctx.ns, bindings, downlevel.emit_decorator_metadata) }
     walk(mut plan, mut ctx, source, root, 0, .SourceFile, .EndOfFile, false, false, .Some(bindings))?
     if !ctx.scopes[0].temps.is_empty() {
         plan.temp_header.push("var ${std.text.join(ctx.scopes[0].temps, ", ")};\n")
     }
     flush_temp_scopes(mut plan, mut ctx, 1)
+    if std.mem.take(mut plan.closing) is .Some(edit) { plan.edits.push(edit) }
     plan.edits.sort_by_key { edit => edit_order(edit) }
     if !bindings.javascript { import_equals_edits(mut plan, source, root, bindings, facts, commonjs)? }
     if !ctx.ns.receivers.is_empty() {

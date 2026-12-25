@@ -1,0 +1,148 @@
+namespace tsb
+
+// A module with a top-level `using` runs inside `try`, where import, export and
+// hoisted functions cannot stay. Those statements are printed before it, and the
+// other declarations become `var` or an outer `export let`, so that functions and
+// exports still see them.
+priv fn module_using_edits(mut plan: Transform, source: str, root: Node, commonjs: bool, facts: EmitFacts) fails { Unsupported } {
+    let (first, has_async) = find_using_block(root)
+    if first == root.children.len() { return }
+    let exports: Vec<str> = []
+    let earlier: Set<str> = Set.new()
+    for i in 0..root.children.len() {
+        // Functions keep their own `export`.
+        if i >= first && root.children[i].kind != .FunctionDeclaration { continue }
+        for name in exported_names(source, root.children[i])? { earlier.insert(name.clone()) }
+    }
+    let variables: Vec<str> = []
+    let (id, open) = open_disposal(mut plan, source)
+    let start = root.children[first].start
+    plan.moved_after = .Some(start)
+    let end = start
+    for i in first..root.children.len() {
+        let n = root.children[i]
+        if n.kind == .EndOfFile || type_only_statement(n, facts.preserve_enums) || type_alias(facts, n) { continue }
+        if n.kind == .EnumDeclaration && has_child(n, .ConstKeyword) && !facts.preserve_enums { continue }
+        if n.kind is .ImportDeclaration | .ExportDeclaration | .FunctionDeclaration || external_import(n) {
+            plan.moved.push(Span { start: n.start, end: n.span.end })
+            if has_child(n, .ExportKeyword) { plan.has_module_syntax = true }
+            continue
+        }
+        end = n.span.end
+        for list in n.children {
+            if n.kind != .VariableStatement || list.kind != .VariableDeclarationList || list.children.is_empty() { continue }
+            if !commonjs && has_child(n, .ExportKeyword) { assign_exported(mut plan, source, n, list, mut earlier, mut variables)? }
+            else if list.operator is .Using | .AwaitUsing { rewrite_using_list(mut plan, list, n.start, id, "var ") }
+            else { plan.edits.push(Edit { start: list.start, end: list.children[0].start, replacement: "var " }) }
+        }
+        if n.kind == .ClassDeclaration { plan.assigned_classes.insert(n.start) }
+        if commonjs { continue }
+        if n.kind == .ExportAssignment && n.operator != .ExportEquals && !n.children.is_empty() {
+            let name = fresh_name(source, "_default")
+            plan.edits.push(Edit { start: n.start, end: n.children[0].start, replacement: "var $name = " })
+            exports.push("$name as default")
+            continue
+        }
+        if !has_child(n, .ExportKeyword) { continue }
+        plan.unexported.insert(n.start)
+        if n.kind == .VariableStatement { continue }
+        if n.kind == .ClassDeclaration {
+            for child in n.children {
+                if child.kind is .ExportKeyword | .DefaultKeyword { erase(mut plan, child.start, child.span.end) }
+            }
+        }
+        for name in exported_names(source, n)? {
+            if earlier.insert(name.clone()) { exports.push(name.clone()) }
+        }
+    }
+    let list = if exports.is_empty() { "" } else {
+        plan.has_module_syntax = true
+        "export { ${std.text.join(exports, ", ")} };\n"
+    }
+    let declared = if variables.is_empty() { "" } else {
+        plan.has_module_syntax = true
+        "export let ${std.text.join(variables, ", ")};\n"
+    }
+    plan.edits.push(Edit { start, end: start, replacement: "$list$declared$open" })
+    // The last statement can still get text of its own at the same place.
+    plan.closing = .Some(Edit { start: end, end, replacement: close_disposal(id, has_async), rank: CLOSE_TRY })
+}
+
+// `export const x = 1` becomes `x = 1`, because an outer `export let x;`
+// declares the variable: reading it before the `try` must still throw.
+priv fn assign_exported(mut plan: Transform, source: str, n: Node, list: Node, mut earlier: Set<str>, mut names: Vec<str>) fails { Unsupported } {
+    for decl in list.children {
+        let own: Vec<str> = []
+        if !decl.children.is_empty() { collect_export_binding_names(source, decl.children[0], mut own)? }
+        for name in move own { if earlier.insert(name.clone()) { names.push(move name) } }
+    }
+    let first = list.children[0]
+    let object = !first.children.is_empty() && first.children[0].kind == .ObjectBindingPattern
+    // A leading `(` or `[` would continue a statement without a semicolon.
+    let lead = if object { ";(" } else if source.byte(first.start) == '[' { ";" } else { "" }
+    plan.edits.push(Edit { start: n.start, end: first.start, replacement: move lead })
+    if object { plan.edits.push(Edit { start: first.span.end, end: first.span.end, replacement: ")" }) }
+}
+
+priv fn external_import(n: Node) -> bool {
+    n.kind == .ImportEqualsDeclaration && has_child(n, .ExternalModuleReference)
+}
+
+// The entries that a declaration with `export` adds to an export list.
+priv fn exported_names(source: str, n: Node) -> Vec<str> from {} fails { Unsupported } {
+    let names: Vec<str> = []
+    if !has_child(n, .ExportKeyword) { return move names }
+    if n.kind == .VariableStatement {
+        for list in n.children {
+            if list.kind != .VariableDeclarationList { continue }
+            for decl in list.children {
+                if !decl.children.is_empty() { collect_export_binding_names(source, decl.children[0], mut names)? }
+            }
+        }
+        return move names
+    }
+    let i = name_index(n)
+    let name = if i < n.children.len() && n.children[i].kind == .Identifier { spelling(source, n.children[i]) } else { fresh_name(source, "_default") }
+    names.push(if has_child(n, .DefaultKeyword) { "$name as default" } else { name })
+    move names
+}
+
+priv fn unnamed_class(n: Node) -> bool {
+    let i = name_index(n)
+    i >= n.children.len() || n.children[i].kind != .Identifier
+}
+
+// `class C {}` inside the `try` becomes `var C = class C {}`.
+priv fn assign_class(mut plan: Transform, source: str, cls: Node) {
+    let at = cls.start
+    for child in cls.children {
+        if child.kind is .ExportKeyword | .DefaultKeyword | .AbstractKeyword | .Decorator { at = child.span.end }
+    }
+    let name = if unnamed_class(cls) { fresh_name(source, "_default") } else { spelling(source, cls.children[name_index(cls)]) }
+    plan.edits.push(Edit { start: at, end: at, replacement: " var $name = ", rank: OPEN_STMT })
+}
+
+priv struct PrintedEdits {
+    before: Vec<Edit> = []
+    moved: Vec<Vec<Edit>> = []
+    after: Vec<Edit> = []
+}
+
+// Sorted edits by the part of the output that they belong to.
+priv fn split_edits(edits: Vec<Edit>, moved: Vec<Span>, split: u64) -> PrintedEdits from {} {
+    let out = PrintedEdits {}
+    for _ in 0..moved.len() { out.moved.push([]) }
+    let k: u64 = 0
+    for edit in edits {
+        // Every edit of a moved statement starts before its end. Text inserted at its
+        // start or end belongs to a neighbour that touches it.
+        while k < moved.len() && moved[k].end <= edit.start { k += 1 }
+        let inside = k < moved.len() && edit.start >= moved[k].start && edit.end > moved[k].start
+        if inside { out.moved[k].push(edit.clone()) }
+        else if edit.end < split || (edit.start < split && edit.end == split) { out.before.push(edit.clone()) }
+        else { out.after.push(edit.clone()) }
+    }
+    for span in moved { out.after.push(Edit { start: span.start, end: span.end }) }
+    out.after.sort_by_key { edit => edit_order(edit) }
+    move out
+}

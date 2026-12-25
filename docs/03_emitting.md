@@ -60,8 +60,6 @@ call. Set `target` to `es2016` or later if you raise BigInts to a power.
 
 Some downleveled syntax has known limits, also **without a warning**:
 
-- A file-level `using` or `await using` in a module with `export` statements
-  produces code that does not parse. Keep `target` at `esnext` for these.
 - With `experimentalDecorators` and an ES2022 or later target, a decorator that
   uses a private name of its own class produces code that does not parse, because
   decorators run outside the class body.

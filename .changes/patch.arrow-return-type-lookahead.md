@@ -1,0 +1,1 @@
+Fix false syntax errors on a parenthesized expression followed by `:` when an arrow function appears later, as in `a ? (b) : c ? () => 1 : d`. As in TypeScript, `case (b): return { k: 1 };` is now a syntax error, because `(b): return` reads as the start of an arrow function; write `case b:` instead.
