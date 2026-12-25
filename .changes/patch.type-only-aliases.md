@@ -1,0 +1,1 @@
+Report type-only imports and exports used as values more accurately. TS1362 is now reported for names exported with `export type`, including through `export type *`, and TS1361 now covers class `extends` clauses, computed property names and `import type x = require()`. Imports merged with a local value of the same name are no longer rejected.
