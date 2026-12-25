@@ -1,0 +1,222 @@
+namespace tsb
+
+// A member keyed by a unique symbol belongs to the symbol, not to the text of
+// the key: `[custom]`, `[inspect.custom]` and `[util.inspect.custom]` can all be
+// the same member. Its name is made from the symbol's declaration.
+
+priv fn lookup_unique_key_decl(c: Checker, symbol: u64) -> Option<str> {
+    if c.unique.keys.lookup(symbol) is .Some(key) { return .Some(key) }
+    if c.base is .Some(b) { return b.unique.keys.lookup(symbol) }
+    .None
+}
+
+priv fn lookup_unique_key_alias(c: Checker, symbol: u64) -> Option<u64> {
+    if c.unique.aliases.lookup(symbol) is .Some(target) { return .Some(target) }
+    if c.base is .Some(b) { return b.unique.aliases.lookup(symbol) }
+    .None
+}
+
+priv fn lookup_unique_key(c: Checker, symbol: u64) -> Option<str> {
+    let cur = symbol
+    for _ in 0..8 {
+        if lookup_unique_key_decl(c, cur) is .Some(key) { return .Some(key) }
+        let next = lookup_unique_key_alias(c, cur) ?? { return .None }
+        if next == 0 || next == cur { return .None }
+        cur = next
+    }
+    .None
+}
+
+priv fn lookup_deferred_key_symbol(c: Checker, name: str) -> Option<u64> {
+    if c.unique.deferred.lookup(name) is .Some(sym) { return .Some(sym) }
+    if c.base is .Some(b) { return b.unique.deferred.lookup(name) }
+    .None
+}
+
+priv fn names_unique_symbol(c: Checker, key: str) -> bool {
+    c.unique.names.contains(key) || (if c.base is .Some(b) { b.unique.names.contains(key) } else { false })
+}
+
+// The first declaration of a name gets the plain key. Others add their symbol.
+priv fn declare_unique_key(mut c: Checker, symbol: u64, label: str) -> str {
+    if symbol != 0 && lookup_unique_key_decl(c, symbol) is .Some(key) { return key }
+    let key = "[$label]"
+    if names_unique_symbol(c, key) && symbol != 0 { key = "[$label#$symbol]" }
+    c.unique.names.insert(key.clone())
+    if symbol != 0 { c.unique.keys.insert(symbol, key.clone()) }
+    move key
+}
+
+priv fn unique_symbol(mut c: Checker, symbol: u64, label: str) -> u64 {
+    let key = declare_unique_key(mut c, symbol, label)
+    unique_key_type(mut c, key)
+}
+
+// Every mention of a symbol has the same type, as in getESSymbolLikeTypeForNode.
+priv fn unique_key_type(mut c: Checker, key: str) -> u64 {
+    if c.unique.types.lookup(key) is .Some(id) { return id }
+    if c.base is .Some(b) && b.unique.types.lookup(key) is .Some(id) { return id }
+    let id = add_type_extra(mut c, Type { form: .Literal, name: "unique symbol", base: SYMBOL }, TypeExtra { unique_key: key.clone() })
+    c.unique.types.insert(key.clone(), id)
+    id
+}
+
+priv fn unique_symbol_type(c: Checker, id: u64) -> bool {
+    if id <= OBJECT { return false }
+    let u = type_at(c, identity_type(c, id))
+    u.form == .Literal && u.base == SYMBOL
+}
+
+// The type of a member's name in `keyof`, as in getLiteralTypeFromProperty.
+priv fn member_key_type(mut c: Checker, name: str, symbol_key: bool) -> u64 {
+    if symbol_key { return unique_key_type(mut c, name) }
+    literal_type(mut c, STRING, std.json.encode(name))
+}
+
+// The resolved type of a computed key identifier whose type was not yet known
+// when the enclosing class or interface was first populated.
+priv fn deferred_key_type(c: Checker, name: str) -> u64 {
+    let sym = lookup_deferred_key_symbol(c, name) ?? { return BAD }
+    let ty = value_at(c, sym) ?? (if lookup_forward(c, sym) is .Some(fv) { fv.ty } else { BAD })
+    if ty == BAD { BAD } else { identity_type(c, ty) }
+}
+
+priv fn is_symbol_like_type(c: Checker, id: u64, depth: u64 = 0) -> bool {
+    if id == BAD || depth > 8 { return false }
+    let u = identity_type(c, id)
+    if u == SYMBOL || unique_symbol_type(c, u) { return true }
+    let t = type_at(c, u)
+    t.form == .Union && !t.parts.is_empty() && for p in t.parts {
+        if !is_symbol_like_type(c, p, depth + 1) { break false }
+    } else { true }
+}
+
+// A constant such as `const { custom } = inspect` has type `symbol`. A class
+// member with that key is recorded before its binding is checked, and acts as
+// a symbol index signature only when the key's actual type is `symbol`.
+priv fn plain_symbol_key(c: Checker, field: Field) -> bool {
+    if !field.name.starts_with("[") || field.name == "[symbol]" ||
+        field.name.starts_with("[Symbol.") || names_unique_symbol(c, field.name) { return false }
+    if field.symbol_key { return true }
+    is_symbol_like_type(c, deferred_key_type(c, field.name))
+}
+
+priv fn push_plain_symbol_keys(c: Checker, id: u64, mut names: Vec<str>, depth: u64 = 0) {
+    let t = type_at(c, underlying(c, id))
+    if depth > 8 { return }
+    let te = type_extra(c, t)
+    let origin = te.generic_origin
+    let fields = if type_flag(t, TF_IS_SHELL) && origin != BAD { type_at(c, origin).fields.view_of() } else { t.fields.view_of() }
+    for field in fields {
+        if plain_symbol_key(c, field) && !names.contains(field.name) { names.push(field.name.clone()) }
+    }
+    for parent in te.bases { push_plain_symbol_keys(c, parent, mut names, depth + 1) }
+    if t.form == .Intersection { for part in t.parts { push_plain_symbol_keys(c, part, mut names, depth + 1) } }
+}
+
+// What a key of type `symbol` reads. Members with plain `symbol` keys act as an
+// index signature, as in getObjectLiteralIndexInfo.
+priv fn symbol_index_member(mut c: Checker, base: u64) -> Option<Field> {
+    let signature = member_type(mut c, base, "[symbol]")
+    let names: Vec<str> = []
+    push_plain_symbol_keys(c, base, mut names)
+    if names.is_empty() { return signature }
+    let types: Vec<u64> = []
+    if signature is .Some(field) { types.push(field.ty) }
+    for name in names { if member_type(mut c, base, name) is .Some(field) { types.push(field.ty) } }
+    if types.is_empty() { return .None }
+    .Some(Field { name: "[symbol]", ty: union_of(mut c, types), index_signature: true, symbol_key: true })
+}
+
+// How messages and declaration files write a member that is keyed by a symbol.
+priv fn member_label(c: Checker, owner: u64, name: str) -> str {
+    if !name.starts_with("[") { return name.clone() }
+    if lookup_field_display(c, (owner, name.clone())) is .Some(display) && !display.is_empty() { return display.clone() }
+    if name.split("#").len() > 1 && !is_index_name(name) {
+        let end = name.len() - 1
+        while end > 0 && digit(peek(name, end - 1)) { end -= 1 }
+        if end > 0 && end < name.len() - 1 && peek(name, end - 1) == 35 { return "${name[0..end - 1]}]" }
+    }
+    name.clone()
+}
+
+// How the members of a type that are keyed by symbols were written.
+priv fn symbol_displays(c: Checker, id: u64, mut displays: Vec<(str,str)>, depth: u64 = 0) {
+    let owner = underlying(c, id)
+    let t = type_at(c, owner)
+    if depth > 8 { return }
+    if t.form is .Union | .Intersection { for part in t.parts { symbol_displays(c, part, mut displays, depth + 1) } }
+    for field in t.fields {
+        if field.symbol_key { displays.push((field.name.clone(), if lookup_field_display(c, (owner, field.name.clone())) is .Some(text) { text.clone() } else { "" })) }
+    }
+}
+
+priv fn unique_member_symbol(mut c: Checker, owner: u64, key: Node, name: str) -> u64 {
+    let owner_name = type_at(c, owner).name.replace("typeof ", "")
+    // Keys written as `Symbol.iterator` keep that text everywhere.
+    if owner_name == "SymbolConstructor" { return unique_symbol(mut c, 0, "Symbol.$name") }
+    unique_symbol(mut c, symbol_at(c, key), "$owner_name.$name")
+}
+
+// Name the unique symbols of a block and of the modules inside it before any
+// member is read, because a key may refer to a symbol declared later.
+priv fn declare_unique_keys(mut c: Checker, block_node: Node) {
+    for n in block_node.children {
+        if n.kind is .ModuleDeclaration | .ModuleBlock { declare_unique_keys(mut c, n) }
+        if n.kind != .VariableStatement { continue }
+        for list in n.children {
+            if list.kind != .VariableDeclarationList || list.operator != .Const { continue }
+            for decl in list.children {
+                if decl.children.is_empty() || decl.children[0].kind != .Identifier { continue }
+                let symbol = symbol_at(c, decl.children[0])
+                if symbol == 0 { continue }
+                // `const alias: typeof key` refers to the same symbol as `key`
+                // without becoming a fresh unique symbol declaration itself.
+                for part in decl.children {
+                    if part.kind == .TypeQuery && !part.children.is_empty() {
+                        let target = entity_symbol(c, part.children[0])
+                        if target != 0 && target != symbol { c.unique.aliases.insert(symbol, target) }
+                    }
+                }
+                if unique_annotation(decl) || (!annotated_member(decl) && creates_symbol(c, decl)) {
+                    let _ = declare_unique_key(mut c, symbol, spelling(c.text, decl.children[0]))
+                }
+            }
+        }
+    }
+}
+
+// The declaration that `a` or `a.b.c` refers to, or 0.
+priv fn entity_symbol(c: Checker, n: Node) -> u64 {
+    if n.kind == .Identifier { return symbol_at(c, n) }
+    if !(n.kind is .PropertyAccessExpression | .QualifiedName) || n.children.len() != 2 { return 0 }
+    let left = entity_symbol(c, n.children[0])
+    if left == 0 { return 0 }
+    let owner = lookup_namespace_type(c, left) ?? value_at(c, left) ?? BAD
+    if module_members_view(c, owner) is .Some(exports) { exports.lookup(spelling(c.text, n.children[1])) ?? 0 } else { 0 }
+}
+
+// The member that a constant names in `value[key]` or `value[a.b.key]`, as in
+// tryGetNameFromEntityNameExpression.
+priv fn constant_key_name(c: Checker, key: Node) -> Option<str> {
+    if declared_unique_key(c, key) is .Some(name) { return .Some(name) }
+    if key.kind != .PropertyAccessExpression { return .None }
+    let symbol = entity_symbol(c, key)
+    if symbol == 0 || !decl_at(c, symbol).constant { return .None }
+    let ty = value_at(c, symbol) ?? BAD
+    if ty <= OBJECT { return .None }
+    let u = identity_type(c, ty)
+    if type_at(c, u).form == .Literal && type_at(c, u).base is STRING | NUMBER { .Some(literal_text(c, u)) } else { .None }
+}
+
+priv fn declared_unique_key(c: Checker, n: Node) -> Option<str> {
+    let symbol = entity_symbol(c, n)
+    if symbol == 0 { return .None }
+    if lookup_unique_key(c, symbol) is .Some(key) { return .Some(key) }
+    let ty = value_at(c, symbol) ?? (if lookup_forward(c, symbol) is .Some(fv) { fv.ty } else { BAD })
+    if unique_symbol_type(c, ty) {
+        let key = type_extra(c, type_at(c, identity_type(c, ty))).unique_key
+        if !key.is_empty() { return .Some(key.clone()) }
+    }
+    .None
+}
