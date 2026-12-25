@@ -503,6 +503,13 @@ log.push(compare(1, 2, 0))
 function* pattern() { yield
   /b/g.test('b') }
 log.push([...pattern()].length)
+function keyed(count, name) {
+  return { [count](count) { return count }, get [name]() { var name = 'local'; return name } }
+}
+log.push(keyed('a', 'b').a('argument'), keyed('a', 'b').b)
+function keyedClass(key) { return class { static async *[key](key) { yield key } } }
+log.push(typeof keyedClass('c').c)
+log.push(5. in { 5: 1 }, 5. instanceof Object)
 console.log(JSON.stringify(log))`,
       },
       entry: 'main.js',
