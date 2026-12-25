@@ -72,7 +72,9 @@ Defined in `src/compiler.blood`, `src/emit/modern.blood`,
 - Source Map v3 JSON & custom source patching: `SourceMapOptions`,
   `source_map_json`, `SourceEdit`, `apply_source_edits`
 - Source Map v3 decoding, binary-search lookup, re-encoding & remapping
-  (zero-based line and UTF-16 code-unit column coordinates):
+  (zero-based line and UTF-16 code-unit column coordinates; `remap_source_maps`
+  matches `inner.file` against `outer.sources` and preserves non-target
+  sources in multi-source outer maps):
   `SourceMapSegment`, `DecodedSourceMap`, `OriginalLocation`,
   `decode_vlq_mappings`, `decode_source_map`, `encode_decoded_source_map`,
   `lookup_original_position`, `remap_source_maps`
