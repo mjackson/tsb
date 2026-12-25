@@ -1,0 +1,1 @@
+Report a repeated accessibility modifier (`public public x`) as TS1028 instead of TS1030, and stop reporting more grammar errors, such as `await` outside an async function, in a file that already has syntax errors
