@@ -741,6 +741,42 @@ test('explicit CommonJS files use .cjs and support import and export assignments
   assert.equal(p.read('dist/twice.d.cts'), p.read('ref/twice.d.cts'))
 })
 
+test('import assignments only load modules whose values are used, as in tsc', t => {
+  for (const extra of [{},{isolatedModules:true},{verbatimModuleSyntax:true}]) {
+    const names = ['explicit','exported','reexport','usedastype','shadow','chain','used','kept','assigned','private','member']
+    // Isolated files keep the enum object, which is covered by the const enum tests.
+    if (!extra.isolatedModules && !extra.verbatimModuleSyntax) names.push('constenum')
+    const p = project(t,{
+      'tsconfig.json':{compilerOptions:{module:'commonjs',target:'es2020',rootDir:'src',outDir:'dist',types:[],
+        skipLibCheck:true,...extra},include:['src']},
+      'src/value.ts':'console.log("value"); class V { static s = 1 } namespace V { export interface I { a: 1 } } export = V;',
+      'src/ns.ts':'console.log("ns"); export const enum E { A = 5 } export namespace Sub { export const q = 7; export interface I {} } export class C { static z = 7 }',
+      'src/explicit.ts':'import type T = require("./value"); export const a: T | 0 = 0;',
+      'src/exported.ts':'export import type T = require("./value"); export const a = 0;',
+      'src/reexport.ts':'import type T = require("./value"); export type { T }; export const a = 0;',
+      'src/usedastype.ts':'import T = require("./value"); export const a: T | T.I | typeof T | 0 = 0;',
+      'src/shadow.ts':'import T = require("./value"); export function f(T: number) { return T; }',
+      'src/chain.ts':'import N = require("./ns"); import S = N.Sub; export const a: S.I | 0 = 0;',
+      'src/constenum.ts':'import N = require("./ns"); export const a = N.E.A;',
+      'src/used.ts':'import T = require("./value"); import N = require("./ns"); import S = N.Sub; export const a = T.s + S.q;',
+      'src/kept.ts':'export import T = require("./value");',
+      'src/assigned.ts':'import T = require("./value"); export = T;',
+      'src/private.ts':'import T = require("./value"); class P { #x = 0; m() { this.#x = T.s; return this.#x } } export const a = new P().m();',
+      'src/member.ts':'import N = require("./ns"); export class P { static y = N.C.z }\nconsole.log(P.y);'
+    })
+    if (extra.verbatimModuleSyntax) {
+      // tsc rejects `export` in a CommonJS module here (TS1287); only the output is under test.
+      for (const name of readdirSync(join(p.cwd,'src'))) p.write(`src/${name}`,'// @ts-ignore\n' + p.read(`src/${name}`))
+    }
+    p.run(tsc,['-p','.', '--outDir','ref'])
+    p.run(tsb,['-p','.'])
+    for (const name of names) {
+      const load = dir => p.run(process.execPath,['-p',`JSON.stringify(Object.keys(require("./${dir}/${name}.js")).sort())`]).stdout
+      assert.equal(load('dist'),load('ref'),name + ' ' + JSON.stringify(extra))
+    }
+  }
+})
+
 async function withWatcher(p, args, check) {
   const child = spawn(tsb,args, {cwd:p.cwd,stdio:['ignore','ignore','pipe'],
     env:{...process.env,TSB_LIB_DIR:libs}})
@@ -2576,4 +2612,71 @@ test('decorator metadata names only types that exist at runtime', t => {
   p.write('src/interface.ts', 'import { d } from "./lib.js"; import { Req } from "./types.js"; export class P { @d m(r: Req) {} }\n')
   p.run(tsb, ['-p', 'tsb-esnext-es2022.json'])
   assert.doesNotMatch(p.read('tsb-esnext-es2022/interface.js'), /types\.js/)
+})
+
+test('import assignments used only by metadata or preserved JSX stay in the output', t => {
+  const uses = {
+    qualified: 'import x = require("./express"); class P { @d m(a: x.Request) {} }',
+    qualifiedEnum: 'import x = require("./express"); class P { @d m(a: x.E) {} }',
+    qualifiedMember: 'import x = require("./express"); class P { @d m(a: x.E.A) {} }',
+    qualifiedAlias: 'import x = require("./express"); class P { @d m(a: x.Text) {} }',
+    returned: 'import x = require("./express"); class P { @d m(): x.Request { return null! } }',
+    nullable: 'import x = require("./express"); class P { @d m(a: x.Request | null) {} }',
+    twice: 'import x = require("./express"); class P { @d m(a: x.Request | x.Request) {} }',
+    list: 'import x = require("./express"); class P { @d m(a: x.Request[], b: () => x.Request) {} }',
+    rest: 'import x = require("./express"); class P { @d m(...a: x.Request[]) {} }',
+    ctor: 'import x = require("./express"); @d class P { constructor(a: x.Request) {} }',
+    undecorated: 'import x = require("./express"); class P { @d m(a: string) {} n(a: x.Request) {} }',
+    chain: 'import x = require("./express"); import Q = x.Sub; class P { @d m(a: Q.I) {} }',
+    chainTypes: 'import x = require("./express"); import Q = x.Types; class P { @d m(a: Q.I) {} }',
+    chainName: 'import x = require("./express"); import Q = x.Request; class P { @d m(a: Q) {} }',
+    star: 'import * as x from "./merged"; class P { @d m(a: x.I) {} }',
+    typeStar: 'import type * as x from "./merged"; class P { @d m(a: x.I) {} }',
+    named: 'import { E } from "./merged"; class P { @d m(a: E) {} }',
+    namedMember: 'import { E } from "./merged"; class P { @d m(a: E.A) {} }',
+    namedConst: 'import { CE } from "./merged"; class P { @d m(a: CE) {} }',
+    namedConstMember: 'import { CE } from "./merged"; class P { @d m(a: CE.A) {} }',
+    namedType: 'import { I } from "./merged"; class P { @d m(a: I) {} }',
+    namedMerged: 'import { Merged } from "./merged"; class P { @d m(a: Merged) {} }',
+    defaulted: 'import x from "./express"; class P { @d m(a: x.Request) {} }'
+  }
+  const p = project(t, {
+    'src/value.ts': 'class Value { a = 1 }\nexport = Value\n',
+    'src/types.ts': 'export class C { a = 1 }\nexport interface I { a: 1 }\n',
+    'src/ns.ts': 'export function d(...args: any[]): any {}\n',
+    'src/show.ts': `(Reflect as any).metadata = (key: string, value: any) => () => { if (key === "design:paramtypes") console.log(value.map((v: any) => v.name)) };\nexport {};\n`,
+    'src/metadata.ts': `import "./show"; import { d } from "./ns"; import N = require("./types"); import T = require("./value"); import C = N.C; import I = N.I;
+      class P { @d m(a: T, b: C, c: I) {} }\nexport {};\n`,
+    'src/typeOnly.ts': 'import "./show"; import { d } from "./ns"; import type T = require("./value"); class P { @d m(a: T) {} }\nexport {};\n',
+    'src/express.ts': 'function app() {}\nnamespace app { export interface Request { url: string } export type Text = string; export enum E { A } export namespace Sub { export interface I {} export const v = 1 } export namespace Types { export interface I {} } }\nexport = app\n',
+    'src/merged.ts': 'export interface Merged { a: 1 }\nexport function Merged() {}\nexport enum E { A }\nexport const enum CE { A }\nexport interface I {}\n',
+    ...Object.fromEntries(Object.entries(uses).map(([name, text]) => [`src/${name}.ts`, `import { d } from "./ns"; ${text}\nexport {};\n`])),
+    'src/jsx.d.ts': 'declare namespace JSX { interface Element {} interface IntrinsicElements { [name: string]: any } }\n',
+    'src/x.d.ts': 'declare module "x/jsx-runtime" { export namespace JSX { interface Element {} interface IntrinsicElements { [name: string]: any } } }\n',
+    'src/field.tsx': 'import React = require("./value"); export class P { static a: any = <div/>; b = () => <div/>; }\n',
+    'src/jsxStar.tsx': 'import * as React from "./ns"; export class P { static a: any = <div/>; }\n',
+    'src/fragment.tsx': 'import Frag = require("./value"); import h = require("./ns"); export const a: any = <><div/></>;\n',
+    'src/pragma.tsx': '/** @jsx q */\nimport q = require("./value"); import React = require("./ns"); export const a: any = <div/>;\n',
+    'src/fragmentPragma.tsx': '/** @jsx q */\n/** @jsxFrag f */\nimport q = require("./value"); import f = require("./ns"); export const a: any = <></>;\n',
+    'src/automatic.tsx': '/** @jsxImportSource x */\nimport React = require("./value"); export const a: any = <div/>;\n',
+    'src/classic.tsx': '/** @jsxRuntime classic */\nimport React = require("./value"); export const a: any = <div/>;\n'
+  })
+  const files = [...Object.keys(uses), 'field', 'jsxStar', 'fragment', 'pragma', 'fragmentPragma', 'automatic', 'classic']
+  for (const [name, options] of [['plain', {}], ['factories', { jsxFactory: 'h', jsxFragmentFactory: 'Frag' }], ['factory', { jsxFactory: 'h' }],
+    ['source', { jsxImportSource: 'x' }], ['nodenext', { module: 'nodenext', moduleResolution: 'nodenext' }], ['native', { jsx: 'react-native' }]]) {
+    const outputs = [tsc, tsb].map((binary, i) => {
+      const out = `${name}${i}`
+      p.write(`${out}.json`, { compilerOptions: { target: 'es2022', module: 'commonjs', moduleResolution: 'bundler', strict: true, jsx: 'preserve',
+        useDefineForClassFields: false, experimentalDecorators: true, emitDecoratorMetadata: true, types: [], skipLibCheck: true,
+        rootDir: 'src', outDir: out, ...options }, include: ['src'] })
+      const run = spawnSync(binary, ['-p', `${out}.json`], { cwd: p.cwd, encoding: 'utf8', env: { ...process.env, TSB_LIB_DIR: libs } })
+      const loads = files.map(file => {
+        const path = `${out}/${file}.js`
+        const text = p.read(existsSync(join(p.cwd, path)) ? path : `${path}x`)
+        return `${file} ${[...text.matchAll(/require\("([^"]+)"\)/g)].map(match => match[1]).sort()}`
+      })
+      return { stdout: run.stdout, loads, metadata: ['metadata', 'typeOnly'].map(file => p.run(process.execPath, [`${out}/${file}.js`]).stdout) }
+    })
+    assert.deepEqual(outputs[1], outputs[0], name)
+  }
 })
