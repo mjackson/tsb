@@ -136,9 +136,8 @@ function buildProject(fixture) {
   const files = {}
   let hasTs = false
   for (const u of fixture.files ?? []) {
-    if (u.excluded) continue
     const name = u.name.replace(/^\//, '')
-    if (!name || name.startsWith('/') || name.includes('..') || name.includes('node_modules/')) return null
+    if (!name || name.startsWith('/') || name.includes('..')) return null
     files[name] = u.source
     if (/\.tsx?$/.test(name) && !name.endsWith('.d.ts')) hasTs = true
   }
@@ -216,7 +215,8 @@ try {
           pending[proj.id] = '!'
           continue
         }
-        if (got.code === 3) {
+        // tsb exits 1 with a message when it declines the options or inputs.
+        if (got.code === 3 || (got.code === 1 && got.stderr.startsWith('tsb: '))) {
           totals.incomplete++
           pending[proj.id] = 'I'
           continue
