@@ -120,9 +120,9 @@ function collectOutputs(dir, base = dir) {
   return out
 }
 
-function runCompiler(bin, cwd, env = process.env) {
+function runCompiler(bin, cwd, env = process.env, extraArgs = []) {
   return new Promise(resolvePromise => {
-    const child = spawn(bin, ['-p', 'tsconfig.json', '--pretty', 'false'], { cwd, env, stdio: ['ignore', 'pipe', 'pipe'] })
+    const child = spawn(bin, ['-p', 'tsconfig.json', '--pretty', 'false', ...extraArgs], { cwd, env, stdio: ['ignore', 'pipe', 'pipe'] })
     const out = []
     const err = []
     const timer = setTimeout(() => child.kill('SIGKILL'), 20000)
@@ -173,9 +173,8 @@ function buildProject(fixture) {
   const files = {}
   let hasEmitSource = false
   for (const u of fixture.files ?? []) {
-    if (u.excluded) continue
     const name = u.name.replace(/^\//, '')
-    if (!name || name.startsWith('/') || name.includes('..') || name.includes('node_modules/')) return null
+    if (!name || name.startsWith('/') || name.includes('..')) return null
     files[name] = u.source
     if (/\.[cm]?tsx?$/.test(name) && !name.endsWith('.d.ts')) hasEmitSource = true
   }
@@ -232,7 +231,8 @@ try {
           if (details) console.error('CRASH', proj.id, got.code, got.signal, got.stderr.slice(0, 200))
           continue
         }
-        if (got.code === 3) {
+        // tsb exits 1 with a message when it declines the options or inputs.
+        if (got.code === 3 || (got.code === 1 && got.stderr.startsWith('tsb: '))) {
           totals.incomplete++
           pending[proj.id] = 'I'
           continue
@@ -463,34 +463,105 @@ console.log(JSON.stringify(Registry.items));`,
       },
       entry: 'main.js',
     },
+    {
+      name: 'minify-scope-and-asi-hazards',
+      options: { target: 'es2022', module: 'esnext', allowJs: true, checkJs: false },
+      pkg: { type: 'module' },
+      files: {
+        'main.js': `const log = []
+function freshCatch() { try { throw 1 } catch (error) { let result = 2; return result } }
+log.push(freshCatch())
+function ownProto(__proto__) { return Object.keys({ __proto__ }).length }
+log.push(ownProto([]))
+var outer = 5
+function tdz() { return read(); function read() { return outer } let outer = 1 }
+try { log.push(tdz()) } catch (error) { log.push(error.name) }
+let kept = 5
+1 - 2
+log.push(kept)
+let calls = 0, fn = () => { calls++; return () => () => 0 }
+if (kept) fn
+if (true) (log.push('statement'))
+log.push(calls)
+class Fields { static
+  first = 1
+  static
+  get
+  second() { return 2 } }
+log.push(Fields.first, Fields.second)
+const noop = () => {}
+[1, 2].forEach(value => log.push(value))
+class Computed { p = () => {}
+  ['q'] = 1 }
+log.push(new Computed().q)
+function redeclared() { try { throw 0 } catch (err) { var a = 1 } function a() {} return typeof a }
+function redeclaredBlock() { { let q = 5; { var a = 7 } } function a() {} return typeof a }
+log.push(redeclared(), redeclaredBlock())
+function compare(left, right, last) { return [left < right > (last), left < right >
+  last] }
+log.push(compare(1, 2, 0))
+function* pattern() { yield
+  /b/g.test('b') }
+log.push([...pattern()].length)
+function keyed(count, name) {
+  return { [count](count) { return count }, get [name]() { var name = 'local'; return name } }
+}
+log.push(keyed('a', 'b').a('argument'), keyed('a', 'b').b)
+function keyedClass(key) { return class { static async *[key](key) { yield key } } }
+log.push(typeof keyedClass('c').c)
+log.push(5. in { 5: 1 }, 5. instanceof Object)
+console.log(JSON.stringify(log))`,
+      },
+      entry: 'main.js',
+    },
   ]
 
   let runtimePassed = 0
+  let minifiedRuntimePassed = 0
   for (const prog of runtimePrograms) {
     const dirA = mkdtempSync(join(work, 'rt-tsgo-'))
     const dirB = mkdtempSync(join(work, 'rt-tsb-'))
+    const dirC = mkdtempSync(join(work, 'rt-tsb-min-'))
     try {
       const p = { files: prog.files, options: { ...prog.options, skipLibCheck: true, outDir: 'out' } }
       writeProject(dirA, p)
       writeProject(dirB, p)
+      writeProject(dirC, p)
       const rA = await runCompiler(tsgoBin, dirA)
       const rB = await runCompiler(tsbBin, dirB, env)
+      const rC = await runCompiler(tsbBin, dirC, env, ['--minify', '--sourceMap'])
       assert.equal(rA.code, 0, `tsgo failed on runtime program ${prog.name}: ${rA.stdout}\n${rA.stderr}`)
       assert.equal(rB.code, 0, `tsb failed on runtime program ${prog.name}: ${rB.stdout}\n${rB.stderr}`)
+      assert.equal(rC.code, 0, `tsb --minify --sourceMap failed on runtime program ${prog.name}: ${rC.stdout}\n${rC.stderr}`)
+      const minOutputs = collectOutputs(join(dirC, 'out'))
+      assert.ok(Object.keys(minOutputs).length > 0, `No minified JS outputs emitted for ${prog.name}`)
+      for (const jsRel of Object.keys(minOutputs)) {
+        const mapPath = join(dirC, 'out', jsRel + '.map')
+        assert.ok(existsSync(mapPath), `Missing source map ${jsRel}.map for ${prog.name}`)
+        const mapObj = JSON.parse(readFileSync(mapPath, 'utf8'))
+        assert.equal(mapObj.version, 3, `Invalid source map version for ${prog.name}/${jsRel}`)
+        assert.ok(Array.isArray(mapObj.sources) && mapObj.sources.length > 0, `Empty sources in ${prog.name}/${jsRel}.map`)
+        assert.ok(typeof mapObj.mappings === 'string' && mapObj.mappings.length > 0, `Empty mappings in ${prog.name}/${jsRel}.map`)
+      }
       writeFileSync(join(dirA, 'out', 'package.json'), JSON.stringify(prog.pkg))
       writeFileSync(join(dirB, 'out', 'package.json'), JSON.stringify(prog.pkg))
+      writeFileSync(join(dirC, 'out', 'package.json'), JSON.stringify(prog.pkg))
       const outA = execFileSync(process.execPath, [join(dirA, 'out', prog.entry)], { encoding: 'utf8', timeout: 10000 })
       const outB = execFileSync(process.execPath, [join(dirB, 'out', prog.entry)], { encoding: 'utf8', timeout: 10000 })
+      const outC = execFileSync(process.execPath, [join(dirC, 'out', prog.entry)], { encoding: 'utf8', timeout: 10000 })
       assert.equal(outB, outA, `Runtime output mismatch on ${prog.name}`)
+      assert.equal(outC, outA, `Minified runtime output mismatch on ${prog.name}`)
       runtimePassed++
+      minifiedRuntimePassed++
     } finally {
       rmSync(dirA, { recursive: true, force: true })
       rmSync(dirB, { recursive: true, force: true })
+      rmSync(dirC, { recursive: true, force: true })
     }
   }
 
   const digest = inventory.digest('hex')
-  console.log('JS emit differential summary:', { ...totals, runtimePrograms: `${runtimePassed}/${runtimePrograms.length}` })
+  console.log('JS emit differential summary:', { ...totals, runtimePrograms: `${runtimePassed}/${runtimePrograms.length}`, minifiedRuntimePrograms: `${minifiedRuntimePassed}/${runtimePrograms.length}` })
   assert.equal(totals.crashes, 0, 'Compiler crashes detected during JS emit')
 
   if (!prior && !record) throw Error('Missing emit manifest ' + manifest + ' (run with --record)')
