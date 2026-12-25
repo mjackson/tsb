@@ -76,7 +76,7 @@ Items are ordered by user-facing impact and how cleanly each builds on existing
   `related` chains, and `make test && make bandage && make diagnostics` pass.
 
 ### 3. Scope-safe identifier mangler & JS minifier
-- [ ] **Goal:** Provide fast production JS size reduction both as a Blood API
+- [x] **Goal:** Provide fast production JS size reduction both as a Blood API
   and via CLI (`--minify`), leveraging `tsb`'s existing scope/symbol tables.
 - **Phase A — Mangler (`mangle`):**
   - Compute frequency-ranked short identifier names per lexical scope from

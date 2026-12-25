@@ -102,9 +102,10 @@ pub fn render_report(path: str, source: str, diagnostics: Vec<tsb.Diagnostic>) -
 }
 ```
 
-### 2. Single-file compilation, transpilation, AST codegen, `.d.ts` emit & source patching
+### 2. Single-file compilation, transpilation, AST codegen, minification, `.d.ts` emit & source patching
 Defined in `src/compiler.blood`, `src/emit/modern.blood`,
 `src/emit/codegen.blood`, `src/emit/downlevel.blood`, `src/emit/define.blood`,
+`src/emit/mangle.blood`, `src/emit/minify.blood`,
 `src/emit/source_map.blood`, `src/emit/source_map_decode.blood`, and
 `src/emit/declarations.blood`:
 
@@ -120,6 +121,8 @@ Defined in `src/compiler.blood`, `src/emit/modern.blood`,
   `downlevel_optional_chaining`, `downlevel_nullish_coalescing`,
   `downlevel_logical_assignment`), `downlevel_options_for_target(target: str) -> DownlevelOptions`,
   and `EmitOptions.define: Map<str, str>`
+- Scope-safe identifier mangling & JavaScript minification: `MangleOptions`,
+  `mangle`, `mangle_parsed`, `MinifyOptions`, `minify`
 - Source Map v3 JSON & custom source patching: `SourceMapOptions`,
   `source_map_json`, `SourceEdit`, `apply_source_edits`
 - Source Map v3 decoding, binary-search lookup, re-encoding & remapping
@@ -179,6 +182,15 @@ pub fn reprint_compact(source: str) -> tsb.JavaScript fails { tsb.Unsupported } 
         single_quote: true,
         source_map: true,
     })
+}
+
+// Minify emitted JavaScript with scope-safe identifier mangling and source maps.
+pub fn minify_js(source: str) -> tsb.JavaScript fails { tsb.Unsupported } {
+    tsb.minify(source, tsb.MinifyOptions {
+        mangle: true,
+        compress: true,
+        source_map: true,
+    })?
 }
 ```
 

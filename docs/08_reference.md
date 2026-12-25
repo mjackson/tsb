@@ -33,6 +33,7 @@ Boolean CLI flags accept `--flag`, `--flag=true`, `--flag=false`,
 - `jsx`: `preserve`, `react`, `react-native`, `react-jsx`, `react-jsxdev`, plus `jsxFactory`, `jsxFragmentFactory`, `jsxImportSource`, and per-file `@jsx`, `@jsxFrag`, `@jsxImportSource`, `@jsxRuntime` pragmas
 - `declaration` (`-d`), `declarationMap`, `emitDeclarationOnly`, `declarationDir`, `isolatedDeclarations`, `stripInternal`, `preserveConstEnums`
 - `outDir`, `rootDir`, `sourceMap`, `inlineSourceMap`, `inlineSources`, `sourceRoot`, `mapRoot`, `removeComments`, `newLine` (`lf` | `crlf`), `noEmit`, `noEmitOnError`
+- `--minify [true|false]` — minify emitted JavaScript (constant folding, dead-code elimination, scope-safe identifier mangling, and whitespace/comment stripping; works in project mode and with `--transpile --minify <file>`; local functions and classes are renamed too, so code that reads `Function.prototype.name` or `toString()` sees the short names; `.jsx` output is left unminified)
 
 ### Type checking & strictness
 - `strict`, `strictNullChecks`, `strictFunctionTypes`, `strictBindCallApply`, `strictPropertyInitialization`, `noImplicitAny`, `noImplicitThis`, `useUnknownInCatchVariables`, `alwaysStrict`, `exactOptionalPropertyTypes`
