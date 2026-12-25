@@ -83,6 +83,10 @@ call stays on one line with it if it fits, as in `it("name", () => {`. The same
 goes for a function followed by one short argument, as in
 `useEffect(() => {...}, [deps])`. Otherwise each argument gets its own line.
 
+The braces of an only parameter open beside its parenthesis, as in
+`function Card({`, and those of its type break with them. The body of an `if`,
+`else` or loop without braces goes on its own line when it does not fit.
+
 JSX is laid out as Prettier does it. An element that needs several lines goes in
 parentheses on lines of its own after `return`, `=>`, `=`, `&&`, `?` and `:`, and
 one that fits on a line has none. Attributes get a line each only when the
