@@ -1,0 +1,1 @@
+Erase `import type x = require("...")` and `import x = require("...")` declarations that are only used as types, so CommonJS output no longer loads those modules at runtime. Classes named by emitted decorator metadata now keep their imports, and `isolatedModules` and `verbatimModuleSyntax` no longer inline `const enum` values.

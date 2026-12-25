@@ -741,6 +741,40 @@ test('explicit CommonJS files use .cjs and support import and export assignments
   assert.equal(p.read('dist/twice.d.cts'), p.read('ref/twice.d.cts'))
 })
 
+test('import assignments only load modules whose values are used, as in tsc', t => {
+  for (const extra of [{},{isolatedModules:true},{verbatimModuleSyntax:true}]) {
+    const p = project(t,{
+      'tsconfig.json':{compilerOptions:{module:'commonjs',target:'es2022',rootDir:'src',outDir:'dist',types:[],
+        experimentalDecorators:true,emitDecoratorMetadata:true,skipLibCheck:true,...extra},include:['src']},
+      'src/value.ts':'console.log("value"); class V { static s = 1 } namespace V { export interface I { a: 1 } } export = V;',
+      'src/meta.ts':'console.log("meta"); class M { m = 1 } export = M;',
+      'src/ns.ts':'console.log("ns"); export const enum E { A = 5 } export namespace Sub { export const q = 7; export interface I {} }',
+      'src/explicit.ts':'import type T = require("./value"); export const a: T | 0 = 0;',
+      'src/exported.ts':'export import type T = require("./value"); export const a = 0;',
+      'src/reexport.ts':'import type T = require("./value"); export type { T }; export const a = 0;',
+      'src/usedastype.ts':'import T = require("./value"); export const a: T | T.I | typeof T | 0 = 0;',
+      'src/shadow.ts':'import T = require("./value"); export function f(T: number) { return T; }',
+      'src/chain.ts':'import N = require("./ns"); import S = N.Sub; export const a: S.I | 0 = 0;',
+      'src/constenum.ts':'import N = require("./ns"); export const a = N.E.A;',
+      'src/used.ts':'import T = require("./value"); import N = require("./ns"); import S = N.Sub; export const a = T.s + S.q;',
+      'src/kept.ts':'export import T = require("./value");',
+      'src/assigned.ts':'import T = require("./value"); export = T;',
+      'src/private.ts':'import T = require("./value"); class P { #x = 0; m() { this.#x = T.s; return this.#x } } export const a = new P().m();',
+      'src/metadata.ts':'import M = require("./meta"); import type T = require("./value"); function dec(...a: any[]) {} class K { @dec m(p: M, q: T) {} } export const a = 0;'
+    })
+    if (extra.verbatimModuleSyntax) {
+      // tsc rejects `export` in a CommonJS module here (TS1287); only the output is under test.
+      for (const name of readdirSync(join(p.cwd,'src'))) p.write(`src/${name}`,'// @ts-ignore\n' + p.read(`src/${name}`))
+    }
+    p.run(tsc,['-p','.', '--outDir','ref'])
+    p.run(tsb,['-p','.'])
+    for (const name of ['explicit','exported','reexport','usedastype','shadow','chain','constenum','used','kept','assigned','private','metadata']) {
+      const load = dir => p.run(process.execPath,['-p',`JSON.stringify(Object.keys(require("./${dir}/${name}.js")).sort())`]).stdout
+      assert.equal(load('dist'),load('ref'),name + ' ' + JSON.stringify(extra))
+    }
+  }
+})
+
 async function withWatcher(p, args, check) {
   const child = spawn(tsb,args, {cwd:p.cwd,stdio:['ignore','ignore','pipe'],
     env:{...process.env,TSB_LIB_DIR:libs}})

@@ -51,7 +51,8 @@ priv fn prune_export_declaration(mut plan: Transform, source: str, n: Node, b: B
         let keep: Vec<bool> = []
         let local_only = !has_child(n, .StringLiteral)
         for spec in list.children {
-            let retained = spec.operator != .Type && !erased_enum_export(facts, source, spec)
+            let retained = spec.operator != .Type && !erased_enum_export(facts, source, spec) &&
+                !(local_only && !spec.children.is_empty() && plan.type_imports.contains(spelling(source, spec.children[0])))
             if retained && local_only && !spec.children.is_empty() {
                 let id = runtime_symbol(b, source, spec.children[0])
                 if id != 0 {
@@ -106,11 +107,19 @@ priv fn prune_import_declaration(mut plan: Transform, source: str, n: Node, b: B
     }
 }
 
+priv fn import_equals_erased(plan: Transform, n: Node) -> bool {
+    for edit in plan.edits {
+        if edit.start > n.start { break }
+        if edit.start == n.start && edit.end >= n.span.end && edit.replacement.is_empty() { return true }
+    }
+    false
+}
+
 priv fn module_edits(mut plan: Transform, source: str, root: Node, b: Bindings, facts: EmitFacts) {
     if !b.module_file { return }
     let used = runtime_uses(plan, b)
     for n in root.children {
-        if n.kind == .ImportEqualsDeclaration && !n.children.is_empty() && !facts.erased_aliases.contains(n.start) {
+        if n.kind == .ImportEqualsDeclaration && !n.children.is_empty() && !import_equals_erased(plan, n) {
             let left: view Node = n.children[n.children.len() - 1]
             while left.kind == .QualifiedName { left = left.children[0] }
             if left.kind == .Identifier { used.insert(runtime_symbol(b, source, left)) }
@@ -121,6 +130,118 @@ priv fn module_edits(mut plan: Transform, source: str, root: Node, b: Bindings, 
     for n in root.children {
         if n.kind == .ImportDeclaration { prune_import_declaration(mut plan, source, n, b, used) }
     }
+}
+
+// Imported names without a runtime value: explicit `type` imports and aliases of
+// types. An export or generated metadata may still mention them.
+priv fn type_only_imports(source: str, root: Node, facts: EmitFacts) -> Set<str> {
+    let names: Set<str> = Set.new()
+    for n in root.children {
+        if n.kind == .ImportEqualsDeclaration && (n.operator == .Type || type_alias(facts, n)) {
+            names.insert(spelling(source, n.children[name_index(n)]))
+        }
+        if n.kind != .ImportDeclaration || n.children.is_empty() || n.children[0].kind != .ImportClause { continue }
+        let clause = n.children[0]
+        let whole = clause.operator == .Type
+        for group in clause.children {
+            if group.kind == .NamedImports {
+                for item in group.children {
+                    if (whole || item.operator == .Type) && !item.children.is_empty() {
+                        names.insert(spelling(source, item.children[item.children.len() - 1]))
+                    }
+                }
+            } else if whole && group.kind == .NamespaceImport { names.insert(spelling(source, group.children[0])) }
+            else if whole && group.kind == .Identifier { names.insert(spelling(source, group)) }
+        }
+    }
+    move names
+}
+
+priv fn type_alias(facts: EmitFacts, n: Node) -> bool {
+    facts.erased_aliases.contains(n.start) && !(facts.keep_imports && has_child(n, .ExternalModuleReference))
+}
+
+priv fn exports_type_import(plan: Transform, source: str, n: Node) -> bool {
+    n.kind == .ExportAssignment && !n.children.is_empty() && n.children[0].kind == .Identifier &&
+        plan.type_imports.contains(spelling(source, n.children[0]))
+}
+
+// Unlike runtime_uses, count a reference inside rewritten text when the new
+// text still names the import. Erased text and inlined constants do not.
+priv fn names_import(plan: Transform, source: str, at: SmallSpan) -> bool {
+    let start = at.start.to_u64()
+    if !erased_at(plan.edits, start) { return true }
+    let name = source[start..at.end.to_u64()]
+    for edit in plan.edits {
+        if edit.start > start { break }
+        if edit.end > start && edit.replacement.contains(name) { return true }
+    }
+    false
+}
+
+priv fn exported_import_uses(plan: Transform, source: str, root: Node, b: Bindings, facts: EmitFacts, mut used: Set<u64>) {
+    for n in root.children {
+        if n.kind != .ExportDeclaration || n.operator == .Type || has_child(n, .StringLiteral) { continue }
+        for group in n.children {
+            for item in group.children {
+                if item.operator != .Type && !item.children.is_empty() && !erased_enum_export(facts, source, item) &&
+                    !plan.type_imports.contains(spelling(source, item.children[0])) {
+                    used.insert(runtime_symbol(b, source, item.children[0]))
+                }
+            }
+        }
+    }
+}
+
+// In a module, `import x = ...` only survives when something uses x as a value.
+// Dropping one alias can release the alias it names, so repeat until stable.
+priv fn elide_import_equals(mut plan: Transform, source: str, root: Node, b: Bindings, facts: EmitFacts) {
+    let open: Vec<view Node> = []
+    for i in 0..root.children.len() {
+        let n: view Node = root.children[i]
+        if n.kind == .ImportEqualsDeclaration && !erased_at(plan.edits, n.start) { open.push(n) }
+    }
+    if open.is_empty() { return }
+    let fixed: Set<u64> = Set.new()
+    exported_import_uses(plan, source, root, b, facts, mut fixed)
+    for name in plan.jsx_names.items_view() { fixed.insert(runtime_symbol_by_name(b, name)) }
+    loop {
+        let used = fixed.clone()
+        for r in b.references {
+            if r.symbol != 0 && r.meaning.to_u64() == VALUES && names_import(plan, source, r.span) { used.insert(r.symbol.to_u64()) }
+        }
+        for n in open {
+            let left: view Node = n.children[n.children.len() - 1]
+            while left.kind == .QualifiedName { left = left.children[0] }
+            if left.kind == .Identifier { used.insert(runtime_symbol(b, source, left)) }
+        }
+        let kept: Vec<view Node> = []
+        for i in 0..open.len() {
+            let n: view Node = open[i]
+            if has_child(n, .ExportKeyword) || used.contains(runtime_symbol(b, source, n.children[name_index(n)])) { kept.push(n) }
+            else { erase(mut plan, n.start, n.span.end) }
+        }
+        if kept.len() == open.len() { return }
+        open = move kept
+        plan.edits.sort_by_key { edit => edit_order(edit) }
+    }
+}
+
+priv fn import_equals_edits(mut plan: Transform, source: str, root: Node, b: Bindings, facts: EmitFacts,
+    commonjs: bool) fails { Unsupported } {
+    if !has_child(root, .ImportEqualsDeclaration) { return }
+    if b.module_file && !facts.keep_imports { elide_import_equals(mut plan, source, root, b, facts) }
+    if commonjs { return }
+    // Lookups need sorted edits, so add the new ones afterwards.
+    let added: Vec<Edit> = []
+    for n in root.children {
+        if n.kind != .ImportEqualsDeclaration || erased_at(plan.edits, n.start) { continue }
+        let js = internal_alias(source, n)?
+        if has_child(n, .ExportKeyword) { plan.has_module_syntax = true }
+        added.push(Edit { start: n.start, end: n.span.end, replacement: move js })
+    }
+    for edit in move added { plan.edits.push(move edit) }
+    plan.edits.sort_by_key { edit => edit_order(edit) }
 }
 
 priv fn internal_alias(source: str, n: Node) -> str fails { Unsupported } {
