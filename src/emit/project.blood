@@ -192,41 +192,97 @@ priv fn emit_one_artifact(file: SourceFile, facts: EmitFacts, job: EmitJob, conf
     EmittedPair { js: result.js, map_json: move map_json }
 }
 
-// Every file that the project emits. One without a place is an error later.
-priv fn planned_outputs(program: Program, config: ProjectConfig) -> Vec<str> {
-    let paths: Vec<str> = []
+// Every file that the project emits, its input, and whether both have the same
+// extension. An input without a place is an error later.
+priv fn planned_outputs(program: Program, config: ProjectConfig) -> Vec<(str, str, bool)> {
+    let paths: Vec<(str, str, bool)> = []
     for file in program.files {
         if skip_output(file) { continue }
         let json = file.path.ends_with(".json")
         if !config.declaration_only && output_path(config, file.path) is .Some(path) {
-            if !json && config.source_map && !config.inline_map { paths.push("$path.map") }
-            if !json || path != file.path { paths.push(move path) }
+            if !json && config.source_map && !config.inline_map { paths.push(("$path.map", file.path.clone(), false)) }
+            paths.push((move path, file.path.clone(), json || javascript_source(file.path)))
         }
         if config.declaration && output_path(config, file.path, true) is .Some(path) {
-            if config.declaration_map { paths.push("$path.map") }
-            paths.push(move path)
+            if config.declaration_map { paths.push(("$path.map", file.path.clone(), false)) }
+            paths.push((move path, file.path.clone(), false))
         }
     }
     move paths
+}
+
+// A key that is equal for all spellings of a path on this file system.
+// The dotted capital I has no lowercase form of its own.
+priv fn path_key(path: str, ignore_case: bool) -> str {
+    if !ignore_case { return path.clone() }
+    let bytes: [u8] = path
+    let changes = false
+    for byte in bytes {
+        if byte >= 128 || byte >= 65 && byte <= 90 {
+            changes = true
+            break
+        }
+    }
+    if !changes { return path.clone() }
+    let key = ""
+    for ch in path.chars() {
+        std.text.push_scalar(mut key, if ch == '\u{130}' { ch } else { std.text.lower_char(ch) })
+    }
+    move key
+}
+
+// A relative and an absolute path of one file have the same key.
+priv fn file_key(config: ProjectConfig, path: str) -> str {
+    path_key(project_path(config.cwd, path), config.ignore_case)
+}
+
+// Like `file_key`, for paths that may go through linked folders. `folders`
+// remembers where they lead.
+priv fn target_key(config: ProjectConfig, path: str, mut folders: Map<str,str>) -> str needs { std.sys.Fs } {
+    let absolute = project_path(config.cwd, path)
+    let target = canonicalize_virtual_path_cached(absolute, mut folders)
+    path_key(if target.is_empty() { move absolute } else { move target }, config.ignore_case)
+}
+
+// Whether the file system finds the path under another spelling.
+priv fn ignores_case(file: str) -> bool needs { std.sys.Fs } {
+    let path = canonicalize_virtual_path(file)
+    let swapped = ""
+    for ch in path.chars() {
+        let upper = std.text.upper_char(ch)
+        std.text.push_scalar(mut swapped, if upper == ch { std.text.lower_char(ch) } else { upper })
+    }
+    swapped != path && (std.sys.Fs.exists(swapped) ?? false)
 }
 
 // An output that would replace an input or another output is an error and is
 // not written. As in tsc, the other outputs are.
 priv fn check_output_paths(program: Program, mut config: ProjectConfig) needs { std.sys.Fs } {
     if config.no_emit { return }
-    // The inputs have relative paths if the configuration has one.
-    let mixed = !std.path.is_abs(config.directory) && (std.path.is_abs(config.out_dir) || std.path.is_abs(config.declaration_dir))
-    let cwd = if mixed { canonicalize_virtual_path(".") } else { "" }
-    let seen: Set<str> = Set.new()
-    for path in planned_outputs(program, config) {
-        let input = if mixed && std.path.is_abs(path) { std.path.relative(cwd, path) } else { path.clone() }
-        let overwrites = program.paths.contains(input) || program.paths.contains(path)
-        let repeated = !seen.insert(move input)
+    let inputs: Set<str> = Set.new()
+    let folders: Map<str,str> = Map.new()
+    for path in program.paths.keys_view() { inputs.insert(file_key(config, path)) }
+    // The input of each output. An import in another case adds its file again,
+    // which is an error of its own.
+    let seen: Map<str,str> = Map.new()
+    for (path, source, similar) in planned_outputs(program, config) {
+        let key = file_key(config, path)
+        // tsc compares the paths as written, and replaces a source that `outDir`
+        // reaches through a link.
+        let own = similar && target_key(config, path, mut folders) == target_key(config, source, mut folders)
+        // JSON that would be written to its own place is just not written.
+        if own && source.ends_with(".json") {
+            config.blocked_outputs.insert(move key)
+            continue
+        }
+        let overwrites = own || inputs.contains(key)
+        let input = file_key(config, source)
+        let repeated = (seen.get(key) ?? input) != input
+        if !repeated { seen.insert(key.clone(), move input) }
         if !overwrites && !repeated { continue }
-        if cwd.is_empty() { cwd = canonicalize_virtual_path(".") }
-        let shown = project_path(cwd, path)
+        let shown = project_path(config.cwd, path)
         let at = Span { start: 0, end: 0 }
-        if overwrites && !config.blocked_outputs.contains(path) {
+        if overwrites && !config.blocked_outputs.contains(key) {
             config.errors.push(Diagnostic { code: 5055, span: at, message: "Cannot write file '$shown' because it would overwrite input file." })
         }
         if repeated {
@@ -235,19 +291,21 @@ priv fn check_output_paths(program: Program, mut config: ProjectConfig) needs { 
             for d in config.errors { if d.code == 5056 && d.message == message { known = true } }
             if !known { config.errors.push(Diagnostic { code: 5056, span: at, message: move message }) }
         }
-        config.blocked_outputs.insert(path.clone())
+        config.blocked_outputs.insert(move key)
     }
     sort_option_errors(mut config.errors)
 }
 
 priv fn output_blocked(config: ProjectConfig, path: str) -> bool {
-    config.blocked_outputs.contains(path) || config.blocked_outputs.contains("$path.map")
+    if config.blocked_outputs.is_empty() { return false }
+    let key = file_key(config, path)
+    config.blocked_outputs.contains(key) || config.blocked_outputs.contains("$key.map")
 }
 
 priv fn plan_json_output(config: ProjectConfig, file: SourceFile, mut outputs: Vec<Artifact>) -> str {
     if config.declaration_only { return "" }
     let path = output_path(config, file.path) ?? { return "Cannot emit JSON for '${file.path}'." }
-    if path == file.path || config.blocked_outputs.contains(path) { return "" }
+    if path == file.path || output_blocked(config, path) { return "" }
     let text = json_output(file.text) ?? { return "Invalid JSON input '${file.path}'." }
     outputs.push(Artifact { path: move path, text: move text })
     ""
