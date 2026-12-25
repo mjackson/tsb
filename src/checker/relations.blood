@@ -1338,6 +1338,79 @@ priv fn compare_indexed_source(c: Checker, mut path: Vec<(u64,u64)>, to: u64, b:
     compare_indexed_pair(c, mut path, to, b.parts[0], b.parts[1], next_depth, 0)
 }
 
+// Whether a type parameter can appear anywhere in a type. Unknown shapes count.
+priv fn mentions_parameter(c: Checker, id: u64, depth: u64) -> bool {
+    if deferred(c, id) || depth == 0 || type_at(c, id).form == .SelfType { return true }
+    let t = type_at(c, identity_type(c, id))
+    let e = type_extra(c, t)
+    for ty in e.arguments { if mentions_parameter(c, ty, depth - 1) { return true } }
+    for ty in t.parts { if mentions_parameter(c, ty, depth - 1) { return true } }
+    match t.form {
+        .Array => t.base == BAD || mentions_parameter(c, t.base, depth - 1),
+        .Function => type_flag(t, TF_CAPTURES_OUTER) || !e.generics.is_empty() || t.base == BAD || mentions_parameter(c, t.base, depth - 1) ||
+            (for p in t.parameters { if mentions_parameter(c, p.ty, depth - 1) { break true } } else { false }),
+        .Record => type_flag(t, TF_CAPTURES_OUTER | TF_DEFERRED_SHAPE) || (t.name.is_empty() && e.generic_origin == BAD &&
+            (for f in t.fields { if mentions_parameter(c, f.ty, depth - 1) { break true } } else { false })),
+        _ => false,
+    }
+}
+
+// What a union member of T's constraint leaves of Extract<T, U> must fit. An instance of T can be
+// narrower than the member, so a member that only covers part of U counts too, and a member or
+// filter that mentions a type parameter might match either way. None means that nothing is left.
+priv fn extracted_member_fits(c: Checker, mut path: Vec<(u64,u64)>, to: u64, part: u64, filter: u64, next_depth: u64) -> Option<bool> {
+    let fits = compatible(c, mut path, to, part, next_depth)
+    if mentions_parameter(c, part, 4) || mentions_parameter(c, filter, 4) || compatible(c, mut path, filter, part, next_depth) { return .Some(fits) }
+    let whole = type_at(c, identity_type(c, filter))
+    let filters: Vec<u64> = if whole.form == .Union { whole.parts.clone() } else { [filter] }
+    let left = false
+    for one in filters {
+        if !compatible(c, mut path, part, one, next_depth) { continue }
+        left = true
+        if !fits && !compatible(c, mut path, to, one, next_depth) { return .Some(false) }
+    }
+    if left { .Some(true) } else { .None }
+}
+
+// A deferred conditional is assignable where both of its branches are. The
+// true branch of Extract<T, U> is both T and U; Exclude<T, U> only yields T.
+// Both also filter the members of T's constraint when that is a union.
+priv fn deferred_source_fits(c: Checker, mut path: Vec<(u64,u64)>, to: u64, b: Type, next_depth: u64) -> bool {
+    if b.form == .Conditional && b.parts.len() == 4 {
+        return compatible(c, mut path, to, b.parts[2], next_depth) &&
+            compatible(c, mut path, to, b.parts[3], next_depth)
+    }
+    if !(b.form is .Extract | .Exclude) || b.parts.len() != 2 { return false }
+    let extract = b.form == .Extract
+    let filter = b.parts[1]
+    let a = type_at(c, to)
+    if a.form == b.form {
+        return identical_for_conditional(c, mut path, a.parts[0], b.parts[0], next_depth) &&
+            identical_for_conditional(c, mut path, a.parts[1], filter, next_depth)
+    }
+    if !extract && (filter == ANY || filter == UNKNOWN) { return true }
+    if compatible(c, mut path, to, b.parts[0], next_depth) ||
+        (extract && filter != ANY && compatible(c, mut path, to, filter, next_depth)) { return true }
+    let bound = type_at(c, resolve_constraint(c, underlying(c, b.parts[0])))
+    if bound.form != .Union { return false }
+    // A constraint that the filter empties says nothing about the type.
+    let remains = false
+    let fixed = !extract && !mentions_parameter(c, filter, 4)
+    for part in bound.parts {
+        if extract {
+            match extracted_member_fits(c, mut path, to, part, filter, next_depth) {
+                .None => continue,
+                .Some(fits) => if !fits { return false },
+            }
+        } else {
+            if fixed && !mentions_parameter(c, part, 4) && compatible(c, mut path, filter, part, next_depth) { continue }
+            if !compatible(c, mut path, to, part, next_depth) { return false }
+        }
+        remains = true
+    }
+    remains
+}
+
 priv fn field_accepts_source(c: Checker, mut path: Vec<(u64,u64)>, f: Field, from: u64, next_depth: u64) -> bool {
     if compatible(c, mut path, f.ty, from, next_depth) { return true }
     if f.optional && c.options.strict_nulls {
@@ -1418,6 +1491,7 @@ priv fn compare_types(c: Checker, mut path: Vec<(u64,u64)>, target: u64, source:
         return true
     }
     if b.form == .Indexed && compare_indexed_source(c, mut path, to, b, next_depth) { return true }
+    if deferred_source_fits(c, mut path, to, b, next_depth) { return true }
     if a.form == .Union { return compare_union_target(c, mut path, to, a, from, b, next_depth) }
     if a.form == .Intersection {
         for t in a.parts { if !compatible(c, mut path, t, from, next_depth) { return false } }
@@ -1441,10 +1515,7 @@ priv fn compare_types(c: Checker, mut path: Vec<(u64,u64)>, target: u64, source:
     if b.form == .Literal && to == b.base { return true }
     if (to == STRING || a.name == "String") && (b.form == .Template || is_mapping(b.form)) { return true }
     if compare_template_or_mapping(c, mut path, to, a, from, b, next_depth) is .Some(result) { return result }
-    if b.form == .Conditional && b.parts.len() == 4 {
-        return compatible(c, mut path, to, b.parts[2], next_depth) &&
-            compatible(c, mut path, to, b.parts[3], next_depth)
-    }
+    if b.form == .Conditional { return false }
     if b.form == .Parameter && b.base != 0 { return compatible(c, mut path, to, b.base, next_depth) }
     if a.form == .Indexed { return false }
     if to == OBJECT { return b.form is .Record | .Array | .Tuple | .Function | .ClassValue | .Namespace }
