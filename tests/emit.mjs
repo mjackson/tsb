@@ -511,6 +511,119 @@ console.log(JSON.stringify({
       },
       entry: 'main.js',
     },
+    {
+      name: 'es2015-downlevel-edge-cases-and-interop',
+      options: { target: 'es2015', module: 'esnext', strict: true },
+      oracleOptions: { target: 'es2022', module: 'esnext', strict: true },
+      pkg: { type: 'module' },
+      files: {
+        'lib.ts': `export const baseVal: number | null = null;
+export const statTag = 'init';
+export const privBonus = 7;`,
+        'exports.ts': `export const seen: string[] = [];
+function* gen(): Generator<any> {
+  seen.push('y1'); yield 10;
+  seen.push('y2'); yield { a: 1, b: 2, c: 3 };
+}
+export const [head, { a: ha, ...hr }] = gen();`,
+        'main.ts': `import { baseVal, statTag, privBonus } from './lib.js';
+import * as expMod from './exports.js';
+const { seen, head, ha, hr } = expMod;
+const exportKeys = Object.keys(expMod).sort();
+
+// 1. Array + object rest destructuring on iterables & defaults referencing earlier elements
+function testArrayRest() {
+  let [{ p, ...pr1 }, { q, ...pr2 }] = [{ p: 1, x: 2 }, { q: 3, y: 4 }];
+  const [d1 = 5, { k, ...dr } = { k: d1, extra: 9 }] = [undefined as number | undefined, undefined as any];
+  return { p, pr1, q, pr2, d1, k, dr };
+}
+const { p, pr1, q, pr2, d1, k, dr } = testArrayRest();
+
+// 2. Private members with ??, **, ?., ??=, **=, &&=, ||= and private methods
+class Box {
+  #x: number | null = null;
+  #y: number = 3;
+  static log: string[] = [];
+  field = baseVal ?? 99;
+  static { Box.log.push(statTag); }
+  #compute(fallback = 10) { return (this.#x ?? fallback) + privBonus; }
+  run() {
+    const r0 = this.#x ?? 42;
+    this.#x ??= 2;
+    this.#x **= 3;
+    const r1 = this.#x ** 2;
+    this.#x &&= 5;
+    this.#x ||= 9;
+    const r2 = this.#compute();
+    this.#x = this.#y;
+    const obj: { n?: number } | null = null;
+    const r3 = (obj as any)?.n;
+    return [r0, r1, r2, this.#x, r3 ?? -1, this.field, Box.log];
+  }
+}
+
+// 3. Self-clobbering destructuring assignment & non-decimal numeric keys & empty nested pattern
+let selfA: any = { a: 11, keep: 22 };
+let selfRest: any;
+({ a: selfA, ...selfRest } = selfA);
+
+const { 0x10: n16, 1e2: n100, 1.0: n1, 1_000: n1000, ...nRest } = {
+  16: 'hex', 100: 'exp', 1: 'flt', 1000: 'sep', other: 'ok',
+} as Record<string, string>;
+
+const sideEffects: string[] = [];
+const getKey = () => { sideEffects.push('key'); return 'empty'; };
+const getObj = (): Record<string, any> => { sideEffects.push('obj'); return { empty: {}, kept: 42 }; };
+const { [getKey()]: {}, ...emptyRest } = getObj();
+
+// 4. Namespace exported variables inside lowered expressions & rest declarations
+namespace NS {
+  export let v: number | null = null;
+  export function read() { return v ?? 12; }
+  v ??= 4;
+  export const sq = v ** 2;
+  export const { first, ...nsRest } = { first: v, second: 8 };
+}
+
+// 5. Single-statement for-of with rest before else, rest param ordering, delete null?.a, (a?.b).c vs a?.b.c, super.foo?.()
+const loopOut: number[] = [];
+const cond = true;
+if (cond) for (const { m, ...mr } of [{ m: 1, z: 2 }, { m: 3, z: 4 }]) loopOut.push(m + mr.z)
+else loopOut.push(-1);
+
+function takeRest({ a, ...rest }: { a: number; b?: number; c: number }, { b = a } = rest) {
+  return [a, b, rest];
+}
+const delNull = delete (null as any)?.a;
+let parenThrew = false;
+try { ((null as any)?.b).c; } catch { parenThrew = true; }
+const chainShort = (null as any)?.b.c ?? 'short';
+
+class Base {
+  foo() { return 'from-base'; }
+}
+class Sub extends Base {
+  callSuper() { return super.foo?.(); }
+}
+
+const maybeFn: (() => string) | null = null;
+const fn = (maybeFn ?? (() => 'called'))();
+console.log(JSON.stringify({
+  exportKeys, seen, head, ha, hr, p, pr1, q, pr2, d1, k, dr,
+  box: new Box().run(),
+  selfA, selfRest,
+  nums: [n16, n100, n1, n1000, nRest],
+  sideEffects, emptyRest,
+  ns: [NS.read(), NS.sq, NS.first, NS.nsRest],
+  loopOut,
+  takeRest: takeRest({ a: 7, c: 9 }),
+  delNull, parenThrew, chainShort,
+  superRes: new Sub().callSuper(),
+  fn,
+}));`,
+      },
+      entry: 'main.js',
+    },
   ]
 
   let runtimePassed = 0
@@ -518,9 +631,10 @@ console.log(JSON.stringify({
     const dirA = mkdtempSync(join(work, 'rt-tsgo-'))
     const dirB = mkdtempSync(join(work, 'rt-tsb-'))
     try {
-      const p = { files: prog.files, options: { ...prog.options, skipLibCheck: true, outDir: 'out' } }
-      writeProject(dirA, p)
-      writeProject(dirB, p)
+      const pA = { files: prog.files, options: { ...(prog.oracleOptions ?? prog.options), skipLibCheck: true, outDir: 'out' } }
+      const pB = { files: prog.files, options: { ...prog.options, skipLibCheck: true, outDir: 'out' } }
+      writeProject(dirA, pA)
+      writeProject(dirB, pB)
       const rA = await runCompiler(tsgoBin, dirA)
       const rB = await runCompiler(tsbBin, dirB, env)
       assert.equal(rA.code, 0, `tsgo failed on runtime program ${prog.name}: ${rA.stdout}\n${rA.stderr}`)
