@@ -19,18 +19,60 @@ through `es2026`, or `esnext`):
 }
 ```
 
-When your source uses syntax newer than `target`, `tsb` downlevels it
-automatically:
+`tsb` rewrites the following syntax when `target` is older than the edition in
+parentheses:
 
+- **Operators:** `**` and `**=` (ES2016), `?.` and `??` (ES2020), and `??=`,
+  `&&=` and `||=` (ES2021).
+- **Object spread and rest:** `{ ...a }` and `const { a, ...rest } = b`
+  (ES2018).
 - **Classes & private members:** Class fields (respecting
   `useDefineForClassFields`), `#private` fields and methods, and `static {}`
-  blocks.
-- **Explicit resource management:** `using` and `await using` declarations.
+  blocks (ES2022).
+- **Explicit resource management:** `using` declarations (`esnext`).
 - **Decorators:** Both TC39 Stage 3 decorators and legacy
   `experimentalDecorators` (including `emitDecoratorMetadata`).
 - **Helpers:** Set `"importHelpers": true` to import shared runtime helpers
   from `tslib` instead of duplicating them in every file (or
   `"noEmitHelpers": true` if you supply your own).
+
+### Syntax that is not downleveled
+
+`tsb` emits everything else as written, **without a warning**, so your runtime
+or another tool has to support it:
+
+| Syntax | Needs |
+| --- | --- |
+| `async` functions and `await` | ES2017 |
+| Async generators and `for await` | ES2018 |
+| Regular expression flags (`s`, `d`, `v`), named groups, and lookbehind | ES2018 and later |
+| `catch { }` without a binding | ES2019 |
+| BigInt literals such as `1n` | ES2020 |
+| Numeric separators such as `1_000` | ES2021 |
+| Class fields, private members, `static {}` blocks, and `using` in `.js` files | ES2022 / `esnext` |
+
+`tsb` also never adds library polyfills such as `Promise` or `Array.prototype.at`.
+
+Below ES2016, `a ** b` becomes `Math.pow(a, b)`, which **throws for BigInt
+values**. `tsb` refuses to emit a file where an operand is written with a BigInt
+literal, such as `x ** 2n`, but it does not notice a variable or a `BigInt(x)`
+call. Set `target` to `es2016` or later if you raise BigInts to a power.
+
+Some downleveled syntax has known limits, also **without a warning**:
+
+- `await using`, and a file-level `using` in a module with `export` statements,
+  produce code that does not parse. Keep `target` at `esnext` for these.
+- Stage 3 decorators ignore what a field, getter, setter, or accessor decorator
+  returns, and each decorator runs before the next one is evaluated. Legacy
+  decorators run in source order rather than instance members first.
+
+### Compile-time constants
+
+The Blood API takes a `define` map in `EmitOptions` that replaces identifiers
+and dotted chains, such as `process.env.NODE_ENV`. A chain still matches when it
+contains casts, `!`, or parentheses, as in `(process.env as any).NODE_ENV`.
+Optional chains (`process.env?.NODE_ENV`) and bracket access
+(`process.env["NODE_ENV"]`) are not replaced.
 
 ## JSX & TSX
 

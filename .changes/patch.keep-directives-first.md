@@ -1,0 +1,1 @@
+Keep `"use strict"`, `"use client"`, and other directives at the top of emitted files. Generated helpers, JSX runtime imports, and declarations now follow them instead of turning them into plain strings.
