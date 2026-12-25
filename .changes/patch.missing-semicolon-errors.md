@@ -1,0 +1,1 @@
+Explain more missing semicolons as tsc does: misspelled keywords in statements and class members (TS1435), declarations without a name (TS1437, TS1438), and a missing `=` before a property initializer (TS1442)
