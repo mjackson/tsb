@@ -411,6 +411,82 @@ test('a project without outDir can be built again', t => {
   }
 })
 
+test('absolute paths, paths above the project and symlinked projects build like tsc', t => {
+  const p = project(t, {
+    'app/tsconfig.json': {compilerOptions:{lib:['es5'], types:[], rootDir:'src', outDir:'../out', sourceMap:true, declaration:true, declarationMap:true}},
+    'app/src/a.ts':'export const a = 1;', 'app/src/sub/b.ts':'export const b = 2;'
+  })
+  const root = realpathSync(p.cwd), app = join(root,'app')
+  symlinkSync('app', join(root,'link'))
+  const names = () => readdirSync(root, {recursive:true}).sort().filter(name => !name.startsWith('link/') && /\.(js|map|d\.ts)$/.test(name))
+  const build = (binary, args, cwd) => {
+    const r = spawnSync(binary, args, {cwd, timeout:20000, encoding:'utf8', env:{...process.env, TSB_LIB_DIR:libs, PWD:cwd}})
+    assert.ifError(r.error)
+    assert.equal(r.status, 0, [binary, ...args, r.stderr, r.stdout].join(' '))
+    const files = Object.fromEntries(names().map(name => [name, name.endsWith('.map') ? JSON.parse(p.read(name)).sources : '']))
+    for (const name of Object.keys(files)) rmSync(join(root,name))
+    return files
+  }
+  const same = (args, cwd) => {
+    const files = build(tsb, args, cwd)
+    assert.notDeepEqual(files, {})
+    assert.deepEqual(files, build(tsc, args, cwd), args.join(' '))
+  }
+  for (const project of ['.', app]) {
+    same(['-p',project], app)
+    for (const rootDir of ['.','src','..','../..','../app','../app/src',app,join(app,'src'),root]) same(['-p',project,'--rootDir',rootDir], app)
+    for (const outDir of ['dist','../out','../app/dist','../../'+basename(root)+'/up',join(app,'dist'),join(root,'out')]) same(['-p',project,'--outDir',outDir], app)
+    same(['-p',project,'--rootDir','../..','--declarationDir','../types','--sourceRoot','/s'], app)
+  }
+  for (const project of ['app',app]) for (const rootDir of ['.','app/src',join(app,'src')]) same(['-p',project,'--rootDir',rootDir,'--outDir','out'], root)
+  for (const rootDir of ['src','.']) same(['-p','.','--rootDir',join(root,'link',rootDir),'--outDir','dist'], join(root,'link'))
+  for (const args of [['-p','link'],['-p','link/'],['-p',join(root,'link')],['-b','link']]) {
+    same(args, root)
+    rmSync(join(root,'out'), {recursive:true, force:true})
+    for (const name of ['app','out','.']) rmSync(join(root,name,'tsconfig.tsbuildinfo'), {force:true})
+  }
+})
+
+test('inputs written as a path that leaves the project and comes back build like tsc', t => {
+  const p = project(t, {'app/src/a.ts':'export const a = 1;', 'app/src/sub/b.ts':'export const b = 2;', 'app/tsconfig.json':'', 'base.json':''})
+  const root = realpathSync(p.cwd), app = join(root,'app')
+  const names = () => readdirSync(root, {recursive:true}).sort().filter(name => /\.(js|map|d\.ts)$/.test(name))
+  const build = (binary, args, cwd) => {
+    for (let i = 0; i < 2; i++) {
+      const r = spawnSync(binary, args, {cwd, timeout:20000, encoding:'utf8', env:{...process.env, TSB_LIB_DIR:libs, PWD:cwd}})
+      assert.ifError(r.error)
+      assert.equal(r.status, 0, [binary, ...args, i, p.read('base.json'), p.read('app/tsconfig.json'), r.stderr, r.stdout].join(' '))
+    }
+    const files = Object.fromEntries(names().map(name => [name, name.endsWith('.map') ? JSON.parse(p.read(name)).sources : '']))
+    for (const name of Object.keys(files)) rmSync(join(root,name))
+    return files
+  }
+  const same = (base, config) => {
+    const options = {lib:['es5'], types:[], sourceMap:true}
+    p.write('base.json', {...base, compilerOptions:{...options, ...base.compilerOptions}})
+    p.write('app/tsconfig.json', {...config, ...(config.compilerOptions && {compilerOptions:{...options, ...config.compilerOptions}})})
+    for (const [cwd, project] of [[app,'.'], [root,'app'], [app,app]]) {
+      const files = build(tsb, ['-p',project], cwd)
+      assert.notDeepEqual(files, {})
+      assert.deepEqual(files, build(tsc, ['-p',project], cwd))
+    }
+  }
+  for (const base of ['../base.json', join(root,'base.json')]) {
+    for (const rootDir of ['app/src','app','.']) for (const inputs of [{include:['app/src']}, {files:['app/src/a.ts','app/src/sub/b.ts']}])
+      same({compilerOptions:{rootDir, outDir:'app/dist'}, ...inputs}, {extends:base})
+    // The second build must not take the outputs of the first one.
+    for (const options of [{allowJs:true}, {declaration:true}, {declaration:true, declarationDir:'app/types'}])
+      same({compilerOptions:{rootDir:'.', outDir:'app/dist', ...options}, include:['app']}, {extends:base})
+  }
+  same({}, {compilerOptions:{rootDir:'../app/src', outDir:'dist'}, include:['../app/src']})
+  same({}, {compilerOptions:{rootDir:'src', outDir:'../app/dist', declaration:true}, include:['../app/src'], exclude:['../app/src/sub']})
+  // `exclude` is compared with inputs that are written in another way.
+  for (const exclude of ['app/src/sub','app/src/s*','app/**/b.ts','app/**/*b.ts','**/sub',join(app,'src/sub')]) {
+    same({compilerOptions:{rootDir:'app/src', outDir:'app/dist', declaration:true}, exclude:['app/dist',exclude]}, {extends:'../base.json'})
+  }
+  same({}, {compilerOptions:{rootDir:'src', outDir:'dist'}, include:['../app/src'], exclude:['src/sub']})
+})
+
 test('an output that differs from an input only in case does not replace it', t => {
   const files = {'src/a.js':'export const a = 1;', 'src/é/B.js':'export const b = 1;', 'src/d.json':'{"d": 1}', 'src/c.ts':'export const c = 1;'}
   const p = project(t, {...files, 'tsconfig.json': ''})
