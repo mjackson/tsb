@@ -88,7 +88,7 @@ priv fn specifier_for(file: SourceFile, path: str) -> Option<str> {
 priv fn imported_name(c: Checker, file: SourceFile, target: u64) -> Option<str> {
     let b = file.bindings
     for local in symbol_ids(b, b.scopes[0].locals) {
-        if local_path(c, b, local.to_u64(), target) is .Some(name) { return .Some(move name) }
+        if local_path(c, b, local.to_u64(), target) is .Some(name) && !is_hidden_variable(c, file, name) { return .Some(name.clone()) }
     }
     for request in file.requests {
         if export_path(c, lookup_ambient_module(c, request.name) ?? BAD, target) is .Some(name) {
@@ -128,6 +128,20 @@ priv fn namespace_label(c: Checker, file: SourceFile, id: u64) -> Option<str> {
     .None
 }
 
+// Whether a name belongs to a variable that the declaration file leaves out.
+priv fn is_hidden_variable(c: Checker, file: SourceFile, name: str) -> bool {
+    if !file.bindings.module_file { return false }
+    let exported: Set<str> = Set.new()
+    for n in file.tree.root.children { collect_exported_names(c.text, n, mut exported) }
+    for n in file.tree.root.children {
+        if n.kind != .VariableStatement || has_child(n, .ExportKeyword) || declaration_variable_exported(c, n, exported) { continue }
+        for list in n.children {
+            for decl in list.children { if !decl.children.is_empty() && spelling(c.text, decl.children[0]) == name { return true } }
+        }
+    }
+    false
+}
+
 priv struct LabelScope {
     // The class that declares the member, whose `this` type it can mention.
     owner: u64
@@ -148,7 +162,7 @@ priv fn is_truncated(text: str) -> bool {
     dots == 3
 }
 
-// Names inside text such as `Record<string, Local>` have lost their types.
+// Names inside text such as `Box<string, Local>` have lost their types.
 priv fn has_plain_arguments(name: str) -> bool {
     let start = name.find("<") ?? { return true }
     let word = ""
@@ -241,11 +255,19 @@ priv fn label_type(mut c: Checker, file: SourceFile, id: u64, mut scope: LabelSc
         let target = if generic { extra.generic_origin } else { id }
         let query = if t.name.starts_with("typeof ") { "typeof " } else { "" }
         let printed = t.name[query.len()..].clone()
-        if !has_plain_arguments(printed) { return false }
         let root = root_type_ident(printed)
+        let written = written_arguments_of(c, id)
+        if !written.is_empty() {
+            if find_name(file.bindings, file.bindings.scopes[0].locals, root) != 0 { return false }
+            for arg in written { if !label_type(mut c, file, arg, mut scope, depth + 1) { return false } }
+            label_written_arguments(mut c, id, root, written)
+            return true
+        }
+        if !has_plain_arguments(printed) { return false }
         // A library name such as `Generator<never, any, unknown>` that kept only its text.
         if !generic && printed.contains("<") && find_name(file.bindings, file.bindings.scopes[0].locals, root) == 0 && lookup_global(c, root).is_some() { return true }
-        if !c.type_labels.contains(target) && (root.is_empty() || !bare_name_means(c, file.bindings, printed, target)) {
+        if !c.type_labels.contains(target) && (root.is_empty() || !bare_name_means(c, file.bindings, printed, target) ||
+            !query.is_empty() && is_hidden_variable(c, file, printed)) {
             if imported_name(c, file, target) is .Some(name) { c.type_labels.insert(target, "$query$name") }
             else {
                 let text = structural_name(mut c, file, id, scope, depth) ?? { return false }
@@ -257,6 +279,13 @@ priv fn label_type(mut c: Checker, file: SourceFile, id: u64, mut scope: LabelSc
     for child in children { if !label_type(mut c, file, child, mut scope, depth + 1) { return false } }
     for field in fields { if !label_field(mut c, file, field, mut scope, depth + 1) { return false } }
     true
+}
+
+// Print a name such as `Partial<Options>` again when an argument has a label.
+priv fn label_written_arguments(mut c: Checker, id: u64, root: str, arguments: Vec<u64>) {
+    let names = [declaration_type_name(c, arg) for arg in arguments]
+    let text = "$root<${std.text.join(names, ", ")}>"
+    if text != type_at(c, id).name { c.type_labels.insert(id, move text) }
 }
 
 // Print the types of the members that the classes in this file assign.
@@ -277,25 +306,44 @@ priv fn print_assigned_members(mut c: Checker, file: SourceFile) {
             }
         }
     }
-    for id in omitted { label_unwritable(mut c, file, id) }
+    for id in omitted { label_unwritable(mut c, file, id, LabelScope { owner: BAD }) }
 }
 
-// Other declarations can mention the type of a member that is left out. The
-// parts of it that have no name in this file are printed as `any` there.
-priv fn label_unwritable(mut c: Checker, file: SourceFile, id: u64, depth: u64 = 0) {
-    let scope = LabelScope { owner: BAD }
-    if depth >= 8 || c.type_labels.contains(id) || label_type(mut c, file, id, mut scope) { return }
-    let t = type_at(c, id)
-    let parts = type_extra(c, t).arguments.clone()
-    if !t.name.is_empty() && parts.is_empty() {
-        if t.form is .Record | .ClassValue | .Enum | .Namespace { c.type_labels.insert(id, "any") }
+// Other declarations can mention a type that has no name in this file. They
+// name the parts they can, and print the others as `any`.
+priv fn label_unwritable(mut c: Checker, file: SourceFile, id: u64, scope: LabelScope, depth: u64 = 0) {
+    let inner = LabelScope { owner: scope.owner, expanded: scope.expanded, parameters: scope.parameters.clone() }
+    if depth >= 8 || c.type_labels.contains(id) || label_type(mut c, file, id, mut inner) { return }
+    let arguments = extra_of(c, id).arguments.clone()
+    let generics = extra_of(c, id).generics.clone()
+    let origin = extra_of(c, id).generic_origin
+    let (name, form, parts) = {
+        let t = type_at(c, id)
+        let parts: Vec<u64> = []
+        if t.name.is_empty() {
+            parts.push(t.base)
+            for part in t.parts { parts.push(part) }
+            for p in t.parameters { parts.push(p.ty) }
+            for field in t.fields { parts.push(field.ty) }
+        }
+        (t.name.clone(), t.form, parts)
+    }
+    let written = written_arguments_of(c, id)
+    for argument in if written.is_empty() { arguments.clone() } else { written.clone() } { parts.push(argument) }
+    if name.is_empty() {
+        for g in generics { inner.parameters.push(g) }
+    }
+    for part in parts { if part != BAD { label_unwritable(mut c, file, part, inner, depth + 1) } }
+    if !written.is_empty() {
+        let root = root_type_ident(name)
+        if find_name(file.bindings, file.bindings.scopes[0].locals, root) == 0 { label_written_arguments(mut c, id, root, written) }
         return
     }
-    parts.push(t.base)
-    for part in t.parts { parts.push(part) }
-    for p in t.parameters { parts.push(p.ty) }
-    for field in t.fields { parts.push(field.ty) }
-    for part in parts { if part != BAD { label_unwritable(mut c, file, part, depth + 1) } }
+    if name.is_empty() || !(form is .Record | .ClassValue | .Enum | .Namespace) || name.contains("<") { return }
+    if !arguments.is_empty() {
+        if c.type_labels.contains(origin) || bare_name_means(c, file.bindings, name, origin) { return }
+    }
+    c.type_labels.insert(id, "any")
 }
 
 priv fn print_members_of(mut c: Checker, file: SourceFile, value: u64, expanded: bool, mut omitted: Vec<u64>) {
@@ -314,6 +362,14 @@ priv fn print_members_of(mut c: Checker, file: SourceFile, value: u64, expanded:
                 omitted.push(field.ty)
             }
             else { c.assigned_types.insert((owner, field.name.clone()), move text) }
+        }
+    }
+    // The other members can mention types that the class only has through these.
+    if !has_assigned_members(c, value) { return }
+    let scope = LabelScope { owner: instance, expanded, parameters: extra_of(c, instance).generics.clone() }
+    for owner in [instance, value] {
+        for field in type_at(c, owner).fields.clone() {
+            if field.assigned == .No && !field.inherited && field.private_owner == 0 && field.ty != BAD { label_unwritable(mut c, file, field.ty, scope) }
         }
     }
 }
