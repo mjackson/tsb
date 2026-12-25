@@ -6,7 +6,7 @@ import {spawnSync, execFileSync} from 'node:child_process'
 import {createHash} from 'node:crypto'
 import {existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs'
 import {join, resolve} from 'node:path'
-import {buildReference, git, revision} from './upstream.mjs'
+import {buildReference, git, revision, writeLedger} from './upstream.mjs'
 
 const root = 'tsc/testdata/tests/cases/'
 const listing = git('ls-tree','-rz',revision,root+'compiler',root+'conformance')
@@ -138,7 +138,7 @@ try {
   }
   if (report.failures.length) throw Error('Compiler process failures: '+JSON.stringify(report.failures.slice(-5)))
   if (prior && failures.length) throw Error('Corpus regressions: '+JSON.stringify(failures.slice(0,10)))
-  if (record) writeFileSync(manifest,JSON.stringify({revision,digest,pending},null,2)+'\n')
+  if (record) writeLedger(manifest,digest,pending)
   else assert.ok(prior && JSON.stringify(prior.pending) === JSON.stringify(pending),
     'Review new matches and run node tests/corpus.mjs --record')
 } finally {

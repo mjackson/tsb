@@ -1,0 +1,1 @@
+Stop reporting errors inside `.d.ts` files under `skipLibCheck` when a type parameter's default does not satisfy its constraint, and stop reporting unused `@ts-expect-error` comments in skipped `.d.ts` files and in JavaScript files that are not checked.
