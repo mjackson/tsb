@@ -829,6 +829,8 @@ test('watch mode recovers after edits, missing dependencies, new roots and confi
     p.write('lib/value.ts','export const value = 43;')
     await read(0)
     assert.match(p.read('dist/lib/value.js'),/43/)
+    p.write('src/new.ts','class Counter { count = ; increment() { this.count++ } }')
+    assert.match(await read(2),/new.ts.*TS1109/)
     p.write('src/new.ts','const bad: number = null;')
     assert.match(await read(2),/new.ts.*TS2322/)
     p.write('base.json','{')
