@@ -124,8 +124,8 @@ priv fn render_erased(mut plan: Transform, source: str, root: Node, jsx: JsxEmit
         if n.kind == .ShorthandPropertyAssignment && !n.children.is_empty() {
             plan.shorthand.insert(n.children[0].start)
         }
-        if lower_jsx && n.kind is .JsxElement | .JsxFragment | .JsxSelfClosingElement {
-            jsx_edits(mut plan, source, n, jsx)?
+        if n.kind is .JsxElement | .JsxFragment | .JsxSelfClosingElement {
+            if lower_jsx { jsx_edits(mut plan, source, n, jsx)? } else { preserved_jsx_use(mut plan, n, jsx) }
         }
         if type_only_statement(n, true) {
             erase(mut plan, n.start, n.span.end)
@@ -680,27 +680,86 @@ priv fn rewrite_using_list(mut plan: Transform, list: Node, start: u64, id: u64)
     }
 }
 
-priv fn using_block_edits(mut plan: Transform, n: Node) {
-    let (first_idx, has_async) = find_using_block(n)
-    if first_idx == n.children.len() { return }
-    plan.temp_id += 1
-    let id = plan.temp_id
+// Generated names must not capture a name that the file uses.
+priv fn names_word(source: str, word: str) -> bool {
+    let at: u64 = 0
+    loop {
+        let start = at + (source[at..].find(word) ?? { return false })
+        at = start + word.len()
+        let joined = start > 0 && identifier_byte(source.byte(start - 1)) || at < source.len() && identifier_byte(source.byte(at))
+        if !joined { return true }
+    }
+}
+
+priv fn identifier_byte(b: u8) -> bool {
+    b >= 128 || is_identifier_continue(b.to_u32())
+}
+
+// Opens and closes the `try` around statements that register values to dispose.
+priv fn open_disposal(mut plan: Transform, source: str) -> (u64, str) {
+    loop {
+        plan.temp_id += 1
+        let taken = ["env", "value", "res", "e"].any { stem => names_word(source, "${stem}_${plan.temp_id}") }
+        if !taken { break }
+    }
     plan.helpers.add_disposable = true
     plan.helpers.dispose_resources = true
+    let id = plan.temp_id
+    (id, "const env_$id = { stack: [], error: void 0, hasError: false }; try { ")
+}
+
+priv fn close_disposal(id: u64, has_async: bool) -> str {
+    let dispose = if has_async { "const res_$id = __disposeResources(env_$id); if (res_$id) await res_$id;" } else { "__disposeResources(env_$id);" }
+    " } catch (e_$id) { env_$id.error = e_$id; env_$id.hasError = true; } finally { $dispose }"
+}
+
+priv fn using_block_edits(mut plan: Transform, source: str, n: Node) {
+    let (first_idx, has_async) = find_using_block(n)
+    if first_idx == n.children.len() { return }
+    let (id, head) = open_disposal(mut plan, source)
     let start_pos = n.children[first_idx].start
-    plan.edits.push(Edit { start: start_pos, end: start_pos, replacement: "const env_$id = { stack: [], error: void 0, hasError: false }; try { " })
+    plan.edits.push(Edit { start: start_pos, end: start_pos, replacement: move head })
     for i in first_idx..n.children.len() {
         let stmt = n.children[i]
         if stmt.kind != .VariableStatement { continue }
         for list in stmt.children { rewrite_using_list(mut plan, list, stmt.start, id) }
     }
     let close_pos = if n.kind is .Block | .ModuleBlock { n.span.end - 1 } else { n.children[n.children.len() - 1].span.end }
-    let tail = if has_async {
-        " } catch (e_$id) { env_$id.error = e_$id; env_$id.hasError = true; } finally { const res_$id = __disposeResources(env_$id); if (res_$id) await res_$id; }"
-    } else {
-        " } catch (e_$id) { env_$id.error = e_$id; env_$id.hasError = true; } finally { __disposeResources(env_$id); }"
+    plan.edits.push(Edit { start: close_pos, end: close_pos, replacement: close_disposal(id, has_async) })
+}
+
+// `for (using x = a;;)` is wrapped as a whole. `for (using x of xs)` disposes
+// each value, so its body is wrapped.
+priv fn using_loop_edits(mut plan: Transform, source: str, n: Node) {
+    let label = plan.labels.lookup(n.start) ?? n.start
+    if n.kind == .LabeledStatement {
+        plan.labels.insert(n.children[1].start, label)
+        return
     }
-    plan.edits.push(Edit { start: close_pos, end: close_pos, replacement: move tail })
+    let head = if n.children[0].kind == .AwaitKeyword { 1 } else { 0 }
+    let list = n.children[head]
+    if !(list.operator is .Using | .AwaitUsing) || list.children.is_empty() { return }
+    let has_async = list.operator == .AwaitUsing
+    let start = if has_async { list.span.start } else { list.start }
+    let (id, open) = open_disposal(mut plan, source)
+    if n.kind == .ForStatement {
+        rewrite_using_list(mut plan, list, start, id)
+        plan.edits.push(Edit { start: label, end: label, replacement: "{ $open" })
+    } else {
+        let name = list.children[0]
+        let body = n.children[n.children.len() - 1]
+        plan.edits.push(Edit { start, end: name.span.end, replacement: "const value_$id" })
+        plan.edits.push(Edit { start: body.start, end: body.start,
+            replacement: "{ ${open}const ${spelling(source, name)} = __addDisposableResource(env_$id, value_$id, $has_async); " })
+    }
+    let close = "${close_disposal(id, has_async)} }"
+    // An inner loop can end at the same place, and has to close first.
+    if plan.loop_ends.lookup(n.span.end) is .Some(outer) {
+        plan.edits[outer].replacement = "$close${plan.edits[outer].replacement}"
+    } else {
+        plan.loop_ends.insert(n.span.end, plan.edits.len())
+        plan.edits.push(Edit { start: n.span.end, end: n.span.end, replacement: move close })
+    }
 }
 
 priv fn pragma_arg(body: str, tag: str) -> Option<str> {
@@ -737,4 +796,25 @@ priv fn apply_jsx_pragmas(source: str, comments: Vec<Span>, mut jsx: JsxEmit) {
             if valid_factory(fac) { jsx.factory = move fac }
         }
     }
+}
+
+// Preserved JSX is compiled by a later tool, which calls the factories that
+// the file names. The automatic runtime imports its own functions instead.
+priv fn preserved_jsx(source: str, comments: Vec<Span>, options: JsxEmit) -> JsxEmit {
+    let jsx = options.clone()
+    let default_source = JsxEmit {}.import_source
+    if jsx.import_source == default_source { jsx.import_source = "" }
+    apply_jsx_pragmas(source, comments, mut jsx)
+    if jsx.mode == "react-jsx" || (jsx.mode != "react" && !jsx.import_source.is_empty()) {
+        jsx.factory = ""
+        jsx.fragment = ""
+    }
+    jsx.mode = options.mode.clone()
+    move jsx
+}
+
+priv fn preserved_jsx_use(mut plan: Transform, n: Node, jsx: JsxEmit) {
+    let own_fragment = n.kind == .JsxFragment && jsx.fragment != JsxEmit {}.fragment
+    let factory = if own_fragment { jsx.fragment.split(".") } else { jsx.factory.split(".") }
+    let _ = plan.jsx_names.insert(factory[0].clone())
 }
