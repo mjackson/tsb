@@ -58,13 +58,18 @@ TypeScript 5.x, update these settings:
   default).
 - Replace `"moduleResolution": "classic"` with `"bundler"` (for apps built by a
   bundler) or `"nodenext"` / `"node16"` (for Node.js ESM/CJS packages).
+- Set `module` to match: `"nodenext"` and `"node16"` need a Node.js `module` such
+  as `"nodenext"` (TS5110), and `"bundler"` cannot be used with one (TS5095).
 
 ### Other removed options
 
-`outFile`, `out`, `charset`, `keyofStringsOnly`, `noImplicitUseStrict`,
+`outFile` and `downlevelIteration` are reported as errors (TS5102). Remove them:
+`tsb` ignores them, and hides errors in files until they are gone.
+
+`out`, `charset`, `keyofStringsOnly`, `noImplicitUseStrict`,
 `suppressExcessPropertyErrors`, `suppressImplicitAnyIndexErrors`,
 `importsNotUsedAsValues` (use `verbatimModuleSyntax`), `preserveValueImports`,
-and `prepend` are no longer accepted.
+and `prepend` are not accepted, and `tsb` does not run with them.
 
 ## Intentional differences
 

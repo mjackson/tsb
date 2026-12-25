@@ -29,8 +29,8 @@ Boolean CLI flags accept `--flag`, `--flag=true`, `--flag=false`,
 
 ### Targets & emit
 - `target`: `es2015` through `es2026`, `esnext`
-- `useDefineForClassFields` (`true` | `false`), class fields, `#private` fields and methods, static blocks, `using` / `await using`, TC39 Stage 3 and `experimentalDecorators`, `emitDecoratorMetadata`, `importHelpers` (`tslib`), `downlevelIteration`, `noEmitHelpers`
-- `jsx`: `preserve`, `react`, `react-native`, `react-jsx`, `react-jsxdev`, plus `jsxFactory`, `jsxFragmentFactory`, `jsxImportSource`, and per-file `@jsx`, `@jsxFrag`, `@jsxImportSource`, `@jsxRuntime` pragmas
+- `useDefineForClassFields` (`true` | `false`), class fields, `#private` fields and methods, static blocks, `using` / `await using`, TC39 Stage 3 and `experimentalDecorators`, `emitDecoratorMetadata`, `importHelpers` (`tslib`), `noEmitHelpers`
+- `jsx`: `preserve`, `react`, `react-native`, `react-jsx`, `react-jsxdev`, plus `jsxFactory`, `jsxFragmentFactory`, `reactNamespace`, `jsxImportSource`, and per-file `@jsx`, `@jsxFrag`, `@jsxImportSource`, `@jsxRuntime` pragmas
 - `declaration` (`-d`), `declarationMap`, `emitDeclarationOnly`, `declarationDir`, `isolatedDeclarations`, `stripInternal`, `preserveConstEnums`
 - `outDir`, `rootDir`, `sourceMap`, `inlineSourceMap`, `inlineSources`, `sourceRoot`, `mapRoot`, `removeComments`, `newLine` (`lf` | `crlf`), `noEmit`, `noEmitOnError`
 - `--minify [true|false]` — minify emitted JavaScript (constant folding, dead-code elimination, scope-safe identifier mangling, and whitespace/comment stripping; works in project mode and with `--transpile --minify <file>`; local functions and classes are renamed too, so code that reads `Function.prototype.name` or `toString()` sees the short names; `.jsx` output is left unminified)
@@ -58,11 +58,29 @@ Boolean CLI flags accept `--flag`, `--flag=true`, `--flag=false`,
 
 ## Options removed in TypeScript 7.0
 
-`tsb` reports a diagnostic for legacy options removed in TypeScript 7.0:
-`baseUrl`, `target: "es3"`, `moduleResolution: "classic"`, `outFile`, `out`,
+`tsb` reports `baseUrl`, `outFile`, and `downlevelIteration` as errors (TS5102)
+and continues as if they were not set. It does not run with these options:
+`target: "es3"`, `moduleResolution: "classic"`, `out`,
 `charset`, `keyofStringsOnly`, `noImplicitUseStrict`,
 `suppressExcessPropertyErrors`, `suppressImplicitAnyIndexErrors`,
 `importsNotUsedAsValues`, `preserveValueImports`, and `prepend`.
+
+## Options that contradict each other
+
+`tsb` reports the same errors as `tsc` for options that cannot be combined. It
+still writes output (unless `noEmitOnError` is set), exits with status 2, and
+hides errors in files until the options are fixed. The most common are:
+
+- `moduleResolution: "node16"` or `"nodenext"` needs a Node.js `module`, such as
+  `nodenext` (TS5110).
+- `moduleResolution: "bundler"` cannot be used with a Node.js `module` (TS5095,
+  TS5109).
+- `paths` values must be relative or absolute, such as `./src/*` (TS5090).
+- `jsxFactory` and `jsxFragmentFactory` cannot be used with `jsx: "react-jsx"`
+  (TS5089).
+- `sourceMap` cannot be used with `inlineSourceMap` (TS5053).
+- `declarationMap` and `emitDeclarationOnly` need `declaration` or `composite`
+  (TS5069).
 
 ## Exit codes
 
