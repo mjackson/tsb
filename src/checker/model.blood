@@ -41,6 +41,9 @@ pub struct Field {
     pub index_signature: bool = false
     pub inherited: bool = false
     pub symbol_key: bool = false
+    assigned: AssignedMember = .No
+    // A base class provides the same member as this assignment.
+    restated: bool = false
 }
 
 priv struct TypeExtra {
@@ -224,6 +227,15 @@ priv struct LoopFlow {
     has_break_unassigned: bool = false
 }
 
+// A labeled statement or a switch, whose breaks each contribute the values
+// they leave in the constructor's `this` members.
+priv struct BreakTarget {
+    label: str
+    loop_depth: u64
+    tracked: Vec<u64>
+    values: Map<u64,u64> = Map.new()
+}
+
 @derive(Copy)
 priv struct RecentTypeEntry {
     lo: u64 = 0
@@ -334,12 +346,19 @@ priv struct FrozenChecker {
     interface_own_members: Set<(u64,str)> = Set.new()
     merged_namespaces: Map<u64,u64> = Map.new()
     ambient_modules: Map<str,u64> = Map.new()
-    exported_symbols: Vec<u64> = []
+    exported_symbols: Vec<ExportedSymbol> = []
     omitted_types: Map<u64,InterfaceBody> = Map.new()
     omitted_namespaces: Set<u64> = Set.new()
     variances: Map<u64,u64> = Map.new()
     values: Vec<Option<u64>> = []
     declarations: Vec<DeclarationInfo> = []
+}
+
+// An export of a source file, kept to name its type in declaration files.
+priv struct ExportedSymbol {
+    symbol: u64
+    path: str
+    name: str
 }
 
 // The kind of declaration that makes an alias type-only.
@@ -411,7 +430,7 @@ priv struct Checker {
     globals: Map<str,GlobalBinding> = Map.new()
     global_object: u64 = BAD
     ambient_modules: Map<str,u64> = Map.new()
-    exported_symbols: Vec<u64> = []
+    exported_symbols: Vec<ExportedSymbol> = []
     ambient_module_files: Map<u64,Vec<u64>> = Map.new()
     used_ambient_modules: Set<str> = Set.new()
     namespace_rooted_symbols: Vec<u64> = []
@@ -473,6 +492,7 @@ priv struct Checker {
     outer_loop_depth: u64 = 0
     labels: Vec<(str,u64)> = []
     label_used: Vec<bool> = []
+    break_targets: Vec<BreakTarget> = []
     current_anchor: Span = Span { start: 0, end: 0 }
     instantiation_depth: u64 = 0
     instantiation_steps: u64 = 0
@@ -481,6 +501,16 @@ priv struct Checker {
     guards: Map<u64,TypeofGuard> = Map.new()
     predicates: Map<u64,CallPredicate> = Map.new()
     signatures: Map<u64,u64> = Map.new()
+    this_writes: Map<u64,u64> = Map.new()
+    // Names to print for types while writing one declaration file.
+    type_labels: Map<u64,str> = Map.new()
+    // The printed types of the members a JavaScript class assigns.
+    assigned_types: Map<(u64,str),str> = Map.new()
+    // The assigned members whose types can't be printed.
+    omitted_members: Set<(u64,str)> = Set.new()
+    constructor_flow: Map<(u64,str),u64> = Map.new()
+    // How many enclosing classes are being checked only for assigned types.
+    evaluating_writes: u64 = 0
     deferred_members: Map<u64,u64> = Map.new()
     deferred_param_inits: Set<u64> = Set.new()
     pending_abstract: Map<u64,u64> = Map.new()
@@ -1857,6 +1887,10 @@ priv fn generic_display(c: Checker, origin: u64, args: Vec<u64>) -> str {
     generic_display_budgeted(c, origin, args, 0, mut budget)
 }
 
+priv fn type_label(c: Checker, id: u64) -> Option<str> {
+    if c.type_labels.is_empty() { .None } else { c.type_labels.lookup(id) }
+}
+
 priv fn generic_display_budgeted(c: Checker, origin: u64, args: Vec<u64>, depth: u64, mut budget: u64) -> str {
     let name = type_at(c, origin).name
     let count = args.len()
@@ -1871,7 +1905,7 @@ priv fn generic_display_budgeted(c: Checker, origin: u64, args: Vec<u64>, depth:
         let part = describe_type_budgeted(c, args[i], depth + 1, false, false, BAD, mut budget)
         names.push(move part)
     }
-    "$name<${std.text.join(names,", ")}>"
+    "${type_label(c, origin) ?? name}<${std.text.join(names,", ")}>"
 }
 
 priv fn type_name(c: Checker, id: u64) -> str {
@@ -1989,6 +2023,7 @@ priv fn describe_record_budgeted(c: Checker, id: u64, t: Type, depth: u64, mut b
     let has_displays = has_field_display_owner(c, id)
     for f in t.fields {
         if budget == 0 { result.push("... "); break }
+        if f.assigned != .No && c.omitted_members.contains((id, f.name.clone())) { continue }
         if f.readonly { result.push("readonly ") }
         let custom: Option<str> = if has_displays { lookup_field_display(c, (id, f.name.clone())) } else { .None }
         if custom is .Some(display) && !display.is_empty() { result.push(display) }
@@ -1999,7 +2034,8 @@ priv fn describe_record_budgeted(c: Checker, id: u64, t: Type, depth: u64, mut b
         else { result.push(f.name) }
         if f.optional { result.push("?") }
         let _ = spend_budget(mut budget, f.name.len() + 4)
-        let value = describe_type_budgeted(c, f.ty, depth + 1, f.method, false, BAD, mut budget)
+        let printed: Option<str> = if f.assigned != .No { c.assigned_types.lookup((id, f.name.clone())) } else { .None }
+        let value = printed ?? describe_type_budgeted(c, f.ty, depth + 1, f.method, false, BAD, mut budget)
         if f.method && type_at(c, f.ty).form == .Function {
             result.push(value)
         } else {
@@ -2018,6 +2054,7 @@ priv fn describe_type_budgeted(c: Checker, id: u64, depth: u64, method: bool, st
     if id == BAD { let _ = spend_budget(mut budget, 3); return "any" }
     let t = type_at(c, id)
     if !structural {
+        if type_label(c, id) is .Some(label) { return move label }
         let te = type_extra(c, t)
         if te.generic_origin != BAD && !te.arguments.is_empty() && !t.name.is_empty() &&
             t.name == type_at(c, te.generic_origin).name {
@@ -2073,7 +2110,7 @@ priv fn describe_type_budgeted(c: Checker, id: u64, depth: u64, method: bool, st
         .Array => {
             let item = describe_type_budgeted(c, t.base, depth + 1, false, false, BAD, mut budget)
             let prefix = if type_flag(t, TF_READONLY_COLLECTION) { "readonly " } else { "" }
-            if type_at(c, t.base).form is .Union | .Intersection | .Function | .ClassValue { "$prefix($item)[]" }
+            if type_at(c, t.base).form is .Union | .Intersection | .Function | .ClassValue | .Namespace { "$prefix($item)[]" }
             else { "$prefix$item[]" }
         },
         .Function => describe_function_budgeted(c, id, t, depth, method, visiting, mut budget),
