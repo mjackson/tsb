@@ -2773,3 +2773,17 @@ export { g }\n`
   })
   assert.equal(outputs[1], outputs[0])
 })
+
+test('legacy decorators run for instance members before static members', t => {
+  const head = 'import { d } from "./lib.js";\n'
+  const cases = {
+    methods: '@d("class") class P { @d("static s") static s() {} @d("i") i() {} @d("static t") static t() {} @d("j") j() {} }',
+    accessors: 'class P { @d("static g") static get g() { return 1 } @d("h") get h() { return 1 } }',
+    statics: 'class P { @d("static a") static a() {} static x = console.log("x"); @d("b") b() {} static { console.log("block") } @d("static c") static c() {} static y = console.log("y") }'
+  }
+  for (const name in cases) cases[name] = head + cases[name]
+  const p = project(t, {
+    'src/lib.ts': 'export function d(name: string): any { console.log("eval " + name); return (_: any, key: any) => { console.log("apply " + name, String(key)) } }\n'
+  })
+  assertSameRun(p, cases, { experimentalDecorators: true })
+})
