@@ -1,0 +1,249 @@
+namespace tsb
+
+// A statement which a jump can target, named by where it starts. An empty
+// label stands for a loop or switch, which takes jumps without one.
+priv struct JumpTarget {
+    label: str
+    statement: u64
+}
+
+// The targets around the current statement, innermost last, and the statements
+// which the jumps found so far target.
+priv struct Jumps {
+    break_targets: Vec<JumpTarget> = []
+    continue_targets: Vec<JumpTarget> = []
+    breaks: Set<u64> = Set.new()
+    continues: Set<u64> = Set.new()
+}
+
+priv fn jump_target(targets: Vec<JumpTarget>, label: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    for target in targets { if target.label == label { found = .Some(target.statement) } }
+    found
+}
+
+priv fn leave_target(mut targets: Vec<JumpTarget>) { if !targets.is_empty() { targets.truncate(targets.len() - 1) } }
+
+// Whether control can reach the end of a function body. Only valid after the
+// body is checked, which finds calls returning never and exhaustive switches.
+priv fn reaches_end(c: Checker, body: Node) -> bool {
+    let jumps = Jumps {}
+    completes(c, body, mut jumps)
+}
+
+priv fn list_completes(c: Checker, statements: [Node], start: u64, mut jumps: Jumps) -> bool {
+    for i in start..statements.len() { if !completes(c, statements[i], mut jumps) { return false } }
+    true
+}
+
+priv fn completes(c: Checker, n: Node, mut jumps: Jumps) -> bool {
+    match n.kind {
+        .ReturnStatement | .ThrowStatement => false,
+        .BreakStatement | .ContinueStatement => {
+            let label = if n.children.is_empty() { "" } else { spelling(c.text, n.children[0]) }
+            // A jump without a target is an error and has no effect.
+            let is_break = n.kind == .BreakStatement
+            let target = jump_target(if is_break { jumps.break_targets } else { jumps.continue_targets }, label) ?? { return true }
+            if is_break { let _ = jumps.breaks.insert(target) } else { let _ = jumps.continues.insert(target) }
+            false
+        },
+        .ExpressionStatement => {
+            for expr in n.children { if never_returns(c, expr) { return false } }
+            true
+        },
+        .Block => list_completes(c, n.children, 0, mut jumps),
+        .IfStatement => {
+            let then_end = n.children[0].kind != .FalseKeyword && completes(c, n.children[1], mut jumps)
+            let else_end = if n.children[0].kind == .TrueKeyword { false }
+                else if n.children.len() > 2 { completes(c, n.children[2], mut jumps) }
+                else { true }
+            then_end || else_end
+        },
+        .LabeledStatement => {
+            let label = spelling(c.text, n.children[0])
+            let inner = n.children[1]
+            let labelled: view Node = inner
+            while labelled.kind == .LabeledStatement { labelled = labelled.children[1] }
+            let loops = is_loop(labelled)
+            if loops { jumps.continue_targets.push(JumpTarget { label: label.clone(), statement: labelled.start }) }
+            jumps.break_targets.push(JumpTarget { label: move label, statement: n.start })
+            let end = completes(c, inner, mut jumps)
+            leave_target(mut jumps.break_targets)
+            if loops { leave_target(mut jumps.continue_targets) }
+            jumps.breaks.remove(n.start) || end
+        },
+        .WhileStatement | .DoStatement | .ForStatement | .ForInStatement | .ForOfStatement => loop_completes(c, n, mut jumps),
+        .SwitchStatement => {
+            let clauses = n.children[1].children.view_of()
+            let unmatched = !c.exhaustive_switches.contains(n.start)
+            let last_end = false
+            jumps.break_targets.push(JumpTarget { label: "", statement: n.start })
+            for clause in clauses {
+                if clause.kind == .DefaultClause { unmatched = false }
+                last_end = list_completes(c, clause.children, if clause.kind == .CaseClause { 1 } else { 0 }, mut jumps)
+            }
+            leave_target(mut jumps.break_targets)
+            jumps.breaks.remove(n.start) || unmatched || last_end
+        },
+        .TryStatement => {
+            let end = completes(c, n.children[0], mut jumps)
+            for i in 1..n.children.len() {
+                let part = n.children[i]
+                if part.kind == .CatchClause {
+                    if completes(c, part.children[part.children.len() - 1], mut jumps) { end = true }
+                } else if !completes(c, part, mut jumps) { end = false }
+            }
+            end
+        },
+        _ => true,
+    }
+}
+
+// Whether an expression statement ends the control flow. Only calls to a dotted
+// name count, on their own or as an operand of a comma.
+priv fn never_returns(c: Checker, n: Node) -> bool {
+    if n.kind == .BinaryExpression && n.children.len() >= 3 && n.children[1].kind == .CommaToken {
+        return never_returns(c, n.children[0]) || never_returns(c, n.children[2])
+    }
+    if n.kind != .CallExpression || n.children.is_empty() || !dotted_name(n.children[0]) || has_inferred_root(c, n.children[0]) { return false }
+    if c.never_calls.contains(n.start) { return true }
+    let guard = c.predicates.lookup(n.start) ?? { return false }
+    // An assertion without a type fails when its argument is false.
+    guard.asserts && guard.ty == BAD && guard.argument > 0 && guard.argument < n.children.len() &&
+        is_false(n.children[guard.argument])
+}
+
+// Whether a statement calls a function whose type isn't known yet, which may
+// be declared to return never or to assert.
+priv fn calls_unpublished_function(c: Checker, n: Node) -> bool {
+    if n.kind is .FunctionDeclaration | .FunctionExpression | .ArrowFunction | .ClassDeclaration | .ClassExpression { return false }
+    if n.kind == .ExpressionStatement {
+        for expr in n.children { if discards_unpublished_call(c, expr) { return true } }
+        return false
+    }
+    for child in n.children { if calls_unpublished_function(c, child) { return true } }
+    false
+}
+
+priv fn discards_unpublished_call(c: Checker, n: Node) -> bool {
+    if n.kind == .BinaryExpression && n.children.len() >= 3 && n.children[1].kind == .CommaToken {
+        return discards_unpublished_call(c, n.children[0]) || discards_unpublished_call(c, n.children[2])
+    }
+    n.kind == .CallExpression && !n.children.is_empty() && n.children[0].kind == .Identifier &&
+        unpublished_function(c, symbol_at(c, n.children[0]))
+}
+
+priv fn dotted_name(n: Node) -> bool {
+    n.kind is .Identifier | .ThisKeyword | .SuperKeyword | .MetaProperty ||
+        (n.kind is .PropertyAccessExpression | .ParenthesizedExpression && !n.children.is_empty() && dotted_name(n.children[0]))
+}
+
+// A variable or parameter without an annotation doesn't declare that calling
+// it, or one of its members, never returns.
+priv fn has_inferred_root(c: Checker, n: Node) -> bool {
+    let root: view Node = n
+    while root.kind is .PropertyAccessExpression | .ParenthesizedExpression && !root.children.is_empty() { root = root.children[0] }
+    root.kind == .Identifier && decl_at(c, symbol_at(c, root)).inferred
+}
+
+priv fn is_false(n: Node) -> bool {
+    if n.kind == .ParenthesizedExpression && !n.children.is_empty() { return is_false(n.children[0]) }
+    if n.kind == .BinaryExpression && n.children.len() >= 3 {
+        let op = n.children[1].kind
+        let left = is_false(n.children[0])
+        let right = is_false(n.children[2])
+        return (op == .AmpersandAmpersandToken && (left || right)) || (op == .BarBarToken && left && right)
+    }
+    n.kind == .FalseKeyword
+}
+
+priv fn is_loop(n: Node) -> bool {
+    n.kind is .WhileStatement | .DoStatement | .ForStatement | .ForInStatement | .ForOfStatement
+}
+
+priv fn loop_completes(c: Checker, n: Node, mut jumps: Jumps) -> bool {
+    let is_do = n.kind == .DoStatement
+    let body: view Node = n.children[if is_do { 0 } else { n.children.len() - 1 }]
+    jumps.break_targets.push(JumpTarget { label: "", statement: n.start })
+    jumps.continue_targets.push(JumpTarget { label: "", statement: n.start })
+    let body_end = completes(c, body, mut jumps)
+    leave_target(mut jumps.break_targets)
+    leave_target(mut jumps.continue_targets)
+    let continued = jumps.continues.remove(n.start)
+    let end = match n.kind {
+        .WhileStatement => n.children[0].kind != .TrueKeyword,
+        .DoStatement => (body_end || continued) && n.children[1].kind != .TrueKeyword,
+        .ForStatement => for i in 0..n.children.len() - 1 {
+            if for_clause_slot(c.text, n.start, n.children[i].start) == 1 {
+                break n.children[i].kind != .TrueKeyword
+            }
+        } else { false },
+        _ => true,
+    }
+    jumps.breaks.remove(n.start) || end
+}
+
+priv fn unwrap_parameter_constraint(c: Checker, id: u64) -> u64 {
+    let cur = underlying(c, id)
+    for _ in 0..8 {
+        let t = type_at(c, cur)
+        if t.form != .Parameter || t.base == BAD { break }
+        cur = underlying(c, t.base)
+    }
+    cur
+}
+
+// Whether the cases of a switch without a default clause cover every value of
+// a literal type. Other types always leave a value unmatched.
+priv fn switch_is_exhaustive(mut c: Checker, typeof_operand: Option<u64>, value: u64, clauses: [Node], labels: Vec<u64>) -> bool {
+    if labels.is_empty() { return false }
+    if typeof_operand is .Some(operand) {
+        let rest = unwrap_parameter_constraint(c, identity_type(c, operand))
+        for clause in clauses {
+            if clause.kind != .CaseClause || clause.children.is_empty() ||
+                !(clause.children[0].kind is .StringLiteral | .NoSubstitutionTemplateLiteral) { return false }
+            let target = typeof_tag_type(c, spelling(c.text, clause.children[0]))
+            let memo: Map<u64,u64> = Map.new()
+            if target != BAD { rest = typeof_branch(mut c, rest, target, false, mut memo) }
+        }
+        return rest == NEVER
+    }
+    for label in labels { if label != NEVER && !unit_type(c, label) { return false } }
+    let ty = unwrap_parameter_constraint(c, value)
+    covered_by(c, ty, labels)
+}
+
+priv fn unit_type(c: Checker, id: u64) -> bool {
+    let ty = underlying(c, id)
+    nullable(ty) || type_at(c, ty).form == .Literal || extra_of(c, ty).enum_owner != BAD
+}
+
+priv fn covered_by(c: Checker, id: u64, labels: Vec<u64>, depth: u64 = 0) -> bool {
+    if depth > 16 { return false }
+    let ty = underlying(c, id)
+    if ty == BOOLEAN {
+        let has_true = false
+        let has_false = false
+        for label in labels {
+            let t = type_at(c, underlying(c, label))
+            if t.form != .Literal || t.base != BOOLEAN { continue }
+            if t.name == "true" { has_true = true }
+            else if t.name == "false" { has_false = true }
+        }
+        return has_true && has_false
+    }
+    let form = type_at(c, ty).form
+    if form == .Union {
+        for member in type_at(c, ty).parts { if !covered_by(c, member, labels, depth + 1) { return false } }
+        return true
+    }
+    if form == .Enum && !type_at(c, ty).fields.is_empty() {
+        for field in type_at(c, ty).fields { if !covered_by(c, field.ty, labels, depth + 1) { return false } }
+        return true
+    }
+    if !unit_type(c, ty) { return false }
+    for label in labels {
+        if same_type(c, underlying(c, label), ty) { return true }
+    }
+    false
+}
