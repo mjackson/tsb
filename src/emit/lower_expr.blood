@@ -1,0 +1,450 @@
+namespace tsb
+
+priv struct TempScope {
+    insert_at: u64 = 0
+    temps: Vec<str> = []
+}
+
+priv struct LowerCtx {
+    jsx: JsxEmit = JsxEmit {}
+    downlevel: DownlevelOptions = DownlevelOptions {}
+    facts: EmitFacts = EmitFacts {}
+    used_names: Set<str> = Set.new()
+    temp_seq: u64 = 0
+    scopes: Vec<TempScope> = []
+    enabled: bool = false
+}
+
+priv fn has_expr_lowering(dl: DownlevelOptions) -> bool {
+    dl.downlevel_exponentiation || dl.downlevel_object_rest_spread ||
+        dl.downlevel_optional_chaining || dl.downlevel_nullish_coalescing ||
+        dl.downlevel_logical_assignment
+}
+
+priv fn collect_all_identifiers(source: str, root: Node, mut out: Set<str>) {
+    let stack: Vec<view Node> = []
+    let first: view Node = root
+    stack.push(first)
+    while !stack.is_empty() {
+        let n = stack.pop() ?? { break }
+        if n.kind == .Identifier && n.start < n.span.end && n.span.end <= source.len() {
+            out.insert(spelling(source, n))
+        }
+        for i in 0..n.children.len() {
+            let c: view Node = n.children[i]
+            stack.push(c)
+        }
+    }
+}
+
+priv fn new_lower_ctx(source: str, root: Node, jsx: JsxEmit, facts: EmitFacts, downlevel: DownlevelOptions) -> LowerCtx {
+    let enabled = has_expr_lowering(downlevel)
+    let ctx = LowerCtx { jsx: jsx.clone(), downlevel, facts: facts.clone(), enabled }
+    ctx.scopes.push(TempScope { insert_at: 0 })
+    if enabled {
+        collect_all_identifiers(source, root, mut ctx.used_names)
+    }
+    move ctx
+}
+
+priv fn next_temp_name(mut ctx: LowerCtx) -> str {
+    let letters: [u8] = "abcdefghijklmnopqrstuvwxyz"
+    loop {
+        let idx = ctx.temp_seq
+        ctx.temp_seq += 1
+        let letter_idx = idx % 26
+        let round = idx / 26
+        let ch = std.text.from_utf8([letters[letter_idx]]) ?? "a"
+        let name = if round == 0 { "_$ch" } else { "_$ch$round" }
+        if ctx.used_names.insert(name.clone()) {
+            return move name
+        }
+    }
+}
+
+priv fn alloc_temp(mut ctx: LowerCtx, scope_id: u64) -> str {
+    let name = next_temp_name(mut ctx)
+    if scope_id < ctx.scopes.len() {
+        ctx.scopes[scope_id].temps.push(name.clone())
+    }
+    move name
+}
+
+priv fn block_temp_insert_pos(source: str, block: Node) -> u64 {
+    let pos = block.start + 1
+    // Keep directive prologues ("use strict";) at the very start of the block.
+    for child in block.children {
+        if child.kind == .ExpressionStatement && !child.children.is_empty() &&
+            child.children[0].kind == .StringLiteral {
+            pos = child.span.end
+            continue
+        }
+        break
+    }
+    if pos > source.len() { source.len() } else { pos }
+}
+
+priv fn open_temp_scope(mut ctx: LowerCtx, insert_at: u64) -> u64 {
+    let id = ctx.scopes.len()
+    ctx.scopes.push(TempScope { insert_at })
+    id
+}
+
+priv fn unwrap_ts_expr(n: Node) -> view Node from { n } {
+    let cur: view Node = n
+    loop {
+        match cur.kind {
+            .NonNullExpression | .AsExpression | .SatisfiesExpression | .ParenthesizedExpression if !cur.children.is_empty() => {
+                cur = cur.children[0]
+            },
+            .TypeAssertionExpression if cur.children.len() >= 2 => {
+                cur = cur.children[1]
+            },
+            _ => return cur,
+        }
+    }
+}
+
+priv fn is_simple_expr(n: Node) -> bool {
+    let u = unwrap_ts_expr(n)
+    u.kind is .Identifier | .ThisKeyword | .SuperKeyword | .NullKeyword | .TrueKeyword |
+        .FalseKeyword | .StringLiteral | .BigIntLiteral | .NoSubstitutionTemplateLiteral
+}
+
+priv fn is_primitive_literal(n: Node) -> bool {
+    let u = unwrap_ts_expr(n)
+    u.kind is .NumericLiteral | .StringLiteral | .NoSubstitutionTemplateLiteral |
+        .TrueKeyword | .FalseKeyword | .NullKeyword
+}
+
+priv fn is_safe_cond_parent(parent_kind: Syntax, parent_op: Syntax, is_lhs: bool) -> bool {
+    match parent_kind {
+        .SourceFile | .Block | .ModuleBlock | .ExpressionStatement | .ReturnStatement |
+        .ThrowStatement | .VariableDeclaration | .ParenthesizedExpression | .CallExpression |
+        .NewExpression | .ArrayLiteralExpression | .PropertyAssignment | .ShorthandPropertyAssignment |
+        .TemplateSpan | .IfStatement | .WhileStatement | .DoStatement | .SwitchStatement |
+        .CaseClause | .ForStatement | .ForOfStatement | .ForInStatement | .JsxExpression |
+        .BindingElement | .Parameter | .PropertyDeclaration | .ExportAssignment |
+        .SpreadElement | .SpreadAssignment | .YieldExpression => true,
+        .BinaryExpression => {
+            if parent_op == .CommaToken { return true }
+            !is_lhs && is_assignment(parent_op)
+        },
+        .ConditionalExpression => !is_lhs,
+        _ => false,
+    }
+}
+
+priv fn maybe_wrap_cond(move expr: str, parent_kind: Syntax, parent_op: Syntax, is_lhs: bool) -> str {
+    if is_safe_cond_parent(parent_kind, parent_op, is_lhs) { move expr } else { "($expr)" }
+}
+
+priv fn maybe_wrap_assign(move expr: str, parent_kind: Syntax, parent_op: Syntax, is_lhs: bool) -> str {
+    if is_safe_cond_parent(parent_kind, parent_op, is_lhs) { move expr } else { "($expr)" }
+}
+
+priv fn is_lowered_binary(n: Node, dl: DownlevelOptions) -> bool {
+    if n.kind != .BinaryExpression || n.children.len() < 3 { return false }
+    let op = n.children[binary_op_index(n)].kind
+    match op {
+        .AsteriskAsteriskToken | .AsteriskAsteriskEqualsToken => dl.downlevel_exponentiation,
+        .QuestionQuestionToken => dl.downlevel_nullish_coalescing,
+        .QuestionQuestionEqualsToken | .AmpersandAmpersandEqualsToken | .BarBarEqualsToken => dl.downlevel_logical_assignment,
+        _ => false,
+    }
+}
+
+priv fn lower_exponentiation(mut plan: Transform, mut ctx: LowerCtx, source: str, n: Node,
+    scope_id: u64) -> str fails { Unsupported } {
+    let op_idx = binary_op_index(n)
+    let lhs = render_lowered(mut plan, mut ctx, source, n.children[0], scope_id, .CallExpression, .EndOfFile, false)?
+    let rhs = render_lowered(mut plan, mut ctx, source, n.children[op_idx + 1], scope_id, .CallExpression, .EndOfFile, false)?
+    "Math.pow($lhs, $rhs)"
+}
+
+priv fn lower_target_parts(mut plan: Transform, mut ctx: LowerCtx, source: str, target: Node,
+    scope_id: u64) -> (str, str, bool) fails { Unsupported } {
+    let u = unwrap_ts_expr(target)
+    if u.kind == .Identifier {
+        let name = spelling(source, u)
+        return (name.clone(), move name, true)
+    }
+    if u.kind == .PropertyAccessExpression && u.children.len() == 2 {
+        let obj_node = u.children[0]
+        let prop = spelling(source, u.children[1])
+        let obj_js = render_lowered(mut plan, mut ctx, source, obj_node, scope_id, .PropertyAccessExpression, .EndOfFile, true)?
+        if is_simple_expr(obj_node) {
+            let acc = "$obj_js.$prop"
+            return (acc.clone(), move acc, false)
+        }
+        let tmp = alloc_temp(mut ctx, scope_id)
+        return ("($tmp = $obj_js).$prop", "$tmp.$prop", false)
+    }
+    if u.kind == .ElementAccessExpression && u.children.len() == 2 {
+        let obj_node = u.children[0]
+        let key_node = u.children[1]
+        let obj_js = render_lowered(mut plan, mut ctx, source, obj_node, scope_id, .ElementAccessExpression, .EndOfFile, true)?
+        let key_js = render_lowered(mut plan, mut ctx, source, key_node, scope_id, .ElementAccessExpression, .EndOfFile, false)?
+        let (obj_first, obj_ref) = if is_simple_expr(obj_node) {
+            (obj_js.clone(), move obj_js)
+        } else {
+            let tmp = alloc_temp(mut ctx, scope_id)
+            ("($tmp = $obj_js)", move tmp)
+        }
+        let (key_first, key_ref) = if is_primitive_literal(key_node) {
+            (key_js.clone(), move key_js)
+        } else {
+            let tmp = alloc_temp(mut ctx, scope_id)
+            ("$tmp = $key_js", move tmp)
+        }
+        return ("$obj_first[$key_first]", "$obj_ref[$key_ref]", false)
+    }
+    let rendered = render_lowered(mut plan, mut ctx, source, target, scope_id, .BinaryExpression, .EqualsToken, true)?
+    (rendered.clone(), move rendered, false)
+}
+
+priv fn lower_exponentiation_assign(mut plan: Transform, mut ctx: LowerCtx, source: str, n: Node,
+    scope_id: u64, parent_kind: Syntax, parent_op: Syntax, is_lhs: bool) -> str fails { Unsupported } {
+    let op_idx = binary_op_index(n)
+    let (first_acc, ref_acc, _) = lower_target_parts(mut plan, mut ctx, source, n.children[0], scope_id)?
+    let rhs = render_lowered(mut plan, mut ctx, source, n.children[op_idx + 1], scope_id, .CallExpression, .EndOfFile, false)?
+    maybe_wrap_assign("$first_acc = Math.pow($ref_acc, $rhs)", parent_kind, parent_op, is_lhs)
+}
+
+priv fn lower_nullish_coalescing(mut plan: Transform, mut ctx: LowerCtx, source: str, n: Node,
+    scope_id: u64, parent_kind: Syntax, parent_op: Syntax, is_lhs: bool) -> str fails { Unsupported } {
+    let op_idx = binary_op_index(n)
+    let lhs_node = n.children[0]
+    let rhs_node = n.children[op_idx + 1]
+    let lhs_js = render_lowered(mut plan, mut ctx, source, lhs_node, scope_id, .BinaryExpression, .ExclamationEqualsEqualsToken, true)?
+    let rhs_js = render_lowered(mut plan, mut ctx, source, rhs_node, scope_id, .ConditionalExpression, .ColonToken, false)?
+    let expr = if is_simple_expr(lhs_node) {
+        "$lhs_js !== null && $lhs_js !== void 0 ? $lhs_js : $rhs_js"
+    } else {
+        let tmp = alloc_temp(mut ctx, scope_id)
+        "($tmp = $lhs_js) !== null && $tmp !== void 0 ? $tmp : $rhs_js"
+    }
+    maybe_wrap_cond(move expr, parent_kind, parent_op, is_lhs)
+}
+
+priv fn lower_logical_assign(mut plan: Transform, mut ctx: LowerCtx, source: str, n: Node,
+    scope_id: u64, parent_kind: Syntax, parent_op: Syntax, is_lhs: bool) -> str fails { Unsupported } {
+    let op_idx = binary_op_index(n)
+    let op = n.children[op_idx].kind
+    let (first_acc, ref_acc, is_ident) = lower_target_parts(mut plan, mut ctx, source, n.children[0], scope_id)?
+    let rhs = render_lowered(mut plan, mut ctx, source, n.children[op_idx + 1], scope_id, .BinaryExpression, .EqualsToken, false)?
+    let expr = match op {
+        .AmpersandAmpersandEqualsToken => "$first_acc && ($ref_acc = $rhs)",
+        .BarBarEqualsToken => "$first_acc || ($ref_acc = $rhs)",
+        _ => {
+            // For ??=, cache member reads so getters are invoked at most once.
+            if is_ident {
+                "$first_acc !== null && $first_acc !== void 0 ? $first_acc : ($ref_acc = $rhs)"
+            } else {
+                let val_tmp = alloc_temp(mut ctx, scope_id)
+                "($val_tmp = $first_acc) !== null && $val_tmp !== void 0 ? $val_tmp : ($ref_acc = $rhs)"
+            }
+        },
+    }
+    maybe_wrap_assign(move expr, parent_kind, parent_op, is_lhs)
+}
+
+priv fn lower_binary_expr(mut plan: Transform, mut ctx: LowerCtx, source: str, n: Node,
+    scope_id: u64, parent_kind: Syntax, parent_op: Syntax, is_lhs: bool) -> str fails { Unsupported } {
+    let op = n.children[binary_op_index(n)].kind
+    match op {
+        .AsteriskAsteriskToken => lower_exponentiation(mut plan, mut ctx, source, n, scope_id)?,
+        .AsteriskAsteriskEqualsToken => lower_exponentiation_assign(mut plan, mut ctx, source, n, scope_id, parent_kind, parent_op, is_lhs)?,
+        .QuestionQuestionToken => lower_nullish_coalescing(mut plan, mut ctx, source, n, scope_id, parent_kind, parent_op, is_lhs)?,
+        _ => lower_logical_assign(mut plan, mut ctx, source, n, scope_id, parent_kind, parent_op, is_lhs)?,
+    }
+}
+
+priv fn needs_arrow_expr_lowering(n: Node, dl: DownlevelOptions) -> bool {
+    if !has_expr_lowering(dl) { return false }
+    let stack: Vec<view Node> = []
+    let first: view Node = n
+    stack.push(first)
+    while !stack.is_empty() {
+        let cur = stack.pop() ?? { break }
+        if is_lowered_binary(cur, dl) { return true }
+        if cur.kind is .FunctionExpression | .FunctionDeclaration | .ArrowFunction | .ClassExpression | .ClassDeclaration && cur.start != n.start {
+            continue
+        }
+        for i in 0..cur.children.len() {
+            let c: view Node = cur.children[i]
+            stack.push(c)
+        }
+    }
+    false
+}
+
+priv fn try_lower_expr_node(mut plan: Transform, mut ctx: LowerCtx, source: str, n: Node,
+    scope_id: u64, parent_kind: Syntax, parent_op: Syntax, is_lhs: bool) -> Option<str> fails { Unsupported } {
+    if is_lowered_binary(n, ctx.downlevel) {
+        return .Some(lower_binary_expr(mut plan, mut ctx, source, n, scope_id, parent_kind, parent_op, is_lhs)?)
+    }
+    .None
+}
+
+priv fn render_nested_arrow_body(mut plan: Transform, mut ctx: LowerCtx, source: str, body: Node,
+    mut sub: Transform) fails { Unsupported } {
+    if body.kind == .Block {
+        render_nested_function_block(mut plan, mut ctx, source, body, mut sub)?
+        return
+    }
+    let nested_scope = open_temp_scope(mut ctx, 0)
+    let rendered = render_lowered(mut plan, mut ctx, source, body, nested_scope, .ReturnStatement, .EndOfFile, false)?
+    let final_body = if !ctx.scopes[nested_scope].temps.is_empty() {
+        let decl = "var ${std.text.join(ctx.scopes[nested_scope].temps, ", ")};"
+        ctx.scopes[nested_scope].temps = []
+        "{ $decl return $rendered; }"
+    } else { move rendered }
+    sub.edits.push(Edit { start: body.start, end: body.span.end, replacement: move final_body })
+}
+
+priv fn render_nested_function_block(mut plan: Transform, mut ctx: LowerCtx, source: str, body: Node,
+    mut sub: Transform) fails { Unsupported } {
+    let nested_scope = open_temp_scope(mut ctx, block_temp_insert_pos(source, body))
+    let body_sub = Transform {}
+    render_lowered_into(mut plan, mut ctx, source, body, nested_scope, .FunctionExpression, .EndOfFile, false, mut body_sub)?
+    if !ctx.scopes[nested_scope].temps.is_empty() {
+        let decl = " var ${std.text.join(ctx.scopes[nested_scope].temps, ", ")};"
+        let at = ctx.scopes[nested_scope].insert_at
+        body_sub.edits.push(Edit { start: at, end: at, replacement: move decl })
+        ctx.scopes[nested_scope].temps = []
+    }
+    let rendered = apply_edits_slice(source, body.start, body.span.end, mut body_sub.edits)
+    sub.edits.push(Edit { start: body.start, end: body.span.end, replacement: move rendered })
+}
+
+priv fn merge_sub_jsx(mut plan: Transform, sub: Transform) {
+    if !sub.runtime.jsx.is_empty() && plan.runtime.jsx.is_empty() { plan.runtime.jsx = sub.runtime.jsx.clone() }
+    if !sub.runtime.jsxs.is_empty() && plan.runtime.jsxs.is_empty() { plan.runtime.jsxs = sub.runtime.jsxs.clone() }
+    if !sub.runtime.jsx_dev.is_empty() && plan.runtime.jsx_dev.is_empty() { plan.runtime.jsx_dev = sub.runtime.jsx_dev.clone() }
+    if !sub.runtime.fragment.is_empty() && plan.runtime.fragment.is_empty() { plan.runtime.fragment = sub.runtime.fragment.clone() }
+    if !sub.runtime.create.is_empty() && plan.runtime.create.is_empty() { plan.runtime.create = sub.runtime.create.clone() }
+    for name in sub.jsx_names.items_view() {
+        plan.jsx_names.insert(name.clone())
+    }
+}
+
+priv fn render_lowered_into(mut plan: Transform, mut ctx: LowerCtx, source: str, root: Node,
+    scope_id: u64, root_parent_kind: Syntax, root_parent_op: Syntax, root_is_lhs: bool,
+    mut sub: Transform) fails { Unsupported } {
+    let lower_jsx = lowers_jsx(ctx.jsx.mode)
+    let pending: Vec<(view Node, Syntax, Syntax, bool)> = []
+    let first: view Node = root
+    pending.push((first, root_parent_kind, root_parent_op, root_is_lhs))
+    while !pending.is_empty() {
+        let (n, pkind, pop, is_lhs) = pending.pop() ?? { break }
+        if sub.erased_nodes.contains(n.start) { continue }
+        if !ctx.facts.values.is_empty() && n.kind is .PropertyAccessExpression | .ElementAccessExpression &&
+            ctx.facts.values.lookup((n.start, n.span.end)) is .Some(literal) {
+            sub.edits.push(Edit { start: n.start, end: n.span.end, replacement: move literal })
+            continue
+        }
+        if ctx.enabled {
+            if try_lower_expr_node(mut plan, mut ctx, source, n, scope_id, pkind, pop, is_lhs)? is .Some(repl) {
+                sub.edits.push(Edit { start: n.start, end: n.span.end, replacement: move repl })
+                continue
+            }
+        }
+        if lower_jsx && n.kind is .JsxElement | .JsxFragment | .JsxSelfClosingElement {
+            jsx_edits(mut sub, source, n, ctx.jsx)?
+        }
+        if type_only_statement(n, ctx.facts.preserve_enums) {
+            erase(mut sub, n.start, n.span.end)
+            continue
+        }
+        match erase_type_node(mut sub, source, n) {
+            .Skip => continue,
+            .PushChild(idx) => {
+                let inner: view Node = n.children[idx]
+                pending.push((inner, pkind, pop, is_lhs))
+                continue
+            },
+            .Continue => {},
+        }
+        let child_op: Syntax = if n.kind == .BinaryExpression && n.children.len() >= 3 {
+            n.children[binary_op_index(n)].kind
+        } else { .EndOfFile }
+        let is_arrow = n.kind == .ArrowFunction && !n.children.is_empty()
+        let is_fn_block = (n.kind is .FunctionDeclaration | .FunctionExpression | .MethodDeclaration |
+            .Constructor | .GetAccessor | .SetAccessor | .ClassStaticBlockDeclaration) &&
+            !n.children.is_empty() && n.children[n.children.len() - 1].kind == .Block && n.start != root.start
+        let i: u64 = 0
+        while i < n.children.len() {
+            if erase_type_child(mut sub, source, n, mut i, lower_jsx, false)? { continue }
+            let child: view Node = n.children[i]
+            if is_arrow && i == n.children.len() - 1 {
+                render_nested_arrow_body(mut plan, mut ctx, source, child, mut sub)?
+                i += 1
+                continue
+            }
+            if is_fn_block && i == n.children.len() - 1 {
+                render_nested_function_block(mut plan, mut ctx, source, child, mut sub)?
+                i += 1
+                continue
+            }
+            pending.push((child, n.kind, child_op, i == 0))
+            i += 1
+        }
+    }
+    merge_sub_jsx(mut plan, sub)
+}
+
+priv fn render_lowered(mut plan: Transform, mut ctx: LowerCtx, source: str, root: Node,
+    scope_id: u64, parent_kind: Syntax = .ParenthesizedExpression, parent_op: Syntax = .EndOfFile,
+    is_lhs: bool = false) -> str fails { Unsupported } {
+    if ctx.enabled {
+        if try_lower_expr_node(mut plan, mut ctx, source, root, scope_id, parent_kind, parent_op, is_lhs)? is .Some(repl) {
+            return move repl
+        }
+    }
+    let sub = Transform {}
+    render_lowered_into(mut plan, mut ctx, source, root, scope_id, parent_kind, parent_op, is_lhs, mut sub)?
+    apply_edits_slice(source, root.start, root.span.end, mut sub.edits)
+}
+
+priv fn lower_arrow_expr_body(mut plan: Transform, mut ctx: LowerCtx, source: str,
+    child: Node) fails { Unsupported } {
+    let arrow_scope = open_temp_scope(mut ctx, 0)
+    let rendered = render_lowered(mut plan, mut ctx, source, child, arrow_scope, .ReturnStatement, .EndOfFile, false)?
+    collect_expr_identifiers(source, child, mut plan.jsx_names)
+    let final_body = if !ctx.scopes[arrow_scope].temps.is_empty() {
+        let decl = "var ${std.text.join(ctx.scopes[arrow_scope].temps, ", ")};"
+        ctx.scopes[arrow_scope].temps = []
+        "{ $decl return $rendered; }"
+    } else { move rendered }
+    plan.edits.push(Edit { start: child.start, end: child.span.end, replacement: move final_body })
+}
+
+priv fn node_child_shape(n: Node, lowering: bool) -> (Syntax, u64, bool, bool) {
+    let child_op: Syntax = if n.kind == .BinaryExpression && n.children.len() >= 3 {
+        n.children[binary_op_index(n)].kind
+    } else { .EndOfFile }
+    let last_idx = if n.children.is_empty() { 0 } else { n.children.len() - 1 }
+    let is_fn_with_block = (n.kind is .FunctionDeclaration | .FunctionExpression | .ArrowFunction |
+        .MethodDeclaration | .Constructor | .GetAccessor | .SetAccessor | .ClassStaticBlockDeclaration) &&
+        !n.children.is_empty() && n.children[last_idx].kind == .Block
+    let is_arrow_expr = lowering && n.kind == .ArrowFunction && !n.children.is_empty() && n.children[last_idx].kind != .Block
+    (child_op, last_idx, is_fn_with_block, is_arrow_expr)
+}
+
+priv fn emit_scope_temp_decls(mut plan: Transform, ctx: LowerCtx) {
+    if ctx.scopes.is_empty() { return }
+    if !ctx.scopes[0].temps.is_empty() {
+        plan.temp_header.push("var ${std.text.join(ctx.scopes[0].temps, ", ")};\n")
+    }
+    for i in 1..ctx.scopes.len() {
+        let s = ctx.scopes[i]
+        if !s.temps.is_empty() {
+            plan.edits.push(Edit {
+                start: s.insert_at,
+                end: s.insert_at,
+                replacement: " var ${std.text.join(s.temps, ", ")};",
+            })
+        }
+    }
+}
