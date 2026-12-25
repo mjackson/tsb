@@ -13,6 +13,7 @@ priv fn export_path(c: Checker, ns: u64, target: u64, depth: u64 = 0) -> Option<
         let member = exports.lookup(name) ?? 0
         if member == 0 || name == "export=" { continue }
         if names_target(c, member, target) || names_target(c, member_type_symbol(c, ns, name, member), target) { return .Some(name.clone()) }
+        if symbol_member(c, member, target) is .Some(rest) { return .Some("$name.$rest") }
         let nested = lookup_namespace_type(c, member) ?? BAD
         if nested != ns && export_path(c, nested, target, depth + 1) is .Some(rest) { return .Some("$name.$rest") }
     }
@@ -20,9 +21,24 @@ priv fn export_path(c: Checker, ns: u64, target: u64, depth: u64 = 0) -> Option<
 }
 
 priv fn names_target(c: Checker, symbol: u64, target: u64) -> bool {
+    if unique_symbol_type(c, target) {
+        return lookup_unique_key(c, symbol) == .Some(type_extra(c, type_at(c, identity_type(c, target))).unique_key.clone())
+    }
     lookup_type(c, symbol) == .Some(target) ||
         (type_at(c, target).form is .ClassValue | .Namespace && value_at(c, symbol) == .Some(target)) ||
         (type_at(c, target).form == .Namespace && lookup_namespace_type(c, symbol) == .Some(target))
+}
+
+// The member of a class or an object that declares a unique symbol.
+priv fn symbol_member(c: Checker, symbol: u64, target: u64) -> Option<str> {
+    if !unique_symbol_type(c, target) { return .None }
+    let owner = type_at(c, identity_type(c, value_at(c, symbol) ?? BAD))
+    if !(owner.form is .ClassValue | .Record) { return .None }
+    for field in owner.fields {
+        if field.ty == target && field.readonly && field.private_owner == 0 && field.protected_owner == 0 &&
+            !needs_property_quotes(field.name) { return .Some(field.name.clone()) }
+    }
+    .None
 }
 
 // How a name at the top level of the file leads to a type: directly, or as a
@@ -40,7 +56,10 @@ priv fn local_path(c: Checker, b: Bindings, local: u64, target: u64) -> Option<s
 }
 
 priv fn names_path(c: Checker, name: str, symbol: u64, target: u64) -> Option<str> {
-    if name != "export=" && names_target(c, symbol, target) { return .Some(name.clone()) }
+    if name != "export=" {
+        if names_target(c, symbol, target) { return .Some(name.clone()) }
+        if symbol_member(c, symbol, target) is .Some(member) { return .Some("$name.$member") }
+    }
     let rest = export_path(c, lookup_namespace_type(c, symbol) ?? BAD, target) ?? { return .None }
     // `import("lib")` stands for what the module assigns to `export =`.
     .Some(if name == "export=" { move rest } else { "$name.$rest" })
@@ -97,7 +116,14 @@ priv fn requested_module(c: Checker, request: ModuleRequest) -> Option<u64> {
 priv fn imported_name(c: Checker, file: SourceFile, target: u64) -> Option<str> {
     let b = file.bindings
     for local in symbol_ids(b, b.scopes[0].locals) {
-        if local_path(c, b, local.to_u64(), target) is .Some(name) && !is_hidden_variable(c, file, name) { return .Some(name.clone()) }
+        // `declare global` and `declare module "m"` are symbols that no code can name.
+        if needs_property_quotes(b.symbols[local.to_u64()].name) { continue }
+        if local_path(c, b, local.to_u64(), target) is .Some(name) {
+            // The file keeps the constants that declare unique symbols.
+            let hidden = if unique_symbol_type(c, target) { name.contains(".") && is_hidden_variable(c, file, b.symbols[local.to_u64()].name) }
+                else { is_hidden_variable(c, file, name) }
+            if !hidden { return .Some(name.clone()) }
+        }
     }
     for request in file.requests {
         if export_path(c, requested_module(c, request) ?? BAD, target) is .Some(name) {
@@ -116,6 +142,8 @@ priv fn imported_name(c: Checker, file: SourceFile, target: u64) -> Option<str> 
         let global = lookup_global(c, name) ?? { continue }
         if names_path(c, name, global.id, target) is .Some(path) {
             let hidden = find_name(b, b.scopes[0].locals, name) != 0
+            // `globalThis` has no property for a constant.
+            if hidden && unique_symbol_type(c, target) && lookup_namespace_type(c, global.id).is_none() { continue }
             return .Some(if hidden { "globalThis.$path" } else { move path })
         }
     }
@@ -424,4 +452,109 @@ priv fn print_members_of(mut c: Checker, file: SourceFile, value: u64, expanded:
             if field.assigned == .No && !field.inherited && field.private_owner == 0 && field.ty != BAD { label_unwritable(mut c, file, field.ty, scope) }
         }
     }
+}
+
+priv fn unique_symbol_label(c: Checker, file: SourceFile, id: u64) -> str {
+    let key = type_extra(c, type_at(c, id)).unique_key
+    if key.starts_with("[Symbol.") {
+        let shadowed = find_name(file.bindings, file.bindings.scopes[0].locals, "Symbol") != 0
+        return "typeof ${if shadowed { "globalThis." } else { "" }}${key[1..key.len() - 1]}"
+    }
+    if imported_name(c, file, id) is .Some(name) { "typeof $name" } else { "symbol" }
+}
+
+// Names such as `Omit<T, unique symbol>` keep the text of their arguments.
+priv fn label_symbol_arguments(mut c: Checker) {
+    let ids: Vec<u64> = [id for id in c.applied_names.keys_view()]
+    if c.base is .Some(b) { for id in b.applied_names.keys_view() { ids.push(id) } }
+    ids.sort()
+    for id in ids {
+        if !type_at(c, id).name.contains("unique symbol") { continue }
+        if lookup_applied_name(c, id) is .Some(app) { label_applied_name(mut c, id, app) }
+    }
+}
+
+// The places where a declaration file refers to a value, as in `typeof a.b`.
+priv fn value_queries(text: str, n: Node, mut found: Map<str, Vec<u64>>) {
+    if n.kind == .TypeQuery && !n.children.is_empty() {
+        let name = n.children[0]
+        let path = text[name.start..name.span.end].clone()
+        let starts: Vec<u64> = found.remove(path) ?? []
+        starts.push(name.start)
+        found.insert(move path, move starts)
+    }
+    for child in n.children { value_queries(text, child, mut found) }
+}
+
+// The symbols whose name means nothing, or something else, in a place that
+// refers to them: a parameter can hide it, and the file can leave out its declaration.
+priv fn misnamed_symbols(c: Checker, file: SourceFile, text: str, used: Vec<u64>) -> Vec<u64> {
+    let tree = parse(text) ?? { return used.clone() }
+    let b = bind_file(text, tree, BindOptions { ambient: true })
+    let queries_by_path: Map<str, Vec<u64>> = Map.new()
+    value_queries(text, tree.root, mut queries_by_path)
+    let ref_by_start: Map<u64, u64> = Map.with_capacity(b.references.len())
+    for r in b.references { ref_by_start.insert(r.span.start.to_u64(), r.symbol.to_u64()) }
+    let wrong: Vec<u64> = []
+    for id in used {
+        let label = type_label(c, id) ?? { continue }
+        if !label.starts_with("typeof ") || label.starts_with("typeof import(") || label.starts_with("typeof globalThis.") { continue }
+        let path = label[7..].clone()
+        let root = root_type_ident(path)
+        let local = find_name(b, b.scopes[0].locals, root)
+        let exported = find_name(b, scope_exports(b, b.scopes[0]), root)
+        let declared = local != 0 || exported != 0
+        let reachable = declared ||
+            (find_name(file.bindings, file.bindings.scopes[0].locals, root) == 0 && lookup_global(c, root).is_some())
+        if reachable && queries_by_path.lookup(path) is .Some(starts) {
+            for start in starts {
+                if !reachable { break }
+                if ref_by_start.lookup(start) is .Some(symbol) {
+                    if if declared { symbol == 0 || (symbol != local && symbol != exported) } else { symbol != 0 } { reachable = false }
+                }
+            }
+        }
+        if !reachable { wrong.push(id) }
+    }
+    move wrong
+}
+
+// `unique symbol` is only valid where a symbol is declared. Other types refer to
+// the declaration. Only run the naming pass when an unresolved `unique symbol`
+// type reference actually appeared outside a valid declaration position.
+priv fn name_unique_symbols(mut c: Checker, file: SourceFile, options: CheckOptions) -> Option<DeclarationOutput> {
+    let (first, unresolved) = declaration_output_checked(c, file.tree.root, file.bindings, options.declaration_map, options.strip_internal)?
+    if !unresolved { return .Some(move first) }
+    let symbols: Vec<u64> = [c.unique.types.lookup(key) ?? BAD for key in c.unique.types.keys_view()]
+    if c.base is .Some(b) { for key in b.unique.types.keys_view() { symbols.push(b.unique.types.lookup(key) ?? BAD) } }
+    let labels = c.type_labels.clone()
+    let stem = fresh_name(c.text, "unique_symbol")
+    for id in symbols { c.type_labels.insert(id, "typeof ${stem}_${id}_") }
+    label_symbol_arguments(mut c)
+    let marked = declaration_output(c, file.tree.root, file.bindings, false, options.strip_internal)
+    c.type_labels = move labels
+    let used: Vec<u64> = if marked is .Some(output) { [id for id in symbols if output.text.contains("${stem}_${id}_")] } else { symbols.clone() }
+    if used.is_empty() { return .Some(move first) }
+    if marked.is_some() {
+        for id in used {
+            let label = unique_symbol_label(c, file, id)
+            c.type_labels.insert(id, move label)
+        }
+        // A symbol without a name can make another declaration unnecessary.
+        for _ in 0..4 {
+            label_symbol_arguments(mut c)
+            let output = declaration_output(c, file.tree.root, file.bindings, options.declaration_map, options.strip_internal) ?? { break }
+            let wrong = misnamed_symbols(c, file, output.text, used)
+            if wrong.is_empty() { return .Some(move output) }
+            for id in wrong {
+                let key = type_extra(c, type_at(c, id)).unique_key
+                let label = if key.starts_with("[Symbol.") { "typeof globalThis.${key[1..key.len() - 1]}" } else { "symbol" }
+                c.type_labels.insert(id, move label)
+            }
+        }
+    }
+    // A name is only a refinement of `symbol`, so it can't stop the output.
+    for id in used { c.type_labels.insert(id, "symbol") }
+    label_symbol_arguments(mut c)
+    .Some(declaration_output(c, file.tree.root, file.bindings, options.declaration_map, options.strip_internal) ?? move first)
 }
