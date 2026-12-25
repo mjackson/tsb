@@ -1,0 +1,1 @@
+Report TS2688 for unresolved `/// <reference types="..." />` directives in in-memory programs. Directives can now name relative files, still find packages in `node_modules` when `typeRoots` is set, and no longer load a package's `index.ts`. Scoped names in directives and in tsconfig `types` now resolve to `@scope/name` under custom `typeRoots`, instead of only `scope__name`.
