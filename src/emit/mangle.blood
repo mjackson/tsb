@@ -1,0 +1,566 @@
+namespace tsb
+
+/// Options controlling scope-safe JavaScript/TypeScript identifier mangling.
+pub struct MangleOptions {
+    pub source_map: bool = false
+    pub keep_fnames: bool = false
+    pub reserved: Vec<str> = []
+}
+
+/// Rename local value bindings in an already-parsed and bound source file to
+/// short, collision-free identifiers, optionally emitting Source Map v3 VLQ
+/// mappings.
+// bandage-ignore-next-line test-only-definition -- public Blood API
+pub fn mangle_parsed(
+    source: str,
+    file: Parsed,
+    bindings: Bindings,
+    options: MangleOptions = MangleOptions {},
+) -> JavaScript fails { Unsupported } {
+    if !file.errors.is_empty() { fail Unsupported { at: file.errors[0].span.start } }
+    let edits = compute_mangle_edits(source, file.root, bindings, options)
+    apply_source_edits(source, edits, options.source_map)?
+}
+
+/// Parse, bind, and mangle local value bindings in `source` using
+/// scope-safe frequency-ranked short identifiers.
+// bandage-ignore-next-line test-only-definition -- public Blood API
+pub fn mangle(
+    source: str,
+    options: MangleOptions = MangleOptions {},
+) -> JavaScript fails { Unsupported } {
+    let file = parse(source)?
+    let bindings = bind_file(source, file)
+    mangle_parsed(source, file, bindings, options)?
+}
+
+priv fn is_mangle_reserved(name: str) -> bool {
+    if is_reserved_word(name) { return true }
+    match name {
+        "implements" | "interface" | "let" | "package" | "private" |
+        "protected" | "public" | "static" | "yield" | "await" |
+        "arguments" | "eval" | "async" | "as" | "of" => true,
+        _ => false,
+    }
+}
+
+priv fn generate_short_name(index: u64) -> str {
+    let first: [u8] = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_$"
+    let rest: [u8] = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_$"
+    let out = std.bytes.Bytes.with_capacity(4)
+    let n = index
+    out.push_byte(first[n % 54])
+    n = n / 54
+    while n > 0 {
+        n -= 1
+        out.push_byte(rest[n % 64])
+        n = n / 64
+    }
+    std.bytes.Bytes.into_str(move out) ?? "_"
+}
+
+priv struct MangleScan {
+    direct_taint: Vec<bool> = []
+    exported_names: Set<str> = Set.new()
+    exported_decl_starts: Set<u64> = Set.new()
+    shorthand_obj_prop: Set<u64> = Set.new()
+    shorthand_binding_elem: Set<u64> = Set.new()
+    shorthand_import_spec: Set<u64> = Set.new()
+    param_prop_starts: Set<u64> = Set.new()
+    keep_fname_starts: Set<u64> = Set.new()
+    jsx_tag_starts: Set<u64> = Set.new()
+    decl_scopes: Map<u64, u64> = Map.new()
+}
+
+priv fn build_scope_children(b: Bindings) -> Vec<Vec<u64>> {
+    let n = b.scopes.len()
+    let children: Vec<Vec<u64>> = Vec.with_capacity(n)
+    for _ in 0..n { children.push([]) }
+    for i in 1..n {
+        let p = b.scopes[i].parent.to_u64()
+        if p < n { children[p].push(i) }
+    }
+    move children
+}
+
+priv fn match_child_scope(b: Bindings, scope_children: Vec<Vec<u64>>, cur_scope: u64, n: Node) -> u64 {
+    if cur_scope >= scope_children.len() { return cur_scope }
+    for child_id in scope_children[cur_scope] {
+        let owner = b.scopes[child_id].owner
+        if owner.kind == n.kind && owner.span.start.to_u64() == n.span.start && owner.span.end.to_u64() == n.span.end {
+            return child_id
+        }
+    }
+    cur_scope
+}
+
+priv fn is_direct_eval_call(source: str, n: Node) -> bool {
+    if n.kind != .CallExpression || n.children.is_empty() { return false }
+    let callee: view Node = n.children[0]
+    while callee.kind == .ParenthesizedExpression && !callee.children.is_empty() {
+        callee = callee.children[0]
+    }
+    callee.kind == .Identifier && spelling(source, callee) == "eval"
+}
+
+priv fn record_decl_scope(mut scan: MangleScan, n: Node, scope: u64) {
+    let idx = name_index(n)
+    if idx < n.children.len() && n.children[idx].kind == .Identifier {
+        scan.decl_scopes.insert(n.children[idx].start, scope)
+    }
+}
+
+priv fn scan_mangle_ast(mut scan: MangleScan, source: str, b: Bindings, scope_children: Vec<Vec<u64>>, n: Node, cur_scope: u64, keep_fnames: bool) {
+    let next_scope = match_child_scope(b, scope_children, cur_scope, n)
+
+    if n.kind == .WithStatement {
+        if next_scope < scan.direct_taint.len() { scan.direct_taint[next_scope] = true }
+    } else if is_direct_eval_call(source, n) {
+        if next_scope < scan.direct_taint.len() { scan.direct_taint[next_scope] = true }
+    }
+
+    if n.kind == .ExportDeclaration && !has_child(n, .StringLiteral) {
+        for child in n.children {
+            if child.kind != .NamedExports { continue }
+            for spec in child.children {
+                if spec.kind == .ExportSpecifier && !spec.children.is_empty() {
+                    scan.exported_names.insert(spelling(source, spec.children[0]))
+                }
+            }
+        }
+    }
+
+    if n.kind == .ExportAssignment && !n.children.is_empty() {
+        let expr = n.children[n.children.len() - 1]
+        if expr.kind == .Identifier {
+            scan.exported_names.insert(spelling(source, expr))
+        }
+    }
+
+    if has_child(n, .ExportKeyword) {
+        scan.exported_decl_starts.insert(n.start)
+        let idx = name_index(n)
+        if idx < n.children.len() { scan.exported_decl_starts.insert(n.children[idx].start) }
+    }
+
+    if n.kind == .ShorthandPropertyAssignment && !n.children.is_empty() {
+        scan.shorthand_obj_prop.insert(n.children[0].start)
+    }
+
+    if n.kind == .ObjectBindingPattern {
+        for elem in n.children {
+            if elem.kind == .BindingElement && elem.operator != .Colon && !has_child(elem, .DotDotDotToken) {
+                let idx = name_index(elem)
+                if idx < elem.children.len() && elem.children[idx].kind == .Identifier {
+                    scan.shorthand_binding_elem.insert(elem.children[idx].start)
+                }
+            }
+        }
+    }
+
+    if n.kind == .ImportSpecifier && n.children.len() == 1 && n.children[0].kind == .Identifier {
+        scan.shorthand_import_spec.insert(n.children[0].start)
+    }
+
+    if n.kind == .Parameter && (has_child(n, .PublicKeyword) || has_child(n, .PrivateKeyword) ||
+        has_child(n, .ProtectedKeyword) || has_child(n, .ReadonlyKeyword)) {
+        let idx = name_index(n)
+        if idx < n.children.len() { scan.param_prop_starts.insert(n.children[idx].start) }
+    }
+
+    if keep_fnames && n.kind == .VariableDeclaration && n.operator == .Equals && n.children.len() >= 2 {
+        let rhs = n.children[n.children.len() - 1]
+        if rhs.kind is .FunctionExpression | .ArrowFunction | .ClassExpression {
+            let idx = name_index(n)
+            if idx < n.children.len() && n.children[idx].kind == .Identifier {
+                scan.keep_fname_starts.insert(n.children[idx].start)
+            }
+        }
+    }
+
+    if n.kind == .JsxOpeningElement && !n.children.is_empty() && n.children[0].kind == .Identifier {
+        scan.jsx_tag_starts.insert(n.children[0].start)
+    }
+
+    if n.kind is .VariableDeclaration | .BindingElement | .Parameter | .FunctionDeclaration |
+        .ClassDeclaration | .ImportClause | .ImportSpecifier | .NamespaceImport {
+        record_decl_scope(mut scan, n, cur_scope)
+    }
+
+    for child in n.children {
+        scan_mangle_ast(mut scan, source, b, scope_children, child, next_scope, keep_fnames)
+    }
+}
+
+priv fn compute_tainted_scopes(b: Bindings, scope_children: Vec<Vec<u64>>, direct_taint: Vec<bool>) -> Vec<bool> {
+    let n = b.scopes.len()
+    let tainted: Vec<bool> = Vec.with_capacity(n)
+    for _ in 0..n { tainted.push(false) }
+
+    for sc in 0..n {
+        if !direct_taint[sc] { continue }
+        // Taint this scope and all ancestor scopes up to file root.
+        let p = sc
+        loop {
+            tainted[p] = true
+            if p == 0 { break }
+            p = b.scopes[p].parent.to_u64()
+        }
+        // Taint all descendant scopes of the directly tainted scope.
+        let stack: Vec<u64> = [sc]
+        while !stack.is_empty() {
+            let cur = stack.pop() ?? { break }
+            tainted[cur] = true
+            for child in scope_children[cur] {
+                if !tainted[child] { stack.push(child) }
+            }
+        }
+    }
+    move tainted
+}
+
+priv fn is_value_scope_kind(kind: Syntax) -> bool {
+    kind is .SourceFile | .FunctionDeclaration | .FunctionExpression | .ArrowFunction |
+        .MethodDeclaration | .Constructor | .GetAccessor | .SetAccessor |
+        .ClassStaticBlockDeclaration | .Block | .CaseBlock | .CatchClause |
+        .ForStatement | .ForInStatement | .ForOfStatement
+}
+
+priv fn is_supported_decl_kind(kind: Syntax) -> bool {
+    kind is .VariableDeclaration | .BindingElement | .Parameter | .FunctionDeclaration |
+        .FunctionExpression | .ClassDeclaration | .ClassExpression |
+        .ImportClause | .ImportSpecifier | .NamespaceImport
+}
+
+priv fn ref_spelling(source: str, r: Reference) -> str {
+    let start = r.span.start.to_u64()
+    let end = r.span.end.to_u64()
+    if start >= end || end > source.len() { return "" }
+    let raw = source[start..end]
+    if raw.len() >= 6 && has_backslash(raw) {
+        return identifier(source, start).0
+    }
+    raw.clone()
+}
+
+priv fn span_matches_name(source: str, span: SmallSpan, expected: str) -> bool {
+    let start = span.start.to_u64()
+    let end = span.end.to_u64()
+    if start >= end || end > source.len() { return false }
+    let raw = source[start..end]
+    if raw == expected { return true }
+    if raw.len() >= 6 && has_backslash(raw) {
+        return identifier(source, start).0 == expected
+    }
+    false
+}
+
+priv fn add_scope_path(b: Bindings, from_scope: u64, to_scope: u64, mut seen: Set<u64>, mut out: Vec<u64>) {
+    let cur = from_scope
+    let limit = b.scopes.len()
+    let steps: u64 = 0
+    while cur < limit && steps <= limit {
+        if seen.insert(cur) { out.push(cur) }
+        if cur == to_scope || cur == 0 { break }
+        cur = b.scopes[cur].parent.to_u64()
+        steps += 1
+    }
+}
+
+priv fn block_name_along_path(b: Bindings, mut scope_blocked: Vec<Set<str>>, from_scope: u64, to_scope: u64, name: str) {
+    let cur = from_scope
+    let limit = b.scopes.len()
+    let steps: u64 = 0
+    while cur < limit && steps <= limit {
+        scope_blocked[cur].insert(name.clone())
+        if cur == to_scope || cur == 0 { break }
+        cur = b.scopes[cur].parent.to_u64()
+        steps += 1
+    }
+}
+
+priv fn symbol_can_mangle(
+    source: str,
+    b: Bindings,
+    sid: u64,
+    sc: u64,
+    tainted: Vec<bool>,
+    scan: MangleScan,
+    options: MangleOptions,
+    reserved_set: Set<str>,
+    export_symbols: Set<u64>,
+    export_names: Set<str>,
+    jsx_tag_symbols: Set<u64>,
+) -> bool {
+    if sc >= b.scopes.len() || tainted[sc] || b.scopes[sc].ambient { return false }
+    if sc == 0 && !b.module_file { return false }
+    let sym = b.symbols[sid]
+    let is_self = b.scopes[sc].self_symbol.to_u64() == sid
+    if is_self {
+        if !(b.scopes[sc].owner.kind is .FunctionExpression | .ClassExpression) { return false }
+    } else if !is_value_scope_kind(b.scopes[sc].owner.kind) {
+        return false
+    }
+    let flags = sym.flags.to_u64()
+    if sym.exported != 0 || export_symbols.contains(sid) { return false }
+    let forbidden_flags = EXPORTED_VALUE | COMMON_JS | PROPERTY | METHOD | GETTER | SETTER |
+        CONSTRUCTOR | SIGNATURE | ENUM_MEMBER | PROTOTYPE | EXPORT_STAR | MODULE |
+        NAMESPACE | ENUM | CONST_ENUM | INTERFACE | TYPE_ALIAS | TYPE_PARAM
+    if (flags & forbidden_flags) != 0 { return false }
+    if (flags & (VAR | BLOCK_VAR | FUNCTION | CLASS | ALIAS)) == 0 { return false }
+    if sc == 0 && (scan.exported_names.contains(sym.name) || export_names.contains(sym.name)) { return false }
+    if options.keep_fnames && (is_self || (flags & (FUNCTION | CLASS)) != 0) { return false }
+    if sym.name.is_empty() || is_mangle_reserved(sym.name) || reserved_set.contains(sym.name) { return false }
+    if jsx_tag_symbols.contains(sid) { return false }
+
+    let decls = declarations(b, sym)
+    if decls.is_empty() { return false }
+    for d in decls {
+        if !is_supported_decl_kind(d.kind) { return false }
+        if !span_matches_name(source, d.name, sym.name) { return false }
+        let start = d.name.start.to_u64()
+        if scan.exported_decl_starts.contains(start) { return false }
+        if scan.param_prop_starts.contains(start) { return false }
+        if options.keep_fnames && scan.keep_fname_starts.contains(start) { return false }
+    }
+    true
+}
+
+priv fn collect_mangle_owners(b: Bindings) -> (Vec<u64>, Vec<bool>, Set<u64>, Set<str>) {
+    let num_syms = b.symbols.len()
+    let symbol_owner: Vec<u64> = Vec.with_capacity(num_syms)
+    let has_owner: Vec<bool> = Vec.with_capacity(num_syms)
+    for _ in 0..num_syms {
+        symbol_owner.push(0)
+        has_owner.push(false)
+    }
+    let export_symbols: Set<u64> = Set.new()
+    let export_names: Set<str> = Set.new()
+    for sc in 0..b.scopes.len() {
+        for raw_id in symbol_ids(b, b.scopes[sc].locals) {
+            let sid = raw_id.to_u64()
+            if sid < num_syms {
+                symbol_owner[sid] = sc
+                has_owner[sid] = true
+            }
+        }
+        let self_id = b.scopes[sc].self_symbol.to_u64()
+        if self_id != 0 && self_id < num_syms {
+            symbol_owner[self_id] = sc
+            has_owner[self_id] = true
+        }
+        for raw_exp in symbol_ids(b, scope_exports(b, b.scopes[sc])) {
+            let eid = raw_exp.to_u64()
+            export_symbols.insert(eid)
+            if sc == 0 && eid < num_syms { export_names.insert(b.symbols[eid].name.clone()) }
+        }
+    }
+    (move symbol_owner, move has_owner, move export_symbols, move export_names)
+}
+
+priv fn seed_blocked_names(
+    source: str,
+    b: Bindings,
+    scan: MangleScan,
+    symbol_owner: Vec<u64>,
+    has_owner: Vec<bool>,
+    mangleable: Vec<bool>,
+) -> Vec<Set<str>> {
+    let num_scopes = b.scopes.len()
+    let scope_blocked: Vec<Set<str>> = Vec.with_capacity(num_scopes)
+    for _ in 0..num_scopes { scope_blocked.push(Set.new()) }
+
+    // Block all unmangled local bindings in their owning scope (and along hoisted decl paths).
+    for sid in 1..b.symbols.len() {
+        if !has_owner[sid] || mangleable[sid] { continue }
+        let owner = symbol_owner[sid]
+        let name = b.symbols[sid].name
+        if name.is_empty() { continue }
+        scope_blocked[owner].insert(name.clone())
+        for d in declarations(b, b.symbols[sid]) {
+            if scan.decl_scopes.lookup(d.name.start.to_u64()) is .Some(decl_sc) && decl_sc != owner {
+                block_name_along_path(b, mut scope_blocked, decl_sc, owner, name)
+            }
+        }
+    }
+
+    // Block unresolved free references (globals) and references to unmangled outer symbols.
+    for r in b.references {
+        let ref_sc = r.scope.to_u64()
+        if ref_sc >= num_scopes { continue }
+        let target = r.symbol.to_u64()
+        if target == 0 {
+            let name = ref_spelling(source, r)
+            if !name.is_empty() {
+                block_name_along_path(b, mut scope_blocked, ref_sc, 0, name)
+            }
+        } else if target < b.symbols.len() && !mangleable[target] {
+            let name = b.symbols[target].name
+            let stop = if has_owner[target] { symbol_owner[target] } else { 0 }
+            if !name.is_empty() {
+                block_name_along_path(b, mut scope_blocked, ref_sc, stop, name)
+            }
+        }
+    }
+    move scope_blocked
+}
+
+priv fn compute_mangle_edits(source: str, root: Node, b: Bindings, options: MangleOptions) -> Vec<SourceEdit> {
+    let num_scopes = b.scopes.len()
+    let num_syms = b.symbols.len()
+    if num_scopes == 0 || num_syms <= 1 { return [] }
+
+    let scope_children = build_scope_children(b)
+    let scan = MangleScan {}
+    for _ in 0..num_scopes { scan.direct_taint.push(false) }
+    scan_mangle_ast(mut scan, source, b, scope_children, root, 0, options.keep_fnames)
+    let tainted = compute_tainted_scopes(b, scope_children, scan.direct_taint)
+
+    let reserved_set: Set<str> = Set.new()
+    for name in options.reserved { reserved_set.insert(name.clone()) }
+
+    let (symbol_owner, has_owner, export_symbols, export_names) = collect_mangle_owners(b)
+
+    let conflict_names: Set<str> = Set.new()
+    for sid in 1..num_syms {
+        if has_owner[sid] || export_symbols.contains(sid) { continue }
+        let flags = b.symbols[sid].flags.to_u64()
+        if (flags & (VAR | BLOCK_VAR | FUNCTION | CLASS | ALIAS)) != 0 && !b.symbols[sid].name.is_empty() {
+            conflict_names.insert(b.symbols[sid].name.clone())
+        }
+    }
+
+    let jsx_tag_symbols: Set<u64> = Set.new()
+    if !scan.jsx_tag_starts.is_empty() {
+        for r in b.references {
+            if r.symbol != 0 && scan.jsx_tag_starts.contains(r.span.start.to_u64()) {
+                jsx_tag_symbols.insert(r.symbol.to_u64())
+            }
+        }
+    }
+
+    let mangleable: Vec<bool> = Vec.with_capacity(num_syms)
+    mangleable.push(false)
+    let candidates: Vec<u64> = []
+    for sid in 1..num_syms {
+        let ok = has_owner[sid] && !conflict_names.contains(b.symbols[sid].name) && symbol_can_mangle(
+            source, b, sid, symbol_owner[sid], tainted, scan, options,
+            reserved_set, export_symbols, export_names, jsx_tag_symbols,
+        )
+        mangleable.push(ok)
+        if ok { candidates.push(sid) }
+    }
+    if candidates.is_empty() { return [] }
+
+    let scope_blocked = seed_blocked_names(source, b, scan, symbol_owner, has_owner, mangleable)
+
+    // Collect reference counts and live scope sets for each mangleable symbol.
+    let ref_counts: Vec<u64> = Vec.with_capacity(num_syms)
+    let live_scopes: Vec<Vec<u64>> = Vec.with_capacity(num_syms)
+    let live_seen: Vec<Set<u64>> = Vec.with_capacity(num_syms)
+    for _ in 0..num_syms {
+        ref_counts.push(0)
+        live_scopes.push([])
+        live_seen.push(Set.new())
+    }
+    for sid in candidates {
+        let owner = symbol_owner[sid]
+        if live_seen[sid].insert(owner) { live_scopes[sid].push(owner) }
+        let decls = declarations(b, b.symbols[sid])
+        ref_counts[sid] += decls.len()
+        for d in decls {
+            if scan.decl_scopes.lookup(d.name.start.to_u64()) is .Some(decl_sc) && decl_sc != owner {
+                add_scope_path(b, decl_sc, owner, mut live_seen[sid], mut live_scopes[sid])
+            }
+        }
+    }
+    for r in b.references {
+        let sid = r.symbol.to_u64()
+        if sid == 0 || sid >= num_syms || !mangleable[sid] { continue }
+        ref_counts[sid] += 1
+        add_scope_path(b, r.scope.to_u64(), symbol_owner[sid], mut live_seen[sid], mut live_scopes[sid])
+    }
+
+    // Frequency-rank candidates: most-referenced symbols get the shortest names.
+    candidates.sort_by_key { sid =>
+        let freq = std.num.min(ref_counts[sid], 999_999_999)
+        ((1_000_000_000 - freq) << 24) | (sid & 0xffffff)
+    }
+
+    let assigned: Vec<str> = Vec.with_capacity(num_syms)
+    for _ in 0..num_syms { assigned.push("") }
+
+    for sid in candidates {
+        let idx: u64 = 0
+        loop {
+            let cand = generate_short_name(idx)
+            idx += 1
+            if is_mangle_reserved(cand) || reserved_set.contains(cand) { continue }
+            let blocked = for sc in live_scopes[sid] {
+                if scope_blocked[sc].contains(cand) { break true }
+            } else { false }
+            if blocked { continue }
+            for sc in live_scopes[sid] {
+                scope_blocked[sc].insert(cand.clone())
+            }
+            assigned[sid] = move cand
+            break
+        }
+    }
+
+    emit_mangle_edits(source, b, scan, candidates, mangleable, assigned)
+}
+
+priv fn emit_mangle_edits(
+    source: str,
+    b: Bindings,
+    scan: MangleScan,
+    candidates: Vec<u64>,
+    mangleable: Vec<bool>,
+    assigned: Vec<str>,
+) -> Vec<SourceEdit> {
+    let edits: Vec<SourceEdit> = []
+    let seen_starts: Set<u64> = Set.new()
+
+    for sid in candidates {
+        let new_name = assigned[sid]
+        if new_name.is_empty() { continue }
+        for d in declarations(b, b.symbols[sid]) {
+            let start = d.name.start.to_u64()
+            let end = d.name.end.to_u64()
+            if start >= end || end > source.len() { continue }
+            if !seen_starts.insert(start) { continue }
+            let raw = source[start..end]
+            if raw == new_name { continue }
+            let replacement = if scan.shorthand_binding_elem.contains(start) {
+                "$raw:$new_name"
+            } else if scan.shorthand_import_spec.contains(start) {
+                "$raw as $new_name"
+            } else {
+                new_name.clone()
+            }
+            edits.push(SourceEdit { start, end, replacement: move replacement })
+        }
+    }
+
+    for r in b.references {
+        let sid = r.symbol.to_u64()
+        if sid == 0 || sid >= mangleable.len() || !mangleable[sid] { continue }
+        let new_name = assigned[sid]
+        if new_name.is_empty() { continue }
+        let start = r.span.start.to_u64()
+        let end = r.span.end.to_u64()
+        if start >= end || end > source.len() { continue }
+        if !seen_starts.insert(start) { continue }
+        let raw = source[start..end]
+        if raw == new_name { continue }
+        let replacement = if scan.shorthand_obj_prop.contains(start) {
+            "$raw:$new_name"
+        } else {
+            new_name.clone()
+        }
+        edits.push(SourceEdit { start, end, replacement: move replacement })
+    }
+
+    move edits
+}
