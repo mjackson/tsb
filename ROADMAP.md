@@ -98,7 +98,7 @@ Items are ordered by user-facing impact and how cleanly each builds on existing
   collisions.
 
 ### 4. JS/TS AST codegen / printer
-- [ ] **Goal:** Print constructed or mutated `Node` trees directly to JS/TS
+- [x] **Goal:** Print constructed or mutated `Node` trees directly to JS/TS
   (independent of original source byte offsets), unlocking AST-level
   transforms, bundling, and full minification.
 - **User-facing API:**

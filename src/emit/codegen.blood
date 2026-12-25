@@ -1,0 +1,2309 @@
+namespace tsb
+
+/// Options controlling AST-to-source printing in `print_ast`.
+pub struct CodegenOptions {
+    pub compact: bool = false
+    pub indent: str = "  "
+    pub single_quote: bool = false
+    pub source_map: bool = false
+    pub preserve_comments: bool = false
+}
+
+/// Return the default `CodegenOptions` (pretty-printed, two-space indent,
+/// double quotes, no source map, comments omitted).
+pub fn default_codegen_options() -> CodegenOptions {
+    CodegenOptions {}
+}
+
+/// Print a `Node` AST directly to JavaScript or TypeScript source code without
+/// depending on original source byte layout. Reads identifier and literal
+/// spellings from `source` when a node carries a valid span, and optionally
+/// emits Source Map v3 VLQ mappings for nodes with valid original spans.
+pub fn print_ast(source: str, root: Node, options: CodegenOptions = CodegenOptions {}) -> JavaScript {
+    let cap = if source.len() > 64 { source.len() + 64 } else { 128 }
+    let p = Printer {
+        source,
+        compact: options.compact,
+        indent_unit: options.indent.clone(),
+        single_quote: options.single_quote,
+        source_map: options.source_map,
+        preserve_comments: options.preserve_comments,
+        has_jsx: ast_contains_jsx(root),
+        out: std.bytes.Bytes.with_capacity(cap),
+        map: mapping_writer(if options.source_map { cap } else { 0 }),
+    }
+    print_root(mut p, root)
+    JavaScript {
+        js: std.bytes.Bytes.into_str(move p.out) ?? "",
+        mappings: finish_mappings(move p.map),
+    }
+}
+
+priv struct Printer {
+    source: view str
+    compact: bool = false
+    indent_unit: str = "  "
+    single_quote: bool = false
+    source_map: bool = false
+    preserve_comments: bool = false
+    has_jsx: bool = false
+    depth: u64 = 0
+    no_in: bool = false
+    emitted_comments: Map<u64, bool> = Map.new()
+    out: std.bytes.Bytes = std.bytes.Bytes.new()
+    map: MappingWriter = MappingWriter {}
+}
+
+priv fn ast_contains_jsx(n: Node) -> bool {
+    if n.kind is .JsxElement | .JsxSelfClosingElement | .JsxFragment { return true }
+    for child in n.children {
+        if ast_contains_jsx(child) { return true }
+    }
+    false
+}
+
+priv fn codegen_word_byte(b: u8) -> bool {
+    if b >= 128 { return true }
+    let lower = b | 32
+    (lower >= 'a' && lower <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == '$' || b == '#'
+}
+
+priv fn last_output_byte(p: Printer) -> u8 {
+    let len = p.out.len()
+    if len == 0 { return 0 }
+    p.out.view_of()[len - 1]
+}
+
+priv fn advance_map_str(mut p: Printer, text: str) {
+    if !p.source_map { return }
+    let bytes: [u8] = text
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b < 128 {
+            advance_generated_ascii(mut p.map, b)
+            i += 1
+        } else {
+            let d = std.text.decode_char(text, i)
+            advance_generated(mut p.map, d.c)
+            i += d.len
+        }
+    }
+}
+
+priv fn advance_map_byte(mut p: Printer, b: u8) {
+    if p.source_map { advance_generated_ascii(mut p.map, b) }
+}
+
+priv fn write_raw(mut p: Printer, text: str) {
+    if text.is_empty() { return }
+    p.out.push_str(text)
+    advance_map_str(mut p, text)
+}
+
+priv fn write_byte(mut p: Printer, b: u8) {
+    p.out.push_byte(b)
+    advance_map_byte(mut p, b)
+}
+
+priv fn needs_token_space(last: u8, next: u8) -> bool {
+    if last == 0 || next == 0 { return false }
+    if codegen_word_byte(last) && codegen_word_byte(next) { return true }
+    if last == '+' && next == '+' { return true }
+    if last == '-' && next == '-' { return true }
+    if last == '/' && (next == '/' || next == '*') { return true }
+    if last == '!' && next == '=' { return true }
+    if last == '<' && (next == '!' || next == '<') { return true }
+    if last == '?' && next == '.' { return true }
+    false
+}
+
+priv fn write_tok(mut p: Printer, text: str) {
+    if text.is_empty() { return }
+    if needs_token_space(last_output_byte(p), text.byte(0)) {
+        write_byte(mut p, ' ')
+    }
+    write_raw(mut p, text)
+}
+
+priv fn write_space(mut p: Printer) {
+    if !p.compact { write_byte(mut p, ' ') }
+}
+
+priv fn write_newline(mut p: Printer) {
+    if !p.compact { write_byte(mut p, '\n') }
+}
+
+priv fn write_indent(mut p: Printer) {
+    if p.compact { return }
+    for _ in 0..p.depth { write_raw(mut p, p.indent_unit) }
+}
+
+priv fn write_comma(mut p: Printer) {
+    write_byte(mut p, ',')
+    write_space(mut p)
+}
+
+priv fn has_valid_span(p: Printer, n: Node) -> bool {
+    !p.source.is_empty() && n.start < n.span.end && n.span.end <= p.source.len()
+}
+
+priv fn node_slice(p: Printer, n: Node) -> str {
+    if !has_valid_span(p, n) { return "" }
+    let start = p.source.floor_char_boundary(n.start)
+    let end = p.source.floor_char_boundary(n.span.end)
+    if start >= end { return "" }
+    p.source[start..end].clone()
+}
+
+priv fn mark_node(mut p: Printer, n: Node) {
+    if !p.source_map || !has_valid_span(p, n) { return }
+    if p.map.mapped && p.map.column == p.map.last_column { return }
+    let offset = p.source.floor_char_boundary(n.start)
+    advance(mut p.map.original, p.source, offset)
+    mark_mapping(mut p.map)
+}
+
+priv fn write_source_raw(mut p: Printer, start: u64, end: u64) {
+    if start >= end || end > p.source.len() { return }
+    let s = p.source[start..end].clone()
+    write_raw(mut p, s)
+}
+
+priv fn has_line_break_in_range(text: str, start: u64, end: u64) -> bool {
+    let limit = std.num.min(end, text.len())
+    let i = start
+    while i < limit {
+        let b = text.byte(i)
+        if b == '\n' || b == '\r' { return true }
+        if b >= 128 {
+            let d = std.text.decode_char(text, i)
+            if is_line_break(d.c) { return true }
+            i += d.len
+        } else {
+            i += 1
+        }
+    }
+    false
+}
+
+priv fn extract_trivia_comments(source: str, from: u64, to: u64) -> Vec<Span> {
+    let result: Vec<Span> = []
+    if from >= to || to > source.len() { return result }
+    let i = source.floor_char_boundary(from)
+    let limit = source.floor_char_boundary(to)
+    while i < limit {
+        let b = source.byte(i)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 11 || b == 12 {
+            i += 1
+            continue
+        }
+        if b >= 128 {
+            let d = std.text.decode_char(source, i)
+            if space(d.c) || is_line_break(d.c) {
+                i += d.len
+                continue
+            }
+            break
+        }
+        if b == '/' && i + 1 < limit && source.byte(i + 1) == '/' {
+            let j = i + 2
+            while j < limit {
+                let c = source.byte(j)
+                if c == '\n' || c == '\r' { break }
+                if c >= 128 {
+                    let d = std.text.decode_char(source, j)
+                    if is_line_break(d.c) { break }
+                    j += d.len
+                } else { j += 1 }
+            }
+            result.push(Span { start: i, end: j })
+            i = j
+            continue
+        }
+        if b == '/' && i + 1 < limit && source.byte(i + 1) == '*' {
+            let j = i + 2
+            while j + 1 < limit && !(source.byte(j) == '*' && source.byte(j + 1) == '/') {
+                j += 1
+            }
+            if j + 1 < limit { j += 2 } else { j = limit }
+            result.push(Span { start: i, end: j })
+            i = j
+            continue
+        }
+        if i == 0 && b == '#' && i + 1 < limit && source.byte(1) == '!' {
+            let j: u64 = 2
+            while j < limit && source.byte(j) != '\n' && source.byte(j) != '\r' { j += 1 }
+            result.push(Span { start: 0, end: j })
+            i = j
+            continue
+        }
+        break
+    }
+    result
+}
+
+priv fn emit_comment_span(mut p: Printer, c: Span, next_offset: u64, inline_only: bool) {
+    if c.start >= c.end || c.end > p.source.len() { return }
+    if (p.emitted_comments.get(c.start) ?? false) { return }
+    let is_line = c.end - c.start >= 2 && (p.source.byte(c.start + 1) == '/' || p.source.byte(c.start) == '#')
+    if inline_only && (is_line || has_line_break_in_range(p.source, c.start, c.end)) { return }
+    p.emitted_comments.insert(c.start, true)
+    write_source_raw(mut p, c.start, c.end)
+    if is_line {
+        write_byte(mut p, '\n')
+        write_indent(mut p)
+    } else if inline_only {
+        write_space(mut p)
+    } else if !p.compact && has_line_break_in_range(p.source, c.end, next_offset) {
+        write_byte(mut p, '\n')
+        write_indent(mut p)
+    } else {
+        write_space(mut p)
+    }
+}
+
+priv fn emit_leading_comments(mut p: Printer, n: Node, inline_only: bool = false) {
+    if !p.preserve_comments || p.source.is_empty() { return }
+    if n.span.start >= n.start || n.start > p.source.len() { return }
+    let comments = extract_trivia_comments(p.source, n.span.start, n.start)
+    for c in comments { emit_comment_span(mut p, c, n.start, inline_only) }
+}
+
+priv fn emit_empty_braced_comments(mut p: Printer, n: Node, search_start: u64) {
+    if !p.preserve_comments || !has_valid_span(p, n) { return }
+    let end = p.source.floor_char_boundary(n.span.end)
+    let s = Scanner { pos: p.source.floor_char_boundary(std.num.min(search_start, end)) }
+    let open_brace: Option<u64> = .None
+    loop {
+        let t = scan(mut s, p.source)
+        if t.kind == .EndOfFile || t.span.start >= end { break }
+        if t.kind == .Punct && t.value == "{" {
+            open_brace = .Some(t.span.start)
+            break
+        }
+    }
+    if open_brace is .Some(i) {
+        if i + 2 >= end { return }
+        let comments = extract_trivia_comments(p.source, i + 1, end - 1)
+        if comments.is_empty() { return }
+        write_space(mut p)
+        for c in comments { emit_comment_span(mut p, c, end - 1, false) }
+    }
+}
+
+priv fn print_string_literal(mut p: Printer, n: Node, jsx_attr: bool = false) {
+    mark_node(mut p, n)
+    let target: u8 = if p.single_quote { '\'' } else { '"' }
+    if !has_valid_span(p, n) {
+        write_byte(mut p, target)
+        write_byte(mut p, target)
+        return
+    }
+    let start = p.source.floor_char_boundary(n.start)
+    let end = p.source.floor_char_boundary(n.span.end)
+    if end < start + 2 {
+        write_byte(mut p, target)
+        write_byte(mut p, target)
+        return
+    }
+    let orig = p.source.byte(start)
+    if (orig != '"' && orig != '\'') || p.source.byte(end - 1) != orig {
+        if jsx_attr { write_source_raw(mut p, start, end) }
+        else {
+            let s = p.source[start..end].clone()
+            write_tok(mut p, s)
+        }
+        return
+    }
+    if orig == target {
+        write_source_raw(mut p, start, end)
+        return
+    }
+    if jsx_attr {
+        let target_str = if target == '\'' { "'" } else { "\"" }
+        if p.source[start + 1..end - 1].contains(target_str) {
+            write_source_raw(mut p, start, end)
+            return
+        }
+        write_byte(mut p, target)
+        write_source_raw(mut p, start + 1, end - 1)
+        write_byte(mut p, target)
+        return
+    }
+    write_byte(mut p, target)
+    let inner_end = end - 1
+    let i = start + 1
+    while i < inner_end {
+        let b = p.source.byte(i)
+        if b == '\\' && i + 1 < inner_end {
+            let next = p.source.byte(i + 1)
+            if next == orig {
+                write_byte(mut p, orig)
+                i += 2
+            } else if next == '\r' && i + 2 < inner_end && p.source.byte(i + 2) == '\n' {
+                write_raw(mut p, "\\\r\n")
+                i += 3
+            } else if next < 128 {
+                write_byte(mut p, '\\')
+                write_byte(mut p, next)
+                i += 2
+            } else {
+                let d = std.text.decode_char(p.source, i + 1)
+                write_byte(mut p, '\\')
+                write_source_raw(mut p, i + 1, i + 1 + d.len)
+                i += 1 + d.len
+            }
+        } else if b == target {
+            write_byte(mut p, '\\')
+            write_byte(mut p, target)
+            i += 1
+        } else if b < 128 {
+            write_byte(mut p, b)
+            i += 1
+        } else {
+            let d = std.text.decode_char(p.source, i)
+            write_source_raw(mut p, i, i + d.len)
+            i += d.len
+        }
+    }
+    write_byte(mut p, target)
+}
+
+priv fn token_syntax_text(k: Syntax) -> str {
+    match k {
+        .ThisKeyword | .ThisType => "this",
+        .SuperKeyword => "super",
+        .TrueKeyword => "true",
+        .FalseKeyword => "false",
+        .NullKeyword => "null",
+        .DeclareKeyword => "declare",
+        .ExportKeyword => "export",
+        .DefaultKeyword => "default",
+        .PublicKeyword => "public",
+        .PrivateKeyword => "private",
+        .ProtectedKeyword => "protected",
+        .StaticKeyword => "static",
+        .AbstractKeyword => "abstract",
+        .ReadonlyKeyword => "readonly",
+        .AsyncKeyword => "async",
+        .OverrideKeyword => "override",
+        .AccessorKeyword => "accessor",
+        .ConstKeyword => "const",
+        .InKeyword => "in",
+        .InstanceOfKeyword => "instanceof",
+        .AwaitKeyword => "await",
+        .OutKeyword => "out",
+        .AssertsKeyword => "asserts",
+        .IntrinsicKeyword => "intrinsic",
+        .ImportKeyword => "import",
+        .JSDocAllType => "*",
+        .AnyKeyword => "any",
+        .NeverKeyword => "never",
+        .UnknownKeyword => "unknown",
+        .StringKeyword => "string",
+        .SymbolKeyword => "symbol",
+        .BooleanKeyword => "boolean",
+        .NumberKeyword => "number",
+        .VoidKeyword => "void",
+        .ObjectKeyword => "object",
+        .BigIntKeyword => "bigint",
+        .UndefinedKeyword => "undefined",
+        .DotDotDotToken => "...",
+        .QuestionToken => "?",
+        .ColonToken => ":",
+        .EqualsGreaterThanToken => "=>",
+        .ExclamationToken => "!",
+        .QuestionDotToken => "?.",
+        .CommaToken => ",",
+        .EqualsToken => "=",
+        .PlusToken => "+",
+        .MinusToken => "-",
+        .AsteriskToken => "*",
+        .SlashToken => "/",
+        .PercentToken => "%",
+        .AsteriskAsteriskToken => "**",
+        .EqualsEqualsToken => "==",
+        .EqualsEqualsEqualsToken => "===",
+        .ExclamationEqualsToken => "!=",
+        .ExclamationEqualsEqualsToken => "!==",
+        .LessThanToken => "<",
+        .LessThanEqualsToken => "<=",
+        .GreaterThanToken => ">",
+        .GreaterThanEqualsToken => ">=",
+        .LessThanLessThanToken => "<<",
+        .GreaterThanGreaterThanToken => ">>",
+        .GreaterThanGreaterThanGreaterThanToken => ">>>",
+        .AmpersandToken => "&",
+        .BarToken => "|",
+        .CaretToken => "^",
+        .AmpersandAmpersandToken => "&&",
+        .BarBarToken => "||",
+        .QuestionQuestionToken => "??",
+        .PlusEqualsToken => "+=",
+        .MinusEqualsToken => "-=",
+        .AsteriskEqualsToken => "*=",
+        .SlashEqualsToken => "/=",
+        .PercentEqualsToken => "%=",
+        .AsteriskAsteriskEqualsToken => "**=",
+        .AmpersandEqualsToken => "&=",
+        .BarEqualsToken => "|=",
+        .CaretEqualsToken => "^=",
+        .LessThanLessThanEqualsToken => "<<=",
+        .GreaterThanGreaterThanEqualsToken => ">>=",
+        .GreaterThanGreaterThanGreaterThanEqualsToken => ">>>=",
+        .AmpersandAmpersandEqualsToken => "&&=",
+        .BarBarEqualsToken => "||=",
+        .QuestionQuestionEqualsToken => "??=",
+        _ => "",
+    }
+}
+
+priv fn is_type_syntax(k: Syntax) -> bool {
+    k is .TypeReference | .ArrayType | .TupleType | .ParenthesizedType | .LiteralType |
+        .FunctionType | .ConstructorType | .TypeLiteral | .MappedType | .InferType |
+        .NamedTupleMember | .UnionType | .IntersectionType | .TypeQuery |
+        .IndexedAccessType | .TypeOperator | .TypePredicate | .ConditionalType |
+        .OptionalType | .RestType | .TemplateLiteralType | .ImportType | .JSDocAllType |
+        .AnyKeyword | .NeverKeyword | .UnknownKeyword | .StringKeyword | .SymbolKeyword |
+        .BooleanKeyword | .NumberKeyword | .VoidKeyword | .ObjectKeyword | .BigIntKeyword |
+        .UndefinedKeyword | .ThisType | .IntrinsicKeyword
+}
+
+priv fn is_decl_modifier(k: Syntax) -> bool {
+    k is .PublicKeyword | .ProtectedKeyword | .PrivateKeyword | .AbstractKeyword |
+        .ReadonlyKeyword | .DeclareKeyword | .StaticKeyword | .ExportKeyword |
+        .DefaultKeyword | .AsyncKeyword | .ConstKeyword | .OverrideKeyword |
+        .AccessorKeyword | .Decorator
+}
+
+priv fn binary_token_prec(k: Syntax) -> u64 {
+    match k {
+        .CommaToken => 1,
+        .EqualsToken | .PlusEqualsToken | .MinusEqualsToken | .AsteriskEqualsToken |
+        .SlashEqualsToken | .PercentEqualsToken | .AsteriskAsteriskEqualsToken |
+        .AmpersandEqualsToken | .BarEqualsToken | .CaretEqualsToken |
+        .LessThanLessThanEqualsToken | .GreaterThanGreaterThanEqualsToken |
+        .GreaterThanGreaterThanGreaterThanEqualsToken |
+        .AmpersandAmpersandEqualsToken | .BarBarEqualsToken | .QuestionQuestionEqualsToken => 2,
+        .QuestionQuestionToken | .BarBarToken => 4,
+        .AmpersandAmpersandToken => 5,
+        .BarToken => 6,
+        .CaretToken => 7,
+        .AmpersandToken => 8,
+        .EqualsEqualsToken | .ExclamationEqualsToken |
+        .EqualsEqualsEqualsToken | .ExclamationEqualsEqualsToken => 9,
+        .LessThanToken | .LessThanEqualsToken | .GreaterThanToken | .GreaterThanEqualsToken |
+        .InKeyword | .InstanceOfKeyword => 10,
+        .LessThanLessThanToken | .GreaterThanGreaterThanToken |
+        .GreaterThanGreaterThanGreaterThanToken => 11,
+        .PlusToken | .MinusToken => 12,
+        .AsteriskToken | .SlashToken | .PercentToken => 13,
+        .AsteriskAsteriskToken => 14,
+        _ => 0,
+    }
+}
+
+priv fn expr_prec(n: Node) -> u64 {
+    match n.kind {
+        .BinaryExpression => if n.children.len() >= 2 { binary_token_prec(n.children[1].kind) } else { 0 },
+        .ArrowFunction | .YieldExpression => 2,
+        .ConditionalExpression => 3,
+        .AsExpression | .SatisfiesExpression => 10,
+        .PrefixUnaryExpression | .DeleteExpression | .VoidExpression |
+        .TypeOfExpression | .AwaitExpression | .TypeAssertionExpression => 15,
+        .PostfixUnaryExpression => 16,
+        .PropertyAccessExpression | .ElementAccessExpression | .CallExpression |
+        .TaggedTemplateExpression | .NonNullExpression | .NewExpression |
+        .ExpressionWithTypeArguments => 17,
+        _ => 18,
+    }
+}
+
+priv fn is_exp_forbidden_lhs(n: Node) -> bool {
+    if n.kind == .PrefixUnaryExpression {
+        return n.operator != .Increment && n.operator != .Decrement
+    }
+    n.kind is .TypeOfExpression | .DeleteExpression | .VoidExpression |
+        .AwaitExpression | .TypeAssertionExpression
+}
+
+priv fn expr_needs_leading_parens(p: Printer, n: Node, check_decl: bool) -> bool {
+    match n.kind {
+        .ParenthesizedExpression => false,
+        .ObjectLiteralExpression | .FunctionExpression | .ClassExpression => check_decl,
+        .ElementAccessExpression => {
+            if n.children.is_empty() { return false }
+            let left = n.children[0]
+            if left.kind == .Identifier && !(n.children.len() >= 2 && n.children[1].kind == .QuestionDotToken) &&
+                node_slice(p, left) == "let" {
+                return true
+            }
+            expr_needs_leading_parens(p, left, check_decl)
+        },
+        .PropertyAccessExpression | .CallExpression | .TaggedTemplateExpression |
+        .PostfixUnaryExpression | .NonNullExpression | .AsExpression |
+        .SatisfiesExpression | .BinaryExpression | .ConditionalExpression |
+        .ExpressionWithTypeArguments => {
+            if n.children.is_empty() { false } else { expr_needs_leading_parens(p, n.children[0], check_decl) }
+        },
+        _ => false,
+    }
+}
+
+priv fn expr_leftmost_matches(n: Node, match_object: bool) -> bool {
+    match n.kind {
+        .ParenthesizedExpression => false,
+        .ObjectLiteralExpression => match_object,
+        .FunctionExpression | .ClassExpression => !match_object,
+        .PropertyAccessExpression | .ElementAccessExpression | .CallExpression |
+        .TaggedTemplateExpression | .PostfixUnaryExpression | .NonNullExpression |
+        .AsExpression | .SatisfiesExpression | .BinaryExpression | .ConditionalExpression |
+        .ExpressionWithTypeArguments => {
+            if n.children.is_empty() { false } else { expr_leftmost_matches(n.children[0], match_object) }
+        },
+        _ => false,
+    }
+}
+
+priv fn ends_with_open_if(n: Node) -> bool {
+    match n.kind {
+        .IfStatement => {
+            if n.children.len() < 3 { return true }
+            ends_with_open_if(n.children[2])
+        },
+        .WhileStatement | .WithStatement | .ForStatement | .ForInStatement | .ForOfStatement => {
+            if n.children.is_empty() { false } else { ends_with_open_if(n.children[n.children.len() - 1]) }
+        },
+        .LabeledStatement => {
+            if n.children.len() < 2 { false } else { ends_with_open_if(n.children[1]) }
+        },
+        _ => false,
+    }
+}
+
+priv fn is_plain_decimal_int(raw: str) -> bool {
+    if raw.is_empty() { return false }
+    let bytes: [u8] = raw
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if (b >= '0' && b <= '9') || b == '_' { continue }
+        return false
+    }
+    true
+}
+
+priv fn contains_optional_chain(n: Node) -> bool {
+    if n.kind is .PropertyAccessExpression | .ElementAccessExpression | .CallExpression |
+        .NonNullExpression | .TaggedTemplateExpression | .ExpressionWithTypeArguments {
+        if n.children.len() >= 2 && n.children[1].kind == .QuestionDotToken { return true }
+        if !n.children.is_empty() { return contains_optional_chain(n.children[0]) }
+    }
+    false
+}
+
+priv fn callee_needs_new_parens(n: Node) -> bool {
+    if n.kind == .ParenthesizedExpression { return false }
+    if n.kind == .CallExpression || expr_prec(n) < 17 { return true }
+    if n.kind is .PropertyAccessExpression | .ElementAccessExpression |
+        .NonNullExpression | .TaggedTemplateExpression | .ExpressionWithTypeArguments {
+        if n.children.len() >= 2 && n.children[1].kind == .QuestionDotToken { return true }
+        if !n.children.is_empty() { return callee_needs_new_parens(n.children[0]) }
+    }
+    false
+}
+
+priv fn print_root(mut p: Printer, root: Node) {
+    if root.kind == .SourceFile {
+        let first = true
+        for child in root.children {
+            if child.kind == .EndOfFile {
+                if p.preserve_comments && child.span.start < child.start {
+                    if !first && !p.compact && last_output_byte(p) != '\n' { write_byte(mut p, '\n') }
+                    emit_leading_comments(mut p, child, false)
+                }
+                continue
+            }
+            if !first { write_newline(mut p) }
+            write_indent(mut p)
+            emit_leading_comments(mut p, child, false)
+            print_node(mut p, child)
+            first = false
+        }
+        if !p.compact && p.out.len() > 0 && last_output_byte(p) != '\n' {
+            write_byte(mut p, '\n')
+        }
+        return
+    }
+    emit_leading_comments(mut p, root, false)
+    print_node(mut p, root)
+}
+
+priv fn print_node(mut p: Printer, n: Node) {
+    match n.kind {
+        .SourceFile => print_root(mut p, n),
+        .EndOfFile => {},
+        .Block | .ModuleBlock => print_block(mut p, n),
+        .EmptyStatement => { mark_node(mut p, n); write_byte(mut p, ';') },
+        .ExpressionStatement => print_expression_statement(mut p, n),
+        .VariableStatement => print_variable_statement(mut p, n),
+        .VariableDeclarationList => print_variable_list(mut p, n),
+        .VariableDeclaration => print_variable_decl(mut p, n),
+        .ReturnStatement => print_jump_expr_stmt(mut p, n, "return"),
+        .ThrowStatement => print_jump_expr_stmt(mut p, n, "throw"),
+        .BreakStatement => print_jump_label_stmt(mut p, n, "break"),
+        .ContinueStatement => print_jump_label_stmt(mut p, n, "continue"),
+        .DebuggerStatement => { mark_node(mut p, n); write_tok(mut p, "debugger"); write_byte(mut p, ';') },
+        .LabeledStatement => print_labeled_statement(mut p, n),
+        .IfStatement => print_if_statement(mut p, n),
+        .WhileStatement => print_while_or_with(mut p, n, "while"),
+        .WithStatement => print_while_or_with(mut p, n, "with"),
+        .DoStatement => print_do_statement(mut p, n),
+        .ForStatement => print_for_statement(mut p, n),
+        .ForInStatement => print_for_in_statement(mut p, n),
+        .ForOfStatement => print_for_of_statement(mut p, n),
+        .SwitchStatement => print_switch_statement(mut p, n),
+        .TryStatement => print_try_statement(mut p, n),
+        .FunctionDeclaration => print_function(mut p, n, false),
+        .ClassDeclaration => print_class_or_interface(mut p, n, "class", false),
+        .ImportDeclaration | .JSImportDeclaration => print_import_declaration(mut p, n),
+        .ImportEqualsDeclaration => print_import_equals(mut p, n),
+        .ExportDeclaration => print_export_declaration(mut p, n),
+        .ExportAssignment => print_export_assignment(mut p, n),
+        .NamespaceExportDeclaration => print_namespace_export_decl(mut p, n),
+        .InterfaceDeclaration => print_class_or_interface(mut p, n, "interface", false),
+        .TypeAliasDeclaration | .JSTypeAliasDeclaration => print_type_alias(mut p, n),
+        .EnumDeclaration => print_enum(mut p, n),
+        .ModuleDeclaration => print_module_declaration(mut p, n),
+        .Parameter => print_parameter(mut p, n),
+        .TypeParameter => print_type_parameter(mut p, n),
+        .ArrayBindingPattern | .ObjectBindingPattern => print_binding(mut p, n),
+        .BindingElement => print_binding_element(mut p, n),
+        .Decorator => print_decorator(mut p, n),
+        .PropertyDeclaration | .PropertySignature | .MethodDeclaration | .MethodSignature |
+        .GetAccessor | .SetAccessor | .Constructor | .CallSignature | .ConstructSignature |
+        .IndexSignature | .ClassStaticBlockDeclaration | .SemicolonClassElement |
+        .PropertyAssignment | .ShorthandPropertyAssignment | .SpreadAssignment => print_member(mut p, n, false),
+        .ComputedPropertyName => print_property_name(mut p, n),
+        .HeritageClause => print_heritage_clause(mut p, n),
+        .ImportClause => print_import_clause(mut p, n),
+        .ImportAttributes => print_import_attributes(mut p, n, false),
+        .NamedImports | .NamedExports => print_named_specifiers(mut p, n),
+        .CatchClause => print_catch_clause(mut p, n),
+        .JsxOpeningElement | .JsxClosingElement | .JsxOpeningFragment | .JsxClosingFragment |
+        .JsxText | .JsxExpression | .JsxNamespacedName => print_jsx_node(mut p, n),
+        .JsxAttributes => print_jsx_attributes(mut p, n),
+        .JsxAttribute | .JsxSpreadAttribute => print_jsx_single_attr(mut p, n),
+        _ => print_expr(mut p, n),
+    }
+}
+
+priv fn open_braced_node(mut p: Printer, n: Node) -> bool {
+    mark_node(mut p, n)
+    write_byte(mut p, '{')
+    if n.children.is_empty() {
+        emit_empty_braced_comments(mut p, n, n.start)
+        write_byte(mut p, '}')
+        return false
+    }
+    true
+}
+
+priv fn print_block(mut p: Printer, n: Node) {
+    if !open_braced_node(mut p, n) { return }
+    let saved = p.no_in
+    p.no_in = false
+    p.depth += 1
+    for child in n.children {
+        if child.kind == .EndOfFile { continue }
+        write_newline(mut p)
+        write_indent(mut p)
+        emit_leading_comments(mut p, child, false)
+        print_node(mut p, child)
+    }
+    p.depth -= 1
+    p.no_in = saved
+    write_newline(mut p)
+    write_indent(mut p)
+    write_byte(mut p, '}')
+}
+
+priv fn print_expression_statement(mut p: Printer, n: Node) {
+    mark_node(mut p, n)
+    if !n.children.is_empty() {
+        let expr = n.children[0]
+        if expr_needs_leading_parens(p, expr, true) {
+            write_byte(mut p, '(')
+            print_expr(mut p, expr)
+            write_byte(mut p, ')')
+        } else {
+            print_expr(mut p, expr)
+        }
+    }
+    write_byte(mut p, ';')
+}
+
+priv fn print_modifiers(mut p: Printer, n: Node, inline_decorators: bool) -> u64 {
+    let i: u64 = 0
+    while i < n.children.len() && is_decl_modifier(n.children[i].kind) {
+        let m = n.children[i]
+        if m.kind == .Decorator {
+            print_decorator(mut p, m)
+            if inline_decorators || p.compact {
+                write_space(mut p)
+            } else {
+                write_newline(mut p)
+                write_indent(mut p)
+            }
+        } else {
+            mark_node(mut p, m)
+            write_tok(mut p, token_syntax_text(m.kind))
+            write_space(mut p)
+        }
+        i += 1
+    }
+    i
+}
+
+priv fn print_decorator(mut p: Printer, n: Node) {
+    mark_node(mut p, n)
+    write_byte(mut p, '@')
+    if !n.children.is_empty() {
+        print_expr_prec(mut p, n.children[0], 15)
+    }
+}
+
+priv fn print_variable_statement(mut p: Printer, n: Node) {
+    mark_node(mut p, n)
+    let i = print_modifiers(mut p, n, false)
+    if i < n.children.len() {
+        print_variable_list(mut p, n.children[i])
+    }
+    write_byte(mut p, ';')
+}
+
+priv fn print_variable_list(mut p: Printer, n: Node) {
+    mark_node(mut p, n)
+    let kw = operator_text(n.operator)
+    write_tok(mut p, if kw.is_empty() { "var" } else { kw })
+    if !n.children.is_empty() {
+        write_byte(mut p, ' ')
+        for i in 0..n.children.len() {
+            if i > 0 { write_comma(mut p) }
+            print_variable_decl(mut p, n.children[i])
+        }
+    }
+}
+
+priv fn print_variable_decl(mut p: Printer, n: Node) {
+    mark_node(mut p, n)
+    if n.children.is_empty() { return }
+    let has_init = n.operator == .Equals && n.children.len() >= 2
+    let limit = if has_init { n.children.len() - 1 } else { n.children.len() }
+    print_binding(mut p, n.children[0])
+    let i: u64 = 1
+    if i < limit && n.children[i].kind == .ExclamationToken {
+        write_byte(mut p, '!')
+        i += 1
+    }
+    print_optional_type_and_init(mut p, n, i, limit, has_init)
+}
+
+priv fn print_binding(mut p: Printer, n: Node) {
+    match n.kind {
+        .ArrayBindingPattern => {
+            mark_node(mut p, n)
+            write_byte(mut p, '[')
+            let saved = p.no_in
+            p.no_in = false
+            for i in 0..n.children.len() {
+                if i > 0 { write_comma(mut p) }
+                print_binding_element(mut p, n.children[i])
+            }
+            if !n.children.is_empty() && n.children[n.children.len() - 1].children.is_empty() {
+                write_byte(mut p, ',')
+            }
+            p.no_in = saved
+            write_byte(mut p, ']')
+        },
+        .ObjectBindingPattern => {
+            mark_node(mut p, n)
+            write_byte(mut p, '{')
+            let saved = p.no_in
+            p.no_in = false
+            if !n.children.is_empty() {
+                write_space(mut p)
+                for i in 0..n.children.len() {
+                    if i > 0 { write_comma(mut p) }
+                    print_binding_element(mut p, n.children[i])
+                }
+                write_space(mut p)
+            }
+            p.no_in = saved
+            write_byte(mut p, '}')
+        },
+        _ => print_expr(mut p, n),
+    }
+}
+
+priv fn print_binding_element(mut p: Printer, n: Node) {
+    if n.children.is_empty() { return }
+    mark_node(mut p, n)
+    let i: u64 = 0
+    if n.children[i].kind == .DotDotDotToken {
+        write_raw(mut p, "...")
+        i += 1
+    }
+    if n.operator == .Colon && i + 1 < n.children.len() {
+        print_property_name(mut p, n.children[i])
+        write_byte(mut p, ':')
+        write_space(mut p)
+        print_binding(mut p, n.children[i + 1])
+        i += 2
+    } else if i < n.children.len() {
+        print_binding(mut p, n.children[i])
+        i += 1
+    }
+    if i < n.children.len() {
+        write_space(mut p)
+        write_tok(mut p, "=")
+        write_space(mut p)
+        print_expr_prec(mut p, n.children[i], 2)
+    }
+}
+
+priv fn print_jump_expr_stmt(mut p: Printer, n: Node, kw: str) {
+    mark_node(mut p, n)
+    write_tok(mut p, kw)
+    if !n.children.is_empty() {
+        if !p.compact { write_byte(mut p, ' ') }
+        emit_leading_comments(mut p, n.children[0], true)
+        print_expr(mut p, n.children[0])
+    }
+    write_byte(mut p, ';')
+}
+
+priv fn print_jump_label_stmt(mut p: Printer, n: Node, kw: str) {
+    mark_node(mut p, n)
+    write_tok(mut p, kw)
+    if !n.children.is_empty() {
+        write_byte(mut p, ' ')
+        print_expr(mut p, n.children[0])
+    }
+    write_byte(mut p, ';')
+}
+
+priv fn print_labeled_statement(mut p: Printer, n: Node) {
+    mark_node(mut p, n)
+    if n.children.len() >= 2 {
+        print_expr(mut p, n.children[0])
+        write_byte(mut p, ':')
+        write_space(mut p)
+        print_node(mut p, n.children[1])
+    }
+}
+
+priv fn print_control_body(mut p: Printer, body: Node, wrap_in_block: bool) {
+    if wrap_in_block {
+        write_space(mut p)
+        write_byte(mut p, '{')
+        p.depth += 1
+        write_newline(mut p)
+        write_indent(mut p)
+        emit_leading_comments(mut p, body, false)
+        print_node(mut p, body)
+        p.depth -= 1
+        write_newline(mut p)
+        write_indent(mut p)
+        write_byte(mut p, '}')
+    } else if body.kind == .Block {
+        write_space(mut p)
+        print_block(mut p, body)
+    } else if body.kind == .EmptyStatement {
+        print_node(mut p, body)
+    } else {
+        write_space(mut p)
+        emit_leading_comments(mut p, body, false)
+        print_node(mut p, body)
+    }
+}
+
+priv fn print_if_statement(mut p: Printer, n: Node) {
+    mark_node(mut p, n)
+    write_tok(mut p, "if")
+    write_space(mut p)
+    write_byte(mut p, '(')
+    if !n.children.is_empty() { print_expr(mut p, n.children[0]) }
+    write_byte(mut p, ')')
+    let has_else = n.children.len() >= 3
+    if n.children.len() >= 2 {
+        let then_stmt = n.children[1]
+        print_control_body(mut p, then_stmt, has_else && ends_with_open_if(then_stmt))
+    }
+    if has_else {
+        write_space(mut p)
+        write_tok(mut p, "else")
+        let else_stmt = n.children[2]
+        if else_stmt.kind == .IfStatement {
+            write_byte(mut p, ' ')
+            emit_leading_comments(mut p, else_stmt, false)
+            print_if_statement(mut p, else_stmt)
+        } else {
+            print_control_body(mut p, else_stmt, false)
+        }
+    }
+}
+
+priv fn print_while_or_with(mut p: Printer, n: Node, kw: str) {
+    mark_node(mut p, n)
+    write_tok(mut p, kw)
+    write_space(mut p)
+    write_byte(mut p, '(')
+    if !n.children.is_empty() { print_expr(mut p, n.children[0]) }
+    write_byte(mut p, ')')
+    if n.children.len() >= 2 {
+        print_control_body(mut p, n.children[1], false)
+    }
+}
+
+priv fn print_do_statement(mut p: Printer, n: Node) {
+    mark_node(mut p, n)
+    write_tok(mut p, "do")
+    if !n.children.is_empty() {
+        print_control_body(mut p, n.children[0], false)
+    }
+    write_space(mut p)
+    write_tok(mut p, "while")
+    write_space(mut p)
+    write_byte(mut p, '(')
+    if n.children.len() >= 2 { print_expr(mut p, n.children[1]) }
+    write_byte(mut p, ')')
+    write_byte(mut p, ';')
+}
+
+priv fn find_for_open_paren(source: str, start: u64, end: u64) -> Option<u64> {
+    if start >= end || end > source.len() { return .None }
+    let s = Scanner { pos: source.floor_char_boundary(start) }
+    loop {
+        let t = scan(mut s, source)
+        if t.kind == .EndOfFile || t.span.start >= end { break }
+        if t.kind == .Punct && t.value == "(" { return .Some(t.span.end) }
+    }
+    .None
+}
+
+priv fn count_semis_in_gap(source: str, start: u64, end: u64) -> u64 {
+    if start >= end || end > source.len() { return 0 }
+    let s = Scanner { pos: source.floor_char_boundary(start) }
+    let count: u64 = 0
+    loop {
+        let t = scan(mut s, source)
+        if t.kind == .EndOfFile || t.span.start >= end { break }
+        if t.kind == .Punct && t.value == ";" { count += 1 }
+    }
+    count
+}
+
+priv fn print_for_var_list(mut p: Printer, n: Node) {
+    let saved = p.no_in
+    p.no_in = true
+    print_variable_list(mut p, n)
+    p.no_in = saved
+}
+
+priv fn print_for_init_expr(mut p: Printer, expr: Node) {
+    let saved = p.no_in
+    p.no_in = true
+    if expr_needs_leading_parens(p, expr, false) {
+        write_byte(mut p, '(')
+        print_expr(mut p, expr)
+        write_byte(mut p, ')')
+    } else {
+        print_expr(mut p, expr)
+    }
+    p.no_in = saved
+}
+
+priv fn print_for_statement(mut p: Printer, n: Node) {
+    mark_node(mut p, n)
+    write_tok(mut p, "for")
+    write_space(mut p)
+    write_byte(mut p, '(')
+    let len = n.children.len()
+    let init_idx: Option<u64> = .None
+    let cond_idx: Option<u64> = .None
+    let incr_idx: Option<u64> = .None
+    if len == 4 {
+        init_idx = .Some(0)
+        cond_idx = .Some(1)
+        incr_idx = .Some(2)
+    } else if len == 2 || len == 3 {
+        let header_end = std.num.min(n.children[len - 1].span.start, p.source.len())
+        let open_end: Option<u64> = if has_valid_span(p, n) { find_for_open_paren(p.source, n.start, header_end) } else { .None }
+        if open_end is .Some(cursor_start) {
+            let cursor = cursor_start
+            let slot: u64 = 0
+            for idx in 0..len - 1 {
+                let child = n.children[idx]
+                if child.kind == .VariableDeclarationList && init_idx.is_none() {
+                    init_idx = .Some(idx)
+                    if has_valid_span(p, child) { cursor = child.span.end }
+                } else {
+                    if has_valid_span(p, child) && child.start >= cursor {
+                        slot += count_semis_in_gap(p.source, cursor, child.start)
+                        cursor = child.span.end
+                    }
+                    if slot == 0 && init_idx.is_none() { init_idx = .Some(idx) }
+                    else if slot <= 1 && cond_idx.is_none() { cond_idx = .Some(idx) }
+                    else if incr_idx.is_none() { incr_idx = .Some(idx) }
+                }
+            }
+        } else {
+            init_idx = .Some(0)
+            if len == 3 { cond_idx = .Some(1) }
+        }
+    }
+    if init_idx is .Some(idx) {
+        let init = n.children[idx]
+        if init.kind == .VariableDeclarationList { print_for_var_list(mut p, init) }
+        else { print_for_init_expr(mut p, init) }
+    }
+    write_byte(mut p, ';')
+    if cond_idx is .Some(idx) {
+        write_space(mut p)
+        print_expr(mut p, n.children[idx])
+    }
+    write_byte(mut p, ';')
+    if incr_idx is .Some(idx) {
+        write_space(mut p)
+        print_expr(mut p, n.children[idx])
+    }
+    write_byte(mut p, ')')
+    if len >= 1 {
+        print_control_body(mut p, n.children[len - 1], false)
+    }
+}
+
+priv fn print_for_in_statement(mut p: Printer, n: Node) {
+    mark_node(mut p, n)
+    write_tok(mut p, "for")
+    write_space(mut p)
+    write_byte(mut p, '(')
+    if n.children.len() >= 2 {
+        let left = n.children[0]
+        if left.kind == .VariableDeclarationList { print_for_var_list(mut p, left) }
+        else { print_for_init_expr(mut p, left) }
+        write_byte(mut p, ' ')
+        write_tok(mut p, "in")
+        write_byte(mut p, ' ')
+        print_expr(mut p, n.children[1])
+    }
+    write_byte(mut p, ')')
+    if n.children.len() >= 3 {
+        print_control_body(mut p, n.children[2], false)
+    }
+}
+
+priv fn print_for_of_statement(mut p: Printer, n: Node) {
+    mark_node(mut p, n)
+    write_tok(mut p, "for")
+    let i: u64 = 0
+    if !n.children.is_empty() && n.children[0].kind == .AwaitKeyword {
+        write_byte(mut p, ' ')
+        write_tok(mut p, "await")
+        i = 1
+    }
+    write_space(mut p)
+    write_byte(mut p, '(')
+    if i + 1 < n.children.len() {
+        let left = n.children[i]
+        if left.kind == .VariableDeclarationList { print_for_var_list(mut p, left) }
+        else if left.kind == .Identifier && node_slice(p, left) == "async" {
+            write_byte(mut p, '(')
+            print_expr(mut p, left)
+            write_byte(mut p, ')')
+        } else { print_for_init_expr(mut p, left) }
+        write_byte(mut p, ' ')
+        write_tok(mut p, "of")
+        write_byte(mut p, ' ')
+        print_expr_prec(mut p, n.children[i + 1], 2)
+    }
+    write_byte(mut p, ')')
+    if i + 2 < n.children.len() {
+        print_control_body(mut p, n.children[i + 2], false)
+    }
+}
+
+priv fn print_switch_statement(mut p: Printer, n: Node) {
+    mark_node(mut p, n)
+    write_tok(mut p, "switch")
+    write_space(mut p)
+    write_byte(mut p, '(')
+    if !n.children.is_empty() { print_expr(mut p, n.children[0]) }
+    write_byte(mut p, ')')
+    write_space(mut p)
+    write_byte(mut p, '{')
+    if n.children.len() >= 2 {
+        let cases = n.children[1]
+        if !cases.children.is_empty() {
+            p.depth += 1
+            for clause in cases.children {
+                write_newline(mut p)
+                write_indent(mut p)
+                emit_leading_comments(mut p, clause, false)
+                mark_node(mut p, clause)
+                let start_stmt: u64 = 0
+                if clause.kind == .CaseClause {
+                    write_tok(mut p, "case")
+                    if !clause.children.is_empty() {
+                        write_byte(mut p, ' ')
+                        print_expr(mut p, clause.children[0])
+                        start_stmt = 1
+                    }
+                } else {
+                    write_tok(mut p, "default")
+                }
+                write_byte(mut p, ':')
+                p.depth += 1
+                for j in start_stmt..clause.children.len() {
+                    write_newline(mut p)
+                    write_indent(mut p)
+                    emit_leading_comments(mut p, clause.children[j], false)
+                    print_node(mut p, clause.children[j])
+                }
+                p.depth -= 1
+            }
+            p.depth -= 1
+            write_newline(mut p)
+            write_indent(mut p)
+        }
+    }
+    write_byte(mut p, '}')
+}
+
+priv fn print_catch_clause(mut p: Printer, clause: Node) {
+    mark_node(mut p, clause)
+    write_tok(mut p, "catch")
+    if clause.children.len() >= 2 {
+        write_space(mut p)
+        write_byte(mut p, '(')
+        print_variable_decl(mut p, clause.children[0])
+        write_byte(mut p, ')')
+        write_space(mut p)
+        print_block(mut p, clause.children[1])
+    } else if clause.children.len() == 1 {
+        write_space(mut p)
+        print_block(mut p, clause.children[0])
+    }
+}
+
+priv fn print_try_statement(mut p: Printer, n: Node) {
+    mark_node(mut p, n)
+    write_tok(mut p, "try")
+    if !n.children.is_empty() {
+        write_space(mut p)
+        print_block(mut p, n.children[0])
+    }
+    let i: u64 = 1
+    if i < n.children.len() && n.children[i].kind == .CatchClause {
+        write_space(mut p)
+        print_catch_clause(mut p, n.children[i])
+        i += 1
+    }
+    if i < n.children.len() {
+        write_space(mut p)
+        write_tok(mut p, "finally")
+        write_space(mut p)
+        print_block(mut p, n.children[i])
+    }
+}
+
+priv fn print_signature_parts(mut p: Printer, n: Node, start: u64, end: u64, trailing_comma_single_tp: bool) {
+    let i = start
+    let tp_start = i
+    while i < end && n.children[i].kind == .TypeParameter { i += 1 }
+    if i > tp_start {
+        print_type_parameters(mut p, n, tp_start, i, trailing_comma_single_tp)
+    }
+    write_byte(mut p, '(')
+    let first_param = true
+    while i < end && n.children[i].kind == .Parameter {
+        if !first_param { write_comma(mut p) }
+        print_parameter(mut p, n.children[i])
+        first_param = false
+        i += 1
+    }
+    write_byte(mut p, ')')
+    if i < end {
+        write_byte(mut p, ':')
+        write_space(mut p)
+        print_type_node(mut p, n.children[i])
+    }
+}
+
+priv fn print_optional_type_and_init(mut p: Printer, n: Node, type_start: u64, limit: u64, has_init: bool) {
+    if type_start < limit {
+        write_byte(mut p, ':')
+        write_space(mut p)
+        print_type_node(mut p, n.children[limit - 1])
+    }
+    if has_init {
+        write_space(mut p)
+        write_tok(mut p, "=")
+        write_space(mut p)
+        print_expr_prec(mut p, n.children[n.children.len() - 1], 2)
+    }
+}
+
+priv fn print_parameter(mut p: Printer, n: Node) {
+    mark_node(mut p, n)
+    let has_init = n.operator == .Equals && n.children.len() >= 2
+    let limit = if has_init { n.children.len() - 1 } else { n.children.len() }
+    let i = print_modifiers(mut p, n, true)
+    if i < limit && n.children[i].kind == .DotDotDotToken {
+        write_raw(mut p, "...")
+        i += 1
+    }
+    if i < limit {
+        print_binding(mut p, n.children[i])
+        i += 1
+    }
+    if i < limit && n.children[i].kind == .QuestionToken {
+        write_byte(mut p, '?')
+        i += 1
+    }
+    print_optional_type_and_init(mut p, n, i, limit, has_init)
+}
+
+priv fn print_function(mut p: Printer, n: Node, is_expr: bool) {
+    mark_node(mut p, n)
+    let i = print_modifiers(mut p, n, is_expr)
+    write_tok(mut p, "function")
+    if i < n.children.len() && n.children[i].kind == .AsteriskToken {
+        write_byte(mut p, '*')
+        i += 1
+    }
+    if i < n.children.len() && n.children[i].kind == .Identifier {
+        write_byte(mut p, ' ')
+        print_expr(mut p, n.children[i])
+        i += 1
+    }
+    let has_body = !n.children.is_empty() && n.children[n.children.len() - 1].kind == .Block
+    let sig_end = if has_body { n.children.len() - 1 } else { n.children.len() }
+    print_signature_parts(mut p, n, i, sig_end, false)
+    if has_body {
+        write_space(mut p)
+        print_block(mut p, n.children[sig_end])
+    } else if !is_expr {
+        write_byte(mut p, ';')
+    }
+}
+
+priv fn print_arrow(mut p: Printer, n: Node) {
+    mark_node(mut p, n)
+    let i: u64 = 0
+    if i < n.children.len() && n.children[i].kind == .AsyncKeyword {
+        write_tok(mut p, "async")
+        write_space(mut p)
+        i += 1
+    }
+    let arrow_idx = n.children.len()
+    for j in i..n.children.len() {
+        if n.children[j].kind == .EqualsGreaterThanToken {
+            arrow_idx = j
+            break
+        }
+    }
+    print_signature_parts(mut p, n, i, arrow_idx, true)
+    write_space(mut p)
+    write_raw(mut p, "=>")
+    write_space(mut p)
+    if arrow_idx + 1 < n.children.len() {
+        let body = n.children[arrow_idx + 1]
+        if body.kind == .Block {
+            print_block(mut p, body)
+        } else if expr_leftmost_matches(body, true) || expr_prec(body) < 2 {
+            write_byte(mut p, '(')
+            print_expr(mut p, body)
+            write_byte(mut p, ')')
+        } else {
+            print_expr(mut p, body)
+        }
+    } else {
+        write_raw(mut p, "{}")
+    }
+}
+
+priv fn print_class_or_interface(mut p: Printer, n: Node, kw: str, is_expr: bool) {
+    mark_node(mut p, n)
+    let i = print_modifiers(mut p, n, is_expr)
+    write_tok(mut p, kw)
+    if i < n.children.len() && n.children[i].kind == .Identifier {
+        write_byte(mut p, ' ')
+        print_expr(mut p, n.children[i])
+        i += 1
+    }
+    let tp_start = i
+    while i < n.children.len() && n.children[i].kind == .TypeParameter { i += 1 }
+    if i > tp_start { print_type_parameters(mut p, n, tp_start, i, false) }
+    while i < n.children.len() && n.children[i].kind == .HeritageClause {
+        write_byte(mut p, ' ')
+        print_heritage_clause(mut p, n.children[i])
+        i += 1
+    }
+    write_space(mut p)
+    print_class_members(mut p, n, i)
+}
+
+priv fn print_heritage_clause(mut p: Printer, n: Node) {
+    mark_node(mut p, n)
+    let kw = operator_text(n.operator)
+    write_tok(mut p, if kw.is_empty() { "extends" } else { kw })
+    if !n.children.is_empty() {
+        write_byte(mut p, ' ')
+        for i in 0..n.children.len() {
+            if i > 0 { write_comma(mut p) }
+            print_heritage_item(mut p, n.children[i])
+        }
+    }
+}
+
+priv fn print_heritage_item(mut p: Printer, n: Node) {
+    if n.kind == .ExpressionWithTypeArguments {
+        print_expr_with_type_args(mut p, n)
+    } else {
+        print_type_node(mut p, n)
+    }
+}
+
+priv fn print_class_members(mut p: Printer, n: Node, start: u64) {
+    write_byte(mut p, '{')
+    if start >= n.children.len() {
+        let search_start = if start > 0 { n.children[start - 1].span.end } else { n.start }
+        emit_empty_braced_comments(mut p, n, search_start)
+        write_byte(mut p, '}')
+        return
+    }
+    p.depth += 1
+    for i in start..n.children.len() {
+        write_newline(mut p)
+        write_indent(mut p)
+        emit_leading_comments(mut p, n.children[i], false)
+        print_member(mut p, n.children[i], false)
+    }
+    p.depth -= 1
+    write_newline(mut p)
+    write_indent(mut p)
+    write_byte(mut p, '}')
+}
+
+priv fn print_property_name(mut p: Printer, n: Node) {
+    if n.kind == .ComputedPropertyName {
+        mark_node(mut p, n)
+        write_byte(mut p, '[')
+        let saved = p.no_in
+        p.no_in = false
+        if !n.children.is_empty() { print_expr(mut p, n.children[0]) }
+        p.no_in = saved
+        write_byte(mut p, ']')
+    } else {
+        print_expr(mut p, n)
+    }
+}
+
+priv fn print_member(mut p: Printer, n: Node, in_object: bool) {
+    mark_node(mut p, n)
+    match n.kind {
+        .SemicolonClassElement => write_byte(mut p, ';'),
+        .ClassStaticBlockDeclaration => {
+            write_tok(mut p, "static")
+            write_space(mut p)
+            for child in n.children {
+                if child.kind == .Block {
+                    print_block(mut p, child)
+                    return
+                }
+            }
+            write_raw(mut p, "{}")
+        },
+        .IndexSignature => {
+            let i = print_modifiers(mut p, n, false)
+            write_byte(mut p, '[')
+            let first = true
+            while i < n.children.len() && n.children[i].kind == .Parameter {
+                if !first { write_comma(mut p) }
+                print_parameter(mut p, n.children[i])
+                first = false
+                i += 1
+            }
+            write_byte(mut p, ']')
+            if i < n.children.len() {
+                write_byte(mut p, ':')
+                write_space(mut p)
+                print_type_node(mut p, n.children[i])
+            }
+            write_byte(mut p, ';')
+        },
+        .CallSignature | .ConstructSignature => {
+            let i = print_modifiers(mut p, n, false)
+            if n.kind == .ConstructSignature {
+                write_tok(mut p, "new")
+                write_space(mut p)
+            }
+            print_signature_parts(mut p, n, i, n.children.len(), false)
+            write_byte(mut p, ';')
+        },
+        .Constructor => {
+            let i = print_modifiers(mut p, n, false)
+            write_tok(mut p, "constructor")
+            if i < n.children.len() && n.children[i].kind == .QuestionToken {
+                write_byte(mut p, '?')
+                i += 1
+            }
+            let has_body = !n.children.is_empty() && n.children[n.children.len() - 1].kind == .Block
+            let sig_end = if has_body { n.children.len() - 1 } else { n.children.len() }
+            print_signature_parts(mut p, n, i, sig_end, false)
+            if has_body {
+                write_space(mut p)
+                print_block(mut p, n.children[sig_end])
+            } else {
+                write_byte(mut p, ';')
+            }
+        },
+        .MethodDeclaration | .MethodSignature | .GetAccessor | .SetAccessor => {
+            let i = print_modifiers(mut p, n, in_object)
+            if n.kind == .GetAccessor {
+                write_tok(mut p, "get")
+                write_byte(mut p, ' ')
+            } else if n.kind == .SetAccessor {
+                write_tok(mut p, "set")
+                write_byte(mut p, ' ')
+            }
+            if i < n.children.len() && n.children[i].kind == .AsteriskToken {
+                write_byte(mut p, '*')
+                i += 1
+            }
+            if i < n.children.len() {
+                print_property_name(mut p, n.children[i])
+                i += 1
+            }
+            if i < n.children.len() && n.children[i].kind == .QuestionToken {
+                write_byte(mut p, '?')
+                i += 1
+            }
+            if i < n.children.len() && n.children[i].kind == .ExclamationToken {
+                write_byte(mut p, '!')
+                i += 1
+            }
+            let has_body = !n.children.is_empty() && n.children[n.children.len() - 1].kind == .Block
+            let sig_end = if has_body { n.children.len() - 1 } else { n.children.len() }
+            print_signature_parts(mut p, n, i, sig_end, false)
+            if has_body {
+                write_space(mut p)
+                print_block(mut p, n.children[sig_end])
+            } else if !in_object {
+                write_byte(mut p, ';')
+            }
+        },
+        .PropertyDeclaration | .PropertySignature => {
+            let has_init = n.operator == .Equals && n.children.len() >= 2
+            let limit = if has_init { n.children.len() - 1 } else { n.children.len() }
+            let i = print_modifiers(mut p, n, false)
+            if i < limit {
+                print_property_name(mut p, n.children[i])
+                i += 1
+            }
+            if i < limit && n.children[i].kind == .QuestionToken {
+                write_byte(mut p, '?')
+                i += 1
+            }
+            if i < limit && n.children[i].kind == .ExclamationToken {
+                write_byte(mut p, '!')
+                i += 1
+            }
+            print_optional_type_and_init(mut p, n, i, limit, has_init)
+            write_byte(mut p, ';')
+        },
+        .PropertyAssignment => {
+            if n.children.len() >= 2 {
+                print_property_name(mut p, n.children[0])
+                write_byte(mut p, ':')
+                write_space(mut p)
+                print_expr_prec(mut p, n.children[1], 2)
+            }
+        },
+        .ShorthandPropertyAssignment => {
+            if !n.children.is_empty() {
+                print_expr(mut p, n.children[0])
+                if n.children.len() >= 3 {
+                    write_space(mut p)
+                    write_tok(mut p, "=")
+                    write_space(mut p)
+                    print_expr_prec(mut p, n.children[2], 2)
+                }
+            }
+        },
+        .SpreadAssignment => {
+            write_raw(mut p, "...")
+            if !n.children.is_empty() { print_expr_prec(mut p, n.children[0], 2) }
+        },
+        _ => print_node(mut p, n),
+    }
+}
+
+priv fn print_import_attributes(mut p: Printer, n: Node, in_type: bool) {
+    mark_node(mut p, n)
+    if in_type {
+        write_byte(mut p, '{')
+        write_space(mut p)
+        write_tok(mut p, "with")
+        write_byte(mut p, ':')
+        write_space(mut p)
+    } else {
+        write_space(mut p)
+        write_tok(mut p, "with")
+        write_space(mut p)
+    }
+    write_byte(mut p, '{')
+    if !n.children.is_empty() {
+        write_space(mut p)
+        for i in 0..n.children.len() {
+            if i > 0 { write_comma(mut p) }
+            let attr = n.children[i]
+            if attr.children.len() >= 2 {
+                print_expr(mut p, attr.children[0])
+                write_byte(mut p, ':')
+                write_space(mut p)
+                print_expr_prec(mut p, attr.children[1], 2)
+            }
+        }
+        write_space(mut p)
+    }
+    write_byte(mut p, '}')
+    if in_type {
+        write_space(mut p)
+        write_byte(mut p, '}')
+    }
+}
+
+priv fn print_import_clause(mut p: Printer, n: Node) {
+    mark_node(mut p, n)
+    if n.operator == .Type {
+        write_tok(mut p, "type")
+        write_byte(mut p, ' ')
+    } else if has_valid_span(p, n) {
+        let raw = node_slice(p, n)
+        if raw.starts_with("defer") && raw.len() > 5 && !codegen_word_byte(raw.byte(5)) &&
+            n.children.len() == 1 && n.children[0].kind == .NamespaceImport {
+            write_tok(mut p, "defer")
+            write_byte(mut p, ' ')
+        } else if raw.starts_with("source") && raw.len() > 6 && !codegen_word_byte(raw.byte(6)) &&
+            n.children.len() == 1 && n.children[0].kind == .Identifier && n.children[0].start > n.start {
+            write_tok(mut p, "source")
+            write_byte(mut p, ' ')
+        }
+    }
+    for i in 0..n.children.len() {
+        if i > 0 { write_comma(mut p) }
+        let c = n.children[i]
+        match c.kind {
+            .NamedImports => print_named_specifiers(mut p, c),
+            .NamespaceImport => {
+                mark_node(mut p, c)
+                write_raw(mut p, "*")
+                write_space(mut p)
+                write_tok(mut p, "as")
+                write_byte(mut p, ' ')
+                if !c.children.is_empty() { print_expr(mut p, c.children[0]) }
+            },
+            _ => print_expr(mut p, c),
+        }
+    }
+}
+
+priv fn print_named_specifiers(mut p: Printer, n: Node) {
+    mark_node(mut p, n)
+    write_byte(mut p, '{')
+    if !n.children.is_empty() {
+        write_space(mut p)
+        for i in 0..n.children.len() {
+            if i > 0 { write_comma(mut p) }
+            let spec = n.children[i]
+            mark_node(mut p, spec)
+            if spec.operator == .Type {
+                write_tok(mut p, "type")
+                write_byte(mut p, ' ')
+            }
+            if spec.children.len() >= 2 {
+                print_expr(mut p, spec.children[0])
+                write_byte(mut p, ' ')
+                write_tok(mut p, "as")
+                write_byte(mut p, ' ')
+                print_expr(mut p, spec.children[1])
+            } else if spec.children.len() == 1 {
+                print_expr(mut p, spec.children[0])
+            }
+        }
+        write_space(mut p)
+    }
+    write_byte(mut p, '}')
+}
+
+priv fn print_import_declaration(mut p: Printer, n: Node) {
+    mark_node(mut p, n)
+    write_tok(mut p, "import")
+    let i: u64 = 0
+    if i < n.children.len() && n.children[i].kind == .ImportClause {
+        write_byte(mut p, ' ')
+        print_import_clause(mut p, n.children[i])
+        i += 1
+        write_byte(mut p, ' ')
+        write_tok(mut p, "from")
+    }
+    if i < n.children.len() {
+        write_space(mut p)
+        print_expr(mut p, n.children[i])
+        i += 1
+    }
+    if i < n.children.len() && n.children[i].kind == .ImportAttributes {
+        print_import_attributes(mut p, n.children[i], false)
+    }
+    write_byte(mut p, ';')
+}
+
+priv fn print_import_equals(mut p: Printer, n: Node) {
+    mark_node(mut p, n)
+    let i = print_modifiers(mut p, n, false)
+    write_tok(mut p, "import")
+    if n.operator == .Type {
+        write_byte(mut p, ' ')
+        write_tok(mut p, "type")
+    }
+    if i < n.children.len() {
+        write_byte(mut p, ' ')
+        print_expr(mut p, n.children[i])
+        i += 1
+    }
+    write_space(mut p)
+    write_tok(mut p, "=")
+    write_space(mut p)
+    if i < n.children.len() {
+        let target = n.children[i]
+        if target.kind == .ExternalModuleReference {
+            mark_node(mut p, target)
+            write_tok(mut p, "require")
+            write_byte(mut p, '(')
+            if !target.children.is_empty() { print_expr_prec(mut p, target.children[0], 2) }
+            write_byte(mut p, ')')
+        } else {
+            print_qualified_name(mut p, target)
+        }
+    }
+    write_byte(mut p, ';')
+}
+
+priv fn print_export_declaration(mut p: Printer, n: Node) {
+    mark_node(mut p, n)
+    let i = print_modifiers(mut p, n, false)
+    write_tok(mut p, "export")
+    if n.operator == .Type {
+        write_byte(mut p, ' ')
+        write_tok(mut p, "type")
+    }
+    if i < n.children.len() && n.children[i].kind == .NamedExports {
+        write_space(mut p)
+        print_named_specifiers(mut p, n.children[i])
+        i += 1
+    } else if i < n.children.len() && n.children[i].kind == .NamespaceExport {
+        let ns = n.children[i]
+        write_space(mut p)
+        mark_node(mut p, ns)
+        write_raw(mut p, "*")
+        write_space(mut p)
+        write_tok(mut p, "as")
+        write_byte(mut p, ' ')
+        if !ns.children.is_empty() { print_expr(mut p, ns.children[0]) }
+        i += 1
+    } else {
+        write_space(mut p)
+        write_raw(mut p, "*")
+    }
+    if i < n.children.len() && n.children[i].kind != .ImportAttributes {
+        write_space(mut p)
+        write_tok(mut p, "from")
+        write_space(mut p)
+        print_expr(mut p, n.children[i])
+        i += 1
+    }
+    if i < n.children.len() && n.children[i].kind == .ImportAttributes {
+        print_import_attributes(mut p, n.children[i], false)
+    }
+    write_byte(mut p, ';')
+}
+
+priv fn print_export_assignment(mut p: Printer, n: Node) {
+    mark_node(mut p, n)
+    write_tok(mut p, "export")
+    if n.operator == .ExportEquals {
+        write_space(mut p)
+        write_tok(mut p, "=")
+        write_space(mut p)
+    } else {
+        write_byte(mut p, ' ')
+        write_tok(mut p, "default")
+        write_byte(mut p, ' ')
+    }
+    if !n.children.is_empty() {
+        let expr = n.children[0]
+        if n.operator != .ExportEquals && expr_leftmost_matches(expr, false) {
+            write_byte(mut p, '(')
+            print_expr(mut p, expr)
+            write_byte(mut p, ')')
+        } else {
+            print_expr_prec(mut p, expr, 2)
+        }
+    }
+    write_byte(mut p, ';')
+}
+
+priv fn print_namespace_export_decl(mut p: Printer, n: Node) {
+    mark_node(mut p, n)
+    let i = print_modifiers(mut p, n, false)
+    write_tok(mut p, "export")
+    write_byte(mut p, ' ')
+    write_tok(mut p, "as")
+    write_byte(mut p, ' ')
+    write_tok(mut p, "namespace")
+    if i < n.children.len() {
+        write_byte(mut p, ' ')
+        print_expr(mut p, n.children[i])
+    }
+    write_byte(mut p, ';')
+}
+
+priv fn print_type_alias(mut p: Printer, n: Node) {
+    mark_node(mut p, n)
+    let i = print_modifiers(mut p, n, false)
+    write_tok(mut p, "type")
+    if i < n.children.len() {
+        write_byte(mut p, ' ')
+        print_expr(mut p, n.children[i])
+        i += 1
+    }
+    let tp_start = i
+    while i < n.children.len() && n.children[i].kind == .TypeParameter { i += 1 }
+    if i > tp_start { print_type_parameters(mut p, n, tp_start, i, false) }
+    write_space(mut p)
+    write_tok(mut p, "=")
+    write_space(mut p)
+    if i < n.children.len() { print_type_node(mut p, n.children[i]) }
+    write_byte(mut p, ';')
+}
+
+priv fn print_enum(mut p: Printer, n: Node) {
+    mark_node(mut p, n)
+    let i = print_modifiers(mut p, n, false)
+    write_tok(mut p, "enum")
+    if i < n.children.len() {
+        write_byte(mut p, ' ')
+        print_expr(mut p, n.children[i])
+        i += 1
+    }
+    write_space(mut p)
+    write_byte(mut p, '{')
+    if i < n.children.len() {
+        p.depth += 1
+        for j in i..n.children.len() {
+            write_newline(mut p)
+            write_indent(mut p)
+            let m = n.children[j]
+            emit_leading_comments(mut p, m, false)
+            mark_node(mut p, m)
+            if !m.children.is_empty() {
+                print_property_name(mut p, m.children[0])
+                if m.children.len() >= 2 {
+                    write_space(mut p)
+                    write_tok(mut p, "=")
+                    write_space(mut p)
+                    print_expr_prec(mut p, m.children[1], 2)
+                }
+            }
+            if j + 1 < n.children.len() { write_byte(mut p, ',') }
+        }
+        p.depth -= 1
+        write_newline(mut p)
+        write_indent(mut p)
+    } else {
+        let search_start = if i > 0 { n.children[i - 1].span.end } else { n.start }
+        emit_empty_braced_comments(mut p, n, search_start)
+    }
+    write_byte(mut p, '}')
+}
+
+priv fn print_dotted_module_tail(mut p: Printer, n: Node) {
+    let i: u64 = 0
+    while i < n.children.len() && is_decl_modifier(n.children[i].kind) { i += 1 }
+    if i < n.children.len() {
+        write_byte(mut p, '.')
+        print_expr(mut p, n.children[i])
+        i += 1
+    }
+    if i < n.children.len() {
+        let next = n.children[i]
+        if next.kind == .ModuleDeclaration { print_dotted_module_tail(mut p, next) }
+        else if next.kind == .ModuleBlock {
+            write_space(mut p)
+            print_block(mut p, next)
+        } else { write_byte(mut p, ';') }
+    } else {
+        write_byte(mut p, ';')
+    }
+}
+
+priv fn print_module_declaration(mut p: Printer, n: Node) {
+    mark_node(mut p, n)
+    let i = print_modifiers(mut p, n, false)
+    if n.operator == .Global {
+        write_tok(mut p, "global")
+        if i < n.children.len() && n.children[i].kind == .Identifier { i += 1 }
+    } else if i < n.children.len() && n.children[i].kind == .StringLiteral {
+        write_tok(mut p, "module")
+        write_space(mut p)
+        print_string_literal(mut p, n.children[i])
+        i += 1
+        if i < n.children.len() && n.children[i].kind == .TypeLiteral {
+            write_space(mut p)
+            write_tok(mut p, "with")
+            write_space(mut p)
+            print_type_node(mut p, n.children[i])
+            i += 1
+        }
+    } else {
+        write_tok(mut p, "namespace")
+        if i < n.children.len() {
+            write_byte(mut p, ' ')
+            print_expr(mut p, n.children[i])
+            i += 1
+        }
+    }
+    if i < n.children.len() {
+        let body = n.children[i]
+        if body.kind == .ModuleDeclaration { print_dotted_module_tail(mut p, body) }
+        else if body.kind == .ModuleBlock {
+            write_space(mut p)
+            print_block(mut p, body)
+        } else { write_byte(mut p, ';') }
+    } else {
+        write_byte(mut p, ';')
+    }
+}
+
+priv fn print_expr_prec(mut p: Printer, n: Node, min_prec: u64) {
+    let need_parens = n.kind != .ParenthesizedExpression && expr_prec(n) < min_prec
+    if need_parens {
+        write_byte(mut p, '(')
+        let saved = p.no_in
+        p.no_in = false
+        print_expr(mut p, n)
+        p.no_in = saved
+        write_byte(mut p, ')')
+    } else {
+        print_expr(mut p, n)
+    }
+}
+
+priv fn print_expr(mut p: Printer, n: Node) {
+    match n.kind {
+        .Identifier | .PrivateIdentifier | .NumericLiteral | .BigIntLiteral |
+        .RegularExpressionLiteral | .NoSubstitutionTemplateLiteral => {
+            mark_node(mut p, n)
+            write_tok(mut p, node_slice(p, n))
+        },
+        .StringLiteral => print_string_literal(mut p, n),
+        .ThisKeyword | .SuperKeyword | .TrueKeyword | .FalseKeyword | .NullKeyword | .ImportKeyword => {
+            mark_node(mut p, n)
+            write_tok(mut p, token_syntax_text(n.kind))
+        },
+        .TemplateExpression => print_template_spans(mut p, n, false),
+        .TaggedTemplateExpression => print_tagged_template(mut p, n),
+        .ParenthesizedExpression => {
+            mark_node(mut p, n)
+            write_byte(mut p, '(')
+            let saved = p.no_in
+            p.no_in = false
+            if !n.children.is_empty() { print_expr(mut p, n.children[0]) }
+            p.no_in = saved
+            write_byte(mut p, ')')
+        },
+        .ArrayLiteralExpression => print_array_literal(mut p, n),
+        .OmittedExpression => {},
+        .SpreadElement => {
+            mark_node(mut p, n)
+            write_raw(mut p, "...")
+            if !n.children.is_empty() { print_expr_prec(mut p, n.children[0], 2) }
+        },
+        .ObjectLiteralExpression => print_object_literal(mut p, n),
+        .FunctionExpression => print_function(mut p, n, true),
+        .ArrowFunction => print_arrow(mut p, n),
+        .ClassExpression => print_class_or_interface(mut p, n, "class", true),
+        .BinaryExpression => print_binary_expr(mut p, n),
+        .PrefixUnaryExpression => print_prefix_unary(mut p, n),
+        .PostfixUnaryExpression => print_postfix_unary(mut p, n),
+        .DeleteExpression => print_keyword_unary(mut p, n, "delete"),
+        .VoidExpression => print_keyword_unary(mut p, n, "void"),
+        .TypeOfExpression => print_keyword_unary(mut p, n, "typeof"),
+        .AwaitExpression => print_keyword_unary(mut p, n, "await"),
+        .YieldExpression => print_yield_expr(mut p, n),
+        .ConditionalExpression => print_conditional_expr(mut p, n),
+        .PropertyAccessExpression => print_property_access(mut p, n),
+        .ElementAccessExpression => print_element_access(mut p, n),
+        .CallExpression => print_call_expr(mut p, n),
+        .NewExpression => print_new_expr(mut p, n),
+        .MetaProperty => print_meta_property(mut p, n),
+        .NonNullExpression => {
+            mark_node(mut p, n)
+            if !n.children.is_empty() { print_expr_prec(mut p, n.children[0], 17) }
+            write_byte(mut p, '!')
+        },
+        .AsExpression => print_as_or_satisfies(mut p, n, "as"),
+        .SatisfiesExpression => print_as_or_satisfies(mut p, n, "satisfies"),
+        .TypeAssertionExpression => {
+            mark_node(mut p, n)
+            write_tok(mut p, "<")
+            if !n.children.is_empty() { print_type_node(mut p, n.children[0]) }
+            write_byte(mut p, '>')
+            if n.children.len() >= 2 { print_expr_prec(mut p, n.children[1], 15) }
+        },
+        .ExpressionWithTypeArguments => print_expr_with_type_args(mut p, n),
+        .JsxElement | .JsxSelfClosingElement | .JsxFragment => print_jsx_node(mut p, n),
+        _ => {
+            if is_type_syntax(n.kind) {
+                print_type_node(mut p, n)
+            } else {
+                mark_node(mut p, n)
+                let text = token_syntax_text(n.kind)
+                if !text.is_empty() { write_tok(mut p, text) }
+                else { write_tok(mut p, node_slice(p, n)) }
+            }
+        },
+    }
+}
+
+priv fn print_template_spans(mut p: Printer, n: Node, is_type: bool) {
+    mark_node(mut p, n)
+    if n.children.is_empty() {
+        write_raw(mut p, "``")
+        return
+    }
+    let head = node_slice(p, n.children[0])
+    write_raw(mut p, if head.is_empty() { r#"`${"# } else { head })
+    let saved = p.no_in
+    p.no_in = false
+    for i in 1..n.children.len() {
+        let span = n.children[i]
+        if !span.children.is_empty() {
+            if is_type { print_type_node(mut p, span.children[0]) }
+            else { print_expr(mut p, span.children[0]) }
+        }
+        if span.children.len() >= 2 {
+            let tail = node_slice(p, span.children[1])
+            write_raw(mut p, if tail.is_empty() { if i + 1 == n.children.len() { "}`" } else { r#"}${"# } } else { tail })
+        }
+    }
+    p.no_in = saved
+}
+
+priv fn print_tagged_template(mut p: Printer, n: Node) {
+    mark_node(mut p, n)
+    if n.children.is_empty() { return }
+    let tag = n.children[0]
+    if tag.kind != .ParenthesizedExpression && (expr_prec(tag) < 17 || contains_optional_chain(tag)) {
+        write_byte(mut p, '(')
+        print_expr(mut p, tag)
+        write_byte(mut p, ')')
+    } else {
+        print_expr(mut p, tag)
+    }
+    let len = n.children.len()
+    let i: u64 = 1
+    if i < len && n.children[i].kind == .QuestionDotToken {
+        write_raw(mut p, "?.")
+        i += 1
+    }
+    if i + 1 < len {
+        print_type_arguments(mut p, n, i, len - 1)
+    }
+    if len >= 2 {
+        print_expr(mut p, n.children[len - 1])
+    }
+}
+
+priv fn print_array_literal(mut p: Printer, n: Node) {
+    mark_node(mut p, n)
+    write_byte(mut p, '[')
+    let saved = p.no_in
+    p.no_in = false
+    for i in 0..n.children.len() {
+        if i > 0 { write_comma(mut p) }
+        let elem = n.children[i]
+        if elem.kind != .OmittedExpression { print_expr_prec(mut p, elem, 2) }
+    }
+    if !n.children.is_empty() && n.children[n.children.len() - 1].kind == .OmittedExpression {
+        write_byte(mut p, ',')
+    }
+    p.no_in = saved
+    write_byte(mut p, ']')
+}
+
+priv fn print_object_literal(mut p: Printer, n: Node) {
+    if !open_braced_node(mut p, n) { return }
+    let saved = p.no_in
+    p.no_in = false
+    write_space(mut p)
+    for i in 0..n.children.len() {
+        if i > 0 { write_comma(mut p) }
+        emit_leading_comments(mut p, n.children[i], true)
+        print_member(mut p, n.children[i], true)
+    }
+    write_space(mut p)
+    p.no_in = saved
+    write_byte(mut p, '}')
+}
+
+priv fn is_nullish_logical_conflict(parent_op: Syntax, child: Node) -> bool {
+    if child.kind != .BinaryExpression || child.children.len() < 2 { return false }
+    let child_op = child.children[1].kind
+    if parent_op == .QuestionQuestionToken {
+        return child_op is .BarBarToken | .AmpersandAmpersandToken
+    }
+    if parent_op is .BarBarToken | .AmpersandAmpersandToken {
+        return child_op == .QuestionQuestionToken
+    }
+    false
+}
+
+priv fn print_binary_expr(mut p: Printer, n: Node) {
+    if n.children.len() < 3 { return }
+    let left = n.children[0]
+    let op_node = n.children[1]
+    let right = n.children[2]
+    let op = op_node.kind
+    let prec = binary_token_prec(op)
+    let wrap_in = p.no_in && op == .InKeyword
+    if wrap_in { write_byte(mut p, '(') }
+    mark_node(mut p, n)
+
+    let right_assoc = prec == 2 || prec == 14
+    let left_min = if right_assoc { prec + 1 } else { prec }
+    let right_min = if right_assoc { prec } else { prec + 1 }
+
+    let left_conflict = is_nullish_logical_conflict(op, left) ||
+        (op == .AsteriskAsteriskToken && is_exp_forbidden_lhs(left)) ||
+        ((left.kind is .AsExpression | .SatisfiesExpression) &&
+            (op is .BarToken | .AmpersandToken | .LessThanToken))
+    if left_conflict && left.kind != .ParenthesizedExpression {
+        write_byte(mut p, '(')
+        print_expr(mut p, left)
+        write_byte(mut p, ')')
+    } else {
+        print_expr_prec(mut p, left, left_min)
+    }
+
+    let op_text = token_syntax_text(op)
+    if op == .CommaToken {
+        write_comma(mut p)
+    } else if op is .InKeyword | .InstanceOfKeyword {
+        write_byte(mut p, ' ')
+        write_tok(mut p, op_text)
+        write_byte(mut p, ' ')
+    } else {
+        write_space(mut p)
+        write_tok(mut p, op_text)
+        write_space(mut p)
+    }
+
+    if is_nullish_logical_conflict(op, right) && right.kind != .ParenthesizedExpression {
+        write_byte(mut p, '(')
+        print_expr(mut p, right)
+        write_byte(mut p, ')')
+    } else {
+        print_expr_prec(mut p, right, right_min)
+    }
+
+    if wrap_in { write_byte(mut p, ')') }
+}
+
+priv fn print_prefix_unary(mut p: Printer, n: Node) {
+    mark_node(mut p, n)
+    write_tok(mut p, operator_text(n.operator))
+    if !n.children.is_empty() {
+        print_expr_prec(mut p, n.children[0], 15)
+    }
+}
+
+priv fn print_postfix_unary(mut p: Printer, n: Node) {
+    mark_node(mut p, n)
+    if !n.children.is_empty() {
+        print_expr_prec(mut p, n.children[0], 16)
+    }
+    write_raw(mut p, operator_text(n.operator))
+}
+
+priv fn print_keyword_unary(mut p: Printer, n: Node, kw: str) {
+    mark_node(mut p, n)
+    write_tok(mut p, kw)
+    if !p.compact { write_byte(mut p, ' ') }
+    if !n.children.is_empty() {
+        print_expr_prec(mut p, n.children[0], 15)
+    }
+}
+
+priv fn print_yield_expr(mut p: Printer, n: Node) {
+    mark_node(mut p, n)
+    write_tok(mut p, "yield")
+    let i: u64 = 0
+    if i < n.children.len() && n.children[i].kind == .AsteriskToken {
+        write_byte(mut p, '*')
+        i += 1
+    }
+    if i < n.children.len() {
+        if !p.compact { write_byte(mut p, ' ') }
+        emit_leading_comments(mut p, n.children[i], true)
+        print_expr_prec(mut p, n.children[i], 2)
+    }
+}
+
+priv fn print_conditional_expr(mut p: Printer, n: Node) {
+    mark_node(mut p, n)
+    if n.children.len() >= 5 {
+        print_expr_prec(mut p, n.children[0], 4)
+        write_space(mut p)
+        write_tok(mut p, "?")
+        write_space(mut p)
+        let saved = p.no_in
+        p.no_in = false
+        print_expr_prec(mut p, n.children[2], 2)
+        p.no_in = saved
+        write_space(mut p)
+        write_tok(mut p, ":")
+        write_space(mut p)
+        print_expr_prec(mut p, n.children[4], 2)
+    } else if n.children.len() >= 3 {
+        print_expr_prec(mut p, n.children[0], 4)
+        write_space(mut p)
+        write_tok(mut p, "?")
+        write_space(mut p)
+        print_expr_prec(mut p, n.children[1], 2)
+        write_space(mut p)
+        write_tok(mut p, ":")
+        write_space(mut p)
+        print_expr_prec(mut p, n.children[2], 2)
+    }
+}
+
+priv fn print_property_access(mut p: Printer, n: Node) {
+    mark_node(mut p, n)
+    if n.children.len() < 2 { return }
+    let obj = n.children[0]
+    let optional = n.children.len() >= 3 && n.children[1].kind == .QuestionDotToken
+    let prop = if optional { n.children[2] } else { n.children[1] }
+    if !optional && obj.kind == .NumericLiteral && is_plain_decimal_int(node_slice(p, obj)) {
+        write_byte(mut p, '(')
+        print_expr(mut p, obj)
+        write_byte(mut p, ')')
+    } else {
+        print_expr_prec(mut p, obj, 17)
+    }
+    if optional { write_raw(mut p, "?.") } else { write_byte(mut p, '.') }
+    print_expr(mut p, prop)
+}
+
+priv fn print_element_access(mut p: Printer, n: Node) {
+    mark_node(mut p, n)
+    if n.children.len() < 2 { return }
+    let optional = n.children.len() >= 3 && n.children[1].kind == .QuestionDotToken
+    let index = if optional { n.children[2] } else { n.children[1] }
+    print_expr_prec(mut p, n.children[0], 17)
+    if optional { write_raw(mut p, "?.") }
+    write_byte(mut p, '[')
+    let saved = p.no_in
+    p.no_in = false
+    print_expr(mut p, index)
+    p.no_in = saved
+    write_byte(mut p, ']')
+}
+
+priv fn print_call_type_and_value_args(mut p: Printer, n: Node, start: u64) {
+    let i = start
+    let ta_start = i
+    while i < n.children.len() && is_type_syntax(n.children[i].kind) { i += 1 }
+    if i > ta_start { print_type_arguments(mut p, n, ta_start, i) }
+    write_byte(mut p, '(')
+    let saved = p.no_in
+    p.no_in = false
+    for j in i..n.children.len() {
+        if j > i { write_comma(mut p) }
+        print_expr_prec(mut p, n.children[j], 2)
+    }
+    p.no_in = saved
+    write_byte(mut p, ')')
+}
+
+priv fn print_call_expr(mut p: Printer, n: Node) {
+    mark_node(mut p, n)
+    if n.children.is_empty() { return }
+    print_expr_prec(mut p, n.children[0], 17)
+    let i: u64 = 1
+    if i < n.children.len() && n.children[i].kind == .QuestionDotToken {
+        write_raw(mut p, "?.")
+        i += 1
+    }
+    print_call_type_and_value_args(mut p, n, i)
+}
+
+priv fn print_new_expr(mut p: Printer, n: Node) {
+    mark_node(mut p, n)
+    write_tok(mut p, "new")
+    write_byte(mut p, ' ')
+    if n.children.is_empty() { return }
+    let callee = n.children[0]
+    if callee_needs_new_parens(callee) {
+        write_byte(mut p, '(')
+        print_expr(mut p, callee)
+        write_byte(mut p, ')')
+    } else {
+        print_expr(mut p, callee)
+    }
+    print_call_type_and_value_args(mut p, n, 1)
+}
+
+priv fn print_meta_property(mut p: Printer, n: Node) {
+    mark_node(mut p, n)
+    let raw = node_slice(p, n)
+    let is_import = if raw.starts_with("import") { true }
+        else if raw.starts_with("new") { false }
+        else if !n.children.is_empty() && node_slice(p, n.children[0]) == "meta" { true }
+        else { false }
+    write_tok(mut p, if is_import { "import" } else { "new" })
+    write_byte(mut p, '.')
+    if !n.children.is_empty() { print_expr(mut p, n.children[0]) }
+}
+
+priv fn print_as_or_satisfies(mut p: Printer, n: Node, kw: str) {
+    mark_node(mut p, n)
+    if n.children.len() < 2 { return }
+    print_expr_prec(mut p, n.children[0], 10)
+    write_byte(mut p, ' ')
+    write_tok(mut p, kw)
+    write_byte(mut p, ' ')
+    print_type_node(mut p, n.children[1])
+}
+
+priv fn print_expr_with_type_args(mut p: Printer, n: Node) {
+    mark_node(mut p, n)
+    if n.children.is_empty() { return }
+    print_expr_prec(mut p, n.children[0], 17)
+    if n.children.len() > 1 {
+        print_type_arguments(mut p, n, 1, n.children.len())
+    }
+}
