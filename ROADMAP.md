@@ -238,6 +238,117 @@ differential suites against `tsgo` 7.1.2):
 
 ---
 
+## Track 3: Whole-program bundler & type-directed optimizer
+
+Leverage `tsb`'s unified single-binary architecture — full TypeScript 7.1.2
+type checker, module linker, AST codegen, mangler, minifier, and Source Map v3
+remapper in one memory space — to deliver single-pass type-checked bundling and
+sound, zero-annotation type-directed JavaScript optimizations. All public Blood
+APIs remain general-purpose and 100% pure Blood (with opt-in
+`needs { std.sys.Fs }` wrappers for disk projects).
+
+### 1. Core whole-program bundler (`tsb bundle` & Blood API)
+- [ ] **Goal:** Ship a fast, single-pass type-checked bundler supporting ESM,
+  CJS, and IIFE outputs, scope-hoisted tree-shaking, minification, and remapped
+  source maps without running separate `tsc` + bundler passes.
+- **User-facing API & CLI:**
+  - CLI subcommand: `tsb bundle <entries...>` with type-checking **on by
+    default** (`--no-check` escape hatch) and automatic `tsconfig.json`
+    discovery (`paths`, `jsx`, `target`, strictness; overridable via
+    `--tsconfig <path>` / `--no-tsconfig`).
+  - Output formats & targets: `--format esm|cjs|iife` (`esm` default),
+    `--outfile` / `--outdir`, `--platform browser|node|neutral`, and custom
+    `package.json` `exports` `--conditions` (e.g. `worker`).
+  - Dual-edge resolution & externals: maintain separate type-resolution edges
+    (`.d.ts` / `@types/*` for checking) and runtime-resolution edges
+    (`exports`/`imports` runtime conditions, legacy `module`/`main`/`browser`,
+    CJS `require()`, and dynamic `import()`). Bundle all reachable modules
+    (including `node_modules`) by default, with `--external <pkg/glob>` and
+    `--packages=external`.
+  - Loaders: JS/TS/JSX/TSX, JSON, and raw text/binary loaders (CSS and HTML
+    bundling are out of scope).
+  - Linking & tree-shaking: scope-hoisted ESM statement/export tree-shaking
+    honoring `package.json` `"sideEffects"` and `/* @__PURE__ */` annotations,
+    with CommonJS modules wrapped safely in `__commonJS` thunks.
+  - Transforms, maps & metadata: `--define K=V`, `--drop debugger|console`,
+    `--minify`, `--sourcemap[=linked|inline|external]` with multi-stage Source
+    Map v3 remapping, `--banner` / `--footer`, and `--metafile <path>`
+    (esbuild-compatible JSON input/output graph).
+  - Blood API: pure in-memory `BundleOptions`, `BundleGraph`, `BundleOutput`,
+    and `bundle_program`, plus `needs { std.sys.Fs }` `bundle_project`.
+- **Starting points:** [src/program.blood](src/program.blood),
+  [src/program/resolution.blood](src/program/resolution.blood),
+  [src/project/config.blood](src/project/config.blood),
+  [src/emit/codegen.blood](src/emit/codegen.blood),
+  [src/emit/minify.blood](src/emit/minify.blood),
+  [src/emit/source_map_decode.blood](src/emit/source_map_decode.blood),
+  [src/main.blood](src/main.blood).
+- **Done when:** Bundled ESM/CJS/IIFE outputs pass Node runtime execution
+  parity tests across relative imports, `node_modules` (`exports`/CJS/ESM
+  interop), circular imports, JSON/raw loaders, `sideEffects`/`@__PURE__`
+  shaking, and multi-stage source maps; `--metafile` validates against schema;
+  and `make test && make bandage` pass.
+
+### 2. Code splitting, bundled `.d.ts` & incremental watch mode
+- [ ] **Goal:** Turn `tsb bundle` into a complete application and zero-dep
+  library bundler with chunk splitting, bundled declarations, and fast watch
+  rebuilds.
+- **User-facing API & CLI:**
+  - Code splitting (`--splitting`): multi-entry shared chunk extraction and
+    dynamic `import()` chunking with content-hashed filenames and rewritten
+    chunk imports.
+  - Bundled declaration emit (`--dts`): generate single or chunked `.d.ts`
+    bundles alongside JS outputs for library authors.
+  - Watch mode (`tsb bundle -w`): incremental rebundling reusing `tsb`'s native
+    OS file watcher and cached parsed/checked module state.
+- **Starting points:** [src/emit/declarations.blood](src/emit/declarations.blood),
+  [src/project/watch.blood](src/project/watch.blood),
+  [src/project/incremental.blood](src/project/incremental.blood).
+- **Done when:** Multi-entry and dynamic-`import()` split chunks execute
+  identically under Node, emitted `--dts` bundles pass `tsgo` consumer checks,
+  watch edits rebuild incrementally without stale chunks, and
+  `make test && make bandage` pass.
+
+### 3. Type-directed whole-program optimizations (`--optimize` & `analyze_program`)
+- [ ] **Goal:** Use `tsb`'s live TypeScript 7.1.2 type arena and whole-program
+  symbol graph to deliver Closure-class JS size and runtime wins with zero
+  custom annotations and conservative soundness by default.
+- **User-facing API & CLI:**
+  - Pure public Blood API (`analyze_program(program, sem)`): whole-program
+    fixpoint analysis computing conservative escape states (`NoEscape` /
+    `MayEscape`), closed-world object and class shapes, closure capture
+    tables, and devirtualizable call targets.
+  - CLI: opt-in `--optimize` flag (distinct from syntax-only `--minify`) plus
+    `--optimize-report` explaining which shapes and symbols were proven closed
+    vs. kept open and why.
+  - Conservative soundness lattice: automatically taint shapes as *open* when
+    they cross `any`/`unknown`, unsafe type assertions, dynamic `obj[k]`
+    indexing, reflection (`Object.keys`, `JSON.stringify`, `in`), `eval`/`with`,
+    external library boundaries, or public entry-point exports.
+  - Type-directed passes: dead-branch, dead-method, and dead-property shaking
+    (using checker control-flow narrowing and closed shapes); sound,
+    escape-analyzed property and method mangling; monomorphic devirtualization
+    and small-helper inlining; and cross-module literal/`as const` propagation.
+- **Starting points:** [src/semantic.blood](src/semantic.blood),
+  [src/checker/flow.blood](src/checker/flow.blood),
+  [src/binder/symbols.blood](src/binder/symbols.blood),
+  [src/emit/mangle.blood](src/emit/mangle.blood),
+  [src/emit/minify.blood](src/emit/minify.blood).
+- **Done when:** Optimized bundles execute identically to unoptimized builds on
+  runtime parity and property tests (including adversarial `any`/reflection/
+  dynamic-index escape cases), `--optimize-report` accurately explains
+  closed/open classifications, and `make test && make bandage` pass.
+
+### Future direction: Shared Typed SSA IR & native/WASM LLVM backends
+- The pure `BundleGraph` and `analyze_program` fixpoint passes above form the
+  foundation for a runtime-agnostic **Typed SSA IR** (including `async`/`await`
+  state-machine lowering and explicit dynamic boundary guards) that can feed
+  both type-optimized JS emit and a parameterized textual LLVM IR backend
+  (`--target native|wasm32` for standalone builds, or custom runtime ABI hooks
+  for downstream runtimes such as `jam`), keeping `tsb` 100% pure Blood.
+
+---
+
 ## Verification reference
 
 ```sh
