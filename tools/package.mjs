@@ -111,7 +111,7 @@ try {
   put('share/doc/tsb/THIRD-PARTY-NOTICES.md',readFileSync('THIRD-PARTY-NOTICES.md'))
   put('share/doc/tsb/docs/05_migration.md',readFileSync('docs/05_migration.md'))
   put('share/doc/tsb/docs/09_api_stability.md',readFileSync('docs/09_api_stability.md'))
-  put('share/doc/tsb/roadmap.md',readFileSync('roadmap.md'))
+  put('share/doc/tsb/ROADMAP.md',readFileSync('ROADMAP.md'))
   for (const file of files) {
     chmodSync(join(root,file),file === 'bin/tsb' ? 0o755 : 0o644)
     utimesSync(join(root,file),0,0)
