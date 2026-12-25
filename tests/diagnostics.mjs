@@ -98,3 +98,137 @@ test('exact relatedInformation chains in pretty mode (TS2741, TS2554, TS2448)', 
   assert.ok(want.length >= 3, 'expected at least 3 relatedInformation entries from tsgo')
   assert.deepEqual(got, want)
 })
+
+function runTsb(files, args, options = { strict: true, noEmit: true }, env = process.env) {
+  const dir = mkdtempSync(join(tmpdir(), 'tsb-fmt-'))
+  try {
+    if (options !== null) {
+      writeFileSync(join(dir, 'tsconfig.json'), JSON.stringify({ compilerOptions: options }))
+    }
+    for (const [name, source] of Object.entries(files)) writeFileSync(join(dir, name), source)
+    return spawnSync(tsb, args, { encoding: 'utf8', cwd: dir, env })
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+}
+
+test('CLI --diagnosticsFormat and --format modes (json, sarif, pretty, compact, invalid/empty)', () => {
+  const source = [
+    'interface User { id: number; email: string; }',
+    'const u: User = { id: 1 };',
+    'const n: number = "oops";',
+    '',
+  ].join('\n')
+
+  // --format json
+  const jsonRes = runTsb({ 'index.ts': source }, ['-p', 'tsconfig.json', '--format', 'json'])
+  assert.equal(jsonRes.status, 2)
+  assert.equal(jsonRes.stderr, '')
+  const jsonItems = JSON.parse(jsonRes.stdout)
+  assert.equal(jsonItems.length, 2)
+  assert.equal(jsonItems[0].code, 2741)
+  assert.equal(jsonItems[0].severity, 'error')
+  assert.equal(jsonItems[0].position.line, 2)
+  assert.equal(jsonItems[0].position.column, 7)
+  assert.equal(jsonItems[0].related.length, 1)
+  assert.equal(jsonItems[1].code, 2322)
+  assert.equal(jsonItems[1].related.length, 0)
+
+  // --diagnosticsFormat=sarif
+  const sarifRes = runTsb({ 'index.ts': source }, ['-p', 'tsconfig.json', '--diagnosticsFormat=sarif'])
+  assert.equal(sarifRes.status, 2)
+  assert.equal(sarifRes.stderr, '')
+  const sarif = JSON.parse(sarifRes.stdout)
+  assert.equal(sarif.version, '2.1.0')
+  assert.equal(sarif.$schema, 'https://json.schemastore.org/sarif-2.1.0.json')
+  assert.equal(sarif.runs[0].columnKind, 'utf16CodeUnits')
+  assert.equal(sarif.runs[0].tool.driver.name, 'tsb')
+  assert.deepEqual(sarif.runs[0].tool.driver.rules.map(r => r.id), ['TS2741', 'TS2322'])
+  assert.equal(sarif.runs[0].results.length, 2)
+  assert.equal(sarif.runs[0].results[0].relatedLocations.length, 1)
+  assert.equal(sarif.runs[0].results[1].relatedLocations, undefined)
+
+  // --format pretty (honors NO_COLOR when --pretty is not explicitly set)
+  const prettyNoColor = runTsb(
+    { 'index.ts': source },
+    ['-p', 'tsconfig.json', '--format', 'pretty'],
+    { strict: true, noEmit: true },
+    { ...process.env, NO_COLOR: '1' },
+  )
+  assert.equal(prettyNoColor.status, 2)
+  assert.ok(!prettyNoColor.stderr.includes('\u001b['))
+  assert.match(prettyNoColor.stderr, /index\.ts:2:7 - error TS2741:/)
+  assert.match(prettyNoColor.stderr, /Found 2 errors in 1 file\./)
+
+  // --format compact includes indented related entries
+  const compactRes = runTsb({ 'index.ts': source }, ['-p', 'tsconfig.json', '--format', 'compact'])
+  assert.equal(compactRes.status, 2)
+  assert.match(compactRes.stderr, /index\.ts\(2,7\): error TS2741:/)
+  assert.match(compactRes.stderr, /\n  .*index\.ts\(1,30\): 'email' is declared here\./)
+
+  // Invalid and empty format values fail with exit code 1
+  for (const badArgs of [['-p', 'tsconfig.json', '--format='], ['-p', 'tsconfig.json', '--diagnosticsFormat='], ['-p', 'tsconfig.json', '--format', 'xml']]) {
+    const bad = runTsb({ 'index.ts': 'export const ok = 1;\n' }, badArgs)
+    assert.equal(bad.status, 1)
+    assert.match(bad.stderr, /Unknown diagnostics format/)
+  }
+
+  // --check mode with --format json and --format pretty --pretty=false
+  const checkJson = runTsb({ 'a.ts': 'const x: number = "bad";\n' }, ['--check', '--format', 'json', 'a.ts'], null)
+  assert.equal(checkJson.status, 2)
+  const checkItems = JSON.parse(checkJson.stdout)
+  assert.equal(checkItems.length, 1)
+  assert.equal(checkItems[0].code, 2322)
+
+  const checkPrettyPlain = runTsb({ 'a.ts': 'const x: number = "bad";\n' }, ['--check', '--format', 'pretty', '--pretty=false', 'a.ts'], null)
+  assert.equal(checkPrettyPlain.status, 2)
+  assert.ok(!checkPrettyPlain.stderr.includes('\u001b['))
+  assert.match(checkPrettyPlain.stderr, /a\.ts:1:7 - error TS2322:/)
+})
+
+test('CLI incremental cache-hit and --noLib structured JSON/SARIF output', () => {
+  // Incremental cache hit still emits valid empty JSON/SARIF on stdout.
+  const dir = mkdtempSync(join(tmpdir(), 'tsb-inc-fmt-'))
+  try {
+    writeFileSync(join(dir, 'tsconfig.json'), JSON.stringify({
+      compilerOptions: { strict: true, incremental: true, outDir: 'dist' },
+      files: ['ok.ts'],
+    }))
+    writeFileSync(join(dir, 'ok.ts'), 'export const value: number = 1;\n')
+    const first = spawnSync(tsb, ['-p', 'tsconfig.json'], { encoding: 'utf8', cwd: dir })
+    assert.equal(first.status, 0)
+
+    const cachedJson = spawnSync(tsb, ['-p', 'tsconfig.json', '--format', 'json'], { encoding: 'utf8', cwd: dir })
+    assert.equal(cachedJson.status, 0)
+    assert.deepEqual(JSON.parse(cachedJson.stdout), [])
+
+    const cachedSarif = spawnSync(tsb, ['-p', 'tsconfig.json', '--format', 'sarif'], { encoding: 'utf8', cwd: dir })
+    assert.equal(cachedSarif.status, 0)
+    const sarif = JSON.parse(cachedSarif.stdout)
+    assert.equal(sarif.version, '2.1.0')
+    assert.deepEqual(sarif.runs[0].results, [])
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+
+  // --noLib reports TS2318 in JSON and SARIF without leaking plain text to stderr.
+  const noLibJson = runTsb(
+    { 'app.ts': 'const answer = 42;\n' },
+    ['-p', 'tsconfig.json', '--format', 'json'],
+    { strict: true, noEmit: true, noLib: true },
+  )
+  assert.equal(noLibJson.status, 2)
+  assert.equal(noLibJson.stderr, '')
+  const items = JSON.parse(noLibJson.stdout)
+  assert.ok(items.length > 0 && items.every(d => d.code === 2318))
+
+  const noLibSarif = runTsb(
+    { 'app.ts': 'const answer = 42;\n' },
+    ['-p', 'tsconfig.json', '--format', 'sarif'],
+    { strict: true, noEmit: true, noLib: true },
+  )
+  assert.equal(noLibSarif.status, 2)
+  assert.equal(noLibSarif.stderr, '')
+  const ns = JSON.parse(noLibSarif.stdout)
+  assert.ok(ns.runs[0].results.length > 0 && ns.runs[0].results.every(r => r.ruleId === 'TS2318'))
+})
