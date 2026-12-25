@@ -358,6 +358,59 @@ test('declaration-only builds support alternate extensions and a separate declar
   sameErrors(p, ['--emitDeclarationOnly'], /TS5069/)
 })
 
+test('include leaves out files next to a file with a preferred extension, as tsc does', t => {
+  const texts = {ts:'export const n = 1;', tsx:'export const n = 1;', 'd.ts':'export declare const n: number;', js:'export const n = 1;', jsx:'export const n = 1;'}
+  for (const kind of ['m','c']) {
+    texts[`${kind}ts`] = texts.ts
+    texts[`d.${kind}ts`] = texts['d.ts']
+    texts[`${kind}js`] = texts.js
+  }
+  const files = {}
+  const add = (stem, ...extensions) => { for (const ext of extensions) files[`${stem}.${ext}`] = texts[ext] }
+  add('src/a', 'ts', 'tsx', 'd.ts', 'js', 'jsx')
+  add('src/b', 'tsx', 'd.ts', 'js')
+  add('src/c', 'd.ts', 'js', 'jsx')
+  add('src/d', 'js', 'jsx')
+  add('src/a.b', 'ts', 'd.ts')
+  add('src/e', 'mts', 'd.mts', 'mjs', 'cts', 'd.cts', 'cjs', 'ts')
+  add('src/f', 'd.mts', 'mjs', 'd.cts', 'cjs')
+  add('src/dir/a', 'js')
+  add('lib/a', 'd.ts', 'js')
+  const p = project(t, files)
+  for (const allowJs of [false, true]) {
+    for (const config of [{}, {include:['src']}, {include:['src/*.js','src/*.jsx','src']}, {include:['src/**/*.d.ts','lib','src/*.js']},
+      {include:['src/*.d.ts','src/*.ts']}, {files:allowJs ? ['src/a.js','lib/a.js'] : ['src/a.tsx'], include:['src','lib']}, {files:['src/a.d.ts'], include:['src']}, {files:['src/e.cts','src/b.d.ts'], include:['src/**/*']},
+      {files:['src/e.mts'], include:['src']}, {files:['src/e.mts','src/e.cts','src/f.d.mts','src/e.d.cts']}, {files:['src/e.mts','src/a.ts'], include:['lib']}, {files:['src/e.d.mts'], include:['src','src/a.ts']}]) {
+      p.write('tsconfig.json', {compilerOptions:{lib:['es5'], types:[], jsx:'preserve', noEmit:true, allowJs}, ...config})
+      assert.deepEqual(projectInputs(p, tsb), projectInputs(p, tsc), JSON.stringify({allowJs, ...config}))
+    }
+  }
+})
+
+test('a project without outDir can be built again', t => {
+  const listed = project(t, {'tsconfig.json': {compilerOptions:{lib:['es5'], types:[], declaration:true}, files:['src/m.mts'], include:['src']}, 'src/m.mts':'export const m = 1;'})
+  for (const binary of [tsb, tsb, tsc]) listed.run(binary, ['-p','.'])
+  for (const options of [{declaration:true, declarationMap:true}, {allowJs:true}, {allowJs:true, declaration:true, incremental:true}, {composite:true}]) {
+    const p = project(t, {
+      'tsconfig.json': {compilerOptions:{lib:['es5'], types:[], module:'nodenext', jsx:'react-jsx', ...options}},
+      'src/a.ts':'import { b } from "./b.js"; export const a = b;', 'src/b.ts':'export const b = 1;', 'src/m.mts':'export const m = 1;'
+    })
+    const files = () => readdirSync(p.cwd, {recursive:true}).sort().map(name => statSync(join(p.cwd,name)).isFile() ? [name, p.read(name)] : name)
+    p.run(tsb, ['-p','.'])
+    const first = files()
+    p.run(tsc, ['-p','.','--noEmit'])
+    rmSync(join(p.cwd,'tsconfig.tsbuildinfo'), {force:true})
+    p.run(tsb, ['-p','.'])
+    assert.deepEqual(files(), first)
+    p.write('src/b.ts', 'export const b = "two";')
+    p.run(tsb, ['-p','.'])
+    assert.match(p.read('src/b.js'), /two/)
+    p.run(tsb, ['-b','.'])
+    p.run(tsb, ['-b','.'])
+    p.run(tsb, ['-b','.','--clean'])
+  }
+})
+
 test('an output that differs from an input only in case does not replace it', t => {
   const files = {'src/a.js':'export const a = 1;', 'src/é/B.js':'export const b = 1;', 'src/d.json':'{"d": 1}', 'src/c.ts':'export const c = 1;'}
   const p = project(t, {...files, 'tsconfig.json': ''})
