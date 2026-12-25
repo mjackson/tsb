@@ -70,7 +70,10 @@ priv struct MangleScan {
     keep_fname_starts: Set<u64> = Set.new()
     jsx_tag_starts: Set<u64> = Set.new()
     decl_scopes: Map<u64, u64> = Map.new()
-    param_default_refs: Vec<(u64, str)> = []
+    // Names whose bindings must not be renamed, with the scope that mentions them.
+    pinned_names: Vec<(u64, str)> = []
+    // Block-level functions in sloppy scripts, which Annex B.3.2 also hoists as `var`.
+    block_functions: Vec<(u64, str)> = []
 }
 
 priv fn build_scope_children(b: Bindings) -> Vec<Vec<u64>> {
@@ -111,32 +114,32 @@ priv fn record_decl_scope(mut scan: MangleScan, n: Node, scope: u64) {
     }
 }
 
-priv fn collect_param_default_idents(source: str, n: Node, fn_scope: u64, mut out: Vec<(u64, str)>) {
+priv fn collect_pinned_names(source: str, n: Node, fn_scope: u64, mut out: Vec<(u64, str)>) {
     if n.kind == .Identifier {
         let name = spelling(source, n)
         if !name.is_empty() { out.push((fn_scope, move name)) }
         return
     }
     if n.kind == .PropertyAccessExpression && !n.children.is_empty() {
-        collect_param_default_idents(source, n.children[0], fn_scope, mut out)
+        collect_pinned_names(source, n.children[0], fn_scope, mut out)
         return
     }
     if n.kind == .PropertyAssignment && n.children.len() >= 2 {
         if n.children[0].kind == .ComputedPropertyName {
-            collect_param_default_idents(source, n.children[0], fn_scope, mut out)
+            collect_pinned_names(source, n.children[0], fn_scope, mut out)
         }
-        collect_param_default_idents(source, n.children[1], fn_scope, mut out)
+        collect_pinned_names(source, n.children[1], fn_scope, mut out)
         return
     }
     for child in n.children {
-        collect_param_default_idents(source, child, fn_scope, mut out)
+        collect_pinned_names(source, child, fn_scope, mut out)
     }
 }
 
 priv fn scan_param_defaults(source: str, n: Node, fn_scope: u64, mut out: Vec<(u64, str)>) {
     if n.kind == .Parameter {
         if n.operator == .Equals && !n.children.is_empty() {
-            collect_param_default_idents(source, n.children[n.children.len() - 1], fn_scope, mut out)
+            collect_pinned_names(source, n.children[n.children.len() - 1], fn_scope, mut out)
         }
         let idx = name_index(n)
         if idx < n.children.len() && n.children[idx].kind is .ObjectBindingPattern | .ArrayBindingPattern {
@@ -152,14 +155,14 @@ priv fn scan_param_defaults(source: str, n: Node, fn_scope: u64, mut out: Vec<(u
     }
     if n.kind == .BindingElement {
         if n.operator == .Colon && !n.children.is_empty() && n.children[0].kind == .ComputedPropertyName {
-            collect_param_default_idents(source, n.children[0], fn_scope, mut out)
+            collect_pinned_names(source, n.children[0], fn_scope, mut out)
         }
         let idx = name_index(n)
         if idx < n.children.len() && n.children[idx].kind is .ObjectBindingPattern | .ArrayBindingPattern {
             scan_param_defaults(source, n.children[idx], fn_scope, mut out)
         }
         if idx + 1 < n.children.len() {
-            collect_param_default_idents(source, n.children[idx + 1], fn_scope, mut out)
+            collect_pinned_names(source, n.children[idx + 1], fn_scope, mut out)
         }
     }
 }
@@ -233,10 +236,21 @@ priv fn scan_mangle_ast(mut scan: MangleScan, source: str, b: Bindings, scope_ch
     }
 
     if n.kind == .Parameter {
-        scan_param_defaults(source, n, cur_scope, mut scan.param_default_refs)
+        scan_param_defaults(source, n, cur_scope, mut scan.pinned_names)
     }
 
-    if n.kind == .JsxOpeningElement && !n.children.is_empty() {
+    // In JavaScript `a < b > (c)` compares values, but it parses as a call with type
+    // arguments, so the value references inside are not recorded by the binder.
+    if n.kind == .TypeReference {
+        collect_pinned_names(source, n, cur_scope, mut scan.pinned_names)
+    }
+
+    if n.kind == .FunctionDeclaration && !b.module_file && cur_scope != 0 && b.scopes[cur_scope].owner.kind is .Block | .CaseBlock {
+        let idx = name_index(n)
+        if idx < n.children.len() { scan.block_functions.push((cur_scope, spelling(source, n.children[idx]))) }
+    }
+
+    if n.kind is .JsxOpeningElement | .JsxSelfClosingElement && !n.children.is_empty() {
         let tag: view Node = n.children[0]
         while tag.kind == .PropertyAccessExpression && !tag.children.is_empty() {
             tag = tag.children[0]
@@ -331,6 +345,16 @@ priv fn add_scope_path(b: Bindings, from_scope: u64, to_scope: u64, mut seen: Se
     }
 }
 
+/// The body block of a `catch` clause. It has its own scope, yet redeclaring the
+/// catch parameter there with `let`, `const`, or `class` is a syntax error.
+priv fn catch_body_scope(b: Bindings, scope_children: Vec<Vec<u64>>, sc: u64) -> Option<u64> {
+    if b.scopes[sc].owner.kind != .CatchClause { return .None }
+    for child in scope_children[sc] {
+        if b.scopes[child].owner.kind == .Block { return .Some(child) }
+    }
+    .None
+}
+
 priv fn block_name_along_path(b: Bindings, mut scope_blocked: Vec<Set<str>>, from_scope: u64, to_scope: u64, name: str) {
     let cur = from_scope
     let limit = b.scopes.len()
@@ -338,6 +362,27 @@ priv fn block_name_along_path(b: Bindings, mut scope_blocked: Vec<Set<str>>, fro
     while cur < limit && steps <= limit {
         scope_blocked[cur].insert(name.clone())
         if cur == to_scope || cur == 0 { break }
+        cur = b.scopes[cur].parent.to_u64()
+        steps += 1
+    }
+}
+
+/// Mark every binding of `name` from `from_scope` out to the file root as unsafe to rename.
+priv fn mark_name_unsafe(b: Bindings, mut unsafe_symbols: Set<u64>, from_scope: u64, name: str) {
+    let num_syms = b.symbols.len()
+    let limit = b.scopes.len()
+    let cur = from_scope
+    let steps: u64 = 0
+    while cur < limit && steps <= limit {
+        for raw_id in symbol_ids(b, b.scopes[cur].locals) {
+            let sid = raw_id.to_u64()
+            if sid < num_syms && b.symbols[sid].name == name { unsafe_symbols.insert(sid) }
+        }
+        let self_id = b.scopes[cur].self_symbol.to_u64()
+        if self_id != 0 && self_id < num_syms && b.symbols[self_id].name == name {
+            unsafe_symbols.insert(self_id)
+        }
+        if cur == 0 { break }
         cur = b.scopes[cur].parent.to_u64()
         steps += 1
     }
@@ -373,9 +418,6 @@ priv fn symbol_can_mangle(
     if (flags & forbidden_flags) != 0 { return false }
     if (flags & (VAR | BLOCK_VAR | FUNCTION | CLASS | ALIAS)) == 0 { return false }
     if sc == 0 && (scan.exported_names.contains(sym.name) || export_names.contains(sym.name)) { return false }
-    if !b.module_file && sc != 0 && (flags & FUNCTION) != 0 && b.scopes[sc].owner.kind is .Block | .CaseBlock {
-        return false
-    }
     if options.keep_fnames && (is_self || (flags & (FUNCTION | CLASS)) != 0) { return false }
     if sym.name.is_empty() || is_mangle_reserved(sym.name) || reserved_set.contains(sym.name) { return false }
     if jsx_tag_symbols.contains(sid) { return false }
@@ -429,6 +471,7 @@ priv fn seed_blocked_names(
     source: str,
     b: Bindings,
     scan: MangleScan,
+    scope_children: Vec<Vec<u64>>,
     symbol_owner: Vec<u64>,
     has_owner: Vec<bool>,
     mangleable: Vec<bool>,
@@ -444,11 +487,17 @@ priv fn seed_blocked_names(
         let name = b.symbols[sid].name
         if name.is_empty() { continue }
         scope_blocked[owner].insert(name.clone())
+        if catch_body_scope(b, scope_children, owner) is .Some(body) { scope_blocked[body].insert(name.clone()) }
         for d in declarations(b, b.symbols[sid]) {
             if scan.decl_scopes.lookup(d.name.start.to_u64()) is .Some(decl_sc) && decl_sc != owner {
                 block_name_along_path(b, mut scope_blocked, decl_sc, owner, name)
             }
         }
+    }
+
+    // Keep other bindings off the names Annex B.3.2 hoists out of blocks.
+    for entry in scan.block_functions {
+        block_name_along_path(b, mut scope_blocked, entry.0, 0, entry.1)
     }
 
     // Block unresolved free references (globals) and references to unmangled outer symbols.
@@ -534,26 +583,14 @@ priv fn compute_mangle_edits(source: str, root: Node, b: Bindings, options: Mang
     }
     // Exclude symbols whose names are referenced in parameter default initializers
     // along the function-to-root ancestor chain so parameter scope and body scope stay aligned.
-    for entry in scan.param_default_refs {
-        let fn_scope = entry.0
-        let ref_name = entry.1
-        let cur = fn_scope
-        let steps: u64 = 0
-        while cur < num_scopes && steps <= num_scopes {
-            for raw_id in symbol_ids(b, b.scopes[cur].locals) {
-                let sid = raw_id.to_u64()
-                if sid < num_syms && b.symbols[sid].name == ref_name {
-                    unsafe_symbols.insert(sid)
-                }
-            }
-            let self_id = b.scopes[cur].self_symbol.to_u64()
-            if self_id != 0 && self_id < num_syms && b.symbols[self_id].name == ref_name {
-                unsafe_symbols.insert(self_id)
-            }
-            if cur == 0 { break }
-            cur = b.scopes[cur].parent.to_u64()
-            steps += 1
-        }
+    // Type arguments are pinned the same way (see scan_mangle_ast).
+    for entry in scan.pinned_names {
+        mark_name_unsafe(b, mut unsafe_symbols, entry.0, entry.1)
+    }
+    // References outside the block see the hoisted `var`, not the symbol the binder
+    // resolved them to, so every binding of that name has to keep it.
+    for entry in scan.block_functions {
+        mark_name_unsafe(b, mut unsafe_symbols, entry.0, entry.1)
     }
 
     let mangleable: Vec<bool> = Vec.with_capacity(num_syms)
@@ -569,7 +606,7 @@ priv fn compute_mangle_edits(source: str, root: Node, b: Bindings, options: Mang
     }
     if candidates.is_empty() { return [] }
 
-    let scope_blocked = seed_blocked_names(source, b, scan, symbol_owner, has_owner, mangleable)
+    let scope_blocked = seed_blocked_names(source, b, scan, scope_children, symbol_owner, has_owner, mangleable)
 
     // Collect reference counts and live scope sets for each mangleable symbol.
     let ref_counts: Vec<u64> = Vec.with_capacity(num_syms)
@@ -583,6 +620,9 @@ priv fn compute_mangle_edits(source: str, root: Node, b: Bindings, options: Mang
     for sid in candidates {
         let owner = symbol_owner[sid]
         if live_seen[sid].insert(owner) { live_scopes[sid].push(owner) }
+        if catch_body_scope(b, scope_children, owner) is .Some(body) && live_seen[sid].insert(body) {
+            live_scopes[sid].push(body)
+        }
         let decls = declarations(b, b.symbols[sid])
         ref_counts[sid] += decls.len()
         for d in decls {
@@ -671,7 +711,10 @@ priv fn emit_mangle_edits(
         if !seen_starts.insert(start) { continue }
         let raw = source[start..end]
         if raw == new_name { continue }
-        let replacement = if scan.shorthand_obj_prop.contains(start) {
+        let replacement = if scan.shorthand_obj_prop.contains(start) && b.symbols[sid].name == "__proto__" {
+            // `__proto__: value` sets the prototype; the shorthand defines a property.
+            "[\"__proto__\"]:$new_name"
+        } else if scan.shorthand_obj_prop.contains(start) {
             "$raw:$new_name"
         } else {
             new_name.clone()

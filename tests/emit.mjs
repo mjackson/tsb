@@ -463,6 +463,36 @@ console.log(JSON.stringify(Registry.items));`,
       },
       entry: 'main.js',
     },
+    {
+      name: 'minify-scope-and-asi-hazards',
+      options: { target: 'es2022', module: 'esnext', allowJs: true, checkJs: false },
+      pkg: { type: 'module' },
+      files: {
+        'main.js': `const log = []
+function freshCatch() { try { throw 1 } catch (error) { let result = 2; return result } }
+log.push(freshCatch())
+function ownProto(__proto__) { return Object.keys({ __proto__ }).length }
+log.push(ownProto([]))
+var outer = 5
+function tdz() { return read(); function read() { return outer } let outer = 1 }
+try { log.push(tdz()) } catch (error) { log.push(error.name) }
+let kept = 5
+1 - 2
+log.push(kept)
+let calls = 0, fn = () => { calls++; return () => () => 0 }
+if (kept) fn
+if (true) (log.push('statement'))
+log.push(calls)
+class Fields { static
+  first = 1
+  static
+  get
+  second() { return 2 } }
+log.push(Fields.first, Fields.second)
+console.log(JSON.stringify(log))`,
+      },
+      entry: 'main.js',
+    },
   ]
 
   let runtimePassed = 0
