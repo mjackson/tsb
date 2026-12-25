@@ -2577,3 +2577,48 @@ test('decorator metadata names only types that exist at runtime', t => {
   p.run(tsb, ['-p', 'tsb-esnext-es2022.json'])
   assert.doesNotMatch(p.read('tsb-esnext-es2022/interface.js'), /types\.js/)
 })
+
+test('loops with using in their head dispose like tsc on targets without it', t => {
+  const p = project(t, {
+    'src/a.ts': `export {};
+const log: string[] = [];
+const r = (n: string) => (log.push("+" + n), { n, [Symbol.dispose]() { log.push("-" + n) } });
+const ar = (n: string) => ({ n, async [Symbol.asyncDispose]() { await 0; log.push("--" + n) } });
+function nest(k: boolean) {
+  if (k) for (using a of [r("a"), r("b")]) for (using b of [r(a.n + "x")]) log.push(b.n)
+  else for (using c = r("c"); ;) for (using d = r("d"), e = r("e") as typeof d; ;) return log.push(c.n + d.n + e!.n)
+}
+function noInit() { try { for (using s of [r("t"), r("u")]) throw new Error("x" + s.n) } catch (e) { log.push(String(e)) } }
+function closures() { const fs: (() => string)[] = []; for (using s of [r("v"), r("w")]) fs.push(() => s.n); log.push(fs.map(f => f()).join()) }
+function* gen() { for (using g of [r("g1"), r("g2")]) yield g.n }
+async function a() { for (await using x of [ar("x"), ar("y")]) if (x.n === "x") continue; else log.push(x.n); for (await using z = ar("z"); ;) break }
+nest(true); nest(false); noInit(); closures(); for (const g of gen()) { log.push(g); break } await a();
+console.log(log.join(" "));
+`,
+    // tsc prints invalid JavaScript for these.
+    'src/labels.ts': `export {};
+const log: string[] = [];
+const r = (n: string) => (log.push("+" + n), { n, [Symbol.dispose]() { log.push("-" + n) } });
+function labels() {
+  let i = 0
+  one: two: for (using a = r("L"); i < 3; i++) { if (i === 1) continue one; if (i === 2) break two; log.push("i" + i) }
+  out: for (using q of [r("m"), r("n")]) { for (;;) { if (q.n === "m") continue out; break out } }
+}
+function shadow() { for (using s of [r("s")]) { const s = 1; log.push("s" + s) } }
+labels(); shadow(); console.log(log.join(" "));
+`,
+    'package.json': { type: 'module' }
+  })
+  for (const target of ['es2020', 'es2022']) {
+    const outputs = [tsc, tsb].map(binary => {
+      const out = `${binary === tsc ? 'tsc' : 'tsb'}-${target}`
+      p.write(`${out}.json`, { compilerOptions: { target, module: 'esnext', moduleResolution: 'bundler', strict: true,
+        lib: ['esnext', 'dom'], types: [], skipLibCheck: true, rootDir: 'src', outDir: out }, include: ['src'] })
+      p.run(binary, ['-p', `${out}.json`])
+      assert.ok(binary === tsc || !/\busing\b/.test(p.read(`${out}/a.js`) + p.read(`${out}/labels.js`)))
+      return p.run(process.execPath, [`${out}/a.js`]).stdout
+    })
+    assert.equal(outputs[1], outputs[0], target)
+    assert.equal(p.run(process.execPath, [`tsb-${target}/labels.js`]).stdout, '+L i0 -L +m +n -m -n +s s1 -s\n')
+  }
+})
