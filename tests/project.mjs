@@ -23,9 +23,9 @@ function project(t, files) {
     writeFileSync(join(cwd, name), typeof text === 'string' ? text : JSON.stringify(text))
   }
   for (const [name, text] of Object.entries(files)) write(name, text)
-  function run(binary, args, status = 0) {
+  function run(binary, args, status = 0, env = {}) {
     const r = spawnSync(binary, args, { cwd, timeout: 20000, encoding: 'utf8',
-      env: { ...process.env, TSB_LIB_DIR: libs } })
+      env: { ...process.env, TSB_LIB_DIR: libs, ...env } })
     assert.ifError(r.error)
     assert.equal(r.status, status, [binary, ...args, r.stderr, r.stdout].join(' '))
     return r
@@ -1059,6 +1059,34 @@ async function withWatcher(p, args, check) {
     await closed
   }
 }
+
+test('every run reports the same errors whatever the number of worker threads', t => {
+  // An error in copy.ts could once name different types, depending on whether
+  // the worker had already checked use.ts. The groups give workers many ways to
+  // share out the files, and the longest files are checked first.
+  const files = {
+    'tsconfig.json': { compilerOptions: { strict: true, target: 'es2022', module: 'esnext', moduleResolution: 'bundler', noEmit: true, types: [] }, include: ['src'] },
+  }
+  for (let i = 10; i < 40; i++) {
+    files[`src/${i}/config.ts`] = `import type { Issue } from './types'
+      export interface Config<in T extends Issue<unknown>> { readonly flag${i}?: boolean | undefined }`
+    files[`src/${i}/types.ts`] = `import type { Config } from './config'
+      export interface Issue<out T> extends Config<Issue<T>> {}
+      export interface Data<I extends Issue<unknown>> { issues: [I, ...I[]] }`
+    files[`src/${i}/copy.ts`] = `import type { Issue, Data } from './types'
+      export function clone<I extends Issue<unknown>>(d: Data<I>): Data<I> { return { issues: d.issues.map(i => ({ ...i })) } } // ${'x'.repeat(4000)}`
+    files[`src/${i}/use.ts`] = `import type { Issue } from './types'
+      export function use(): void { const issue: Issue<unknown> = {} } // ${'x'.repeat(4100)}`
+  }
+  const p = project(t, files)
+  const errors = threads => p.run(tsb, ['-p', '.', '--pretty', 'false'], 2, threads && { BLOOD_THREADS: threads })
+    .stderr.split('\n').filter(line => line.includes(': error TS'))
+  const single = errors('1')
+  assert.equal(single.length, 30)
+  for (const threads of ['2', '3', '8', undefined]) {
+    for (let run = 0; run < 5; run++) assert.deepEqual(errors(threads), single, `${threads ?? 'default'} threads, run ${run}`)
+  }
+})
 
 test('watch mode recovers after edits, missing dependencies, new roots and config errors', {timeout:45000}, async t => {
   const base = {compilerOptions:{lib:['es5'],strict:true,rootDir:'.',outDir:'dist',noEmitOnError:true}}
