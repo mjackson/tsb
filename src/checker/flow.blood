@@ -153,6 +153,52 @@ priv fn restore_values(mut c: Checker, mark: u64)
     c.flow_depth -= 1
 }
 
+// Undo narrowing and assignments since a mark, but keep the types published
+// for declarations which were first resolved after it.
+priv fn undo_flow_values(mut c: Checker, mark: u64)
+    requires c.flow_depth > 0
+    requires mark <= c.changes.len() {
+    let published: Vec<ValueChange> = []
+    while c.changes.len() > mark {
+        let change = c.changes.pop() ?? { break }
+        let decl = decl_at(c, change.symbol)
+        let narrowable = (decl.flags & (FUNCTION | CLASS | ENUM | CONST_ENUM | MODULE)) == 0
+        if decl.property_slot || (narrowable && (change.before ?? BAD) != BAD) {
+            set_value_slot(mut c, change.symbol, change.before)
+        } else { published.push(change) }
+    }
+    c.flow_depth -= 1
+    if c.flow_depth == 0 { return }
+    while !published.is_empty() { c.changes.push(published.pop() ?? { break }) }
+}
+
+// The values which an exception can carry out of a try or catch block.
+priv struct ThrownWrites {
+    values: Map<u64,u64> = Map.new()
+    // Symbols written by a nested try statement which handled its own
+    // exceptions. Their values can escape with the next write.
+    pending: Vec<u64> = []
+}
+
+priv fn record_write(mut c: Checker, symbol: u64, ty: u64) {
+    if symbol == 0 || c.thrown.is_empty() { return }
+    let top = c.thrown.len() - 1
+    let prior = c.thrown[top].values.lookup(symbol)
+    let joined = if prior is .Some(old) { join_value(mut c, symbol, old, ty) } else { ty }
+    c.thrown[top].values.insert(symbol, joined)
+}
+
+// Assign to a variable or property slot. Unlike narrowing, the new value also
+// reaches the catch or finally block of an enclosing try statement.
+priv fn assign_value(mut c: Checker, symbol: u64, ty: u64) {
+    if !c.thrown.is_empty() {
+        let pending = std.mem.take(mut c.thrown[c.thrown.len() - 1].pending)
+        for sym in pending { record_write(mut c, sym, value_at(c, sym) ?? BAD) }
+        record_write(mut c, symbol, ty)
+    }
+    set_value(mut c, symbol, ty)
+}
+
 priv const THIS_RECEIVER: u64 = 18446744073709551615
 
 priv fn receiver_type(c: Checker, owner_sym: u64) -> u64 {
@@ -236,7 +282,7 @@ priv fn current_access_type(mut c: Checker, expr: Node) -> Option<(u64, u64)> {
 priv fn invalidate_access_slot(mut c: Checker, expr: Node) {
     if c.property_slots.is_empty() { return }
     let .Some(key) = access_slot_key(c, expr) else { return }
-    if c.property_slots.lookup(key) is .Some(slot) { set_value(mut c, slot, BAD) }
+    if c.property_slots.lookup(key) is .Some(slot) { assign_value(mut c, slot, BAD) }
 }
 
 priv fn branch_value_changes(c: Checker, start_mark: u64, body_mark: u64) -> (Map<u64,u64>, Vec<u64>) {
@@ -255,15 +301,30 @@ priv fn branch_value_changes(c: Checker, start_mark: u64, body_mark: u64) -> (Ma
 priv fn merge_branch_symbol(mut c: Checker, sym: u64, yes_vals: Map<u64,u64>, no_vals: Map<u64,u64>) {
     let left = yes_vals.lookup(sym) ?? value_at(c, sym) ?? BAD
     let right = no_vals.lookup(sym) ?? value_at(c, sym) ?? BAD
-    if decl_at(c, sym).property_slot && (left == BAD || right == BAD) {
-        set_value(mut c, sym, BAD)
-        return
+    set_value(mut c, sym, join_value(mut c, sym, left, right))
+}
+
+// An unknown property slot means its declared type. Any other missing value
+// belongs to a declaration that only one path has reached.
+priv fn join_value(mut c: Checker, sym: u64, left: u64, right: u64) -> u64 {
+    if left == right { return left }
+    if left == BAD || right == BAD {
+        if decl_at(c, sym).property_slot { return BAD }
+        return if left == BAD { right } else { left }
     }
-    let merged = if left == right { left }
-        else if left == NEVER { right }
-        else if right == NEVER { left }
-        else { union_of(mut c, [left, right]) }
-    set_value(mut c, sym, merged)
+    if left == NEVER || covers(c, right, left) { return right }
+    if right == NEVER || covers(c, left, right) { return left }
+    union_of(mut c, [left, right])
+}
+
+// Joining a union with some of its own members keeps its alias.
+priv fn covers(c: Checker, whole: u64, part: u64) -> bool {
+    let w = underlying(c, whole)
+    if type_at(c, w).form != .Union { return false }
+    let p = underlying(c, part)
+    if type_at(c, p).form != .Union { return type_at(c, w).parts.contains(part) }
+    for member in type_at(c, p).parts { if !type_at(c, w).parts.contains(member) { return false } }
+    true
 }
 
 priv fn join_branch_values(mut c: Checker, yes_vals: Map<u64,u64>, yes_touched: Vec<u64>,
@@ -435,9 +496,9 @@ priv fn apply_tracked_values(mut c: Checker, tracked: Vec<u64>, vals: Map<u64,u6
 
 priv fn loop_back_edge(mut c: Checker, body: Node, fall_vals: Map<u64,u64>, loop_state: LoopFlow,
     tracked: Vec<u64>) -> Map<u64,u64> {
-    if !branches_out(body) && loop_state.has_continue {
+    if !branches_out(c, body) && loop_state.has_continue {
         merge_tracked_maps(mut c, fall_vals, loop_state.continue_values, tracked)
-    } else if !branches_out(body) { fall_vals }
+    } else if !branches_out(c, body) { fall_vals }
     else if loop_state.has_continue { loop_state.continue_values }
     else { Map.new() }
 }
@@ -545,7 +606,7 @@ priv fn check_while(mut c: Checker, n: Node) {
         c.loop_depth += 1
         check_statement_type(mut c, body)
         c.loop_depth -= 1
-        let fall_vals = if !branches_out(body) { snapshot_tracked(c, tracked) } else { Map.new() }
+        let fall_vals = if !branches_out(c, body) { snapshot_tracked(c, tracked) } else { Map.new() }
         restore_values(mut c, bm)
         let loop_state = c.loops.pop() ?? LoopFlow {}
         let back_edge = loop_back_edge(mut c, body, fall_vals, loop_state, tracked)
@@ -586,7 +647,7 @@ priv fn check_do(mut c: Checker, n: Node) {
         c.loop_depth += 1
         check_statement_type(mut c, body)
         c.loop_depth -= 1
-        let body_exits = branches_out(body)
+        let body_exits = branches_out(c, body)
         let body_vals = if !body_exits { snapshot_tracked(c, tracked) } else { Map.new() }
         let loop_state = c.loops.pop() ?? LoopFlow {}
         let to_cond = loop_back_edge(mut c, body, body_vals, loop_state, tracked)
@@ -692,11 +753,11 @@ priv fn check_for(mut c: Checker, n: Node) {
         c.loop_depth += 1
         check_statement_type(mut c, body)
         c.loop_depth -= 1
-        let fall_vals = if !branches_out(body) { snapshot_tracked(c, tracked) } else { Map.new() }
+        let fall_vals = if !branches_out(c, body) { snapshot_tracked(c, tracked) } else { Map.new() }
         if has_cond { restore_values(mut c, bm) }
         let loop_state = c.loops.pop() ?? LoopFlow {}
         let back_edge = loop_back_edge(mut c, body, fall_vals, loop_state, tracked)
-        if incr_idx >= 0 && (!branches_out(body) || loop_state.has_continue) {
+        if incr_idx >= 0 && (!branches_out(c, body) || loop_state.has_continue) {
             let im = mark_values(mut c)
             apply_tracked_values(mut c, tracked, back_edge)
             discard_expression(mut c, n.children[incr_idx.to_u64()])
@@ -718,6 +779,111 @@ priv fn check_for(mut c: Checker, n: Node) {
     }
     let cond_is_true = cond_idx < 0 || n.children[cond_idx.to_u64()].kind == .TrueKeyword
     apply_loop_exit_values(mut c, tracked, cond_is_true, fp.cond_false, fp.final_break, fp.has_break)
+}
+
+// The outcome of one block of a try statement.
+priv struct BlockExit {
+    reachable: bool
+    values: Map<u64,u64>
+    unassigned: Set<u64>
+    writes: ThrownWrites
+}
+
+// Check one block of a try statement with some values replaced on entry, then
+// return to the state before the statement.
+priv fn check_try_part(mut c: Checker, part: Node, entry: Map<u64,u64>) -> BlockExit {
+    let before = c.unassigned.clone()
+    let mark = mark_values(mut c)
+    apply_values(mut c, entry)
+    c.thrown.push(ThrownWrites {})
+    if part.kind == .CatchClause { check_catch(mut c, part) } else { check_block(mut c, part) }
+    let writes = c.thrown.pop() ?? ThrownWrites {}
+    for sym in writes.values.keys_view() { c.truthy.remove(sym) }
+    let body: view Node = if part.kind == .CatchClause { part.children[part.children.len() - 1] } else { part }
+    let reachable = !branches_out(c, body)
+    let (values, _) = branch_value_changes(c, mark, mark)
+    let unassigned = std.mem.replace(mut c.unassigned, move before)
+    undo_flow_values(mut c, mark)
+    BlockExit { reachable, values: move values, unassigned: move unassigned, writes: move writes }
+}
+
+priv fn apply_values(mut c: Checker, vals: Map<u64,u64>) {
+    for sym in vals.keys_view() { set_value(mut c, sym, vals.lookup(sym) ?? BAD) }
+}
+
+// Extend one path with the alternatives of another. A symbol missing from
+// either path still has its current value there.
+priv fn join_paths(mut c: Checker, mut into: Map<u64,u64>, other: Map<u64,u64>) {
+    let symbols: Vec<u64> = [sym for sym in into.keys_view()]
+    for sym in other.keys_view() { if !into.contains(sym) { symbols.push(sym) } }
+    for sym in symbols {
+        let current = value_at(c, sym) ?? BAD
+        into.insert(sym, join_value(mut c, sym, into.lookup(sym) ?? current, other.lookup(sym) ?? current))
+    }
+}
+
+// Any point of a try block may throw, so its catch block starts from the state
+// before the statement joined with each value written in the try block. The
+// finally block also sees the writes of the catch block, but code after the
+// statement only continues from blocks that completed normally.
+priv fn check_try(mut c: Checker, n: Node) {
+    let thrown: Map<u64,u64> = Map.new()
+    let normal: Map<u64,u64> = Map.new()
+    let normal_unassigned = c.unassigned.clone()
+    let completed = false
+    let finally_block: Option<view Node> = .None
+    for i in 0..n.children.len() {
+        let part: view Node = n.children[i]
+        if i > 0 && part.kind == .Block { finally_block = .Some(part); break }
+        if !(part.kind is .Block | .CatchClause) { continue }
+        let done = check_try_part(mut c, part, thrown)
+        join_paths(mut c, mut thrown, done.writes.values)
+        if !done.reachable { continue }
+        if completed {
+            join_paths(mut c, mut normal, done.values)
+            normal_unassigned = Set.union(move normal_unassigned, move done.unassigned)
+        } else {
+            normal = move done.values
+            normal_unassigned = move done.unassigned
+            completed = true
+        }
+    }
+    if finally_block is .Some(part) {
+        check_finally(mut c, part, move thrown, mut normal, mut normal_unassigned)
+    } else if !c.thrown.is_empty() {
+        let top = c.thrown.len() - 1
+        for sym in thrown.keys_view() { c.thrown[top].pending.push(sym) }
+    }
+    apply_values(mut c, normal)
+    c.unassigned = move normal_unassigned
+}
+
+priv fn check_finally(mut c: Checker, part: Node, move entry: Map<u64,u64>, mut normal: Map<u64,u64>, mut unassigned: Set<u64>) {
+    join_paths(mut c, mut entry, normal)
+    let done = check_try_part(mut c, part, entry)
+    for sym in entry.keys_view() { record_write(mut c, sym, done.values.lookup(sym) ?? entry.lookup(sym) ?? BAD) }
+    for sym in done.writes.values.keys_view() { record_write(mut c, sym, done.writes.values.lookup(sym) ?? BAD) }
+    let assigned = Set.difference(c.unassigned.clone(), done.unassigned.clone())
+    unassigned = Set.difference(std.mem.take(mut unassigned), assigned)
+    // The state after the statement excludes exceptional entries. Only a
+    // finally block which changes one of those values depends on them.
+    let touched: Vec<u64> = [sym for sym in done.values.keys_view()]
+    for sym in done.writes.values.keys_view() { if !done.values.contains(sym) { touched.push(sym) } }
+    let depends = false
+    for sym in touched {
+        let start = value_at(c, sym) ?? BAD
+        let after = done.values.lookup(sym) ?? start
+        if after == (entry.lookup(sym) ?? start) && !done.writes.values.contains(sym) { continue }
+        if (entry.lookup(sym) ?? start) != (normal.lookup(sym) ?? start) { depends = true; break }
+        normal.insert(sym, after)
+    }
+    if !depends { return }
+    let errors = c.errors.len()
+    let observations = c.observations.len()
+    let again = check_try_part(mut c, part, normal)
+    truncate_errors(mut c, errors)
+    while c.observations.len() > observations { let _ = c.observations.pop() ?? { break } }
+    normal = move again.values
 }
 
 priv fn property_slot(mut c: Checker, symbol: u64, move name: str) -> u64 {
@@ -751,7 +917,7 @@ priv fn optional_write(mut c: Checker, lhs: Node, value: u64, deleted: bool) -> 
     let slot = property_slot(mut c,symbol,move name)
     let known = if value == UNDEFINED { UNDEFINED }
         else if accepts(c,field.ty,value) { narrow_by_assignment(mut c,field.ty,value) } else { BAD }
-    set_value(mut c,slot,known)
+    assign_value(mut c,slot,known)
     if !deleted && c.options.exact_optional && contains_undefined(c,value) && !accepts(c,field.ty,UNDEFINED) {
         let from = type_name(c,value)
         let to = type_name(c,field.ty)
@@ -767,5 +933,5 @@ priv fn invalidate_properties(mut c: Checker, symbol: u64) {
     for key in c.property_slots.keys_view() {
         if key.0 == symbol && c.property_slots.lookup(key) is .Some(slot) { slots.push(slot) }
     }
-    for slot in slots { set_value(mut c,slot,BAD) }
+    for slot in slots { assign_value(mut c,slot,BAD) }
 }
