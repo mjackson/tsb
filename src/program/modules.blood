@@ -503,18 +503,22 @@ priv fn type_only_declaration(decls: [DeclarationInfo], links: ModuleLinks, alia
     .No
 }
 
-// Whether an alias leads to something with a value meaning. Type-only
+// Whether an alias leads to something with one of these meanings. Type-only
 // declarations on the way are ignored. An alias that cannot be resolved may
-// have any meaning, and a module object is a value. VALUES also covers const
-// enums and namespaces that only hold them, which may have no runtime value.
-priv fn alias_has_value(decls: [DeclarationInfo], links: ModuleLinks, alias: u64) -> bool {
+// have any meaning. VALUES also covers const enums and namespaces that only
+// hold them, which may have no runtime value.
+priv fn alias_has_meaning(tables: Vec<ModuleTable>, decls: [DeclarationInfo], links: ModuleLinks, alias: u64, meaning: u64) -> bool {
     let current = alias
     let visited: Set<u64> = Set.new()
     while visited.insert(current) {
-        if current == 0 || current >= decls.len() || (decls[current].flags & VALUES) != 0 { return true }
+        if current == 0 || current >= decls.len() || (decls[current].flags & meaning) != 0 { return true }
         if links.entities.lookup(current) is .Some(target) {
             current = target
             continue
+        }
+        // A module object is not a type, unless the module assigns its exports.
+        if links.namespaces.lookup(current) is .Some(file) && !tables[file].exports.contains("export=") {
+            return (meaning & (MODULE | NAMESPACE)) != 0
         }
         let edge = links.aliases.lookup(current) ?? links.module_edges.lookup(current) ?? { return (decls[current].flags & ALIAS) != 0 }
         current = edge.symbol
@@ -1042,20 +1046,48 @@ priv fn check_type_only_module_syntax(
     }
 }
 
-priv fn index_alias_references(file: SourceFile, decls: [DeclarationInfo], aliases: Map<u64,AliasTarget>, links: ModuleLinks, mut state: FileState) {
+// A name lookup passes over an alias whose target lacks the meaning. Returns
+// the file's own symbol that the reference finds instead, or 0 for a global.
+priv fn visible_symbol(file: SourceFile, tables: Vec<ModuleTable>, decls: [DeclarationInfo], links: ModuleLinks, state: FileState, r: Reference, meaning: u64) -> u64 {
     let b = file.bindings
-    if aliases.is_empty() && links.module_edges.is_empty() { return }
-    if !b.module_file && !b.javascript && !has_child(file.tree.root, .ImportEqualsDeclaration) && ambient_blocks(file).is_empty() { return }
+    let symbol = r.symbol.to_u64()
+    let scope = r.scope.to_u64()
+    while symbol != 0 && (b.symbols[symbol].flags.to_u64() & ALIAS) != 0 &&
+        !alias_has_meaning(tables, decls, links, state.ids[symbol].to_u64(), meaning) {
+        let (next, found_in) = resolve_past(b, scope, identifier(file.text, r.span.start.to_u64()).0, meaning, symbol)
+        symbol = next
+        scope = found_in
+    }
+    symbol
+}
+
+priv fn index_alias_references(file: SourceFile, tables: Vec<ModuleTable>, decls: [DeclarationInfo], globals: Map<str,GlobalBinding>, aliases: Map<u64,AliasTarget>,
+    links: ModuleLinks, mut state: FileState) {
+    let b = file.bindings
+    if file.library || (aliases.is_empty() && links.module_edges.is_empty() && links.entities.is_empty()) { return }
     let namespace_roots = import_equals_roots(file.tree.root)
     for r in b.references {
         let sym_id = r.symbol.to_u64()
         if sym_id == 0 || (b.symbols[sym_id].flags.to_u64() & ALIAS) == 0 { continue }
-        let id = state.ids[sym_id].to_u64()
         let start = r.span.start.to_u64()
         let meaning = if namespace_roots.contains(start) { NAMESPACE_MEANING } else { r.meaning.to_u64() }
+        let visible = visible_symbol(file, tables, decls, links, state, r, meaning)
+        if visible != sym_id {
+            let found = if visible != 0 { state.ids[visible].to_u64() }
+                else if globals.lookup(identifier(file.text, start).0) is .Some(binding) { apply_resolved_binding(decls, binding, meaning, start, false, mut state) }
+                else { 0 }
+            // When nothing else has the name, the error is about the alias.
+            if found != 0 {
+                state.passed_aliases.insert(start, visible)
+                index_position(mut state.symbols, start, found)
+                sym_id = visible
+                if sym_id == 0 { continue }
+            }
+        }
+        let id = state.ids[sym_id].to_u64()
         if (decls[id].flags & meaning) != 0 || !(aliases.contains(id) || links.module_edges.contains(id)) { continue }
         // An alias of a pure type is not type-only: a value lookup passes over it.
-        let type_only: TypeOnly = if alias_has_value(decls, links, id) { type_only_declaration(decls, links, id) } else { .No }
+        let type_only: TypeOnly = if alias_has_meaning(tables, decls, links, id, VALUES) { type_only_declaration(decls, links, id) } else { .No }
         state.imports.insert(start, type_only)
         let symbol = alias_symbol(decls, aliases, id, meaning)
         if symbol != 0 { index_position(mut state.symbols, start, symbol) }
@@ -1067,6 +1099,7 @@ priv fn finish_file_module_links(
     tables: Vec<ModuleTable>,
     i: u64,
     decls: [DeclarationInfo],
+    globals: Map<str,GlobalBinding>,
     options: CheckOptions,
     aliases: Map<u64,AliasTarget>,
     links: ModuleLinks,
@@ -1085,7 +1118,7 @@ priv fn finish_file_module_links(
             }
         }
     }
-    index_alias_references(file, decls, aliases, links, mut state)
+    index_alias_references(file, tables, decls, globals, aliases, links, mut state)
 }
 
 priv fn index_module_namespaces(mut c: Checker, program: Program, mut states: Vec<FileState>) {
@@ -1251,6 +1284,7 @@ priv fn link_modules_parallel(mut c: Checker, program: Program, mut states: Vec<
     }
     let (order, links, aliases, cycles) = resolve_module_links(mut c, program, mut tables, mut states)
     let decls = c.declarations.view_of()
+    let globals = c.globals
     let opts = c.options
     let files = program.files.view_of()
     let chunk = std.num.max(n / 12, 16)
@@ -1258,7 +1292,7 @@ priv fn link_modules_parallel(mut c: Checker, program: Program, mut states: Vec<
         let base = chunk_idx * chunk
         for k in 0..slice.len() {
             let i = base + k
-            finish_file_module_links(files[i], tables, i, decls, opts, aliases, links, cycles, mut slice[k])
+            finish_file_module_links(files[i], tables, i, decls, globals, opts, aliases, links, cycles, mut slice[k])
         }
     }
     move order
@@ -1272,7 +1306,7 @@ priv fn link_modules(mut c: Checker, program: Program, mut states: Vec<FileState
     let (order, links, aliases, cycles) = resolve_module_links(mut c, program, mut tables, mut states)
     let decls = c.declarations.view_of()
     for i in 0..n {
-        finish_file_module_links(program.files[i], tables, i, decls, c.options, aliases, links, cycles, mut states[i])
+        finish_file_module_links(program.files[i], tables, i, decls, c.globals, c.options, aliases, links, cycles, mut states[i])
     }
     move order
 }
