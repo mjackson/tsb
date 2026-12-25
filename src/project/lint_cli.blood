@@ -1,0 +1,366 @@
+namespace tsb
+
+priv struct LintCliArgs {
+    lint_options: LintOptions = default_lint_options()
+    project: str = ""
+    files: Vec<str> = []
+    fix: bool = false
+    format: str = ""
+    pretty: Option<bool> = .None
+    library_dir: str = ""
+    libs: Vec<str> = []
+    no_lib: bool = false
+    skip_lib_check: bool = false
+    help: bool = false
+    error: str = ""
+}
+
+priv fn print_lint_help() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let text = "Usage:\n"
+    text.push("  tsb lint [options] [files...]\n\n")
+    text.push("Options:\n")
+    text.push("  --fix                          Apply safe autofixes to files on disk\n")
+    text.push("  --format <fmt>                 Output format: pretty, compact, json, sarif\n")
+    text.push("  --diagnosticsFormat <fmt>      Alias for --format\n")
+    text.push("  --pretty [true|false]          Enable or disable ANSI color in pretty output\n")
+    text.push("  --rule <name>=<off|warn|error> Override severity for a lint rule (repeatable)\n")
+    text.push("  -p, --project <path>           Lint project defined by tsconfig.json at path\n")
+    text.push("  --lib <names>                  Comma-separated standard library names\n")
+    text.push("  --libDir <dir>                 Directory containing standard library .d.ts files\n")
+    text.push("  --noLib                        Disable loading default standard libraries\n")
+    text.push("  --skipLibCheck                 Skip type checking of declaration files\n")
+    text.push("  -h, --help                     Print this help message\n\n")
+    text.push("Rules:\n")
+    let defaults = default_lint_options()
+    for rule in all_lint_rules() {
+        let sev = lint_severity_name(lint_rule_severity(defaults, rule))
+        text.push("  ${lint_rule_name(rule)} (default: $sev)\n")
+    }
+    std.sys.Stdio.write_out(text)?
+    0
+}
+
+priv fn apply_rule_override(mut options: LintOptions, spec: str) -> str {
+    let eq = match try spec.find("=") {
+        .Ok(pos) => pos,
+        .Err(_) => return "Invalid --rule value '$spec'. Expected '<rule>=off|warn|error'.",
+    }
+    let name = spec[0..eq].trim()
+    let sev_raw = spec[eq + 1..spec.len()].trim()
+    let .Some(rule) = parse_lint_rule(name) else {
+        return "Unknown lint rule '$name'."
+    }
+    let .Some(sev) = parse_lint_severity(sev_raw) else {
+        return "Unknown lint severity '$sev_raw' for rule '$name'. Expected 'off', 'warn', or 'error'."
+    }
+    set_lint_rule_severity(mut options, rule, sev)
+    ""
+}
+
+priv fn parse_lint_cli_args(args: Vec<str>) -> LintCliArgs {
+    let parsed = LintCliArgs {}
+    let i: u64 = 1
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "-h" || arg == "--help" {
+            parsed.help = true
+            return move parsed
+        }
+        if arg == "--fix" {
+            parsed.fix = true
+            i += 1
+            continue
+        }
+        if arg == "--noLib" {
+            parsed.no_lib = true
+            i += 1
+            continue
+        }
+        if arg == "--skipLibCheck" {
+            parsed.skip_lib_check = true
+            i += 1
+            continue
+        }
+        if arg == "--pretty" || arg == "--pretty=false" {
+            parsed.pretty = .Some(arg == "--pretty")
+            i += 1
+            continue
+        }
+        if arg.starts_with("--rule=") {
+            let err = apply_rule_override(mut parsed.lint_options, arg["--rule=".len()..arg.len()])
+            if !err.is_empty() { parsed.error = move err; return move parsed }
+            i += 1
+            continue
+        }
+        if arg == "--rule" {
+            if i + 1 >= args.len() {
+                parsed.error = "Expected '<rule>=off|warn|error' after '--rule'."
+                return move parsed
+            }
+            let err = apply_rule_override(mut parsed.lint_options, args[i + 1])
+            if !err.is_empty() { parsed.error = move err; return move parsed }
+            i += 2
+            continue
+        }
+        if arg == "--format" || arg == "--diagnosticsFormat" {
+            if i + 1 >= args.len() {
+                parsed.error = "Expected format after '$arg'."
+                return move parsed
+            }
+            let fmt = case_text(.Lowercase, args[i + 1])
+            if !valid_diagnostics_format(fmt) {
+                parsed.error = "Unknown diagnostics format '${args[i + 1]}'. Expected 'pretty', 'compact', 'json', or 'sarif'."
+                return move parsed
+            }
+            parsed.format = move fmt
+            i += 2
+            continue
+        }
+        if arg == "-p" || arg == "--project" {
+            if i + 1 >= args.len() || !parsed.project.is_empty() {
+                parsed.error = "Expected one project path after '$arg'."
+                return move parsed
+            }
+            parsed.project = args[i + 1].clone()
+            i += 2
+            continue
+        }
+        if arg == "--lib" || arg == "--libDir" {
+            if i + 1 >= args.len() {
+                parsed.error = "Expected value after '$arg'."
+                return move parsed
+            }
+            if arg == "--libDir" { parsed.library_dir = args[i + 1].clone() }
+            else { parsed.libs = args[i + 1].split(",") }
+            i += 2
+            continue
+        }
+        if arg.starts_with("-") {
+            parsed.error = "Unknown lint option '$arg'."
+            return move parsed
+        }
+        parsed.files.push(arg.clone())
+        i += 1
+    }
+    move parsed
+}
+
+priv struct LintProjectPlan {
+    resolution: ResolutionOptions = ResolutionOptions {}
+    check_options: CheckOptions = CheckOptions {}
+    roots: Vec<str> = []
+    library_dir: str = ""
+    libs: Vec<str> = []
+    no_lib: bool = false
+    override_anchor: str = ""
+    config: Option<ProjectConfig> = .None
+    error: str = ""
+}
+
+priv fn prepare_lint_plan(parsed: LintCliArgs) -> LintProjectPlan
+    needs { std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let default_lib_dir = library_directory()?
+    let lib_dir = if !parsed.library_dir.is_empty() { parsed.library_dir.clone() } else { default_lib_dir }
+    let use_tsconfig = !parsed.project.is_empty() ||
+        (parsed.files.is_empty() && std.sys.Fs.exists("tsconfig.json")?)
+    if use_tsconfig {
+        let (path, dir) = resolve_tsconfig_path(parsed.project)?
+        let config = ProjectConfig {}
+        config.file = path.clone()
+        config.directory = move dir
+        let stack: Set<str> = Set.new()
+        read_config(mut config, path, mut stack, 0)?
+        if !config.error.is_empty() {
+            return LintProjectPlan { error: config.error }
+        }
+        if !config.explicit_resolution {
+            if config.module_kind == "nodenext" { config.resolution = "nodenext" }
+            else if is_node_module_kind(config.module_kind) { config.resolution = "node16" }
+        }
+        populate_lookup_options(mut config)
+        let roots = if !parsed.files.is_empty() {
+            [std.path.normalize(f) for f in parsed.files]
+        } else {
+            project_roots_parallel(config)?
+        }
+        if roots.is_empty() {
+            return LintProjectPlan { error: "No TypeScript inputs found in ${config.directory}." }
+        }
+        let no_lib = config.no_lib || parsed.no_lib
+        let libs: Vec<str> = if no_lib { [] }
+            else if !parsed.libs.is_empty() { parsed.libs.clone() }
+            else if config.explicit_libs { config.libs.clone() }
+            else {
+                let dlib = default_lib(config.target)
+                if dlib.is_empty() { [] } else { [dlib] }
+            }
+        if !libs.is_empty() && !std.sys.Fs.exists(std.path.join(lib_dir, "lib.es5.d.ts"))? {
+            libs = []
+        }
+        let check_opts = config_options(config)
+        if parsed.skip_lib_check { check_opts.skip_lib_check = true }
+        if no_lib { check_opts.no_lib = true }
+        let resolution = config.lookup.clone()
+        let override_anchor = if config.lib_replacement { project_path(config.directory, "tsconfig.json") } else { "" }
+        return LintProjectPlan {
+            resolution: move resolution,
+            check_options: check_opts,
+            roots: move roots,
+            library_dir: move lib_dir,
+            libs: move libs,
+            no_lib,
+            override_anchor: move override_anchor,
+            config: .Some(move config),
+        }
+    }
+    if parsed.files.is_empty() {
+        return LintProjectPlan { error: "No input files specified and no tsconfig.json found." }
+    }
+    let roots = [std.path.normalize(f) for f in parsed.files]
+    let libs: Vec<str> = if parsed.no_lib { [] }
+        else if !parsed.libs.is_empty() { parsed.libs.clone() }
+        else if std.sys.Fs.exists(std.path.join(lib_dir, "lib.es2022.full.d.ts"))? { ["es2022.full"] }
+        else if std.sys.Fs.exists(std.path.join(lib_dir, "lib.es5.d.ts"))? { ["es5"] }
+        else { [] }
+    let check_opts = CheckOptions {
+        skip_lib_check: parsed.skip_lib_check,
+        no_lib: parsed.no_lib,
+    }
+    LintProjectPlan {
+        roots: move roots,
+        library_dir: move lib_dir,
+        libs: move libs,
+        no_lib: parsed.no_lib,
+        check_options: check_opts,
+    }
+}
+
+priv fn load_and_lint_once(
+    plan: LintProjectPlan,
+    options: LintOptions,
+    target_paths: Set<str>,
+) -> (u8, Program, Vec<LintDiagnostic>)
+    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let program = new_program(plan.resolution.clone())
+    if plan.config is .Some(cfg) {
+        let pkg_err = explicit_type_packages(mut program, cfg)?
+        if !pkg_err.is_empty() {
+            std.sys.Stdio.eprintln("tsb lint: $pkg_err")
+            return (1, move program, [])
+        }
+    }
+    let (status, _) = load_program_dts(
+        mut program,
+        plan.roots.view_of(),
+        plan.library_dir,
+        plan.libs,
+        !plan.no_lib && !plan.libs.is_empty(),
+        plan.no_lib,
+        plan.override_anchor,
+    )?
+    if status != 0 { return (status, move program, []) }
+    let check_opts = plan.check_options
+    if program.libraries > 0 && !plan.no_lib { check_opts.no_lib = false }
+    let sem = check_program_semantic(mut program, check_opts)
+    let raw = lint_program(program, sem, options)
+    let filtered: Vec<LintDiagnostic> = []
+    for d in move raw {
+        if target_paths.contains(d.file) { filtered.push(move d) }
+    }
+    (0, move program, move filtered)
+}
+
+priv fn apply_fixes_to_disk(program: Program, diagnostics: [LintDiagnostic]) -> bool
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let by_file: Map<str, Vec<LintDiagnostic>> = Map.new()
+    for d in diagnostics {
+        if d.fixes.is_empty() { continue }
+        if by_file.lookup(d.file) is .Some(existing) {
+            let list = existing
+            list.push(d.clone())
+            by_file.insert(d.file.clone(), move list)
+        } else {
+            by_file.insert(d.file.clone(), [d.clone()])
+        }
+    }
+    if by_file.is_empty() { return false }
+    let changed = false
+    for file in program.files {
+        let .Some(file_diags) = by_file.lookup(file.path) else { continue }
+        let updated = apply_lint_fixes(file.text, file_diags.view_of())
+        if updated != file.text {
+            std.sys.write_text(file.path, updated)?
+            changed = true
+        }
+    }
+    changed
+}
+
+priv fn report_lint_output(
+    program: Program,
+    diagnostics: [LintDiagnostic],
+    format: str,
+    pretty: Option<bool>,
+    no_color: bool,
+) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let errors: u64 = 0
+    let warnings: u64 = 0
+    let files_seen: Set<str> = Set.new()
+    for d in diagnostics {
+        if d.severity == .Error { errors += 1 }
+        else if d.severity == .Warn { warnings += 1 }
+        files_seen.insert(d.file.clone())
+    }
+    if format == "json" {
+        std.sys.Stdio.write_out("${lint_diagnostics_to_json(program, diagnostics)}\n")?
+    } else if format == "sarif" {
+        std.sys.Stdio.write_out("${lint_diagnostics_to_sarif(program, diagnostics)}\n")?
+    } else if !diagnostics.is_empty() {
+        let is_pretty = format != "compact"
+        let opts = FormatDiagnosticOptions {
+            color: if is_pretty { pretty ?? !no_color } else { false },
+            context_lines: 0,
+            pretty: is_pretty,
+        }
+        let formatted = format_lint_diagnostics(program, diagnostics, opts)
+        let bytes: [u8] = formatted
+        std.sys.Stdio.write_err_bytes(bytes)?
+        if is_pretty {
+            let eword = if errors == 1 { "error" } else { "errors" }
+            let wword = if warnings == 1 { "warning" } else { "warnings" }
+            let fword = if files_seen.len() == 1 { "file" } else { "files" }
+            std.sys.Stdio.eprintln("\nFound $errors $eword and $warnings $wword in ${files_seen.len()} $fword.")
+        }
+    }
+    if errors > 0 { 2 } else { 0 }
+}
+
+priv fn run_lint_cli(args: Vec<str>) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let parsed = parse_lint_cli_args(args)
+    if parsed.help { return print_lint_help()? }
+    if !parsed.error.is_empty() {
+        std.sys.Stdio.eprintln("tsb lint: ${parsed.error}")
+        return 1
+    }
+    let no_color = !(std.os.env("NO_COLOR") ?? "").is_empty()
+    let plan = prepare_lint_plan(parsed)?
+    if !plan.error.is_empty() {
+        std.sys.Stdio.eprintln("tsb lint: ${plan.error}")
+        return 1
+    }
+    let target_paths: Set<str> = Set.new()
+    for root in plan.roots {
+        if !declaration_file(root) && !root.ends_with(".json") {
+            target_paths.insert(root.clone())
+        }
+    }
+    let (status, program, diags) = load_and_lint_once(plan, parsed.lint_options, target_paths)?
+    if status != 0 { return status }
+    if parsed.fix && apply_fixes_to_disk(program, diags.view_of())? {
+        let (re_status, re_program, re_diags) = load_and_lint_once(plan, parsed.lint_options, target_paths)?
+        if re_status != 0 { return re_status }
+        return report_lint_output(re_program, re_diags.view_of(), parsed.format, parsed.pretty, no_color)?
+    }
+    report_lint_output(program, diags.view_of(), parsed.format, parsed.pretty, no_color)?
+}

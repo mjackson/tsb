@@ -1,0 +1,297 @@
+namespace tsb
+
+priv fn unwrap_parens_node(n: Node) -> view Node from { n } {
+    let cur: view Node = n
+    while cur.kind == .ParenthesizedExpression && !cur.children.is_empty() {
+        cur = cur.children[0]
+    }
+    cur
+}
+
+priv fn debugger_removal_edit(text: str, n: Node, parent_kind: Syntax) -> SourceEdit {
+    let in_stmt_list = parent_kind is .SourceFile | .Block | .ModuleBlock | .CaseClause | .DefaultClause
+    if !in_stmt_list {
+        return SourceEdit { start: n.start, end: n.span.end, replacement: ";" }
+    }
+    let bytes: [u8] = text
+    let ls = n.start
+    while ls > 0 && (bytes[ls - 1] == ' ' || bytes[ls - 1] == '\t') { ls -= 1 }
+    let at_line_start = ls == 0 || bytes[ls - 1] == 10 || bytes[ls - 1] == 13
+    let le = n.span.end
+    while le < bytes.len() && (bytes[le] == ' ' || bytes[le] == '\t') { le += 1 }
+    let has_eol = le < bytes.len() && (bytes[le] == 10 || bytes[le] == 13)
+    if at_line_start && has_eol {
+        let end = if bytes[le] == 13 && le + 1 < bytes.len() && bytes[le + 1] == 10 { le + 2 } else { le + 1 }
+        return SourceEdit { start: ls, end, replacement: "" }
+    }
+    SourceEdit { start: n.start, end: n.span.end, replacement: "" }
+}
+
+priv fn check_eqeqeq_node(n: Node, mut ctx: LintContext) {
+    if n.kind != .BinaryExpression || n.children.len() < 3 { return }
+    let op_idx = binary_op_index(n)
+    if op_idx + 1 >= n.children.len() { return }
+    let op = n.children[op_idx]
+    if !(op.kind is .EqualsEqualsToken | .ExclamationEqualsToken) { return }
+    let lhs = unwrap_parens_node(n.children[0])
+    let rhs = unwrap_parens_node(n.children[op_idx + 1])
+    // Smart mode: allow idiomatic `x == null` / `x != null` nullish checks.
+    if lhs.kind == .NullKeyword || rhs.kind == .NullKeyword { return }
+    let span = Span { start: op.start, end: op.span.end }
+    if op.kind == .EqualsEqualsToken {
+        report_lint(
+            mut ctx,
+            .Eqeqeq,
+            span,
+            "Expected '===' and instead saw '=='.",
+            [SourceEdit { start: op.start, end: op.span.end, replacement: "===" }],
+        )
+    } else {
+        report_lint(
+            mut ctx,
+            .Eqeqeq,
+            span,
+            "Expected '!==' and instead saw '!='.",
+            [SourceEdit { start: op.start, end: op.span.end, replacement: "!==" }],
+        )
+    }
+}
+
+priv fn collect_ambient_decl_starts(n: Node, in_ambient: bool, mut out: Set<u64>) {
+    let ambient = in_ambient || has_modifier(n, .DeclareKeyword)
+    if ambient {
+        if node_name(n) is .Some(name) {
+            if name.kind == .Identifier { out.insert(name.start) }
+            else if name.kind is .ObjectBindingPattern | .ArrayBindingPattern {
+                collect_pattern_ident_starts(name, mut out)
+            }
+        }
+    }
+    for child in n.children {
+        collect_ambient_decl_starts(child, ambient, mut out)
+    }
+}
+
+priv fn collect_pattern_ident_starts(n: Node, mut out: Set<u64>) {
+    match n.kind {
+        .Identifier => { if n.start < n.span.end { let _ = out.insert(n.start) } },
+        .ObjectBindingPattern | .ArrayBindingPattern => {
+            for child in n.children { collect_pattern_ident_starts(child, mut out) }
+        },
+        .BindingElement => {
+            let idx = name_index(n)
+            if idx < n.children.len() { collect_pattern_ident_starts(n.children[idx], mut out) }
+        },
+        _ => (),
+    }
+}
+
+priv fn collect_pattern_ident_spans(n: Node, mut out: Vec<Span>) {
+    match n.kind {
+        .Identifier => { if n.start < n.span.end { out.push(Span { start: n.start, end: n.span.end }) } },
+        .ObjectBindingPattern | .ArrayBindingPattern => {
+            for i in 0..n.children.len() { collect_pattern_ident_spans(n.children[i], mut out) }
+        },
+        .BindingElement => {
+            let idx = name_index(n)
+            if idx < n.children.len() { collect_pattern_ident_spans(n.children[idx], mut out) }
+        },
+        _ => (),
+    }
+}
+
+priv fn check_no_unused_vars(file: SourceFile, mut ctx: LintContext) {
+    let b = file.bindings
+    if b.scopes.is_empty() || b.scopes[0].ambient || declaration_file(file.path) { return }
+    let used = collect_read_symbols(file.tree.root, b)
+    let exempt = collect_ambient_and_export_symbols(b)
+    let ambient_decls: Set<u64> = Set.new()
+    collect_ambient_decl_starts(file.tree.root, false, mut ambient_decls)
+    let param_props: Set<u64> = Set.new()
+    if file.text.contains("constructor") {
+        collect_param_properties(file.tree.root, mut param_props)
+    }
+    for id in 1..b.symbols.len() {
+        if used.contains(id) || exempt.contains(id) { continue }
+        let sym = b.symbols[id]
+        if sym.exported != 0 || (sym.flags.to_u64() & EXPORTED_VALUE) != 0 { continue }
+        if sym.name.is_empty() || sym.name.starts_with("@") || sym.name.starts_with("_") { continue }
+        let decls = declarations(b, sym)
+        if decls.is_empty() { continue }
+        let first = decls[0]
+        let name_start = first.name.start.to_u64()
+        if ambient_decls.contains(name_start) { continue }
+        if first.kind == .Parameter {
+            if sym.name == "this" || param_props.contains(name_start) { continue }
+            if is_ambient_or_signature_param(file.tree.root, first.span.start.to_u64()) { continue }
+            report_lint(
+                mut ctx,
+                .NoUnusedVars,
+                to_span(first.name),
+                "'${sym.name}' is defined but never used.",
+            )
+            continue
+        }
+        if first.kind is .VariableDeclaration | .BindingElement | .FunctionDeclaration | .ClassDeclaration |
+            .ImportClause | .ImportSpecifier | .NamespaceImport | .ImportEqualsDeclaration |
+            .TypeAliasDeclaration | .InterfaceDeclaration | .EnumDeclaration {
+            report_lint(
+                mut ctx,
+                .NoUnusedVars,
+                to_span(first.name),
+                "'${sym.name}' is defined but never used.",
+            )
+        }
+    }
+}
+
+priv fn canonical_binder_symbol(b: Bindings, sid: u64) -> u64 {
+    if sid < b.symbols.len() && b.symbols[sid].exported != 0 {
+        b.symbols[sid].exported.to_u64()
+    } else {
+        sid
+    }
+}
+
+priv fn collect_wrapped_assignment_starts(n: Node, mut out: Vec<u64>) {
+    if n.kind == .BinaryExpression && n.children.len() >= 3 {
+        let op_idx = binary_op_index(n)
+        if op_idx < n.children.len() && is_assignment(n.children[op_idx].kind) {
+            record_unwrapped_target(n.children[0], mut out)
+        }
+    }
+    for child in n.children { collect_wrapped_assignment_starts(child, mut out) }
+}
+
+priv fn record_unwrapped_target(n: Node, mut out: Vec<u64>) {
+    match n.kind {
+        .Identifier => { if n.start < n.span.end { out.push(n.start) } },
+        .ParenthesizedExpression | .NonNullExpression | .AsExpression | .SatisfiesExpression => {
+            if !n.children.is_empty() { record_unwrapped_target(n.children[0], mut out) }
+        },
+        .TypeAssertionExpression => {
+            if n.children.len() >= 2 { record_unwrapped_target(n.children[1], mut out) }
+        },
+        .ArrayLiteralExpression | .ObjectLiteralExpression => {
+            for child in n.children { record_unwrapped_target(child, mut out) }
+        },
+        .PropertyAssignment => {
+            if !n.children.is_empty() { record_unwrapped_target(n.children[n.children.len() - 1], mut out) }
+        },
+        .ShorthandPropertyAssignment | .SpreadElement | .SpreadAssignment => {
+            if !n.children.is_empty() { record_unwrapped_target(n.children[0], mut out) }
+        },
+        _ => (),
+    }
+}
+
+priv fn build_reassigned_symbols(file: SourceFile) -> (Map<u64, u64>, Set<u64>) {
+    let b = file.bindings
+    let decl_by_start: Map<u64, u64> = Map.with_capacity(b.symbols.len())
+    for sid in 1..b.symbols.len() {
+        let canon = canonical_binder_symbol(b, sid)
+        for s in declarations(b, b.symbols[sid]) {
+            decl_by_start.insert(s.name.start.to_u64(), canon)
+        }
+    }
+    let ref_by_start: Map<u64, u64> = Map.with_capacity(b.references.len())
+    for r in b.references {
+        if r.symbol != 0 {
+            ref_by_start.insert(r.span.start.to_u64(), canonical_binder_symbol(b, r.symbol.to_u64()))
+        }
+    }
+    let reassigned: Set<u64> = Set.new()
+    for pos in b.assignments {
+        if ref_by_start.lookup(pos.to_u64()) is .Some(sym) { reassigned.insert(sym) }
+    }
+    let extra_assigns: Vec<u64> = []
+    collect_wrapped_assignment_starts(file.tree.root, mut extra_assigns)
+    for pos in extra_assigns {
+        if ref_by_start.lookup(pos) is .Some(sym) { reassigned.insert(sym) }
+    }
+    (move decl_by_start, move reassigned)
+}
+
+priv fn ancestors_have_declare(ancestors: [view Node]) -> bool {
+    for anc in ancestors {
+        if has_modifier(anc, .DeclareKeyword) { return true }
+    }
+    false
+}
+
+priv fn check_prefer_const_list(
+    file: SourceFile,
+    n: Node,
+    ancestors: [view Node],
+    decl_by_start: Map<u64, u64>,
+    reassigned: Set<u64>,
+    mut ctx: LintContext,
+) {
+    if n.kind != .VariableDeclarationList || n.operator != .Let || n.children.is_empty() { return }
+    if ancestors_have_declare(ancestors) { return }
+    if n.start + 3 > file.text.len() || file.text[n.start..n.start + 3] != "let" { return }
+    let parent_kind = if ancestors.is_empty() { Syntax.SourceFile } else { ancestors[ancestors.len() - 1].kind }
+    let is_for_in_of = parent_kind is .ForInStatement | .ForOfStatement
+    let bound: Vec<Span> = []
+    for i in 0..n.children.len() {
+        let decl: view Node = n.children[i]
+        if decl.kind != .VariableDeclaration || decl.children.is_empty() { return }
+        if !is_for_in_of && decl.operator != .Equals { return }
+        collect_pattern_ident_spans(decl.children[0], mut bound)
+    }
+    if bound.is_empty() { return }
+    for id in bound {
+        let .Some(sid) = decl_by_start.lookup(id.start) else { return }
+        if reassigned.contains(sid) { return }
+    }
+    let span = Span { start: n.start, end: n.start + 3 }
+    let message = if bound.len() == 1 {
+        let name = file.text[bound[0].start..bound[0].end]
+        "'$name' is never reassigned. Use 'const' instead."
+    } else {
+        "Variable declaration is never reassigned. Use 'const' instead."
+    }
+    report_lint(
+        mut ctx,
+        .PreferConst,
+        span,
+        move message,
+        [SourceEdit { start: n.start, end: n.start + 3, replacement: "const" }],
+    )
+}
+
+priv fn run_syntax_and_binder_rules(file: SourceFile, mut ctx: LintContext) {
+    let want_eqeqeq = lint_rule_severity(ctx.options, .Eqeqeq) != .Off
+    let want_debugger = lint_rule_severity(ctx.options, .NoDebugger) != .Off
+    let want_unused = lint_rule_severity(ctx.options, .NoUnusedVars) != .Off
+    let want_prefer_const = lint_rule_severity(ctx.options, .PreferConst) != .Off &&
+        !file.bindings.scopes.is_empty() && !file.bindings.scopes[0].ambient && !declaration_file(file.path)
+    let (decl_by_start, reassigned) = if want_prefer_const {
+        build_reassigned_symbols(file)
+    } else {
+        (Map.new<u64, u64>(), Set.new<u64>())
+    }
+    if want_eqeqeq || want_debugger || want_prefer_const {
+        walk_ast(file.tree.root) { n, ancestors =>
+            if want_debugger && n.kind == .DebuggerStatement {
+                let parent_kind = if ancestors.is_empty() { Syntax.SourceFile } else { ancestors[ancestors.len() - 1].kind }
+                let fix = debugger_removal_edit(file.text, n, parent_kind)
+                report_lint(
+                    mut ctx,
+                    .NoDebugger,
+                    Span { start: n.start, end: n.span.end },
+                    "Unexpected 'debugger' statement.",
+                    [move fix],
+                )
+            } else if want_eqeqeq && n.kind == .BinaryExpression {
+                check_eqeqeq_node(n, mut ctx)
+            } else if want_prefer_const && n.kind == .VariableDeclarationList {
+                check_prefer_const_list(file, n, ancestors, decl_by_start, reassigned, mut ctx)
+            }
+            .Continue
+        }
+    }
+    if want_unused {
+        check_no_unused_vars(file, mut ctx)
+    }
+}
