@@ -668,7 +668,7 @@ log('delete', delete (o?.deep).x, 'x' in o.deep, delete (o?.n), 'n' in o);
 var scope: any = 'global';
 (globalThis as any).scope = 'global';
 log('eval', (function () { var scope = 'local'; return [eval?.('scope'), scope]; })());
-let third: any = null
+let third: any = [0, 7]
 let fourth = third
 [1]?.toString()
 log('asi', plain, fourth);
