@@ -869,12 +869,12 @@ log(typed, new C().read(), C.block, new C().x, new C().made, local(null), curren
       pkg: { type: 'module' },
       files: {
         'main.ts': `const log: any[] = [];
-const say = (name: string, value?: any) => { log.push(name + ' ' + String(value)); return value };
+function say(name: string, value?: any): any { log.push(name + ' ' + String(value)); return value }
 const d = (name: string): any => (say('eval ' + name), (_: any, c: any) => { say('apply ' + name, c.kind + ' ' + String(c.name)) });
 const owner = { id: 'owner', method(_: any, __: any) { say('receiver', this?.id) } };
 class Fields {
   static a = say('a', 1); static { say('b', Fields.a) } static #c = say('c', this.a); static { say('d', Fields.#c) }
-  static ['e' + 1] = say('e', this.#sum()); static #sum() { return this.a + this.#c }
+  static ['e1'] = say('e', this.#sum()); static #sum() { return this.a + this.#c }
   first = say('first', 1); #second = say('second', this.first); accessor third = say('third', this.#second); fourth = say('fourth', this.third);
 }
 new Fields();
@@ -911,17 +911,20 @@ new C();
         'main.ts': `const make = (n: string) => ({ n, v: null as any, [Symbol.dispose]() { console.log('sync', n) },
   async [Symbol.asyncDispose]() { console.log('start', n); await 0; console.log('end', n) } });
 class K {
-  #r = make('field'); static #s = 2; x = { ...this.#r };
+  #r: any = make('field'); static #s = 2; x = { ...this.#r };
   static { using s = make('static'); console.log('static block', s?.v ?? K.#s) }
   static async run(k: K) { await using a = k.#r, b = make('b' + (k.#r?.v ?? 'nil')); using c = k.#r; console.log('run', a.n, b.n, c?.n, k.x.n); return K.#s ** 2 }
   async #loop() { for (const i of [1, 2, 3]) { await using d = make('d' + i); this.#r.v ??= i; if (i === 2) continue; console.log('loop', d.n, this.#r.v) } }
   go = async () => { await using g = this.#r; await this.#loop(); return g.n };
   sync() { for (const { n, ...rest } of [make('p'), make('q')]) { using u = rest as any, w = make('w' + n); console.log(u.v ?? 'nov', w.n) } }
 }
-console.log(await K.run(new K())); console.log(await new K().go()); new K().sync();
-await using top = make('top');
-class T { #a = top; static b = top?.n; get() { return this.#a.n } }
-console.log(new T().get(), T.b);
+async function main() {
+  console.log(await K.run(new K())); console.log(await new K().go()); new K().sync();
+  await using last = make('last');
+  class T { #a: any = last; static b: string = last?.n; get() { return this.#a.n } }
+  console.log(new T().get(), T.b);
+}
+main();
 `,
       },
       entry: 'main.js',

@@ -66,8 +66,8 @@ Some downleveled syntax has known limits, also **without a warning**:
 - Stage 3 decorators on a field, getter, setter, or accessor always receive
   `undefined`, and what they return is ignored. `addInitializer` callbacks of a
   member run when the class is defined, on the prototype for an instance member.
-- A Stage 3 decorator that uses a private name of its own class cannot be
-  emitted for ES2022. `tsb` reports the file as unsupported.
+- With an ES2022 target, a Stage 3 decorator that uses a private name of its own
+  class is evaluated after the decorators that do not.
 
 ### Compile-time constants
 
