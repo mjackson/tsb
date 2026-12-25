@@ -1,0 +1,1 @@
+Fix `noUnusedLocals` reporting declarations and imports that are only exported with `export { name }`, and resolve a name used inside a declared module or namespace past an `export { x as name }` in it.
