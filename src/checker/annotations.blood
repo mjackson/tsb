@@ -257,8 +257,10 @@ priv fn check_type_argument_constraints(mut c: Checker, n: Node, id: u64, args: 
             continue
         }
         if c.skip_declaration_checks { continue }
-        if (c.ambient && c.linked) || (!c.deferred_var_types.is_empty() && deferred(c, args[i])) {
-            c.constraints.push(DeferredConstraint { bound: constraint, actual: args[i], span: name_span(argument) })
+        if (c.ambient && c.linked) || (!c.deferred_var_types.is_empty() && deferred(c, args[i])) || c.reading_defaults {
+            let rp = if c.refined_params.is_empty() { [] } else { c.refined_params.clone() }
+            let ri = if c.refined_indexes.is_empty() { [] } else { c.refined_indexes.clone() }
+            c.constraints.push(DeferredConstraint { bound: constraint, actual: args[i], span: name_span(argument), refined_params: move rp, refined_indexes: move ri })
         } else if !argument_satisfies(mut c, constraint, args[i]) {
             assignment(mut c, constraint, args[i], argument, 2344)
         }
@@ -816,23 +818,172 @@ priv fn refresh_keys(mut c: Checker) {
 }
 
 // A forward reference in a declaration can name an interface whose bases
-// and overloads have not been completed yet. Keep the use site's file and
-// byte range while checking the final structural shape.
-@derive(Copy)
+// and overloads have not been completed yet. Keep the use site's file,
+// byte range, and active conditional refinements while checking the final
+// structural shape.
 priv struct DeferredConstraint {
     bound: u64
     actual: u64
     span: Span
+    refined_params: Vec<(u64,u64)> = []
+    refined_indexes: Vec<(u64,u64)> = []
 }
 
-priv fn argument_satisfies(mut c: Checker, bound: u64, actual: u64) -> bool {
+priv fn collect_param_refinements(c: Checker, param_id: u64, mut visited: Vec<u64>, mut out: Vec<u64>) {
+    if c.refined_params.is_empty() || visited.len() >= 16 || visited.contains(param_id) { return }
+    visited.push(param_id)
+    for ri in 0..c.refined_params.len() {
+        if c.refined_params[ri].0 == param_id {
+            let r = c.refined_params[ri].1
+            let ru = underlying(c, r)
+            if ru == ANY || ru == UNKNOWN { continue }
+            if !out.contains(r) { out.push(r) }
+            if type_at(c, ru).form == .Parameter {
+                collect_param_refinements(c, ru, mut visited, mut out)
+            }
+        }
+    }
+    let base = type_at(c, param_id).base
+    if base != BAD {
+        let bu = underlying(c, base)
+        if type_at(c, bu).form == .Parameter {
+            collect_param_refinements(c, bu, mut visited, mut out)
+        }
+    }
+}
+
+priv fn resolve_refined_type(mut c: Checker, id: u64, depth: u64 = 0) -> u64 {
+    if depth > 8 || id == BAD { return id }
+    let t = underlying(c, id)
+    if type_at(c, t).form == .Parameter {
+        if c.refined_params.is_empty() { return id }
+        let visited: Vec<u64> = []
+        let refs: Vec<u64> = []
+        collect_param_refinements(c, t, mut visited, mut refs)
+        if refs.is_empty() { return id }
+        if refs.len() == 1 && type_at(c, t).base == BAD { return refs[0] }
+        let parts: Vec<u64> = []
+        if type_at(c, t).base != BAD { parts.push(type_at(c, t).base) }
+        for r in refs { parts.push(r) }
+        return if parts.len() == 1 { parts[0] } else { intersection_of(mut c, parts) }
+    }
+    if type_at(c, t).form == .Indexed && type_at(c, t).parts.len() >= 2 {
+        let refs: Vec<u64> = []
+        for ri in 0..c.refined_indexes.len() {
+            let r0 = c.refined_indexes[ri].0
+            let r1 = c.refined_indexes[ri].1
+            let ru = underlying(c, r1)
+            if ru == ANY || ru == UNKNOWN { continue }
+            if type_at(c, t).parts == type_at(c, r0).parts && !refs.contains(r1) { refs.push(r1) }
+        }
+        if !refs.is_empty() {
+            return if refs.len() == 1 { refs[0] } else { intersection_of(mut c, refs) }
+        }
+        let orig_obj = type_at(c, t).parts[0]
+        let orig_key = type_at(c, t).parts[1]
+        let obj = resolve_refined_type(mut c, orig_obj, depth + 1)
+        let key = resolve_refined_type(mut c, orig_key, depth + 1)
+        if obj != orig_obj || key != orig_key {
+            let val = index_type(mut c, obj, key, 0)
+            if val != BAD && val != id { return val }
+        }
+    }
+    id
+}
+
+priv fn variadic_rest_satisfies(mut c: Checker, elem_bound: u64, rest_ty: u64, depth: u64 = 0) -> bool {
+    if elem_bound == ANY || elem_bound == UNKNOWN || elem_bound == BAD { return true }
+    if depth > 8 || rest_ty == BAD { return false }
+    let resolved = if !c.refined_params.is_empty() || !c.refined_indexes.is_empty() {
+        resolve_refined_type(mut c, rest_ty, 0)
+    } else { rest_ty }
+    let u = base_constraint_ro(c, resolved, 0)
+    if u == BAD { return false }
+    if u == ANY || u == NEVER { return true }
+    let t = type_at(c, u)
+    if t.form == .Array { return argument_satisfies(mut c, elem_bound, t.base, depth + 1) }
+    if t.form == .Tuple {
+        let parts = t.parts.clone()
+        let slots = extra_of(c, u).tuple_slots.clone()
+        for i in 0..parts.len() {
+            if i < slots.len() && slots[i].rest {
+                if !variadic_rest_satisfies(mut c, elem_bound, parts[i], depth + 1) { return false }
+            } else if !argument_satisfies(mut c, elem_bound, tuple_element(mut c, u, i), depth + 1) {
+                return false
+            }
+        }
+        return true
+    }
+    if t.form == .Union && !t.parts.is_empty() {
+        let parts = t.parts.clone()
+        for part in parts {
+            if !variadic_rest_satisfies(mut c, elem_bound, part, depth + 1) { return false }
+        }
+        return true
+    }
+    false
+}
+
+priv fn argument_satisfies(mut c: Checker, bound: u64, actual: u64, depth: u64 = 0) -> bool {
+    if depth > 8 { return false }
     if c.libraries_ready { request_for_relation(mut c, bound, actual) }
     materialize_for_relation(mut c, bound, actual)
     if accepts_demand(mut c, bound, actual) { return true }
     let t = underlying(c, actual)
+    let bu = underlying(c, bound)
+    if type_at(c, t).form == .Tuple && type_at(c, bu).form == .Array &&
+        (type_at(c, t).rest || !c.refined_params.is_empty() || !c.refined_indexes.is_empty()) {
+        if type_flag(type_at(c, t), TF_READONLY_COLLECTION) && !type_flag(type_at(c, bu), TF_READONLY_COLLECTION) {
+            return false
+        }
+        let elem_bound = type_at(c, bu).base
+        let parts = type_at(c, t).parts.clone()
+        let slots = extra_of(c, t).tuple_slots.clone()
+        for i in 0..parts.len() {
+            if i < slots.len() && slots[i].rest {
+                if !variadic_rest_satisfies(mut c, elem_bound, parts[i], depth + 1) { return false }
+            } else if !argument_satisfies(mut c, elem_bound, tuple_element(mut c, t, i), depth + 1) {
+                return false
+            }
+        }
+        return true
+    }
     if type_at(c, t).form == .Parameter {
-        for ri in 0..c.refined_params.len() {
-            if c.refined_params[ri].0 == t && accepts_demand(mut c, bound, c.refined_params[ri].1) { return true }
+        if c.refined_params.is_empty() { return false }
+        let visited: Vec<u64> = []
+        let refs: Vec<u64> = []
+        collect_param_refinements(c, t, mut visited, mut refs)
+        for r in refs {
+            if accepts_demand(mut c, bound, r) { return true }
+        }
+        if refs.len() > 1 || (refs.len() == 1 && type_at(c, t).base != BAD) {
+            let parts: Vec<u64> = []
+            if type_at(c, t).base != BAD { parts.push(type_at(c, t).base) }
+            for r in refs { parts.push(r) }
+            let combined = intersection_of(mut c, parts)
+            if accepts_demand(mut c, bound, combined) { return true }
+        }
+        return false
+    }
+    if type_at(c, t).form == .Union && (!c.refined_params.is_empty() || !c.refined_indexes.is_empty()) {
+        let parts = type_at(c, t).parts.clone()
+        return !parts.is_empty() && for part in parts {
+            if !argument_satisfies(mut c, bound, part, depth + 1) { break false }
+        } else { true }
+    }
+    if type_at(c, t).form == .Intersection && (!c.refined_params.is_empty() || !c.refined_indexes.is_empty()) {
+        let parts = type_at(c, t).parts.clone()
+        let resolved: Vec<u64> = []
+        let changed = false
+        for part in parts {
+            if argument_satisfies(mut c, bound, part, depth + 1) { return true }
+            let rp = resolve_refined_type(mut c, part, 0)
+            if rp != part { changed = true }
+            resolved.push(rp)
+        }
+        if changed {
+            let combined = intersection_of(mut c, resolved)
+            if accepts_demand(mut c, bound, combined) { return true }
         }
         return false
     }
@@ -840,7 +991,13 @@ priv fn argument_satisfies(mut c: Checker, bound: u64, actual: u64) -> bool {
     for ri in 0..c.refined_indexes.len() {
         let r0 = c.refined_indexes[ri].0
         let r1 = c.refined_indexes[ri].1
+        let ru = underlying(c, r1)
+        if ru == ANY || ru == UNKNOWN { continue }
         if type_at(c, t).parts == type_at(c, r0).parts && accepts_demand(mut c, bound, r1) { return true }
+    }
+    if !c.refined_params.is_empty() || !c.refined_indexes.is_empty() {
+        let refined = resolve_refined_type(mut c, t, 0)
+        if refined != t && accepts_demand(mut c, bound, refined) { return true }
     }
     let object = type_at(c, t).parts[0]
     let key = type_at(c, t).parts[1]
@@ -866,8 +1023,16 @@ priv fn argument_satisfies(mut c: Checker, bound: u64, actual: u64) -> bool {
 
 priv fn check_deferred_constraints(mut c: Checker) {
     let constraints = std.mem.take(mut c.constraints)
-    for item in constraints {
-        if argument_satisfies(mut c, item.bound, item.actual) { continue }
+    for item in move constraints {
+        let has_refinements = !item.refined_params.is_empty() || !item.refined_indexes.is_empty()
+        let saved_params: Vec<(u64,u64)> = if has_refinements { std.mem.replace(mut c.refined_params, move item.refined_params) } else { [] }
+        let saved_indexes: Vec<(u64,u64)> = if has_refinements { std.mem.replace(mut c.refined_indexes, move item.refined_indexes) } else { [] }
+        let ok = argument_satisfies(mut c, item.bound, item.actual)
+        if has_refinements {
+            c.refined_params = move saved_params
+            c.refined_indexes = move saved_indexes
+        }
+        if ok { continue }
         let node = Node { kind: .TypeReference, start: item.span.start, span: item.span }
         assignment(mut c, item.bound, item.actual, node, 2344)
     }
