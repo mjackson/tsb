@@ -1697,6 +1697,85 @@ priv fn accepts_loaded(mut c: Checker, target: u64, source: u64, strict_arity: b
 }
 
 priv fn overlaps_demand(mut c: Checker, a: u64, b: u64, strict: bool = false) -> bool {
+    measure_shared_generics(mut c, a, b, false)
+    if overlaps_loaded(mut c, a, b, strict) { return true }
+    if !c.has_shells { return false }
+    // A generic instance whose members were not read yet shares none with the
+    // other type. Read them before that counts as an answer.
+    let epoch = c.cache_epoch
+    materialize_shells_in(mut c, a)
+    materialize_shells_in(mut c, b)
+    measure_shared_generics(mut c, a, b, true)
+    c.cache_epoch != epoch && comparable_members_loaded(mut c, a, b, strict)
+}
+
+priv fn comparable_members_loaded(mut c: Checker, a: u64, b: u64, strict: bool) -> bool {
+    if !c.libraries_ready || c.leaf_worker || (demand_missed(c) && !try_load_missed(mut c)) {
+        return comparable_members(c, a, b, strict)
+    }
+    for _ in 0..64 {
+        let ok = comparable_members(c, a, b, strict)
+        if !try_load_missed(mut c) { return ok }
+    }
+    comparable_members(c, a, b, strict)
+}
+
+// Two instances of one generic overlap by their type arguments. `load` also
+// reads the members of those arguments.
+priv fn measure_shared_generics(mut c: Checker, a: u64, b: u64, load: bool) {
+    let left = union_records(c, a)
+    let right = union_records(c, b)
+    for l in left {
+        let origin = extra_of(c, l).generic_origin
+        if origin == BAD { continue }
+        for r in right {
+            if r == l || extra_of(c, r).generic_origin != origin { continue }
+            record_variances(mut c, origin)
+            if !load { continue }
+            let args = extra_of(c, l).arguments.clone()
+            for arg in extra_of(c, r).arguments { args.push(arg) }
+            for arg in args { materialize_shells_in(mut c, arg) }
+        }
+    }
+}
+
+priv fn union_records(c: Checker, id: u64) -> Vec<u64> {
+    let u = underlying(c, id)
+    let parts: Vec<u64> = [u]
+    if type_at(c, u).form == .Union { parts = type_at(c, u).parts.clone() }
+    [underlying(c, p) for p in parts if type_at(c, underlying(c, p)).form == .Record]
+}
+
+// Whether one of two loaded types has every member that the other needs.
+priv fn comparable_members(c: Checker, a: u64, b: u64, strict: bool, depth: u64 = 0) -> bool {
+    let left = underlying(c, a)
+    let right = underlying(c, b)
+    if depth > 4 { return false }
+    if type_at(c, left).form == .Union {
+        for part in type_at(c, left).parts { if comparable_members(c, part, b, strict, depth + 1) { return true } }
+        return false
+    }
+    if type_at(c, right).form == .Union {
+        for part in type_at(c, right).parts { if comparable_members(c, a, part, strict, depth + 1) { return true } }
+        return false
+    }
+    if type_at(c, left).form != .Record || type_at(c, right).form != .Record { return overlaps(c, a, b, 0, strict) }
+    if arguments_disjoint(c, left, right, 0, strict) { return false }
+    accepts(c, a, b) || accepts(c, b, a) || has_comparable_members(c, left, right, strict) || has_comparable_members(c, right, left, strict)
+}
+
+priv fn has_comparable_members(c: Checker, target: u64, source: u64, strict: bool) -> bool {
+    for field in type_at(c, target).fields {
+        let .Some(other) = field_of(c, source, field.name) else {
+            if field.optional { continue }
+            return false
+        }
+        if field.private_owner != other.private_owner || !overlaps(c, field.ty, other.ty, 1, strict) { return false }
+    }
+    true
+}
+
+priv fn overlaps_loaded(mut c: Checker, a: u64, b: u64, strict: bool) -> bool {
     if !c.libraries_ready || c.leaf_worker || (demand_missed(c) && !try_load_missed(mut c)) {
         return overlaps(c, a, b, 0, strict)
     }
@@ -2044,27 +2123,79 @@ priv fn pack_variances(vars: [u8]) -> u64 {
     packed
 }
 
+// The work done while measuring one declaration's type parameters. Seeing a
+// type again in the same position adds nothing, so only new types cost steps.
+struct VarianceWalk {
+    budget: u64 = 512
+    seen: Set<(u64,u8)> = Set.new()
+    // The type takes itself in a reversed position, as in `(other: this) => number`.
+    reversed: bool = false
+    // Self-references that take one parameter in another's place.
+    swaps: Vec<VarianceSwap> = []
+}
+
+// The type refers to itself with parameter `param` in the place of `position`.
+@derive(Copy)
+struct VarianceSwap {
+    param: u64
+    position: u64
+    polarity: u8
+}
+
+// Upstream measures the parameters in order and caches each comparison under a
+// key that names unconstrained type parameters by order of appearance. A
+// self-reference repeats a comparison only when its other arguments match too.
+priv fn collect_swaps(c: Checker, args: Vec<u64>, generics: [u64], polarity: u8, mut swaps: Vec<VarianceSwap>) {
+    if args.len() != generics.len() { return }
+    for position in 0..args.len() {
+        let param = for i in 0..generics.len() { if generics[i] == args[position] { break i } } else { continue }
+        let matches = for k in 0..args.len() {
+            if k == position { continue }
+            let own = for g in generics { if g == args[k] { break true } } else { false }
+            if !own { break false }
+            if (type_at(c, args[k]).base != BAD || type_at(c, generics[k]).base != BAD) && args[k] != generics[k] { break false }
+            let repeated = for m in 0..k { if args[m] == args[k] { break true } } else { false }
+            if repeated || args[k] == args[position] { break false }
+        } else { true }
+        if matches && param >= position { swaps.push(VarianceSwap { param, position, polarity }) }
+    }
+}
+
+priv fn apply_swaps(swaps: Vec<VarianceSwap>, explicit_mask: [bool], param: u64, mut result: Vec<u8>) {
+    for swap in swaps {
+        if swap.param != param { continue }
+        if swap.position == param {
+            if result[param] == VAR_CONTRA && (swap.polarity & VAR_CONTRA) != 0u8 { result[param] = VAR_INV }
+        } else if !explicit_mask[swap.position] {
+            let earlier = result[swap.position]
+            // A method parameter needs only one direction, and the other one was never measured.
+            if swap.polarity == VAR_BIVAR && (earlier & VAR_INV) != VAR_INV { continue }
+            result[param] = result[param] | combine_polarity(swap.polarity, earlier)
+        }
+    }
+}
+
 priv fn collect_function_variance(mut c: Checker, origin: u64, u: u64, generics: [u64], explicit_mask: [bool], polarity: u8,
-    mut result: Vec<u8>, mut visiting: Vec<u64>, mut budget: u64, depth: u64) {
+    mut result: Vec<u8>, mut visiting: Vec<u64>, mut walk: VarianceWalk, depth: u64) {
     let base_ty = type_at(c, u).base
     let is_method = type_flag(type_at(c, u), TF_METHOD_SIGNATURE)
     let pred = extra_of(c, u).predicate
     let recv = extra_of(c, u).receiver
     if base_ty != BAD && base_ty != VOID {
-        collect_variance(mut c, origin, base_ty, generics, explicit_mask, polarity, mut result, mut visiting, mut budget, depth + 1)
+        collect_variance(mut c, origin, base_ty, generics, explicit_mask, polarity, mut result, mut visiting, mut walk, depth + 1)
     }
     if pred != BAD {
-        collect_variance(mut c, origin, pred, generics, explicit_mask, polarity, mut result, mut visiting, mut budget, depth + 1)
+        collect_variance(mut c, origin, pred, generics, explicit_mask, polarity, mut result, mut visiting, mut walk, depth + 1)
     }
     if recv != BAD {
-        collect_variance(mut c, origin, recv, generics, explicit_mask, flip_polarity(polarity), mut result, mut visiting, mut budget, depth + 1)
+        collect_variance(mut c, origin, recv, generics, explicit_mask, flip_polarity(polarity), mut result, mut visiting, mut walk, depth + 1)
     }
     let n_gen = extra_of(c, u).generics.len()
     for i in 0..n_gen {
         let g = extra_of(c, u).generics[i]
         let gb = type_at(c, g).base
         if gb != BAD {
-            collect_variance(mut c, origin, gb, generics, explicit_mask, VAR_INV, mut result, mut visiting, mut budget, depth + 1)
+            collect_variance(mut c, origin, gb, generics, explicit_mask, VAR_INV, mut result, mut visiting, mut walk, depth + 1)
         }
     }
     let n_params = type_at(c, u).parameters.len()
@@ -2079,21 +2210,24 @@ priv fn collect_function_variance(mut c: Checker, origin: u64, u: u64, generics:
         } else {
             VAR_BIVAR
         }
-        collect_variance(mut c, origin, pty, generics, explicit_mask, param_pol, mut result, mut visiting, mut budget, depth + 1)
+        collect_variance(mut c, origin, pty, generics, explicit_mask, param_pol, mut result, mut visiting, mut walk, depth + 1)
     }
 }
 
 priv fn collect_record_variance(mut c: Checker, origin: u64, u: u64, generics: [u64], explicit_mask: [bool], polarity: u8,
-    mut result: Vec<u8>, mut visiting: Vec<u64>, mut budget: u64, depth: u64) {
+    mut result: Vec<u8>, mut visiting: Vec<u64>, mut walk: VarianceWalk, depth: u64) {
     let g_orig = extra_of(c, u).generic_origin
     let n_args = extra_of(c, u).arguments.len()
     if g_orig != BAD && n_args > 0 {
         if g_orig == origin {
-            for i in 0..n_args {
-                let arg = extra_of(c, u).arguments[i]
-                if i < generics.len() && arg == generics[i] { continue }
-                collect_variance(mut c, origin, arg, generics, explicit_mask, VAR_INV, mut result, mut visiting, mut budget, depth + 1)
-            }
+            // Other instances of the type being measured are assumed to be
+            // related, unless an earlier parameter's measurement compared them.
+            let own = n_args == generics.len() && (for i in 0..n_args {
+                if extra_of(c, u).arguments[i] != generics[i] { break false }
+            } else { true })
+            if own {
+                if (polarity & VAR_CONTRA) != 0u8 { walk.reversed = true }
+            } else { collect_swaps(c, extra_of(c, u).arguments, generics, polarity, mut walk.swaps) }
             return
         }
         if visiting.contains(g_orig) {
@@ -2113,7 +2247,7 @@ priv fn collect_record_variance(mut c: Checker, origin: u64, u: u64, generics: [
                     let mark_budget: u64 = 64
                     mark_mentioned_params(c, arg, generics, VAR_UNMEASURABLE, mut result, mut mark_budget, 0)
                 } else {
-                    collect_variance(mut c, origin, arg, generics, explicit_mask, comb, mut result, mut visiting, mut budget, depth + 1)
+                    collect_variance(mut c, origin, arg, generics, explicit_mask, comb, mut result, mut visiting, mut walk, depth + 1)
                 }
             }
         } else {
@@ -2124,40 +2258,45 @@ priv fn collect_record_variance(mut c: Checker, origin: u64, u: u64, generics: [
         }
         return
     }
-    if visiting.contains(u) { return }
+    if visiting.contains(u) {
+        if u == origin && (polarity & VAR_CONTRA) != 0u8 { walk.reversed = true }
+        return
+    }
     visiting.push(u)
     let rbase = type_at(c, u).base
     if rbase != BAD {
-        collect_variance(mut c, origin, rbase, generics, explicit_mask, polarity, mut result, mut visiting, mut budget, depth + 1)
+        collect_variance(mut c, origin, rbase, generics, explicit_mask, polarity, mut result, mut visiting, mut walk, depth + 1)
     }
     let nb = extra_of(c, u).bases.len()
     for i in 0..nb {
-        collect_variance(mut c, origin, extra_of(c, u).bases[i], generics, explicit_mask, polarity, mut result, mut visiting, mut budget, depth + 1)
+        collect_variance(mut c, origin, extra_of(c, u).bases[i], generics, explicit_mask, polarity, mut result, mut visiting, mut walk, depth + 1)
     }
     let nf = type_at(c, u).fields.len()
     for i in 0..nf {
         let fty = type_at(c, u).fields[i].ty
         let wty = type_at(c, u).fields[i].write_type
-        collect_variance(mut c, origin, fty, generics, explicit_mask, polarity, mut result, mut visiting, mut budget, depth + 1)
+        collect_variance(mut c, origin, fty, generics, explicit_mask, polarity, mut result, mut visiting, mut walk, depth + 1)
         if wty != 0 {
-            collect_variance(mut c, origin, wty.to_u64(), generics, explicit_mask, flip_polarity(polarity), mut result, mut visiting, mut budget, depth + 1)
+            collect_variance(mut c, origin, wty.to_u64(), generics, explicit_mask, flip_polarity(polarity), mut result, mut visiting, mut walk, depth + 1)
         }
     }
     let _ = visiting.pop() ?? 0
 }
 
 priv fn collect_variance(mut c: Checker, origin: u64, ty: u64, generics: [u64], explicit_mask: [bool], polarity: u8,
-    mut result: Vec<u8>, mut visiting: Vec<u64>, mut budget: u64, depth: u64) {
+    mut result: Vec<u8>, mut visiting: Vec<u64>, mut walk: VarianceWalk, depth: u64) {
     if ty <= OBJECT || polarity == 0u8 { return }
-    if budget == 0 || depth > 12 {
+    if walk.budget == 0 || depth > 12 {
         for i in 0..result.len() {
             if !explicit_mask[i] { result[i] = result[i] | VAR_UNMEASURABLE }
         }
         return
     }
-    budget -= 1
     let u = identity_type(c, ty)
     if u <= OBJECT { return }
+    if walk.seen.contains((u, polarity)) { return }
+    walk.seen.insert((u, polarity))
+    walk.budget -= 1
     for i in 0..generics.len() {
         if generics[i] == u {
             if !explicit_mask[i] { result[i] = result[i] | polarity }
@@ -2169,27 +2308,27 @@ priv fn collect_variance(mut c: Checker, origin: u64, ty: u64, generics: [u64], 
     if form == .Parameter {
         let bound = type_at(c, u).base
         if bound != BAD {
-            collect_variance(mut c, origin, bound, generics, explicit_mask, VAR_INV, mut result, mut visiting, mut budget, depth + 1)
+            collect_variance(mut c, origin, bound, generics, explicit_mask, VAR_INV, mut result, mut visiting, mut walk, depth + 1)
         }
         return
     }
     if form is .Array | .Awaited {
-        collect_variance(mut c, origin, type_at(c, u).base, generics, explicit_mask, polarity, mut result, mut visiting, mut budget, depth + 1)
+        collect_variance(mut c, origin, type_at(c, u).base, generics, explicit_mask, polarity, mut result, mut visiting, mut walk, depth + 1)
         return
     }
     if form is .Tuple | .Union | .Intersection {
         let n = type_at(c, u).parts.len()
         for i in 0..n {
-            collect_variance(mut c, origin, type_at(c, u).parts[i], generics, explicit_mask, polarity, mut result, mut visiting, mut budget, depth + 1)
+            collect_variance(mut c, origin, type_at(c, u).parts[i], generics, explicit_mask, polarity, mut result, mut visiting, mut walk, depth + 1)
         }
         return
     }
     if form == .Function {
-        collect_function_variance(mut c, origin, u, generics, explicit_mask, polarity, mut result, mut visiting, mut budget, depth)
+        collect_function_variance(mut c, origin, u, generics, explicit_mask, polarity, mut result, mut visiting, mut walk, depth)
         return
     }
     if form == .Record {
-        collect_record_variance(mut c, origin, u, generics, explicit_mask, polarity, mut result, mut visiting, mut budget, depth)
+        collect_record_variance(mut c, origin, u, generics, explicit_mask, polarity, mut result, mut visiting, mut walk, depth)
         return
     }
     let mark_budget: u64 = 64
@@ -2231,25 +2370,31 @@ priv fn compute_record_variances_inner(mut c: Checker, origin: u64, mut visiting
     }
     if visiting.contains(origin) { return 0 }
     visiting.push(origin)
-    let budget: u64 = 512
+    let walk = VarianceWalk {}
     let rbase = type_at(c, origin).base
     if rbase != BAD {
-        collect_variance(mut c, origin, rbase, generics.view_of(), explicit_mask.view_of(), VAR_COV, mut result, mut visiting, mut budget, 0)
+        collect_variance(mut c, origin, rbase, generics.view_of(), explicit_mask.view_of(), VAR_COV, mut result, mut visiting, mut walk, 0)
     }
     let nb = extra_of(c, origin).bases.len()
     for i in 0..nb {
-        collect_variance(mut c, origin, extra_of(c, origin).bases[i], generics.view_of(), explicit_mask.view_of(), VAR_COV, mut result, mut visiting, mut budget, 0)
+        collect_variance(mut c, origin, extra_of(c, origin).bases[i], generics.view_of(), explicit_mask.view_of(), VAR_COV, mut result, mut visiting, mut walk, 0)
     }
     let nf = type_at(c, origin).fields.len()
     for i in 0..nf {
         let fty = type_at(c, origin).fields[i].ty
         let wty = type_at(c, origin).fields[i].write_type
-        collect_variance(mut c, origin, fty, generics.view_of(), explicit_mask.view_of(), VAR_COV, mut result, mut visiting, mut budget, 0)
+        collect_variance(mut c, origin, fty, generics.view_of(), explicit_mask.view_of(), VAR_COV, mut result, mut visiting, mut walk, 0)
         if wty != 0 {
-            collect_variance(mut c, origin, wty.to_u64(), generics.view_of(), explicit_mask.view_of(), VAR_CONTRA, mut result, mut visiting, mut budget, 0)
+            collect_variance(mut c, origin, wty.to_u64(), generics.view_of(), explicit_mask.view_of(), VAR_CONTRA, mut result, mut visiting, mut walk, 0)
         }
     }
     let _ = visiting.pop() ?? 0
+    // The members are also compared the other way around, so a parameter that
+    // varies in one direction is invariant.
+    for i in 0..k {
+        apply_swaps(walk.swaps, explicit_mask.view_of(), i, mut result)
+        if walk.reversed && (result[i] & VAR_INV) != 0u8 { result[i] = result[i] | VAR_INV }
+    }
     for i in 0..k {
         if explicit_mask[i] {
             if explicit_param_variance(c, generics[i]) is .Some(ev) { result[i] = ev }
@@ -3446,6 +3591,7 @@ priv fn overlaps(c: Checker, a: u64, b: u64, depth: u64, equality: bool = false)
         for t in right.parts { if overlaps(c, a, t, depth + 1, equality) { return true } }
     }
     if left.form == .Record && right.form == .Record {
+        if arguments_disjoint(c, underlying(c, a), underlying(c, b), depth, equality) { return false }
         for field in left.fields {
             if field_of(c, b, field.name) is .Some(other) {
                 if field.private_owner != 0 || other.private_owner != 0 { continue }
@@ -3454,6 +3600,94 @@ priv fn overlaps(c: Checker, a: u64, b: u64, depth: u64, equality: bool = false)
         }
     }
     false
+}
+
+// Whether two instances of one generic can't overlap: an argument that its
+// members use has nothing in common with the other's.
+priv fn arguments_disjoint(c: Checker, a: u64, b: u64, depth: u64, equality: bool) -> bool {
+    let origin = extra_of(c, a).generic_origin
+    if origin == BAD || origin != extra_of(c, b).generic_origin { return false }
+    let .Some(variances) = lookup_variance(c, origin) else { return false }
+    let left = extra_of(c, a).arguments.view_of()
+    let right = extra_of(c, b).arguments.view_of()
+    if variance_len(variances) != left.len() || left.len() != right.len() { return false }
+    for i in 0..left.len() {
+        let variance = variance_at(variances, i)
+        if variance == 0u8 || (variance & VAR_UNMEASURABLE) != 0u8 { continue }
+        if left[i] == right[i] || !decided_arguments(c, left[i], right[i], depth, equality) { continue }
+        if !overlaps(c, left[i], right[i], depth + 1, equality) { return true }
+    }
+    false
+}
+
+// Whether `overlaps` can be trusted when it finds nothing in common. It is too
+// strict for type parameters inside other types, optional members, pairs of
+// functions, branded primitives and text patterns.
+priv fn decided_arguments(c: Checker, a: u64, b: u64, depth: u64, equality: bool) -> bool {
+    if depth > 6 { return false }
+    let left = type_at(c, underlying(c, a))
+    let right = type_at(c, underlying(c, b))
+    if left.form == .Union { return left.parts.all(|part| decided_arguments(c, part, b, depth + 1, equality)) }
+    if right.form == .Union { return right.parts.all(|part| decided_arguments(c, a, part, depth + 1, equality)) }
+    if primitive_argument(c, a) { return primitive_argument(c, b) || primitive_lacks_member_of(c, a, b) }
+    if primitive_argument(c, b) { return primitive_lacks_member_of(c, b, a) }
+    if left.form == .Array && right.form == .Array { return decided_arguments(c, left.base, right.base, depth + 1, equality) }
+    if left.form != .Record && right.form != .Record { return false }
+    if !object_argument(c, a) || !object_argument(c, b) { return false }
+    if left.form != .Record { return lacks_member_of(c, a, b) }
+    if right.form != .Record { return lacks_member_of(c, b, a) }
+    if arguments_disjoint(c, underlying(c, a), underlying(c, b), depth + 1, equality) { return true }
+    left.fields.all(|field| match field_of(c, b, field.name) {
+        .Some(other) => decided_arguments(c, field.ty, other.ty, depth + 1, equality)
+        .None => true
+    })
+}
+
+priv fn primitive_argument(c: Checker, id: u64) -> bool {
+    let u = underlying(c, id)
+    type_at(c, u).form is .Literal | .Enum || (u >= VOID && u <= SYMBOL)
+}
+
+// An object with a member that no value of it can leave out. `open` also takes
+// `object` and index signatures. They have nothing in common with `null` or a
+// boolean, but do with `string & {}`, which is kept as `string`.
+priv fn object_argument(c: Checker, id: u64, open: bool = false) -> bool {
+    let u = underlying(c, id)
+    let t = type_at(c, u)
+    if open && u == OBJECT { return true }
+    if t.form is .Array | .Tuple | .Function { return true }
+    t.form == .Record && t.base == BAD && !type_flag(t, TF_IS_SHELL) &&
+        t.fields.any(|field| if is_index_name(field.name) { open } else { !field.optional })
+}
+
+// Whether a primitive or enum has no value for a member that an object needs.
+// Its members are those of its own interface, such as `String`, and `Object`.
+priv fn primitive_lacks_member_of(c: Checker, id: u64, object: u64) -> bool {
+    let u = underlying(c, id)
+    if !object_argument(c, object, u <= BOOLEAN) { return false }
+    let t = type_at(c, underlying(c, object))
+    if t.form != .Record || u < BOOLEAN { return true }
+    let own = type_at(c, u)
+    if own.form == .Enum && own.parts.is_empty() { return false }
+    let needed = false
+    for field in t.fields {
+        if field.optional || is_index_name(field.name) { continue }
+        needed = true
+        if field_of(c, c.object_interface, field.name).is_some() { continue }
+        let found = if own.form == .Enum { own.parts.any(|value| field_of(c, value, field.name).is_some()) }
+            else { field_of(c, u, field.name).is_some() }
+        if !found { return true }
+    }
+    !needed
+}
+
+// Whether an array or function has no value for a member that a record needs.
+priv fn lacks_member_of(c: Checker, id: u64, record: u64) -> bool {
+    let owner = if type_at(c, underlying(c, id)).form == .Function { c.intrinsic.lookup("Function") ?? BAD }
+        else { c.array_interface }
+    if owner == BAD || type_at(c, owner).fields.is_empty() { return false }
+    type_at(c, underlying(c, record)).fields.any(|field| !field.optional && !is_index_name(field.name) &&
+        field_of(c, owner, field.name).is_none())
 }
 
 // An object intersection accepts properties from any constituent.
