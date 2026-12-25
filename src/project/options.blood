@@ -1,0 +1,336 @@
+namespace tsb
+
+// Options that contradict each other. tsc reports these and goes on, so they
+// are diagnostics, and `config.error` is for what tsb cannot continue from.
+
+priv fn skip_json_space(bytes: [u8], start: u64) -> u64 {
+    let i = start
+    while i < bytes.len() && (bytes[i] == ' ' || bytes[i] == '\t' || bytes[i] == '\n' || bytes[i] == '\r') { i += 1 }
+    i
+}
+
+priv fn json_string_end(bytes: [u8], start: u64) -> u64 {
+    let i = start + 1
+    while i < bytes.len() && bytes[i] != '"' {
+        i += if bytes[i] == '\\' { 2 } else { 1 }
+    }
+    std.num.min(i + 1, bytes.len())
+}
+
+priv fn json_value_end(bytes: [u8], start: u64) -> u64 {
+    let i = start
+    let depth: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b == '"' {
+            i = json_string_end(bytes, i)
+            if depth == 0 { return i }
+            continue
+        }
+        if b == '{' || b == '[' { depth += 1 }
+        else if b == '}' || b == ']' {
+            if depth == 0 { return i }
+            depth -= 1
+            if depth == 0 { return i + 1 }
+        } else if depth == 0 && (b == ',' || b == ' ' || b == '\t' || b == '\n' || b == '\r') { return i }
+        i += 1
+    }
+    i
+}
+
+@derive(Copy)
+priv struct JsonMember {
+    key: Span
+    value: Span
+}
+
+// The first member of the object at `start` that has one of two names.
+priv fn json_member(text: str, start: u64, name: str, other: str = "") -> Option<JsonMember> {
+    let bytes: [u8] = text
+    let i = skip_json_space(bytes, start)
+    if i >= bytes.len() || bytes[i] != '{' { return .None }
+    i = skip_json_space(bytes, i + 1)
+    while i < bytes.len() && bytes[i] == '"' {
+        let key = Span { start: i, end: json_string_end(bytes, i) }
+        i = skip_json_space(bytes, key.end)
+        if i >= bytes.len() || bytes[i] != ':' { return .None }
+        i = skip_json_space(bytes, i + 1)
+        let value = Span { start: i, end: json_value_end(bytes, i) }
+        let found = text[key.start + 1..key.end - 1]
+        if found == name || (!other.is_empty() && found == other) { return .Some(JsonMember { key, value }) }
+        i = skip_json_space(bytes, value.end)
+        if i < bytes.len() && bytes[i] == ',' { i = skip_json_space(bytes, i + 1) }
+    }
+    .None
+}
+
+priv fn json_element(text: str, start: u64, index: u64) -> Option<Span> {
+    let bytes: [u8] = text
+    if start >= bytes.len() || bytes[start] != '[' { return .None }
+    let i = skip_json_space(bytes, start + 1)
+    let at: u64 = 0
+    while i < bytes.len() && bytes[i] != ']' {
+        let value = Span { start: i, end: json_value_end(bytes, i) }
+        if at == index { return .Some(value) }
+        at += 1
+        i = skip_json_space(bytes, value.end)
+        if i < bytes.len() && bytes[i] == ',' { i = skip_json_space(bytes, i + 1) }
+    }
+    .None
+}
+
+// Whether a configuration file or the command line has the option.
+priv fn option_given(config: ProjectConfig, name: str) -> bool { config.given.contains(name) }
+
+priv fn option_is(config: ProjectConfig, name: str, value: bool) -> bool { config.given.lookup(name) == .Some(value) }
+
+priv struct OptionErrors {
+    json: str
+    found: Vec<Diagnostic> = []
+}
+
+// An option can come from an extended configuration or the command line. The
+// error is then at "compilerOptions", or without it nowhere: an empty span.
+priv fn option_error_at(mut out: OptionErrors, at: Option<Span>, code: u64, message: str) {
+    let span = at ?? (match json_member(out.json, 0, "compilerOptions") {
+        .Some(options) => options.key,
+        .None => Span { start: 0, end: 0 },
+    })
+    for d in out.found {
+        if d.code == code && d.span.start == span.start && d.span.end == span.end && d.message == message { return }
+    }
+    out.found.push(Diagnostic { code, span, message: message.clone() })
+}
+
+priv fn option_member(out: OptionErrors, name: str, other: str) -> Option<JsonMember> {
+    let options = json_member(out.json, 0, "compilerOptions")?
+    json_member(out.json, options.value.start, name, other)
+}
+
+priv fn option_error(mut out: OptionErrors, name: str, other: str, code: u64, message: str) {
+    let at: Option<Span> = match option_member(out, name, other) { .Some(member) => .Some(member.key), .None => .None }
+    option_error_at(mut out, at, code, message)
+}
+
+priv fn option_value_error(mut out: OptionErrors, name: str, code: u64, message: str) {
+    let at: Option<Span> = match option_member(out, name, "") { .Some(member) => .Some(member.value), .None => .None }
+    option_error_at(mut out, at, code, message)
+}
+
+priv fn option_conflict(mut out: OptionErrors, name: str, other: str) {
+    option_error(mut out, name, other, 5053, "Option '$name' cannot be specified with option '$other'.")
+}
+
+priv fn option_requires(mut out: OptionErrors, name: str, other: str) {
+    option_error(mut out, name, other, 5052, "Option '$name' cannot be specified without specifying option '$other'.")
+}
+
+priv fn option_requires_either(mut out: OptionErrors, name: str, first: str, second: str) {
+    option_error(mut out, name, first, 5069, "Option '$name' cannot be specified without specifying option '$first' or option '$second'.")
+}
+
+priv fn check_output_options(config: ProjectConfig, mut out: OptionErrors) {
+    // Reading the options has already turned composite into declaration.
+    let declarations = config.declaration
+    let strict_nulls = config.strict_nulls ?? config.strict
+    if option_is(config, "strictPropertyInitialization", true) && !strict_nulls {
+        option_requires(mut out, "strictPropertyInitialization", "strictNullChecks")
+    }
+    if config.exact_optional && !strict_nulls { option_requires(mut out, "exactOptionalPropertyTypes", "strictNullChecks") }
+    if config.isolated_declarations {
+        if config.lookup.allow_js { option_conflict(mut out, "allowJs", "isolatedDeclarations") }
+        if !declarations { option_requires_either(mut out, "isolatedDeclarations", "declaration", "composite") }
+    }
+    if config.inline_map {
+        if config.source_map { option_conflict(mut out, "sourceMap", "inlineSourceMap") }
+        if !config.map_root.is_empty() { option_conflict(mut out, "mapRoot", "inlineSourceMap") }
+    }
+    if config.composite {
+        if option_is(config, "declaration", false) {
+            option_error(mut out, "declaration", "", 6304, "Composite projects may not disable declaration emit.")
+        }
+        if option_is(config, "incremental", false) {
+            option_error(mut out, "declaration", "", 6379, "Composite projects may not disable incremental compilation.")
+        }
+    }
+    check_path_mappings(config, mut out)
+    if !config.source_map && !config.inline_map {
+        for (name, set) in [("inlineSources", config.inline_sources), ("sourceRoot", !config.source_root.is_empty())] {
+            if set {
+                option_error(mut out, name, "", 5051,
+                    "Option '$name can only be used when either option '--inlineSourceMap' or option '--sourceMap' is provided.")
+            }
+        }
+    }
+    if !config.map_root.is_empty() && !config.source_map && !config.declaration_map {
+        option_requires_either(mut out, "mapRoot", "sourceMap", "declarationMap")
+    }
+    if !declarations {
+        if !config.declaration_dir.is_empty() { option_requires_either(mut out, "declarationDir", "declaration", "composite") }
+        if config.declaration_map { option_requires_either(mut out, "declarationMap", "declaration", "composite") }
+    }
+    if config.no_lib && config.explicit_libs { option_conflict(mut out, "lib", "noLib") }
+    if (config.isolated_modules || config.verbatim_module_syntax) && option_is(config, "preserveConstEnums", false) {
+        let name = if config.verbatim_module_syntax { "verbatimModuleSyntax" } else { "isolatedModules" }
+        option_error(mut out, name, "preserveConstEnums", 5091, "Option 'preserveConstEnums' cannot be disabled when '$name' is enabled.")
+    }
+    if config.check_js && !config.lookup.allow_js { option_requires(mut out, "checkJs", "allowJs") }
+    if config.declaration_only && !declarations { option_requires_either(mut out, "emitDeclarationOnly", "declaration", "composite") }
+    if config.emit_decorator_metadata && !config.experimental_decorators {
+        option_requires(mut out, "emitDecoratorMetadata", "experimentalDecorators")
+    }
+}
+
+priv fn many_stars(text: str) -> bool { text.split("*").len() > 2 }
+
+priv fn relative_or_rooted(path: str) -> bool {
+    path == "." || path == ".." || path.starts_with("./") || path.starts_with("../") ||
+        path.starts_with(".\\") || path.starts_with("..\\") || path.starts_with("/") || path.starts_with("\\") ||
+        path.starts_with("$${configDir}") || (path.len() > 1 && path.byte(1) == ':')
+}
+
+priv fn network_path(path: str) -> bool {
+    path.len() > 2 && (path.byte(0) == '/' || path.byte(0) == '\\') && (path.byte(1) == '/' || path.byte(1) == '\\')
+}
+
+priv fn check_path_mappings(config: ProjectConfig, mut out: OptionErrors) {
+    let paths = option_member(out, "paths", "")
+    for mapping in config.path_settings {
+        let member: Option<JsonMember> = match paths {
+            .Some(found) => json_member(out.json, found.value.start, mapping.pattern),
+            .None => .None,
+        }
+        let key: Option<Span> = match member { .Some(found) => .Some(found.key), .None => .None }
+        let value: Option<Span> = match member { .Some(found) => .Some(found.value), .None => .None }
+        if many_stars(mapping.pattern) {
+            option_error_at(mut out, key, 5061, "Pattern '${mapping.pattern}' can have at most one '*' character.")
+        }
+        if mapping.targets.is_empty() {
+            option_error_at(mut out, value, 5066, "Substitutions for pattern '${mapping.pattern}' shouldn't be an empty array.")
+        }
+        for i in 0..mapping.targets.len() {
+            let target = mapping.targets[i]
+            let at: Option<Span> = match value { .Some(list) => json_element(out.json, list.start, i), .None => .None }
+            if many_stars(target) {
+                option_error_at(mut out, at, 5062, "Substitution '$target' in pattern '${mapping.pattern}' can have at most one '*' character.")
+            }
+            if !relative_or_rooted(target) {
+                option_error_at(mut out, at, 5090, "Non-relative paths are not allowed. Did you forget a leading './'?")
+            } else if network_path(target) {
+                option_error_at(mut out, at, 5116, "Network path '$target' is not supported.")
+            }
+        }
+    }
+}
+
+priv fn import_source_given(config: ProjectConfig) -> bool {
+    option_given(config, "jsxImportSource") && !config.jsx_import_source.is_empty()
+}
+
+priv fn check_jsx_options(config: ProjectConfig, mut out: OptionErrors) {
+    let automatic = config.jsx == "react-jsx" || config.jsx == "react-jsxdev"
+    let factory = option_given(config, "jsxFactory") && !config.jsx_factory.is_empty()
+    let fragment = option_given(config, "jsxFragmentFactory") && !config.jsx_fragment.is_empty()
+    let namespace_name = !config.react_namespace.is_empty()
+    if factory {
+        if namespace_name { option_conflict(mut out, "reactNamespace", "jsxFactory") }
+        if automatic { jsx_mode_conflict(mut out, "jsxFactory", config.jsx) }
+        if !valid_factory(config.jsx_factory) {
+            option_value_error(mut out, "jsxFactory", 5067,
+                "Invalid value for 'jsxFactory'. '${config.jsx_factory}' is not a valid identifier or qualified-name.")
+        }
+    } else if namespace_name && (config.react_namespace.contains(".") || !valid_factory(config.react_namespace)) {
+        option_value_error(mut out, "reactNamespace", 5059,
+            "Invalid value for '--reactNamespace'. '${config.react_namespace}' is not a valid identifier.")
+    }
+    if fragment {
+        if !factory { option_requires(mut out, "jsxFragmentFactory", "jsxFactory") }
+        if automatic { jsx_mode_conflict(mut out, "jsxFragmentFactory", config.jsx) }
+        if !valid_factory(config.jsx_fragment) {
+            option_value_error(mut out, "jsxFragmentFactory", 18035,
+                "Invalid value for 'jsxFragmentFactory'. '${config.jsx_fragment}' is not a valid identifier or qualified-name.")
+        }
+    }
+    if namespace_name && automatic { jsx_mode_conflict(mut out, "reactNamespace", config.jsx) }
+    if config.jsx == "react" && import_source_given(config) {
+        jsx_mode_conflict(mut out, "jsxImportSource", config.jsx)
+    }
+}
+
+priv fn jsx_mode_conflict(mut out: OptionErrors, name: str, mode: str) {
+    option_error(mut out, name, mode, 5089, "Option '$name' cannot be specified when option 'jsx' is '$mode'.")
+}
+
+priv fn check_module_options(config: ProjectConfig, mut out: OptionErrors) {
+    if config.allow_importing_ts_extensions && !config.no_emit && !config.declaration_only && !config.rewrite_relative_import_extensions {
+        option_value_error(mut out, "allowImportingTsExtensions", 5096,
+            "Option 'allowImportingTsExtensions' can only be used when one of 'noEmit', 'emitDeclarationOnly', or 'rewriteRelativeImportExtensions' is set.")
+    }
+    let node_module = is_node_module_kind(config.module_kind)
+    let node_resolution = config.resolution == "node16" || config.resolution == "nodenext"
+    // Any other value is a removed mode, for which tsc uses the default.
+    if config.resolution == "bundler" && node_module {
+        option_value_error(mut out, "moduleResolution", 5095,
+            "Option 'bundler' can only be used when 'module' is set to 'preserve', 'commonjs', or 'es2015' or later.")
+        let resolution = if config.module_kind == "nodenext" { "NodeNext" } else { "Node16" }
+        let kind = match config.module_kind {
+            "node16" => "Node16",
+            "node18" => "Node18",
+            "node20" => "Node20",
+            _ => "NodeNext",
+        }
+        option_value_error(mut out, "moduleResolution", 5109,
+            "Option 'moduleResolution' must be set to '$resolution' (or left unspecified) when option 'module' is set to '$kind'.")
+    } else if node_resolution && !node_module {
+        let resolution = if config.resolution == "nodenext" { "NodeNext" } else { "Node16" }
+        option_value_error(mut out, "module", 5110,
+            "Option 'module' must be set to '$resolution' when option 'moduleResolution' is set to '$resolution'.")
+    }
+}
+
+priv fn check_removed_options(config: ProjectConfig, mut out: OptionErrors) {
+    for name in ["baseUrl", "outFile", "downlevelIteration"] {
+        if !option_given(config, name) { continue }
+        let message = "Option '$name' has been removed. Please remove it from your configuration."
+        if name == "baseUrl" {
+            let relative = std.path.relative(config.directory, config.base_url)
+            let base = if relative.is_empty() || relative == "." { "." }
+                else if relative.starts_with("../") { relative }
+                else { "./$relative" }
+            message.push("\n  Use '\"paths\": {\"*\": [${std.json.encode("$base/*")}]}' instead.")
+        }
+        option_error(mut out, name, "", 5102, message)
+    }
+}
+
+priv fn option_errors(config: ProjectConfig) -> Vec<Diagnostic> {
+    let out = OptionErrors { json: config_json(config.text) ?? "" }
+    check_removed_options(config, mut out)
+    check_output_options(config, mut out)
+    check_jsx_options(config, mut out)
+    check_module_options(config, mut out)
+    out.found.sort_by_key { d => (d.span.start, d.span.end, d.code, d.message.clone()) }
+    move out.found
+}
+
+// Go on as tsc does with an option that it has reported.
+priv fn settle_options(mut config: ProjectConfig) {
+    let namespace_name = if config.react_namespace.is_empty() { "React" } else { config.react_namespace.clone() }
+    if !option_given(config, "jsxFactory") || !valid_factory(config.jsx_factory) {
+        config.jsx_factory = "$namespace_name.createElement"
+    }
+    if !option_given(config, "jsxFragmentFactory") || !valid_factory(config.jsx_fragment) {
+        config.jsx_fragment = "$namespace_name.Fragment"
+    }
+    if config.no_lib { config.libs = [] }
+    if !config.incremental { config.build_info = "" }
+    if !config.declaration {
+        config.declaration_map = false
+        if config.declaration_only && !config.show_config { config.no_emit = true }
+    }
+    // An import source selects the automatic runtime whatever the mode is.
+    if config.jsx == "react" && import_source_given(config) && !config.show_config {
+        config.jsx = "react-jsx"
+        config.lookup.jsx_runtime = "${config.jsx_import_source}/jsx-runtime"
+    }
+}
