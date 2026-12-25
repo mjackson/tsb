@@ -1,0 +1,1 @@
+Report contradictory and removed compiler options as TypeScript does (for example TS5053, TS5069, TS5102 and TS5110), at their place in `tsconfig.json`, instead of refusing the project. Output is still written, unless `noEmitOnError` is set. `reactNamespace` is now supported.

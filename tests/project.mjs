@@ -355,7 +355,7 @@ test('declaration-only builds support alternate extensions and a separate declar
     assert.equal(map.version, 3)
     assert.equal(map.file, file.split('/').at(-1))
   }
-  assert.match(p.run(tsb, ['-p','.', '--emitDeclarationOnly'], 1).stderr, /require 'declaration'/)
+  sameErrors(p, ['--emitDeclarationOnly'], /TS5069/)
 })
 
 test('a declaration path collision cannot overwrite a compiler input', t => {
@@ -451,6 +451,76 @@ test('target defaults resolve the same standard library graphs and values as tsg
   assert.match(p.run(tsb, ['-p','.'],2).stderr,/Cannot find name 'document'/)
 })
 
+// tsb reports the same errors about the project as tsc, and goes on as far.
+function sameErrors(p, args, pattern) {
+  const actual = p.run(tsb, ['-p','.', ...args], 2).stderr
+  assert.equal(actual, p.run(tsc, ['-p','.', '--pretty','false', ...args], 2).stdout)
+  assert.match(actual, pattern)
+}
+
+test('options that contradict each other are reported as tsc does, and output is still written', t => {
+  const cases = [
+    [5102, {baseUrl:'src'}], [5102, {baseUrl:'../up'}], [5102, {outFile:'x.js'}], [5102, {downlevelIteration:false}],
+    [5052, {strict:false, strictPropertyInitialization:true}], [5052, {strict:false, exactOptionalPropertyTypes:true}],
+    [5052, {allowJs:false, checkJs:true}], [5052, {emitDecoratorMetadata:true}], [5052, {jsx:'react', jsxFragmentFactory:'F'}],
+    [5053, {allowJs:true, isolatedDeclarations:true}], [5053, {sourceMap:true, inlineSourceMap:true}],
+    [5053, {mapRoot:'m', inlineSourceMap:true}], [5053, {jsx:'react', reactNamespace:'R', jsxFactory:'h'}],
+    [5069, {isolatedDeclarations:true}], [5069, {mapRoot:'m'}], [5069, {declarationDir:'d'}], [5069, {declarationMap:true}],
+    [5069, {emitDeclarationOnly:true}],
+    [6304, {composite:true, declaration:false}], [6379, {composite:true, incremental:false}],
+    [5061, {paths:{'a*b*':['./x']}}], [5066, {paths:{a:[]}}], [5062, {paths:{a:['./x', './x*y*']}}],
+    [5090, {paths:{a:['./x', 'q']}}], [5116, {paths:{a:['//net/x']}}],
+    [5051, {inlineSources:true, sourceRoot:'r'}],
+    [5091, {isolatedModules:true, preserveConstEnums:false}], [5091, {verbatimModuleSyntax:true, preserveConstEnums:false}],
+    [5067, {jsx:'react', jsxFactory:'1x'}], [18035, {jsx:'react', jsxFactory:'h', jsxFragmentFactory:'1x'}],
+    [5059, {jsx:'react', reactNamespace:'a.b'}],
+    [5089, {jsx:'react-jsx', jsxFactory:'h', jsxFragmentFactory:'F'}], [5089, {jsx:'react-jsxdev', reactNamespace:'R'}],
+    [5089, {jsx:'react', jsxImportSource:'p'}],
+    [5095, {module:'nodenext', moduleResolution:'bundler'}], [5109, {module:'node18', moduleResolution:'bundler'}],
+    [5110, {module:'esnext', moduleResolution:'nodenext'}], [5110, {module:'commonjs', moduleResolution:'node16'}],
+    [5110, {moduleResolution:'nodenext'}],
+  ]
+  for (const [code, compilerOptions] of cases) {
+    // The type error waits until the options are right.
+    const p = project(t, {
+      'tsconfig.json': {compilerOptions:{lib:['es5'], ...compilerOptions}, files:['app.ts']},
+      'app.ts': 'export const answer: number = "x";'
+    })
+    const label = JSON.stringify(compilerOptions)
+    sameErrors(p, [], new RegExp(`TS${code}:`))
+    assert.equal(existsSync(join(p.cwd,'app.js')), !compilerOptions.emitDeclarationOnly, label)
+  }
+})
+
+test('reactNamespace names the object that creates elements', t => {
+  const p = project(t, {
+    'tsconfig.json': {compilerOptions:{lib:['es5'], jsx:'react', reactNamespace:'View'}, files:['app.tsx']},
+    'app.tsx': 'declare global { namespace JSX { interface IntrinsicElements { p: {} } } }\ndeclare const View: any;\nexport const a = <><p/></>;'
+  })
+  p.run(tsb, ['-p','.'])
+  assert.match(p.read('app.js'), /View\.createElement\(View\.Fragment, null,\s*View\.createElement\("p", null\)\)/)
+  p.run(tsc, ['-p','.'])
+  assert.match(p.read('app.js'), /View\.createElement\(View\.Fragment, null,\s*View\.createElement\("p", null\)\)/)
+})
+
+test('option errors point at the setting in the project configuration, or nowhere', t => {
+  const p = project(t, {
+    'base.json': {compilerOptions:{sourceMap:true, inlineSourceMap:true}},
+    'app.ts': 'export {}'
+  })
+  const settings = [
+    '{ // note\n  "extends": "./base.json", "compilerOptions": { /* a */ "strict" : true, },\n  "files": ["app.ts"], }',
+    '{"extends": "./base.json", "files": ["app.ts"]}',
+    '{"files": ["app.ts"], "compilerOptions": {"inlineSourceMap": true,\n    "sourceMap": true, "mapRoot": "m"}}',
+  ]
+  for (const text of settings) {
+    writeFileSync(join(p.cwd,'tsconfig.json'), text)
+    sameErrors(p, [], /TS5053/)
+  }
+  writeFileSync(join(p.cwd,'tsconfig.json'), '{"files": ["app.ts"]}')
+  sameErrors(p, ['--sourceMap', '--inlineSourceMap'], /^error TS5053/)
+})
+
 test('noLib omits builtins and reports missing global types', t => {
   const p = project(t, {
     'tsconfig.json':{compilerOptions:{noEmit:true, noLib:true, strict:true}, files:['app.ts']},
@@ -459,7 +529,7 @@ test('noLib omits builtins and reports missing global types', t => {
   const actual = p.run(tsb, ['-p','.'],2).stderr
   assert.equal(actual, p.run(tsc, ['-p','.', '--pretty','false'],2).stdout)
   assert.match(actual, /TS2318/)
-  assert.match(p.run(tsb, ['-p','.', '--lib','es5'],1).stderr,/both 'lib' and 'noLib'/)
+  sameErrors(p, ['--lib','es5'], /TS5053/)
 })
 
 test('incremental builds validate contents, restore outputs and leave unchanged files alone', t => {
@@ -970,7 +1040,7 @@ test('exactOptionalPropertyTypes distinguishes omission from explicit undefined'
   assert.deepEqual(positions(p.run(tsb,['-p','.'],2).stderr), expected)
   p.write('tsconfig.json',{compilerOptions:{...compilerOptions,exactOptionalPropertyTypes:false},files:['app.ts']})
   for (const binary of [tsb,tsc]) p.run(binary,['-p','.'])
-  assert.match(p.run(tsb,['-p','.', '--exactOptionalPropertyTypes','--strictNullChecks=false'],1).stderr,/strictNullChecks/)
+  assert.match(p.run(tsb,['-p','.', '--exactOptionalPropertyTypes','--strictNullChecks=false'],2).stderr,/TS5052.*strictNullChecks/)
 })
 
 test('quoted module names execute through re-exports in ESM and CommonJS', t => {
@@ -1911,7 +1981,7 @@ export const n: number = extra;`
   })
   for (const binary of [tsb, tsc]) p.run(binary, ['-p', '.'])
   p.write('tsconfig.json', {compilerOptions: {module: 'esnext', allowImportingTsExtensions: true}, files: ['base.ts']})
-  assert.match(p.run(tsb, ['-p', '.'], 1).stderr, /allowImportingTsExtensions/)
+  sameErrors(p, [], /TS5096/)
   assert.match(p.run(tsc, ['-p', '.', '--pretty', 'false'], 2).stdout, /TS5096/)
 })
 
@@ -1986,7 +2056,7 @@ export default 1 + 2;`
 
   // isolatedDeclarations without declaration fails cleanly.
   p.write('tsconfig.json', {compilerOptions: {isolatedDeclarations: true, noEmit: true}, files: ['a.ts']})
-  assert.match(p.run(tsb, ['-p', '.'], 1).stderr, /isolatedDeclarations/)
+  sameErrors(p, [], /TS5069/)
   assert.match(p.run(tsc, ['-p', '.', '--pretty', 'false'], 2).stdout, /TS5069/)
 
   // TS4023 on exported variable using unnameable external type.
@@ -2181,9 +2251,9 @@ test('Milestone 5 tsconfig options: verbatimModuleSyntax, erasableSyntaxOnly, is
     'tsconfig.json': { compilerOptions: { baseUrl: '.', noEmit: true }, files: ['a.ts'] },
     'a.ts': 'export const x = 1;\n'
   })
-  assert.match(dep.run(tsb, ['-p', '.'], 1).stderr, /baseUrl.*removed in TypeScript 7\.0/)
+  sameErrors(dep, [], /TS5102: Option 'baseUrl'/)
   dep.write('tsconfig.json', { compilerOptions: { outFile: 'bundle.js', noEmit: true }, files: ['a.ts'] })
-  assert.match(dep.run(tsb, ['-p', '.'], 1).stderr, /outFile.*removed in TypeScript 7\.0/)
+  sameErrors(dep, [], /TS5102: Option 'outFile'/)
   dep.write('tsconfig.json', { compilerOptions: { moduleResolution: 'classic', noEmit: true }, files: ['a.ts'] })
   assert.match(dep.run(tsb, ['-p', '.'], 1).stderr, /classic.*removed in TypeScript 7\.0/)
 })
