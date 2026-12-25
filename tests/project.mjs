@@ -1097,6 +1097,23 @@ test('parameter property initialization follows target and useDefineForClassFiel
   }
 })
 
+test('incremental rebuilds report errors once and hide type errors behind syntax errors', t => {
+  for (const noEmitOnError of [true,false]) {
+    const p = project(t,{
+      'tsconfig.json':{compilerOptions:{target:'esnext',module:'esnext',strict:true,
+        incremental:true,skipLibCheck:true,outDir:'dist',noEmitOnError},files:['a.ts','b.ts']},
+      'a.ts':'export const a: number = 1;','b.ts':'export const b: number = 1;'
+    })
+    const codes = () => p.run(tsb,['-p','.'],2).stderr.match(/TS\d+/g)
+    p.run(tsb,['-p','.'])
+    p.write('a.ts','export const a: number = "";')
+    assert.deepEqual(codes(),['TS2322'])
+    if (!noEmitOnError) continue
+    p.write('b.ts','export const b: number = ;')
+    assert.deepEqual(codes(),['TS1109'])
+  }
+})
+
 test('JSON modules copy data, preserve attribute imports and invalidate dependent types', t => {
   for (const module of ['esnext','commonjs']) {
     const suffix = module === 'esnext' ? ' with {type:"json"}' : ''
