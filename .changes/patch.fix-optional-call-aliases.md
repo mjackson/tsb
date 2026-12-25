@@ -1,0 +1,1 @@
+Fix a false "This expression is not callable" error for optional calls of a value whose type is a function type alias, such as `onError?.(e)` where `onError` is declared as `Handler | undefined` or `onError?: Handler`.
