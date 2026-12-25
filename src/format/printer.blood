@@ -13,8 +13,22 @@ priv fn raw_node_text(p: FmtPrinter, n: Node) -> str {
     p.source[start..end].clone()
 }
 
-priv fn semi_doc(mut p: FmtPrinter) -> u64 {
-    if p.options.semi { doc_text(mut p.arena, ";") } else { doc_empty(p.arena) }
+// Print a node exactly as written, comments included.
+priv fn fmt_verbatim(mut p: FmtPrinter, n: Node) -> u64 {
+    while has_pending_comments_before(p, n.span.end) { p.next_comment += 1 }
+    emit_raw_multiline_text(mut p, raw_node_text(p, n))
+}
+
+// The `;` that ends `n`, after any comments the source has in front of it.
+priv fn semi_doc(mut p: FmtPrinter, n: Node, force: bool = false) -> u64 {
+    let semi = if p.options.semi || force { doc_text(mut p.arena, ";") } else { doc_empty(p.arena) }
+    let end = std.num.min(n.span.end, p.source.len())
+    if !has_pending_comments_before(p, end) || p.source.byte(end - 1) != ';' || leading_comments_break(p, end - 1) ||
+        starts_own_line(p.source, p.comments[p.next_comment].start) { return semi }
+    let comments = fmt_unclaimed_comments(mut p, end - 1)
+    let in_type = n.kind is .PropertySignature | .MethodSignature | .IndexSignature | .CallSignature | .ConstructSignature
+    if !p.options.semi && !force && !in_type { comments = doc_line_suffix(mut p.arena, comments) }
+    doc_concat(mut p.arena, [comments, semi])
 }
 
 priv fn trailing_comma_doc(mut p: FmtPrinter, es5_context: bool) -> u64 {
@@ -132,14 +146,25 @@ priv fn collect_kind_slice(n: Node, start: u64, kind: Syntax) -> (Vec<view Node>
     (move out, i)
 }
 
+// `<>` is an error, but the parser accepts it and leaves no node for it.
+priv fn fmt_empty_type_list(mut p: FmtPrinter, after_pos: u64) -> u64 {
+    let bytes: [u8] = p.source
+    let i = after_pos
+    while i < bytes.len() && bytes[i] == ' ' { i += 1 }
+    if i >= bytes.len() || bytes[i] != '<' { return doc_empty(p.arena) }
+    i += 1
+    while i < bytes.len() && bytes[i] == ' ' { i += 1 }
+    if i < bytes.len() && bytes[i] == '>' { doc_text(mut p.arena, "<>") } else { doc_empty(p.arena) }
+}
+
 priv fn fmt_type_args_from(mut p: FmtPrinter, n: Node, start: u64, end_idx: u64, limit: u64) -> u64 {
-    if start >= end_idx { return doc_empty(p.arena) }
+    if start >= end_idx { return fmt_empty_type_list(mut p, if start > 0 { n.children[start - 1].span.end } else { n.start }) }
     let args: Vec<view Node> = []
     for i in start..end_idx {
         let a: view Node = n.children[i]
         args.push(a)
     }
-    fmt_type_argument_list(mut p, args.view_of(), limit)
+    fmt_type_argument_list(mut p, args.view_of(), if start > 0 { n.children[start - 1].span.end } else { n.start }, limit)
 }
 
 priv fn needs_leading_semicolon(expr: Node) -> bool {
@@ -205,9 +230,21 @@ priv fn find_closing_gt_start(source: str, start: u64, limit: u64) -> u64 {
     }
 }
 
+// True when the last `;` of a statement is an empty body, as in `while (x) ;`.
+priv fn ends_with_empty_statement(stmt: Node) -> bool {
+    let cur: view Node = stmt
+    while cur.kind is .IfStatement | .WhileStatement | .ForStatement | .ForInStatement |
+        .ForOfStatement | .WithStatement | .LabeledStatement && !cur.children.is_empty() {
+        cur = cur.children[cur.children.len() - 1]
+    }
+    cur.kind == .EmptyStatement
+}
+
+// Where a statement ends for blank lines and trailing comments. A `;` on a
+// line of its own moves up to the statement, so its line does not count.
 priv fn effective_stmt_end(p: FmtPrinter, stmt: Node) -> u64 {
     let end = std.num.min(stmt.span.end, p.source.len())
-    if end <= stmt.start { return end }
+    if end <= stmt.start || ends_with_empty_statement(stmt) { return end }
     let bytes: [u8] = p.source
     if bytes[end - 1] != ';' { return end }
     let pos = end - 1
@@ -236,6 +273,22 @@ priv fn effective_stmt_end(p: FmtPrinter, stmt: Node) -> u64 {
     if crossed_newline && pos > stmt.start { pos } else { end }
 }
 
+// Without semicolons, would `stmts[i]` take the block that follows it as its body?
+priv fn needs_semi_before_block(p: FmtPrinter, stmts: [view Node], i: u64) -> bool {
+    if p.options.semi { return false }
+    let next = i + 1
+    while next < stmts.len() && stmts[next].kind == .EmptyStatement { next += 1 }
+    if next >= stmts.len() || stmts[next].kind != .Block || stmts[i].children.is_empty() { return false }
+    let stmt: view Node = stmts[i]
+    let last: view Node = stmt.children[stmt.children.len() - 1]
+    while last.kind == .ModuleDeclaration && !last.children.is_empty() { last = last.children[last.children.len() - 1] }
+    match stmt.kind {
+        .FunctionDeclaration | .ModuleDeclaration => !(last.kind is .Block | .ModuleBlock),
+        .ExpressionStatement => last.kind == .Identifier && raw_node_text(p, last) == "global",
+        _ => false,
+    }
+}
+
 priv fn fmt_source_file(mut p: FmtPrinter, root: Node) -> u64 {
     let stmts: Vec<view Node> = []
     for i in 0..root.children.len() {
@@ -255,10 +308,13 @@ priv fn fmt_source_file(mut p: FmtPrinter, root: Node) -> u64 {
         }
         let lead = fmt_leading_comments(mut p, stmt.start)
         let body = fmt_statement(mut p, stmt, emitted_any, true)
+        if needs_semi_before_block(p, stmts, i) { body = doc_concat(mut p.arena, [body, doc_text(mut p.arena, ";")]) }
         let stmt_end = effective_stmt_end(p, stmt)
+        let rest = fmt_unclaimed_comments(mut p, stmt_end)
         let (trail, last_end) = fmt_trailing_comments(mut p, stmt_end, p.source.len(), false)
         if lead != doc_empty(p.arena) { parts.push(lead) }
         parts.push(body)
+        parts.push(rest)
         if trail != doc_empty(p.arena) { parts.push(trail) }
         parts.push(doc_hardline(p.arena))
         prev_end = last_end
@@ -297,10 +353,13 @@ priv fn fmt_statement_list(mut p: FmtPrinter, items: [view Node], container_end:
         }
         let lead = fmt_leading_comments(mut p, stmt.start)
         let body = fmt_statement(mut p, stmt, emitted_any, true)
+        if needs_semi_before_block(p, items, i) { body = doc_concat(mut p.arena, [body, doc_text(mut p.arena, ";")]) }
         let stmt_end = effective_stmt_end(p, stmt)
+        let rest = fmt_unclaimed_comments(mut p, stmt_end)
         let (trail, last_end) = fmt_trailing_comments(mut p, stmt_end, container_end, false)
         if lead != doc_empty(p.arena) { parts.push(lead) }
         parts.push(body)
+        parts.push(rest)
         if trail != doc_empty(p.arena) { parts.push(trail) }
         prev_end = last_end
         emitted_any = true
@@ -356,7 +415,7 @@ priv fn fmt_decorators_and_modifiers(
 priv fn fmt_decorator(mut p: FmtPrinter, n: Node) -> u64 {
     let at_doc = doc_text(mut p.arena, "@")
     if n.children.is_empty() { return at_doc }
-    doc_concat(mut p.arena, [at_doc, fmt_expr_with_leading(mut p, n.children[0])])
+    doc_concat(mut p.arena, [at_doc, fmt_node(mut p, n.children[0])])
 }
 
 priv fn fmt_statement(mut p: FmtPrinter, n: Node, has_prev_stmt: bool, in_list: bool) -> u64 {
@@ -364,14 +423,16 @@ priv fn fmt_statement(mut p: FmtPrinter, n: Node, has_prev_stmt: bool, in_list: 
         .Block | .ModuleBlock => fmt_block(mut p, n),
         .EmptyStatement => if in_list { doc_empty(p.arena) } else { doc_text(mut p.arena, ";") },
         .ExpressionStatement => {
-            if n.children.is_empty() { return semi_doc(mut p) }
+            if n.children.is_empty() { return semi_doc(mut p, n) }
             let expr_node = n.children[0]
+            // Modifiers in front of an expression are an error. Leave it alone.
+            if is_format_modifier(expr_node.kind) || expr_node.kind == .Decorator { return fmt_verbatim(mut p, n) }
             let parts: Vec<u64> = []
             if !p.options.semi && has_prev_stmt && needs_leading_semicolon(expr_node) {
                 parts.push(doc_text(mut p.arena, ";"))
             }
-            parts.push(fmt_expr_with_leading(mut p, expr_node))
-            parts.push(semi_doc(mut p))
+            parts.push(fmt_node(mut p, expr_node))
+            parts.push(semi_doc(mut p, n))
             doc_concat(mut p.arena, parts.view_of())
         },
         .VariableStatement => fmt_variable_statement(mut p, n),
@@ -379,12 +440,13 @@ priv fn fmt_statement(mut p: FmtPrinter, n: Node, has_prev_stmt: bool, in_list: 
         .ThrowStatement => fmt_return_or_throw(mut p, n, "throw"),
         .BreakStatement => fmt_jump_statement(mut p, n, "break"),
         .ContinueStatement => fmt_jump_statement(mut p, n, "continue"),
-        .DebuggerStatement => doc_concat(mut p.arena, [doc_text(mut p.arena, "debugger"), semi_doc(mut p)]),
+        .DebuggerStatement => doc_concat(mut p.arena, [doc_text(mut p.arena, "debugger"), semi_doc(mut p, n)]),
         .LabeledStatement => {
             let label = fmt_node(mut p, n.children[0])
+            let colon = fmt_token_after(mut p, n.children[0].span.end, n.children[1].start, ":")
             let body_lead = fmt_leading_comments(mut p, n.children[1].start)
             let body = fmt_statement(mut p, n.children[1], false, false)
-            doc_concat(mut p.arena, [label, doc_text(mut p.arena, ": "), body_lead, body])
+            doc_concat(mut p.arena, [label, colon, doc_text(mut p.arena, " "), body_lead, body])
         },
         .IfStatement => fmt_if_statement(mut p, n),
         .WhileStatement => fmt_cond_body_statement(mut p, n, "while"),
@@ -406,10 +468,12 @@ priv fn fmt_statement(mut p: FmtPrinter, n: Node, has_prev_stmt: bool, in_list: 
         .ExportDeclaration => fmt_export_declaration(mut p, n),
         .ExportAssignment => fmt_export_assignment(mut p, n),
         .NamespaceExportDeclaration => {
+            let (mods, idx) = fmt_decorators_and_modifiers(mut p, n, false)
             doc_concat(mut p.arena, [
+                mods,
                 doc_text(mut p.arena, "export as namespace "),
-                fmt_node(mut p, n.children[0]),
-                semi_doc(mut p),
+                fmt_node(mut p, n.children[idx]),
+                semi_doc(mut p, n),
             ])
         },
         _ => fmt_node(mut p, n),
@@ -423,11 +487,12 @@ priv fn fmt_variable_statement(mut p: FmtPrinter, n: Node) -> u64 {
     } else {
         doc_empty(p.arena)
     }
-    doc_concat(mut p.arena, [mods, list_doc, semi_doc(mut p)])
+    doc_concat(mut p.arena, [mods, list_doc, semi_doc(mut p, n)])
 }
 
 priv fn fmt_variable_declaration_list(mut p: FmtPrinter, n: Node) -> u64 {
-    let kw = doc_text(mut p.arena, operator_text(n.operator))
+    let limit = if n.children.is_empty() { n.span.end } else { n.children[0].start }
+    let kw = fmt_keyword_after(mut p, n.start, limit, operator_text(n.operator))
     if n.children.is_empty() { return kw }
     if n.children.len() == 1 {
         let lead = fmt_leading_comments(mut p, n.children[0].start)
@@ -470,18 +535,18 @@ priv fn fmt_variable_declaration(mut p: FmtPrinter, n: Node) -> u64 {
 priv fn fmt_return_or_throw(mut p: FmtPrinter, n: Node, kw: str) -> u64 {
     let kw_doc = doc_text(mut p.arena, kw.clone())
     if n.children.is_empty() {
-        return doc_concat(mut p.arena, [kw_doc, semi_doc(mut p)])
+        return doc_concat(mut p.arena, [kw_doc, semi_doc(mut p, n)])
     }
-    let expr_doc = fmt_expr_with_leading(mut p, n.children[0])
-    doc_concat(mut p.arena, [kw_doc, doc_text(mut p.arena, " "), expr_doc, semi_doc(mut p)])
+    let expr_doc = fmt_node(mut p, n.children[0])
+    doc_concat(mut p.arena, [kw_doc, doc_text(mut p.arena, " "), expr_doc, semi_doc(mut p, n)])
 }
 
 priv fn fmt_jump_statement(mut p: FmtPrinter, n: Node, kw: str) -> u64 {
     let kw_doc = doc_text(mut p.arena, kw.clone())
     if n.children.is_empty() {
-        return doc_concat(mut p.arena, [kw_doc, semi_doc(mut p)])
+        return doc_concat(mut p.arena, [kw_doc, semi_doc(mut p, n)])
     }
-    doc_concat(mut p.arena, [kw_doc, doc_text(mut p.arena, " "), fmt_node(mut p, n.children[0]), semi_doc(mut p)])
+    doc_concat(mut p.arena, [kw_doc, doc_text(mut p.arena, " "), fmt_node(mut p, n.children[0]), semi_doc(mut p, n)])
 }
 
 priv fn fmt_parenthesized_condition(mut p: FmtPrinter, cond: Node, limit: u64) -> u64 {
@@ -490,9 +555,9 @@ priv fn fmt_parenthesized_condition(mut p: FmtPrinter, cond: Node, limit: u64) -
     } else {
         cond.span.end
     }
-    let expr = fmt_expr_with_leading(mut p, cond)
-    let (trail, trail_end) = fmt_trailing_comments(mut p, cond.span.end, close_start, true)
-    let body = doc_concat(mut p.arena, [expr, trail, doc_line_suffix_boundary(p.arena)])
+    let expr = fmt_node(mut p, cond)
+    let (trail, trail_end) = fmt_comments_before_paren(mut p, cond.span.end, close_start)
+    let body = doc_concat(mut p.arena, [expr, trail])
     fmt_delimited_group(mut p, "(", ")", body, false, false, trail_end, cond.start, close_start, true)
 }
 
@@ -503,7 +568,10 @@ priv fn fmt_substatement(mut p: FmtPrinter, stmt: Node) -> u64 {
         return doc_concat(mut p.arena, [doc_text(mut p.arena, " "), lead, body])
     }
     if stmt.kind == .EmptyStatement {
-        return doc_text(mut p.arena, ";")
+        // On its own line an empty body keeps the comment that explains it.
+        if !has_pending_comments_before(p, stmt.start) { return doc_text(mut p.arena, ";") }
+        let lead = fmt_leading_comments(mut p, stmt.start)
+        return doc_indent(mut p.arena, doc_concat(mut p.arena, [doc_hardline(p.arena), lead, doc_text(mut p.arena, ";")]))
     }
     let lead = fmt_leading_comments(mut p, stmt.start)
     let body = fmt_statement(mut p, stmt, false, false)
@@ -537,8 +605,10 @@ priv fn fmt_if_statement(mut p: FmtPrinter, n: Node) -> u64 {
     let has_else = n.children.len() >= 3
     let parts: Vec<u64> = [doc_text(mut p.arena, "if "), cond]
     if has_else && is_dangling_else_hazard(then_node) {
+        let lead = fmt_leading_comments(mut p, then_node.start)
         let inner = doc_indent(mut p.arena, doc_concat(mut p.arena, [
             doc_hardline(p.arena),
+            lead,
             fmt_statement(mut p, then_node, false, false),
         ]))
         parts.push(doc_text(mut p.arena, " {"))
@@ -552,7 +622,10 @@ priv fn fmt_if_statement(mut p: FmtPrinter, n: Node) -> u64 {
         let else_node = n.children[2]
         let (trail, _) = fmt_trailing_comments(mut p, then_node.span.end, else_node.start, false)
         if trail != doc_empty(p.arena) { parts.push(trail) }
-        let else_lead = fmt_leading_comments(mut p, else_node.start)
+        let else_start = if !has_pending_comments_before(p, else_node.start) { else_node.start }
+            else if find_token_span(p.source, then_node.span.end, else_node.start, "else") is .Some(sp) { sp.start }
+            else { else_node.start }
+        let else_lead = fmt_leading_comments(mut p, else_start)
         let block_then = then_node.kind == .Block || is_dangling_else_hazard(then_node)
         if block_then && trail == doc_empty(p.arena) && else_lead == doc_empty(p.arena) {
             parts.push(doc_text(mut p.arena, " else"))
@@ -563,6 +636,7 @@ priv fn fmt_if_statement(mut p: FmtPrinter, n: Node) -> u64 {
         }
         if else_node.kind == .IfStatement {
             parts.push(doc_text(mut p.arena, " "))
+            parts.push(fmt_leading_comments(mut p, else_node.start))
             parts.push(fmt_if_statement(mut p, else_node))
         } else {
             parts.push(fmt_substatement(mut p, else_node))
@@ -581,10 +655,21 @@ priv fn fmt_do_statement(mut p: FmtPrinter, n: Node) -> u64 {
     let body_node = n.children[0]
     let cond_node = n.children[1]
     let body = fmt_substatement(mut p, body_node)
-    let sep = if body_node.kind == .Block { doc_text(mut p.arena, " while ") }
-        else { doc_concat(mut p.arena, [doc_hardline(p.arena), doc_text(mut p.arena, "while ")]) }
+    let sep = if body_node.kind == .Block {
+        doc_concat(mut p.arena, [
+            fmt_token_after(mut p, body_node.span.end, cond_node.start, "while", true),
+            doc_text(mut p.arena, " "),
+        ])
+    } else {
+        let (trail, _) = fmt_trailing_comments(mut p, body_node.span.end, cond_node.start, false)
+        doc_concat(mut p.arena, [
+            trail, doc_hardline(p.arena),
+            fmt_keyword_after(mut p, body_node.span.end, cond_node.start, "while"),
+            doc_text(mut p.arena, " "),
+        ])
+    }
     let cond = fmt_parenthesized_condition(mut p, cond_node, n.span.end)
-    doc_concat(mut p.arena, [doc_text(mut p.arena, "do"), body, sep, cond, semi_doc(mut p)])
+    doc_concat(mut p.arena, [doc_text(mut p.arena, "do"), body, sep, cond, semi_doc(mut p, n)])
 }
 
 priv fn count_semicolons_between(source: str, start: u64, end: u64) -> u64 {
@@ -641,11 +726,11 @@ priv fn fmt_for_statement(mut p: FmtPrinter, n: Node) -> u64 {
     } else { doc_empty(p.arena) }
 
     let cond_doc = if cond_idx is .Some(i) {
-        doc_concat(mut p.arena, [doc_line(p.arena), fmt_expr_with_leading(mut p, n.children[i])])
+        doc_concat(mut p.arena, [doc_line(p.arena), fmt_node(mut p, n.children[i])])
     } else { doc_empty(p.arena) }
 
     let update_doc = if update_idx is .Some(i) {
-        doc_concat(mut p.arena, [doc_line(p.arena), fmt_expr_with_leading(mut p, n.children[i])])
+        doc_concat(mut p.arena, [doc_line(p.arena), fmt_node(mut p, n.children[i])])
     } else { doc_empty(p.arena) }
 
     let close_start = if find_token_span(p.source, scan_from, body_node.start, ")") is .Some(sp) {
@@ -682,7 +767,8 @@ priv fn fmt_for_in_of_statement(mut p: FmtPrinter, n: Node, kw: str) -> u64 {
         p.in_assign_target = saved
         d
     }
-    let right_doc = fmt_expr_with_leading(mut p, right_node)
+    let kw_doc = fmt_token_after(mut p, left_node.span.end, right_node.start, kw, true)
+    let right_doc = fmt_node(mut p, right_node)
     let close_start = if find_token_span(p.source, right_node.span.end, body_node.start, ")") is .Some(sp) {
         sp.start
     } else {
@@ -691,7 +777,7 @@ priv fn fmt_for_in_of_statement(mut p: FmtPrinter, n: Node, kw: str) -> u64 {
     let (trail, trail_end) = fmt_trailing_comments(mut p, right_node.span.end, close_start, true)
     let prefix = if awaited { "for await (" } else { "for (" }
     let hdr_body = doc_concat(mut p.arena, [
-        left_lead, left_doc, doc_text(mut p.arena, " $kw "), right_doc, trail,
+        left_lead, left_doc, kw_doc, doc_text(mut p.arena, " "), right_doc, trail,
     ])
     let header = fmt_delimited_group(mut p, prefix, ")", hdr_body, false, false, trail_end, n.start, close_start, true)
     doc_concat(mut p.arena, [header, fmt_substatement(mut p, body_node)])
@@ -740,12 +826,11 @@ priv fn fmt_case_clause(mut p: FmtPrinter, n: Node, limit: u64) -> (u64, u64) {
     let header_end = n.start
     if n.kind == .CaseClause {
         parts.push(doc_text(mut p.arena, "case "))
-        parts.push(fmt_expr_with_leading(mut p, n.children[0]))
-        parts.push(doc_text(mut p.arena, ":"))
+        parts.push(fmt_node(mut p, n.children[0]))
         stmt_start = 1
         header_end = n.children[0].span.end
     } else {
-        parts.push(doc_text(mut p.arena, "default:"))
+        parts.push(doc_text(mut p.arena, "default"))
         header_end = n.start + 7
     }
     let stmt_limit = if stmt_start < n.children.len() { n.children[stmt_start].start } else { n.span.end }
@@ -754,6 +839,7 @@ priv fn fmt_case_clause(mut p: FmtPrinter, n: Node, limit: u64) -> (u64, u64) {
     } else {
         header_end
     }
+    parts.push(fmt_token_after(mut p, header_end, colon_end, ":"))
     let (hdr_trail, hdr_end) = fmt_trailing_comments(mut p, colon_end, std.num.min(stmt_limit, limit), false)
     if hdr_trail != doc_empty(p.arena) { parts.push(hdr_trail) }
 
@@ -768,7 +854,9 @@ priv fn fmt_case_clause(mut p: FmtPrinter, n: Node, limit: u64) -> (u64, u64) {
     if stmts.len() == 1 && stmts[0].kind == .Block && hdr_trail == doc_empty(p.arena) && !has_pending_comments_before(p, stmts[0].start) {
         parts.push(doc_text(mut p.arena, " "))
         parts.push(fmt_block(mut p, stmts[0]))
+        let rest = fmt_unclaimed_comments(mut p, stmts[0].span.end)
         let (trail, last_end) = fmt_trailing_comments(mut p, stmts[0].span.end, limit, false)
+        parts.push(rest)
         if trail != doc_empty(p.arena) { parts.push(trail) }
         return (doc_concat(mut p.arena, parts.view_of()), last_end)
     }
@@ -780,11 +868,22 @@ priv fn fmt_case_clause(mut p: FmtPrinter, n: Node, limit: u64) -> (u64, u64) {
 }
 
 priv fn fmt_try_statement(mut p: FmtPrinter, n: Node) -> u64 {
-    let parts: Vec<u64> = [doc_text(mut p.arena, "try "), fmt_block(mut p, n.children[0])]
+    let parts: Vec<u64> = [
+        doc_text(mut p.arena, "try "),
+        fmt_leading_comments(mut p, n.children[0].start),
+        fmt_block(mut p, n.children[0]),
+    ]
     for i in 1..n.children.len() {
         let child = n.children[i]
-        let lead = fmt_leading_comments(mut p, child.start)
-        if lead != doc_empty(p.arena) {
+        let prev_end = n.children[i - 1].span.end
+        let (trail, _) = fmt_trailing_comments(mut p, prev_end, child.start, false)
+        parts.push(trail)
+        // `finally` belongs to no node, so its block starts after the keyword.
+        let kw_start = if child.kind == .CatchClause || !has_pending_comments_before(p, child.start) { child.start }
+            else if find_token_span(p.source, prev_end, child.start, "finally") is .Some(sp) { sp.start }
+            else { child.start }
+        let lead = fmt_leading_comments(mut p, kw_start)
+        if lead != doc_empty(p.arena) || trail != doc_empty(p.arena) {
             parts.push(doc_hardline(p.arena))
             parts.push(lead)
         } else {
@@ -833,6 +932,7 @@ priv fn fmt_type_parameter(mut p: FmtPrinter, n: Node) -> u64 {
     let parts: Vec<u64> = []
     let i: u64 = 0
     while i < n.children.len() && is_format_modifier(n.children[i].kind) {
+        parts.push(fmt_leading_comments(mut p, n.children[i].start))
         parts.push(doc_text(mut p.arena, "${token_syntax_text(n.children[i].kind)} "))
         i += 1
     }
@@ -843,12 +943,15 @@ priv fn fmt_type_parameter(mut p: FmtPrinter, n: Node) -> u64 {
     let has_default = n.operator == .Equals && i < n.children.len()
     let end = if has_default { n.children.len() - 1 } else { n.children.len() }
     if i < end {
-        parts.push(doc_text(mut p.arena, " extends "))
-        parts.push(fmt_type_with_leading(mut p, n.children[i]))
+        let prev_end = if i > 0 { n.children[i - 1].span.end } else { n.start }
+        parts.push(fmt_token_after(mut p, prev_end, n.children[i].start, "extends", true))
+        parts.push(fmt_rhs(mut p, n.children[i]))
     }
     if has_default {
-        parts.push(doc_text(mut p.arena, " = "))
-        parts.push(fmt_type_with_leading(mut p, n.children[n.children.len() - 1]))
+        let last = n.children.len() - 1
+        let prev_end = if last > 0 { n.children[last - 1].span.end } else { n.start }
+        parts.push(fmt_token_after(mut p, prev_end, n.children[last].start, "=", true))
+        parts.push(fmt_rhs(mut p, n.children[last]))
     }
     doc_concat(mut p.arena, parts.view_of())
 }
@@ -857,18 +960,15 @@ priv fn fmt_type_parameter_list(
     mut p: FmtPrinter,
     params: [view Node],
     is_arrow: bool,
+    after_pos: u64,
     limit: u64,
 ) -> u64 {
-    if params.is_empty() { return doc_empty(p.arena) }
-    let must_comma = p.options.jsx && is_arrow && params.len() == 1 && {
-        let tp: view Node = params[0]
-        let non_mod: u64 = 0
-        for child in tp.children {
-            if !is_format_modifier(child.kind) { non_mod += 1 }
-        }
-        tp.operator != .Equals && non_mod <= 1
-    }
+    if params.is_empty() { return fmt_empty_type_list(mut p, after_pos) }
     let close_start = find_closing_gt_start(p.source, params[params.len() - 1].span.end, limit)
+    let open = fmt_token_after(mut p, after_pos, params[0].start, "<")
+    // `<T,>() => {}` needs its comma in TSX, and TypeScript also asks for it in
+    // `.mts` and `.cts` files.
+    let must_comma = is_arrow && params.len() == 1 && find_token_span(p.source, params[0].span.end, close_start, ",") is .Some(_)
     let items: Vec<u64> = []
     let prev_end = params[0].start
     for i in 0..params.len() {
@@ -884,18 +984,19 @@ priv fn fmt_type_parameter_list(
     let joined = doc_join(mut p.arena, sep, items.view_of())
     let trail_comma = if must_comma { doc_text(mut p.arena, ",") } else { trailing_comma_doc(mut p, false) }
     let body = doc_concat(mut p.arena, [joined, trail_comma])
-    fmt_delimited_group(mut p, "<", ">", body, false, false, prev_end, params[0].start, close_start, true)
+    doc_concat(mut p.arena, [open, fmt_delimited_group(mut p, "", ">", body, false, false, prev_end, params[0].start, close_start, true)])
 }
 
-priv fn fmt_type_argument_list(mut p: FmtPrinter, args: [view Node], limit: u64) -> u64 {
+priv fn fmt_type_argument_list(mut p: FmtPrinter, args: [view Node], after_pos: u64, limit: u64) -> u64 {
     if args.is_empty() { return doc_empty(p.arena) }
     let close_start = find_closing_gt_start(p.source, args[args.len() - 1].span.end, limit)
+    let open = fmt_token_after(mut p, after_pos, args[0].start, "<")
     let items: Vec<u64> = []
     let prev_end = args[0].start
     for i in 0..args.len() {
         let arg: view Node = args[i]
         let lead = fmt_leading_comments(mut p, arg.start)
-        let d = fmt_type(mut p, arg)
+        let d = fmt_node(mut p, arg)
         let item_limit = if i + 1 < args.len() { args[i + 1].start } else { close_start }
         let (trail, last_end) = fmt_trailing_comments(mut p, arg.span.end, item_limit, true)
         items.push(doc_concat(mut p.arena, [lead, d, trail]))
@@ -903,7 +1004,7 @@ priv fn fmt_type_argument_list(mut p: FmtPrinter, args: [view Node], limit: u64)
     }
     let sep = doc_concat(mut p.arena, [doc_text(mut p.arena, ","), doc_line(p.arena)])
     let body = doc_concat(mut p.arena, [doc_join(mut p.arena, sep, items.view_of()), trailing_comma_doc(mut p, false)])
-    fmt_delimited_group(mut p, "<", ">", body, false, false, prev_end, args[0].start, close_start, true)
+    doc_concat(mut p.arena, [open, fmt_delimited_group(mut p, "", ">", body, false, false, prev_end, args[0].start, close_start, true)])
 }
 
 priv fn parameter_is_rest(param: Node) -> bool {
@@ -917,13 +1018,12 @@ priv fn fmt_optional_type_and_init(mut p: FmtPrinter, n: Node, start: u64) -> u6
     let parts: Vec<u64> = []
     let has_init = n.operator == .Equals && start < n.children.len()
     let end = if has_init { n.children.len() - 1 } else { n.children.len() }
-    if start < end {
-        parts.push(doc_text(mut p.arena, ": "))
-        parts.push(fmt_type_with_leading(mut p, n.children[start]))
-    }
+    if start < end { parts.push(fmt_optional_colon_type(mut p, n, start)) }
     if has_init {
-        parts.push(doc_text(mut p.arena, " = "))
-        parts.push(fmt_expr_with_leading(mut p, n.children[n.children.len() - 1]))
+        let last = n.children.len() - 1
+        let prev_end = if last > 0 { n.children[last - 1].span.end } else { n.start }
+        parts.push(fmt_token_after(mut p, prev_end, n.children[last].start, "=", true))
+        parts.push(fmt_rhs(mut p, n.children[last]))
     }
     doc_concat(mut p.arena, parts.view_of())
 }
@@ -941,6 +1041,7 @@ priv fn fmt_parameter(mut p: FmtPrinter, n: Node) -> u64 {
         i += 1
     }
     if i < n.children.len() && n.children[i].kind == .QuestionToken {
+        parts.push(fmt_comments_up_to(mut p, n.children[i].start))
         parts.push(doc_text(mut p.arena, "?"))
         i += 1
     }
@@ -1018,21 +1119,23 @@ priv fn fmt_signature_head(
     }
 
     let parts: Vec<u64> = [
-        fmt_type_parameter_list(mut p, type_params.view_of(), is_arrow, tp_limit),
+        fmt_type_parameter_list(mut p, type_params.view_of(), is_arrow, open_search, tp_limit),
         fmt_parameter_list(mut p, params.view_of(), "(", ")", open_search, p_limit),
     ]
     if ret is .Some(rt) {
-        parts.push(doc_text(mut p.arena, ": "))
-        parts.push(fmt_type_with_leading(mut p, rt))
+        let after = if params.is_empty() { open_search } else { params[params.len() - 1].span.end }
+        parts.push(fmt_token_after(mut p, after, rt.start, ":"))
+        parts.push(fmt_rhs(mut p, rt))
     }
     (doc_concat(mut p.arena, parts.view_of()), i)
 }
 
 priv fn fmt_function(mut p: FmtPrinter, n: Node, is_expr: bool) -> u64 {
     let (mods, idx) = fmt_decorators_and_modifiers(mut p, n, false)
-    let parts: Vec<u64> = [mods, doc_text(mut p.arena, "function")]
+    let parts: Vec<u64> = [mods, fmt_construct_keyword(mut p, n, idx, "function")]
     let i = idx
     if i < n.children.len() && n.children[i].kind == .AsteriskToken {
+        parts.push(fmt_comments_up_to(mut p, n.children[i].start))
         parts.push(doc_text(mut p.arena, "*"))
         i += 1
     }
@@ -1050,7 +1153,7 @@ priv fn fmt_function(mut p: FmtPrinter, n: Node, is_expr: bool) -> u64 {
         parts.push(fmt_leading_comments(mut p, b.start))
         parts.push(fmt_block(mut p, b))
     } else if !is_expr {
-        parts.push(semi_doc(mut p))
+        parts.push(semi_doc(mut p, n))
     }
     doc_concat(mut p.arena, parts.view_of())
 }
@@ -1068,44 +1171,58 @@ priv fn fmt_arrow_function(mut p: FmtPrinter, n: Node) -> u64 {
     if body_i < n.children.len() && n.children[body_i].kind == .EqualsGreaterThanToken {
         body_i += 1
     }
-    parts.push(doc_text(mut p.arena, " => "))
-    if body_i < n.children.len() {
-        let body = n.children[body_i]
-        if body.kind == .Block {
-            parts.push(fmt_leading_comments(mut p, body.start))
-            parts.push(fmt_block(mut p, body))
-        } else {
-            parts.push(fmt_expr_with_leading(mut p, body))
-        }
+    if next_i < n.children.len() && n.children[next_i].kind == .EqualsGreaterThanToken {
+        parts.push(fmt_leading_comments(mut p, n.children[next_i].start))
     }
+    parts.push(doc_text(mut p.arena, " =>"))
+    if body_i < n.children.len() { parts.push(fmt_rhs(mut p, n.children[body_i])) }
     doc_concat(mut p.arena, parts.view_of())
 }
 
 priv fn fmt_heritage_clause(mut p: FmtPrinter, n: Node) -> u64 {
     let kw = doc_text(mut p.arena, "${operator_text(n.operator)} ")
     let items: Vec<u64> = []
-    for child in n.children { items.push(fmt_node(mut p, child)) }
+    for i in 0..n.children.len() {
+        let child = n.children[i]
+        let doc = fmt_node(mut p, child)
+        let limit = if i + 1 < n.children.len() { n.children[i + 1].start } else { child.span.end }
+        let (trail, _) = fmt_trailing_comments(mut p, child.span.end, limit, true)
+        items.push(doc_concat(mut p.arena, [doc, trail]))
+    }
     let sep = doc_concat(mut p.arena, [doc_text(mut p.arena, ","), doc_line(p.arena)])
     doc_group(mut p.arena, doc_concat(mut p.arena, [kw, doc_join(mut p.arena, sep, items.view_of())]))
 }
 
-priv fn member_starts_with_bracket_or_star(m: Node) -> bool {
+// Would this member continue the property on the line before it?
+priv fn member_continues_property(p: FmtPrinter, m: Node) -> bool {
+    if m.kind == .CallSignature { return true }
     if m.children.is_empty() { return false }
     let first = m.children[0]
     if first.kind == .Decorator || is_format_modifier(first.kind) { return false }
     if m.kind == .IndexSignature { return true }
     if m.kind is .GetAccessor | .SetAccessor | .Constructor |
-        .ClassStaticBlockDeclaration | .ConstructSignature | .CallSignature {
+        .ClassStaticBlockDeclaration | .ConstructSignature {
         return false
     }
-    first.kind is .ComputedPropertyName | .AsteriskToken
+    first.kind is .ComputedPropertyName | .AsteriskToken || raw_node_text(p, first) is "in" | "instanceof"
 }
 
-priv fn next_real_member_needs_asi_semi(members_list: [view Node], from: u64) -> bool {
+// A property named after a modifier that may end a line, with nothing after its name,
+// would turn into a modifier of the next member.
+priv fn property_reads_as_modifier(p: FmtPrinter, m: Node) -> bool {
+    if m.children.is_empty() || m.operator == .Equals { return false }
+    let last = m.children[m.children.len() - 1]
+    last.kind == .Identifier && raw_node_text(p, last) is "get" | "set" | "static" | "export" | "default"
+}
+
+// Without semicolons, does property `m` still need one before the member that
+// follows it in `members_list`?
+priv fn needs_member_semi(p: FmtPrinter, m: Node, members_list: [view Node], from: u64) -> bool {
+    if p.options.semi || !(m.kind is .PropertyDeclaration | .PropertySignature) { return false }
     for j in from..members_list.len() {
         let next_m: view Node = members_list[j]
         if next_m.kind == .SemicolonClassElement { continue }
-        return member_starts_with_bracket_or_star(next_m)
+        return property_reads_as_modifier(p, m) || member_continues_property(p, next_m)
     }
     false
 }
@@ -1125,13 +1242,14 @@ priv fn fmt_class_or_interface_body(mut p: FmtPrinter, members_list: [view Node]
             }
         }
         let lead = fmt_leading_comments(mut p, m.start)
-        let force_semi = !p.options.semi && m.kind is .PropertyDeclaration | .PropertySignature &&
-            next_real_member_needs_asi_semi(members_list, i + 1)
+        let force_semi = needs_member_semi(p, m, members_list, i + 1)
         let mdoc = fmt_member(mut p, m, false, force_semi)
         let m_end = effective_stmt_end(p, m)
+        let rest = fmt_unclaimed_comments(mut p, m_end)
         let (trail, last_end) = fmt_trailing_comments(mut p, m_end, end_pos, false)
         if lead != doc_empty(p.arena) { parts.push(lead) }
         parts.push(mdoc)
+        parts.push(rest)
         if trail != doc_empty(p.arena) { parts.push(trail) }
         prev_end = last_end
         emitted = true
@@ -1144,9 +1262,9 @@ priv fn fmt_class_or_interface_body(mut p: FmtPrinter, members_list: [view Node]
 
 priv fn fmt_class_or_interface(mut p: FmtPrinter, n: Node, kw: str) -> u64 {
     let (mods, idx) = fmt_decorators_and_modifiers(mut p, n, false)
-    let parts: Vec<u64> = [mods, doc_text(mut p.arena, kw.clone())]
+    let parts: Vec<u64> = [mods, fmt_construct_keyword(mut p, n, idx, kw)]
     let i = idx
-    let header_end = n.start
+    let header_end = if idx > 0 { n.children[idx - 1].span.end } else { n.start }
     if i < n.children.len() && n.children[i].kind == .Identifier {
         parts.push(doc_text(mut p.arena, " "))
         parts.push(fmt_leading_comments(mut p, n.children[i].start))
@@ -1155,12 +1273,13 @@ priv fn fmt_class_or_interface(mut p: FmtPrinter, n: Node, kw: str) -> u64 {
         i += 1
     }
     let (type_params, after_tp) = collect_kind_slice(n, i, .TypeParameter)
-    if !type_params.is_empty() { header_end = type_params[type_params.len() - 1].span.end }
     i = after_tp
     let tp_limit = if i < n.children.len() { n.children[i].start } else { n.span.end }
-    parts.push(fmt_type_parameter_list(mut p, type_params.view_of(), false, tp_limit))
+    parts.push(fmt_type_parameter_list(mut p, type_params.view_of(), false, header_end, tp_limit))
+    if !type_params.is_empty() { header_end = type_params[type_params.len() - 1].span.end }
     while i < n.children.len() && n.children[i].kind == .HeritageClause {
         parts.push(doc_text(mut p.arena, " "))
+        parts.push(fmt_leading_comments(mut p, n.children[i].start))
         parts.push(fmt_heritage_clause(mut p, n.children[i]))
         header_end = n.children[i].span.end
         i += 1
@@ -1172,13 +1291,32 @@ priv fn fmt_class_or_interface(mut p: FmtPrinter, n: Node, kw: str) -> u64 {
         i += 1
     }
     parts.push(doc_text(mut p.arena, " "))
-    parts.push(fmt_class_or_interface_body(mut p, members_list.view_of(), header_end, n.span.end))
+    let first_member = if members_list.is_empty() { n.span.end } else {
+        let m: view Node = members_list[0]
+        m.start
+    }
+    let open_pos = find_body_brace(p, header_end, first_member)
+    parts.push(fmt_leading_comments(mut p, open_pos))
+    parts.push(fmt_class_or_interface_body(mut p, members_list.view_of(), open_pos, n.span.end))
     doc_concat(mut p.arena, parts.view_of())
+}
+
+// The `{` of a class, interface or enum body. No node records its position.
+priv fn find_body_brace(p: FmtPrinter, header_end: u64, limit: u64) -> u64 {
+    if find_token_span(p.source, header_end, limit, "{") is .Some(sp) { sp.start } else { header_end }
+}
+
+priv fn fmt_construct_keyword(mut p: FmtPrinter, n: Node, idx: u64, kw: str) -> u64 {
+    let from = if idx > 0 { n.children[idx - 1].span.end } else { n.start }
+    let limit = if idx < n.children.len() { n.children[idx].start } else { n.span.end }
+    fmt_keyword_after(mut p, from, limit, kw)
 }
 
 priv fn fmt_optional_colon_type(mut p: FmtPrinter, n: Node, idx: u64) -> u64 {
     if idx >= n.children.len() { return doc_empty(p.arena) }
-    doc_concat(mut p.arena, [doc_text(mut p.arena, ": "), fmt_type_with_leading(mut p, n.children[idx])])
+    let prev_end = if idx > 0 { n.children[idx - 1].span.end } else { n.start }
+    let colon = fmt_token_after(mut p, prev_end, n.children[idx].start, ":")
+    doc_concat(mut p.arena, [colon, fmt_rhs(mut p, n.children[idx])])
 }
 
 priv fn fmt_member_name_and_marks(mut p: FmtPrinter, n: Node, start: u64, is_ctor: bool) -> (u64, u64) {
@@ -1191,6 +1329,7 @@ priv fn fmt_member_name_and_marks(mut p: FmtPrinter, n: Node, start: u64, is_cto
         i += 1
     }
     while i < n.children.len() && n.children[i].kind is .QuestionToken | .ExclamationToken {
+        parts.push(fmt_comments_up_to(mut p, n.children[i].start))
         parts.push(doc_text(mut p.arena, token_syntax_text(n.children[i].kind)))
         i += 1
     }
@@ -1198,36 +1337,36 @@ priv fn fmt_member_name_and_marks(mut p: FmtPrinter, n: Node, start: u64, is_cto
 }
 
 priv fn fmt_member(mut p: FmtPrinter, n: Node, in_object: bool, force_semi: bool = false) -> u64 {
-    let end_semi = if force_semi { doc_text(mut p.arena, ";") } else { semi_doc(mut p) }
     match n.kind {
         .ClassStaticBlockDeclaration => {
-            let block_idx = n.children.len() - 1
-            doc_concat(mut p.arena, [doc_text(mut p.arena, "static "), fmt_block(mut p, n.children[block_idx])])
+            let (mods, idx) = fmt_decorators_and_modifiers(mut p, n, false)
+            let kw = if idx > 0 && n.children[idx - 1].kind == .StaticKeyword { doc_empty(p.arena) }
+                else { doc_text(mut p.arena, "static ") }
+            doc_concat(mut p.arena, [mods, kw, fmt_node(mut p, n.children[idx])])
         },
         .SpreadAssignment => {
-            doc_concat(mut p.arena, [doc_text(mut p.arena, "..."), fmt_expr_with_leading(mut p, n.children[0])])
+            doc_concat(mut p.arena, [doc_text(mut p.arena, "..."), fmt_node(mut p, n.children[0])])
         },
         .PropertyAssignment => {
             let saved = p.in_assign_target
             p.in_assign_target = false
-            let key = fmt_node(mut p, n.children[0])
+            let (mods, idx) = fmt_decorators_and_modifiers(mut p, n, false)
+            let (key, i) = fmt_member_name_and_marks(mut p, n, idx, false)
             p.in_assign_target = saved
-            doc_concat(mut p.arena, [
-                key,
-                doc_text(mut p.arena, ": "),
-                fmt_expr_with_leading(mut p, n.children[1]),
-            ])
+            doc_concat(mut p.arena, [mods, key, fmt_optional_colon_type(mut p, n, i)])
         },
         .ShorthandPropertyAssignment => {
-            let key = fmt_node(mut p, n.children[0])
-            if n.children.len() >= 3 {
+            let (mods, idx) = fmt_decorators_and_modifiers(mut p, n, false)
+            let (key, i) = fmt_member_name_and_marks(mut p, n, idx, false)
+            if i + 1 < n.children.len() {
                 let saved = p.in_assign_target
                 p.in_assign_target = false
-                let init = fmt_expr_with_leading(mut p, n.children[2])
+                let equals = fmt_token_after(mut p, n.children[i - 1].span.end, n.children[i].span.end, "=", true)
+                let init = fmt_rhs(mut p, n.children[i + 1])
                 p.in_assign_target = saved
-                return doc_concat(mut p.arena, [key, doc_text(mut p.arena, " = "), init])
+                return doc_concat(mut p.arena, [mods, key, equals, init])
             }
-            key
+            doc_concat(mut p.arena, [mods, key])
         },
         .IndexSignature => {
             let (mods, idx) = fmt_decorators_and_modifiers(mut p, n, false)
@@ -1236,26 +1375,28 @@ priv fn fmt_member(mut p: FmtPrinter, n: Node, in_object: bool, force_semi: bool
                 mods,
                 fmt_parameter_list(mut p, params.view_of(), "[", "]", n.start, n.span.end),
                 fmt_optional_colon_type(mut p, n, i),
-                end_semi,
+                semi_doc(mut p, n, force_semi),
             ])
         },
         .CallSignature | .ConstructSignature => {
             let (mods, idx) = fmt_decorators_and_modifiers(mut p, n, false)
             let prefix = if n.kind == .ConstructSignature { doc_text(mut p.arena, "new ") } else { doc_empty(p.arena) }
             let (sig_doc, _) = fmt_signature_head(mut p, n, idx, false, false, .EndOfFile)
-            doc_concat(mut p.arena, [mods, prefix, sig_doc, end_semi])
+            doc_concat(mut p.arena, [mods, prefix, sig_doc, semi_doc(mut p, n, force_semi)])
         },
         .PropertyDeclaration | .PropertySignature => {
             let (mods, idx) = fmt_decorators_and_modifiers(mut p, n, false)
             let (name_doc, i) = fmt_member_name_and_marks(mut p, n, idx, false)
-            doc_concat(mut p.arena, [mods, name_doc, fmt_optional_type_and_init(mut p, n, i), end_semi])
+            doc_concat(mut p.arena, [mods, name_doc, fmt_optional_type_and_init(mut p, n, i), semi_doc(mut p, n, force_semi)])
         },
         .MethodDeclaration | .MethodSignature | .GetAccessor | .SetAccessor | .Constructor => {
             let (mods, idx) = fmt_decorators_and_modifiers(mut p, n, false)
             let parts: Vec<u64> = [mods]
             let i = idx
-            if n.kind == .GetAccessor { parts.push(doc_text(mut p.arena, "get ")) }
-            else if n.kind == .SetAccessor { parts.push(doc_text(mut p.arena, "set ")) }
+            if n.kind is .GetAccessor | .SetAccessor {
+                parts.push(fmt_construct_keyword(mut p, n, idx, if n.kind == .GetAccessor { "get" } else { "set" }))
+                parts.push(doc_text(mut p.arena, " "))
+            }
             if i < n.children.len() && n.children[i].kind == .AsteriskToken {
                 parts.push(doc_text(mut p.arena, "*"))
                 i += 1
@@ -1270,7 +1411,7 @@ priv fn fmt_member(mut p: FmtPrinter, n: Node, in_object: bool, force_semi: bool
                 parts.push(fmt_leading_comments(mut p, b.start))
                 parts.push(fmt_block(mut p, b))
             } else if !in_object {
-                parts.push(semi_doc(mut p))
+                parts.push(semi_doc(mut p, n))
             }
             doc_concat(mut p.arena, parts.view_of())
         },
@@ -1280,7 +1421,7 @@ priv fn fmt_member(mut p: FmtPrinter, n: Node, in_object: bool, force_semi: bool
 
 priv fn fmt_enum(mut p: FmtPrinter, n: Node) -> u64 {
     let (mods, idx) = fmt_decorators_and_modifiers(mut p, n, false)
-    let parts: Vec<u64> = [mods, doc_text(mut p.arena, "enum ")]
+    let parts: Vec<u64> = [mods, fmt_construct_keyword(mut p, n, idx, "enum"), doc_text(mut p.arena, " ")]
     let i = idx
     let header_end = n.start
     if i < n.children.len() {
@@ -1289,6 +1430,8 @@ priv fn fmt_enum(mut p: FmtPrinter, n: Node) -> u64 {
         i += 1
     }
     parts.push(doc_text(mut p.arena, " "))
+    header_end = find_body_brace(p, header_end, if i < n.children.len() { n.children[i].start } else { n.span.end })
+    parts.push(fmt_leading_comments(mut p, header_end))
     if i >= n.children.len() {
         parts.push(fmt_empty_delimited(mut p, "{", "}", header_end, n.span.end))
         return doc_concat(mut p.arena, parts.view_of())
@@ -1309,7 +1452,8 @@ priv fn fmt_enum(mut p: FmtPrinter, n: Node) -> u64 {
         let lead = fmt_leading_comments(mut p, m.start)
         let key = fmt_node(mut p, m.children[0])
         let mdoc = if m.children.len() >= 2 {
-            doc_concat(mut p.arena, [key, doc_text(mut p.arena, " = "), fmt_expr_with_leading(mut p, m.children[1])])
+            let equals = fmt_token_after(mut p, m.children[0].span.end, m.children[1].start, "=", true)
+            doc_concat(mut p.arena, [key, equals, fmt_rhs(mut p, m.children[1])])
         } else { key }
         let comma = if i + 1 < count || p.options.trailing_comma != .None {
             doc_text(mut p.arena, ",")
@@ -1317,8 +1461,8 @@ priv fn fmt_enum(mut p: FmtPrinter, n: Node) -> u64 {
         let (trail, last_end) = fmt_trailing_comments(mut p, m.span.end, n.span.end, false)
         if lead != doc_empty(p.arena) { body_parts.push(lead) }
         body_parts.push(mdoc)
-        body_parts.push(comma)
         if trail != doc_empty(p.arena) { body_parts.push(trail) }
+        body_parts.push(comma)
         prev_end = last_end
         first = false
         i += 1
@@ -1329,22 +1473,23 @@ priv fn fmt_enum(mut p: FmtPrinter, n: Node) -> u64 {
 
 priv fn fmt_type_alias(mut p: FmtPrinter, n: Node) -> u64 {
     let (mods, idx) = fmt_decorators_and_modifiers(mut p, n, false)
-    let parts: Vec<u64> = [mods, doc_text(mut p.arena, "type ")]
+    let parts: Vec<u64> = [mods, fmt_construct_keyword(mut p, n, idx, "type"), doc_text(mut p.arena, " ")]
     let i = idx
+    let name_end = n.start
     if i < n.children.len() {
         parts.push(fmt_leading_comments(mut p, n.children[i].start))
         parts.push(fmt_node(mut p, n.children[i]))
+        name_end = n.children[i].span.end
         i += 1
     }
     let (type_params, after_tp) = collect_kind_slice(n, i, .TypeParameter)
     i = after_tp
     let tp_limit = if i < n.children.len() { n.children[i].start } else { n.span.end }
-    parts.push(fmt_type_parameter_list(mut p, type_params.view_of(), false, tp_limit))
-    parts.push(doc_text(mut p.arena, " = "))
-    if i < n.children.len() {
-        parts.push(fmt_type_with_leading(mut p, n.children[i]))
-    }
-    parts.push(semi_doc(mut p))
+    parts.push(fmt_type_parameter_list(mut p, type_params.view_of(), false, name_end, tp_limit))
+    if i > 0 { name_end = n.children[i - 1].span.end }
+    parts.push(fmt_token_after(mut p, name_end, tp_limit, "=", true))
+    if i < n.children.len() { parts.push(fmt_rhs(mut p, n.children[i])) }
+    parts.push(semi_doc(mut p, n))
     doc_concat(mut p.arena, parts.view_of())
 }
 
@@ -1379,14 +1524,15 @@ priv fn fmt_module_declaration(mut p: FmtPrinter, n: Node, dotted: bool) -> u64 
         if !dotted {
             let kw = if name.kind == .StringLiteral { "module" }
                 else { module_keyword_in_source(p.source, n.start, name.start) }
-            parts.push(doc_text(mut p.arena, "$kw "))
+            parts.push(fmt_construct_keyword(mut p, n, idx, kw))
+            parts.push(doc_text(mut p.arena, " "))
         }
         parts.push(fmt_node(mut p, name))
         i += 1
     }
     if i < n.children.len() && n.children[i].kind == .TypeLiteral {
         parts.push(doc_text(mut p.arena, " with "))
-        parts.push(fmt_type(mut p, n.children[i]))
+        parts.push(fmt_node(mut p, n.children[i]))
         i += 1
     }
     if i < n.children.len() && n.children[i].kind == .ModuleDeclaration {
@@ -1397,7 +1543,7 @@ priv fn fmt_module_declaration(mut p: FmtPrinter, n: Node, dotted: bool) -> u64 
         parts.push(fmt_leading_comments(mut p, n.children[i].start))
         parts.push(fmt_block(mut p, n.children[i]))
     } else {
-        parts.push(semi_doc(mut p))
+        parts.push(semi_doc(mut p, n))
     }
     doc_concat(mut p.arena, parts.view_of())
 }
@@ -1412,21 +1558,27 @@ priv fn fmt_module_specifier_and_attrs(mut p: FmtPrinter, n: Node, start: u64, w
     let parts: Vec<u64> = []
     let i = start
     if i < n.children.len() && n.children[i].kind != .ImportAttributes {
-        if with_from { parts.push(doc_text(mut p.arena, " from ")) }
+        if with_from {
+            let prev_end = if i > 0 { n.children[i - 1].span.end } else { n.start }
+            parts.push(fmt_token_after(mut p, prev_end, n.children[i].start, "from", true))
+            parts.push(doc_text(mut p.arena, " "))
+        }
         parts.push(fmt_node(mut p, n.children[i]))
         i += 1
     }
     if i < n.children.len() && n.children[i].kind == .ImportAttributes {
         parts.push(doc_text(mut p.arena, " "))
+        // The attributes node starts at `with`, or at `{` inside an import type.
+        parts.push(fmt_leading_comments(mut p, n.children[i].start))
         parts.push(fmt_import_attributes(mut p, n.children[i], false))
     }
-    parts.push(semi_doc(mut p))
+    parts.push(semi_doc(mut p, n))
     doc_concat(mut p.arena, parts.view_of())
 }
 
 priv fn fmt_import_declaration(mut p: FmtPrinter, n: Node) -> u64 {
-    let parts: Vec<u64> = [doc_text(mut p.arena, "import ")]
-    let i: u64 = 0
+    let (mods, i) = fmt_decorators_and_modifiers(mut p, n, false)
+    let parts: Vec<u64> = [mods, fmt_construct_keyword(mut p, n, i, "import"), doc_text(mut p.arena, " ")]
     let has_clause = i < n.children.len() && n.children[i].kind == .ImportClause
     if has_clause {
         parts.push(fmt_import_clause(mut p, n.children[i]))
@@ -1437,7 +1589,7 @@ priv fn fmt_import_declaration(mut p: FmtPrinter, n: Node) -> u64 {
 }
 
 priv fn fmt_import_clause(mut p: FmtPrinter, n: Node) -> u64 {
-    let parts: Vec<u64> = []
+    let parts: Vec<u64> = [fmt_leading_comments(mut p, n.start)]
     if n.operator == .Type {
         parts.push(doc_text(mut p.arena, "type "))
     } else {
@@ -1466,11 +1618,7 @@ priv fn fmt_named_specifiers(mut p: FmtPrinter, n: Node) -> u64 {
         let lead = fmt_leading_comments(mut p, spec.start)
         let sp: Vec<u64> = []
         if spec.operator == .Type { sp.push(doc_text(mut p.arena, "type ")) }
-        sp.push(fmt_node(mut p, spec.children[0]))
-        if spec.children.len() >= 2 {
-            sp.push(doc_text(mut p.arena, " as "))
-            sp.push(fmt_node(mut p, spec.children[1]))
-        }
+        sp.push(if spec.children.len() >= 2 { fmt_as_pair(mut p, spec, 0, "as") } else { fmt_node(mut p, spec.children[0]) })
         let item_limit = if i + 1 < n.children.len() { n.children[i + 1].start } else { n.span.end }
         let (trail, last_end) = fmt_trailing_comments(mut p, spec.span.end, item_limit, true)
         items.push(doc_concat(mut p.arena, [lead, doc_concat(mut p.arena, sp.view_of()), trail]))
@@ -1506,42 +1654,40 @@ priv fn fmt_import_attributes(mut p: FmtPrinter, n: Node, type_position: bool) -
 
 priv fn fmt_import_equals(mut p: FmtPrinter, n: Node) -> u64 {
     let (mods, idx) = fmt_decorators_and_modifiers(mut p, n, false)
-    let parts: Vec<u64> = [mods, doc_text(mut p.arena, "import ")]
+    let parts: Vec<u64> = [mods, fmt_construct_keyword(mut p, n, idx, "import"), doc_text(mut p.arena, " ")]
     if n.operator == .Type { parts.push(doc_text(mut p.arena, "type ")) }
     parts.push(fmt_node(mut p, n.children[idx]))
-    parts.push(doc_text(mut p.arena, " = "))
-    parts.push(fmt_node(mut p, n.children[idx + 1]))
-    parts.push(semi_doc(mut p))
+    parts.push(fmt_token_after(mut p, n.children[idx].span.end, n.children[idx + 1].start, "=", true))
+    parts.push(fmt_rhs(mut p, n.children[idx + 1]))
+    parts.push(semi_doc(mut p, n))
     doc_concat(mut p.arena, parts.view_of())
 }
 
 priv fn fmt_export_declaration(mut p: FmtPrinter, n: Node) -> u64 {
-    let parts: Vec<u64> = [doc_text(mut p.arena, "export ")]
+    let (mods, i) = fmt_decorators_and_modifiers(mut p, n, false)
+    let parts: Vec<u64> = [mods, doc_text(mut p.arena, "export ")]
     if n.operator == .Type { parts.push(doc_text(mut p.arena, "type ")) }
-    let i: u64 = 0
     if i < n.children.len() && n.children[i].kind is .NamedExports | .NamespaceExport {
         parts.push(fmt_node(mut p, n.children[i]))
         i += 1
     } else {
-        parts.push(doc_text(mut p.arena, "*"))
+        parts.push(fmt_construct_keyword(mut p, n, i, "*"))
     }
     parts.push(fmt_module_specifier_and_attrs(mut p, n, i, true))
     doc_concat(mut p.arena, parts.view_of())
 }
 
 priv fn fmt_export_assignment(mut p: FmtPrinter, n: Node) -> u64 {
-    let prefix = if n.operator == .ExportEquals { "export = " } else { "export default " }
-    doc_concat(mut p.arena, [doc_text(mut p.arena, prefix), fmt_expr_with_leading(mut p, n.children[0]), semi_doc(mut p)])
+    let (mods, idx) = fmt_decorators_and_modifiers(mut p, n, false)
+    let export_kw = fmt_construct_keyword(mut p, n, idx, "export")
+    let from = if idx > 0 { n.children[idx - 1].span.end } else { n.start }
+    let word = fmt_token_after(mut p, from, n.children[idx].start, if n.operator == .ExportEquals { "=" } else { "default" }, true)
+    doc_concat(mut p.arena, [mods, export_kw, word, fmt_rhs(mut p, n.children[idx]), semi_doc(mut p, n)])
 }
 
 // ============================================================================
 // TypeScript Type Nodes
 // ============================================================================
-
-priv fn fmt_type_with_leading(mut p: FmtPrinter, n: Node) -> u64 {
-    let lead = fmt_leading_comments(mut p, n.start)
-    doc_concat(mut p.arena, [lead, fmt_type(mut p, n)])
-}
 
 priv fn has_rbracket_between(source: str, start: u64, end: u64) -> bool {
     let lo = std.num.min(start, source.len())
@@ -1555,7 +1701,59 @@ priv fn has_rbracket_between(source: str, start: u64, end: u64) -> bool {
     }
 }
 
-priv fn fmt_type(mut p: FmtPrinter, n: Node) -> u64 {
+// Does a comment around one of the `|` or `&` operators end its line?
+priv fn has_breaking_operand_comment(p: FmtPrinter, n: Node) -> bool {
+    let from = n.start
+    for child in n.children {
+        for i in p.next_comment..p.comments.len() {
+            let c = p.comments[i]
+            if c.end > child.start { break }
+            if c.start < from { continue }
+            if comment_is_line(p.source, c) { return true }
+            let (beside_operand, _) = trailing_gap_info(p.source, from, c.start)
+            if beside_operand { from = c.end }
+            else if has_newline(p.source, c.end, child.start) { return true }
+        }
+        from = child.span.end
+    }
+    false
+}
+
+priv fn fmt_union_or_intersection(mut p: FmtPrinter, n: Node) -> u64 {
+    let op = if n.kind == .UnionType { "|" } else { "&" }
+    let op_doc = doc_text(mut p.arena, "$op ")
+    let parts: Vec<u64> = []
+    if has_breaking_operand_comment(p, n) {
+        // One operand per line, each with a leading operator, so that every
+        // comment stays above or beside its own operand.
+        let after = n.start
+        for i in 0..n.children.len() {
+            let child = n.children[i]
+            let op_pos = if find_token_span(p.source, after, child.start, op) is .Some(sp) { sp.start } else { child.start }
+            let gap = fmt_comment_gap(mut p, after, op_pos)
+            parts.push(gap.trail)
+            if i > 0 { parts.push(doc_hardline(p.arena)) }
+            parts.push(gap.lead)
+            parts.push(op_doc)
+            parts.push(doc_indent(mut p.arena, fmt_node(mut p, child)))
+            after = child.span.end
+        }
+        return doc_concat(mut p.arena, parts.view_of())
+    }
+    for i in 0..n.children.len() {
+        let child = n.children[i]
+        let item_limit = if i + 1 < n.children.len() { n.children[i + 1].start } else { child.span.end }
+        let d = fmt_node(mut p, child)
+        let (trail, _) = fmt_trailing_comments(mut p, child.span.end, item_limit, true)
+        let item = doc_concat(mut p.arena, [d, trail])
+        parts.push(if i == 0 { item } else {
+            doc_indent(mut p.arena, doc_concat(mut p.arena, [doc_line(p.arena), op_doc, item]))
+        })
+    }
+    doc_group(mut p.arena, doc_concat(mut p.arena, parts.view_of()))
+}
+
+priv fn fmt_type_inner(mut p: FmtPrinter, n: Node) -> u64 {
     match n.kind {
         .AnyKeyword | .NeverKeyword | .UnknownKeyword | .StringKeyword | .SymbolKeyword |
         .BooleanKeyword | .NumberKeyword | .VoidKeyword | .ObjectKeyword | .BigIntKeyword |
@@ -1569,16 +1767,21 @@ priv fn fmt_type(mut p: FmtPrinter, n: Node) -> u64 {
         .QualifiedName => {
             doc_concat(mut p.arena, [
                 fmt_node(mut p, n.children[0]),
-                doc_text(mut p.arena, "."),
+                fmt_token_after(mut p, n.children[0].span.end, n.children[1].start, "."),
                 fmt_node(mut p, n.children[1]),
             ])
         },
-        .ArrayType => doc_concat(mut p.arena, [fmt_type(mut p, n.children[0]), doc_text(mut p.arena, "[]")]),
+        .ArrayType => {
+            let element = fmt_node(mut p, n.children[0])
+            let open = fmt_token_after(mut p, n.children[0].span.end, n.span.end, "[")
+            doc_concat(mut p.arena, [element, open, fmt_comments_up_to(mut p, n.span.end), doc_text(mut p.arena, "]")])
+        },
         .IndexedAccessType => {
             doc_concat(mut p.arena, [
-                fmt_type(mut p, n.children[0]),
-                doc_text(mut p.arena, "["),
-                fmt_type_with_leading(mut p, n.children[1]),
+                fmt_node(mut p, n.children[0]),
+                fmt_token_after(mut p, n.children[0].span.end, n.children[1].start, "["),
+                fmt_node(mut p, n.children[1]),
+                fmt_comments_up_to(mut p, n.span.end),
                 doc_text(mut p.arena, "]"),
             ])
         },
@@ -1596,28 +1799,23 @@ priv fn fmt_type(mut p: FmtPrinter, n: Node) -> u64 {
                 parts.push(doc_text(mut p.arena, "?"))
                 i += 1
             }
-            parts.push(doc_text(mut p.arena, ": "))
-            parts.push(fmt_type_with_leading(mut p, n.children[i]))
+            parts.push(fmt_optional_colon_type(mut p, n, i))
             doc_concat(mut p.arena, parts.view_of())
         },
-        .OptionalType => doc_concat(mut p.arena, [fmt_type(mut p, n.children[0]), doc_text(mut p.arena, "?")]),
-        .RestType => doc_concat(mut p.arena, [doc_text(mut p.arena, "..."), fmt_type(mut p, n.children[0])]),
+        .OptionalType => doc_concat(mut p.arena, [fmt_node(mut p, n.children[0]), doc_text(mut p.arena, "?")]),
+        .RestType => doc_concat(mut p.arena, [doc_text(mut p.arena, "..."), fmt_node(mut p, n.children[0])]),
         .ParenthesizedType => {
-            let lead = fmt_leading_comments(mut p, n.children[0].start)
-            let inner = fmt_type(mut p, n.children[0])
-            let (dangling, had_dangling, multiline) = fmt_dangling_comments(
-                mut p, n.span.end, n.children[0].span.end, false, n.start,
-            )
-            if had_dangling && multiline {
-                let body = doc_indent(mut p.arena, doc_concat(mut p.arena, [
-                    doc_hardline(p.arena), lead, inner, doc_hardline(p.arena), dangling,
-                ]))
-                return doc_concat(mut p.arena, [doc_text(mut p.arena, "("), body, doc_hardline(p.arena), doc_text(mut p.arena, ")")])
+            let child = n.children[0]
+            if !has_pending_comments_before(p, n.span.end) {
+                return doc_concat(mut p.arena, [doc_text(mut p.arena, "("), fmt_node(mut p, child), doc_text(mut p.arena, ")")])
             }
-            doc_concat(mut p.arena, [doc_text(mut p.arena, "("), lead, inner, dangling, doc_text(mut p.arena, ")")])
+            let inner = fmt_node(mut p, child)
+            let (trail, trail_end) = fmt_comments_before_paren(mut p, child.span.end, n.span.end)
+            let body = doc_concat(mut p.arena, [inner, trail])
+            fmt_delimited_group(mut p, "(", ")", body, false, false, trail_end, n.start, n.span.end, true)
         },
         .LiteralType => fmt_node(mut p, n.children[0]),
-        .TemplateLiteralType => fmt_template_expression(mut p, n, true),
+        .TemplateLiteralType => fmt_template_expression(mut p, n),
         .FunctionType | .ConstructorType => {
             let parts: Vec<u64> = []
             let i: u64 = 0
@@ -1628,38 +1826,17 @@ priv fn fmt_type(mut p: FmtPrinter, n: Node) -> u64 {
             if n.kind == .ConstructorType { parts.push(doc_text(mut p.arena, "new ")) }
             let (sig_doc, next_i) = fmt_signature_head(mut p, n, i, false, true, .EndOfFile)
             parts.push(sig_doc)
-            parts.push(doc_text(mut p.arena, " => "))
             if next_i < n.children.len() {
-                parts.push(fmt_type_with_leading(mut p, n.children[next_i]))
+                let after = if next_i > 0 { n.children[next_i - 1].span.end } else { n.start }
+                parts.push(fmt_token_after(mut p, after, n.children[next_i].start, "=>", true))
+                parts.push(fmt_rhs(mut p, n.children[next_i]))
             }
             doc_concat(mut p.arena, parts.view_of())
         },
         .TypeLiteral => fmt_type_literal(mut p, n),
         .MappedType => fmt_mapped_type(mut p, n),
         .InferType => doc_concat(mut p.arena, [doc_text(mut p.arena, "infer "), fmt_type_parameter(mut p, n.children[0])]),
-        .UnionType | .IntersectionType => {
-            let op = if n.kind == .UnionType { "| " } else { "& " }
-            let parts: Vec<u64> = []
-            for i in 0..n.children.len() {
-                let child = n.children[i]
-                let item_limit = if i + 1 < n.children.len() { n.children[i + 1].start } else { n.span.end }
-                let lead = fmt_leading_comments(mut p, child.start)
-                let d = fmt_type(mut p, child)
-                let (trail, _) = fmt_trailing_comments(mut p, child.span.end, item_limit, true)
-                if i == 0 {
-                    parts.push(doc_concat(mut p.arena, [lead, d, trail]))
-                } else {
-                    parts.push(doc_indent(mut p.arena, doc_concat(mut p.arena, [
-                        doc_line(p.arena),
-                        doc_text(mut p.arena, op.clone()),
-                        lead,
-                        d,
-                        trail,
-                    ])))
-                }
-            }
-            doc_group(mut p.arena, doc_concat(mut p.arena, parts.view_of()))
-        },
+        .UnionType | .IntersectionType => fmt_union_or_intersection(mut p, n),
         .TypeQuery => {
             doc_concat(mut p.arena, [
                 doc_text(mut p.arena, "typeof "),
@@ -1669,7 +1846,7 @@ priv fn fmt_type(mut p: FmtPrinter, n: Node) -> u64 {
         },
         .TypeOperator => {
             let kw = operator_text(n.operator)
-            doc_concat(mut p.arena, [doc_text(mut p.arena, "$kw "), fmt_type_with_leading(mut p, n.children[0])])
+            doc_concat(mut p.arena, [doc_text(mut p.arena, "$kw "), fmt_node(mut p, n.children[0])])
         },
         .TypePredicate => {
             let parts: Vec<u64> = []
@@ -1681,27 +1858,27 @@ priv fn fmt_type(mut p: FmtPrinter, n: Node) -> u64 {
             parts.push(fmt_node(mut p, n.children[i]))
             i += 1
             if i < n.children.len() {
-                parts.push(doc_text(mut p.arena, " is "))
-                parts.push(fmt_type_with_leading(mut p, n.children[i]))
+                parts.push(fmt_token_after(mut p, n.children[i - 1].span.end, n.children[i].start, "is", true))
+                parts.push(fmt_rhs(mut p, n.children[i]))
             }
             doc_concat(mut p.arena, parts.view_of())
         },
         .ConditionalType => {
-            let check = fmt_type(mut p, n.children[0])
-            let ext = fmt_type_with_leading(mut p, n.children[1])
-            let yes = fmt_type_with_leading(mut p, n.children[2])
-            let no = fmt_type_with_leading(mut p, n.children[3])
-            let branches = doc_indent(mut p.arena, doc_concat(mut p.arena, [
-                doc_line(p.arena), doc_text(mut p.arena, "? "), yes,
-                doc_line(p.arena), doc_text(mut p.arena, ": "), no,
-            ]))
-            doc_group(mut p.arena, doc_concat(mut p.arena, [check, doc_text(mut p.arena, " extends "), ext, branches]))
+            let check = fmt_node(mut p, n.children[0])
+            let ext_kw = fmt_token_after(mut p, n.children[0].span.end, n.children[1].start, "extends", true)
+            let ext = fmt_node(mut p, n.children[1])
+            let q = fmt_token_gap(mut p, n.children[1].span.end, n.children[2].start, "?")
+            let yes = fmt_node(mut p, n.children[2])
+            let c = fmt_token_gap(mut p, n.children[2].span.end, n.children[3].start, ":")
+            let no = fmt_node(mut p, n.children[3])
+            let cond = doc_concat(mut p.arena, [check, ext_kw, doc_text(mut p.arena, " "), ext])
+            fmt_conditional_layout(mut p, cond, q, yes, c, no)
         },
         .ImportType => {
             let parts: Vec<u64> = []
             if n.operator == .TypeOf { parts.push(doc_text(mut p.arena, "typeof ")) }
             parts.push(doc_text(mut p.arena, "import("))
-            parts.push(fmt_type(mut p, n.children[0]))
+            parts.push(fmt_node(mut p, n.children[0]))
             let i: u64 = 1
             if i < n.children.len() && n.children[i].kind == .ImportAttributes {
                 parts.push(doc_text(mut p.arena, ", "))
@@ -1717,7 +1894,7 @@ priv fn fmt_type(mut p: FmtPrinter, n: Node) -> u64 {
             parts.push(fmt_type_args_from(mut p, n, i, n.children.len(), n.span.end))
             doc_concat(mut p.arena, parts.view_of())
         },
-        _ => fmt_node(mut p, n),
+        _ => doc_text(mut p.arena, raw_node_text(p, n)),
     }
 }
 
@@ -1730,7 +1907,7 @@ priv fn fmt_tuple_type(mut p: FmtPrinter, n: Node) -> u64 {
     for i in 0..n.children.len() {
         let child = n.children[i]
         let lead = fmt_leading_comments(mut p, child.start)
-        let d = fmt_type(mut p, child)
+        let d = fmt_node(mut p, child)
         let item_limit = if i + 1 < n.children.len() { n.children[i + 1].start } else { n.span.end }
         let (trail, last_end) = fmt_trailing_comments(mut p, child.span.end, item_limit, true)
         items.push(doc_concat(mut p.arena, [lead, d, trail]))
@@ -1746,6 +1923,11 @@ priv fn fmt_brace_members(mut p: FmtPrinter, n: Node, in_object: bool) -> u64 {
         return fmt_empty_delimited(mut p, "{", "}", n.start, n.span.end)
     }
     let force_break = has_newline(p.source, n.start, n.children[0].start)
+    let members_list: Vec<view Node> = []
+    for i in 0..n.children.len() {
+        let m: view Node = n.children[i]
+        members_list.push(m)
+    }
     let parts: Vec<u64> = []
     let prev_end = n.start
     let count = n.children.len()
@@ -1759,17 +1941,19 @@ priv fn fmt_brace_members(mut p: FmtPrinter, n: Node, in_object: bool) -> u64 {
             }
         }
         let lead = fmt_leading_comments(mut p, m.start)
-        let mdoc = fmt_member(mut p, m, in_object)
+        let force_semi = !in_object && needs_member_semi(p, m, members_list.view_of(), i + 1)
+        let mdoc = fmt_member(mut p, m, in_object, force_semi)
         let sep = if in_object {
             if i + 1 < count { doc_text(mut p.arena, ",") }
             else if p.in_assign_target && m.kind == .SpreadAssignment { doc_empty(p.arena) }
             else { trailing_comma_doc(mut p, true) }
-        } else if !p.options.semi && i + 1 < count {
+        } else if !p.options.semi && !force_semi && i + 1 < count {
             doc_if_break(mut p.arena, doc_empty(p.arena), doc_text(mut p.arena, ";"))
         } else { doc_empty(p.arena) }
         let item_limit = if i + 1 < count { n.children[i + 1].start } else { n.span.end }
+        let rest = fmt_unclaimed_comments(mut p, m.span.end)
         let (trail, last_end) = fmt_trailing_comments(mut p, m.span.end, item_limit, true)
-        parts.push(doc_concat(mut p.arena, [lead, mdoc, sep, trail]))
+        parts.push(doc_concat(mut p.arena, [lead, mdoc, rest, trail, sep]))
         prev_end = last_end
     }
     fmt_delimited_group(mut p, "{", "}", doc_concat(mut p.arena, parts.view_of()), true, force_break, prev_end, n.start, n.span.end, true)
@@ -1800,18 +1984,19 @@ priv fn fmt_mapped_type(mut p: FmtPrinter, n: Node) -> u64 {
     }
     parts.push(fmt_leading_comments(mut p, bracket_pos))
     parts.push(doc_text(mut p.arena, "["))
-    parts.push(fmt_leading_comments(mut p, key.children[0].start))
-    parts.push(fmt_node(mut p, key.children[0]))
-    parts.push(doc_text(mut p.arena, " in "))
-    parts.push(fmt_type_with_leading(mut p, key.children[1]))
+    parts.push(fmt_as_pair(mut p, key, 0, "in"))
     if i < n.children.len() && !(n.children[i].kind is .PlusToken | .MinusToken | .QuestionToken) &&
         !has_rbracket_between(p.source, key.span.end, n.children[i].start) {
-        parts.push(doc_text(mut p.arena, " as "))
-        parts.push(fmt_type_with_leading(mut p, n.children[i]))
+        parts.push(fmt_token_after(mut p, key.span.end, n.children[i].start, "as", true))
+        parts.push(doc_text(mut p.arena, " "))
+        parts.push(fmt_node(mut p, n.children[i]))
         i += 1
     }
-    parts.push(doc_text(mut p.arena, "]"))
+    parts.push(fmt_token_after(mut p, n.children[i - 1].span.end, n.span.end, "]"))
     if i < n.children.len() {
+        if n.children[i].kind is .PlusToken | .MinusToken | .QuestionToken {
+            parts.push(fmt_comments_up_to(mut p, n.children[i].start))
+        }
         match n.children[i].kind {
             .PlusToken => { parts.push(doc_text(mut p.arena, "+?")); i += 1 },
             .MinusToken => { parts.push(doc_text(mut p.arena, "-?")); i += 1 },
@@ -1820,7 +2005,7 @@ priv fn fmt_mapped_type(mut p: FmtPrinter, n: Node) -> u64 {
         }
     }
     parts.push(fmt_optional_colon_type(mut p, n, i))
-    parts.push(semi_doc(mut p))
+    parts.push(semi_doc(mut p, n))
     let prev_end = if !n.children.is_empty() { n.children[n.children.len() - 1].span.end } else { n.start }
     fmt_delimited_group(mut p, "{", "}", doc_concat(mut p.arena, parts.view_of()), true, false, prev_end, n.start, n.span.end, true)
 }

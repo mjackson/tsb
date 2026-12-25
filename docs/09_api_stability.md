@@ -295,12 +295,14 @@ Defined in `src/format/mod.blood`:
 
 - `TrailingComma`: `.None`, `.Es5`, `.All`
 - `FormatOptions`: `print_width`, `tab_width`, `use_tabs`, `semi`,
-  `single_quote`, `trailing_comma`, `jsx`
+  `single_quote`, `trailing_comma`, `jsx`, `javascript`
 - `default_format_options() -> FormatOptions`
 - `format_source(source: str, options: FormatOptions = FormatOptions {}) -> str`
   (returns `source` unchanged if parsing reports syntax errors or exceeds the
   parser nesting limit)
 - `format_parsed(source: str, file: Parsed, options: FormatOptions = FormatOptions {}) -> str`
+  (`file` must be parsed without `ParseOptions.javascript`, which adds nodes for
+  JSDoc types; use `format_source` with `javascript: true` for JavaScript)
 
 ```rust
 pub fn format_tsx(source: str) -> str {

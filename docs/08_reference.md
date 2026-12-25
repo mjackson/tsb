@@ -70,9 +70,14 @@ Without `--check` or `--write`, passing a single file prints formatted output to
 stdout without modifying the file; passing multiple files requires `--check` or
 `--write`. Directory arguments recursively discover `.ts`, `.tsx`, `.mts`,
 `.cts`, `.js`, `.jsx`, `.mjs`, and `.cjs` files while skipping `node_modules`
-and `.git`. JSX parsing is enabled automatically for `.tsx` and `.jsx` files.
-Files containing syntax errors are returned unchanged so formatting never
-corrupts unparseable input.
+and `.git`. JSX parsing is enabled automatically for `.tsx` files and for every
+JavaScript file. Files containing syntax errors are left unchanged and named on
+stderr, without affecting the exit code.
+
+A file that cannot be read or written, or that has another extension, is
+reported on stderr. The remaining files are still processed, and the command
+exits `1`. Writing through a symbolic link changes the file it points to. Output
+uses `\n` line endings and keeps a leading byte order mark.
 
 ## Options removed in TypeScript 7.0
 

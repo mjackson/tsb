@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
 import { once } from 'node:events'
 import { createInterface } from 'node:readline'
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join, normalize, relative, resolve } from 'node:path'
 import test from 'node:test'
@@ -2479,4 +2479,33 @@ test('tsb fmt formats JS/TS/JSX/TSX via stdout, --check, --write, directory disc
   assert.match(p.run(tsb, ['fmt', '--print-width=', 'src/app.ts'], 1).stderr, /invalid --print-width value/i)
   assert.match(p.run(tsb, ['fmt', '--trailing-comma', 'bogus', 'src/app.ts'], 1).stderr, /trailing-comma/i)
   assert.match(p.run(tsb, ['fmt', '--unknown-flag', 'src/app.ts'], 1).stderr, /unknown option/i)
+})
+
+test('tsb fmt keeps going after a bad file, writes through links, and refuses other file types', t => {
+  const p = project(t, {
+    'src/a.ts': 'a  = 1\n',
+    'src/bad.ts': '',
+    'src/broken.ts': 'const = ;;;\n',
+    'src/z.js': 'const z = <i>{f<a>(b)}</i>\n',
+    'real/target.ts': 'b  = 1\n',
+    'data.json': '[1,2]\n',
+  })
+  writeFileSync(join(p.cwd, 'src/bad.ts'), Buffer.from([0x61, 0xff, 0x0a]))
+  symlinkSync('real/target.ts', join(p.cwd, 'link.ts'))
+  symlinkSync('missing.ts', join(p.cwd, 'dangling.ts'))
+
+  const written = p.run(tsb, ['fmt', '--write', 'src', 'link.ts', 'data.json'], 1)
+  assert.match(written.stderr, /expected UTF-8 in src\/bad\.ts/)
+  assert.match(written.stderr, /syntax errors: src\/broken\.ts/)
+  assert.match(written.stderr, /unsupported file type: data\.json/)
+  assert.equal(p.read('src/a.ts'), 'a = 1;\n')
+  assert.equal(p.read('src/z.js'), 'const z = <i>{f < a > (b)}</i>;\n')
+  assert.equal(p.read('data.json'), '[1,2]\n')
+  assert.equal(p.read('real/target.ts'), 'b = 1;\n')
+  assert.ok(lstatSync(join(p.cwd, 'link.ts')).isSymbolicLink())
+
+  // A file that cannot be checked is a failure even when the rest are clean.
+  assert.equal(p.run(tsb, ['fmt', '--check', 'src'], 1).stdout, '')
+  assert.match(p.run(tsb, ['fmt', '--write', 'dangling.ts'], 1).stderr, /path not found: dangling\.ts/)
+  assert.match(p.run(tsb, ['fmt', '--write', ''], 1).stderr, /path not found/)
 })
