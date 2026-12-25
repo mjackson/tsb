@@ -87,7 +87,7 @@ func main() {
 	for _, item := range input {
 		var result any
 		if mode == "--projects" {
-			result = testrunner.NewProject(item[0], item[1])
+			result = testrunner.NewProjects(item[0], item[1])
 		} else {
 			result = inspect(item, mode == "--split")
 		}
