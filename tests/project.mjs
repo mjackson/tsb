@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
 import { once } from 'node:events'
 import { createInterface } from 'node:readline'
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join, normalize, relative, resolve } from 'node:path'
 import test from 'node:test'
@@ -1389,6 +1389,26 @@ test('const enum edits recompile unchanged importers and barrels in both module 
     assert.match(p.read('dist/barrel.js'), /Key/)
     assert.doesNotMatch(p.read('dist/user.js'), /M\.Both/)
   }
+})
+
+test('read-only build info and trace files are reported, not replaced', { skip: process.getuid?.() === 0 }, t => {
+  const p = project(t, {
+    'tsconfig.json': {compilerOptions: {incremental: true, outDir: 'dist', tsBuildInfoFile: 'state.tsbuildinfo'}, files: ['a.ts']},
+    'a.ts': 'export const a = 1;', 'state.tsbuildinfo': '{}', 'trace/trace.json': '[]'
+  })
+  const locked = file => {
+    chmodSync(join(p.cwd, file), 0o444)
+    const before = p.read(file)
+    return () => {
+      assert.equal(p.read(file), before)
+      assert.equal(statSync(join(p.cwd, file)).mode & 0o777, 0o444)
+    }
+  }
+  const info = locked('state.tsbuildinfo'), trace = locked('trace/trace.json')
+  assert.equal(p.run(tsb, ['-p', '.'], 1).stderr, 'tsb: could not write project output\n')
+  p.run(tsb, ['-p', '.', '--incremental', 'false', '--generateTrace', 'trace'], 1)
+  info()
+  trace()
 })
 
 test('namespace import aliases keep constructors across reopenings and erase type references', t => {

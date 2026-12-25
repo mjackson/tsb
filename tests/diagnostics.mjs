@@ -2,7 +2,7 @@
 // and relatedInformation chains against the pinned TypeScript 7.1.2 oracle.
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import test from 'node:test'
@@ -417,6 +417,22 @@ test('CLI tsb lint reports failed writes and incomplete checks, and includes .ts
       assert.equal(readFileSync(join(dir, 'locked', 'a.ts'), 'utf8'), 'debugger;\n')
     }
     chmodSync(join(dir, 'locked'), 0o755)
+
+    // So is a read-only file in a writable directory. Other files keep their mode
+    if (process.getuid?.() !== 0) {
+      const denied = lint('--fix', 'locked/a.ts')
+      assert.equal(denied.status, 1)
+      assert.equal(denied.stderr, 'tsb lint: could not write locked/a.ts\n')
+      assert.equal(readFileSync(join(dir, 'locked', 'a.ts'), 'utf8'), 'debugger;\n')
+      assert.equal(statSync(join(dir, 'locked', 'a.ts')).mode & 0o777, 0o444)
+    }
+    for (const mode of [0o600, 0o755]) {
+      writeFileSync(join(dir, 'mode.ts'), 'debugger;\n')
+      chmodSync(join(dir, 'mode.ts'), mode)
+      assert.equal(lint('--fix', 'mode.ts').status, 0)
+      assert.equal(readFileSync(join(dir, 'mode.ts'), 'utf8'), ';\n')
+      assert.equal(statSync(join(dir, 'mode.ts')).mode & 0o777, mode)
+    }
 
     // 2 ** 8 spread combinations are more than the checker supports
     const names = [...'abcdefgh']
