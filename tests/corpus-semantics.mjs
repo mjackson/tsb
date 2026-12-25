@@ -111,13 +111,19 @@ function runCandidateBatchAsync(binary, work, tag, batchProjects) {
   })
 }
 
+// What the reference reports besides errors in files, where tsb stops instead.
+function globalErrors({ files }) {
+  const codes = files?.['']?.diagnostics.map(line => 'TS' + line.split(' ')[1]) ?? []
+  return codes.length ? 'tsc reports ' + [...new Set(codes)].join(', ') : 'tsc reports no such error'
+}
+
 function compareProject(want, got) {
   // A crash counts even when there is nothing to compare with.
   if (got.status !== 0 && got.status !== 3) return { code: '!', detail: got.error }
   if (want.error) return { code: 'S', detail: want.error }
-  if (got.status === 3) return { code: 'I', detail: got.incomplete }
+  if (got.status === 3) return { code: 'I', detail: `${got.incomplete.split('\n')[0]} [${globalErrors(want)}]` }
   const wantFiles = want.files ?? {}
-  let diagDiff, typeDiff
+  let diagDiff, typeDiff, globalMatched = true
   for (const name of new Set([...Object.keys(wantFiles), ...Object.keys(got.files)])) {
     const expected = wantFiles[name] ?? {}
     const lines = (got.files[name] ?? '').split('\n').filter(Boolean)
@@ -125,6 +131,7 @@ function compareProject(want, got) {
     const gotTypes = lines.filter(l => !/^(error|syntax) /.test(l)).sort()
     const wantDiags = expected.diagnostics ?? []
     const wantTypes = expected.types ?? []
+    if (!name) globalMatched = wantDiags.join() === gotDiags.join()
     if (!diagDiff) {
       for (let i = 0; i < Math.max(wantDiags.length, gotDiags.length); i++) {
         if (wantDiags[i] !== gotDiags[i]) { diagDiff = { file: name, want: wantDiags[i], got: gotDiags[i] }; break }
@@ -137,7 +144,7 @@ function compareProject(want, got) {
     }
   }
   const code = diagDiff ? (typeDiff ? 'X' : 'D') : (typeDiff ? 'T' : '.')
-  return { code, diagDiff, typeDiff }
+  return { code, diagDiff, typeDiff, globalMatched }
 }
 
 function suiteOf(path) {
@@ -159,7 +166,7 @@ try {
   const newGroup = () => ({
     totals: {
       inputs: 0, fixtures: 0, fixturesMatched: 0, checked: 0, matched: 0, diagnosticsMatched: 0, typesMatched: 0,
-      incomplete: 0, crashes: 0, skipped: 0, configErrors: 0,
+      incomplete: 0, crashes: 0, skipped: 0, globalErrors: 0, globalErrorsMatched: 0,
     },
     suites: {}, sampleMismatches: [], incompleteReasons: {}, skippedReasons: {},
   })
@@ -231,7 +238,10 @@ try {
           skip(path, cmp.detail)
           continue
         }
-        if (wantRows[k].configErrors) totals.configErrors++
+        if (wantRows[k].files?.['']) {
+          totals.globalErrors++
+          if (cmp.globalMatched) totals.globalErrorsMatched++
+        }
         totals.checked++
         bump(path, 'checked')
         if (cmp.code === '.') {
