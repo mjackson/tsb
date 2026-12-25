@@ -58,7 +58,7 @@ Boolean CLI flags accept `--flag`, `--flag=true`, `--flag=false`,
 
 ### Linting (`tsb lint`)
 - `tsb lint [options] [files...]` — run type-aware, binder-aware, and syntax lint rules over a project (`-p tsconfig.json` or auto-discovered `tsconfig.json`) or explicit source files
-- `--fix` — apply non-overlapping autofixes to disk (writing through symlinks) and re-lint to report any remaining diagnostics. Only edits that keep behavior are applied: `eqeqeq` is rewritten when both operands have the same primitive type, and `await-thenable` is never rewritten
+- `--fix` — apply non-overlapping autofixes to disk (writing through symlinks) and re-lint to report any remaining diagnostics. Only edits that keep behavior are applied: `eqeqeq` is rewritten only when an operand is a `typeof` expression or both are literals of the same type, `debugger` statements become `;`, and the type-aware rules never rewrite code
 - `--format <pretty|compact|json|sarif>`, `--diagnosticsFormat <pretty|compact|json|sarif>` — choose human-readable output on stderr or structured JSON / SARIF 2.1.0 on stdout
 - `--pretty [true|false]` — toggle ANSI colors in `pretty` mode (honors `NO_COLOR`)
 - `--rule <name>=<off|warn|error>` — override the severity of individual rules (repeatable)
@@ -66,6 +66,13 @@ Boolean CLI flags accept `--flag`, `--flag=true`, `--flag=false`,
 - Starter rules: `no-floating-promises`, `await-thenable`, `no-unnecessary-condition`, `no-unsafe-return`, `eqeqeq`, `no-debugger`, `no-unused-vars`, `prefer-const`
 - `eqeqeq` allows `== null` and `!= null`; `no-unused-vars` ignores `_`-prefixed names, parameters before the last used one, and the classic JSX factory import; `no-floating-promises` checks `Promise` and its subtypes, not other thenables
 - `await-thenable`, `no-unnecessary-condition`, and `no-unsafe-return` judge declared types and stay silent where a type depends on control flow or could not be inferred
+- `no-unsafe-return` reports `any` that the source states (an annotation, an assertion, or a declared member or signature such as `JSON.parse`), from functions with and without a return type. It reports `any[]` when the function has no return type or returns an array of another type
+- Known gaps, where these three rules report less than their typescript-eslint counterparts:
+  - results of functions without a return type annotation, and of overloaded or generic calls (except calls that always return `any`)
+  - optional chains, comparisons, and the operands of `!`, `&&`, and `||` as conditions
+  - class members without a type annotation, variables imported from another file, array destructuring, destructuring with defaults, and callback parameters outside a direct call
+  - for `no-unsafe-return`: values that a `typeof`, `instanceof`, or type guard test anywhere in the file may narrow, generators, `any` nested in type arguments such as `Set<any>`, and callbacks whose expected return type is `any` or `void`
+  - `no-floating-promises` does not check arrays of promises
 - Files with syntax errors report `syntax-error` diagnostics (exit code `2`), cannot be suppressed, and are never rewritten by `--fix`
 - Inline suppression: `// tsb-disable-next-line [rule1, rule2] [-- reason]` (or `/* tsb-disable-next-line ... */`) suppresses listed rules (or all rules when omitted) on the following line
 
