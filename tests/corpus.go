@@ -80,8 +80,18 @@ func main() {
 	}
 	output := json.NewEncoder(os.Stdout)
 	output.SetEscapeHTML(false)
+	mode := ""
+	if len(os.Args) == 2 {
+		mode = os.Args[1]
+	}
 	for _, item := range input {
-		if err := output.Encode(inspect(item, len(os.Args) == 2 && os.Args[1] == "--split")); err != nil {
+		var result any
+		if mode == "--projects" {
+			result = testrunner.NewProject(item[0], item[1])
+		} else {
+			result = inspect(item, mode == "--split")
+		}
+		if err := output.Encode(result); err != nil {
 			panic(err)
 		}
 	}

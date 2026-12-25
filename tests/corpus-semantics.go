@@ -9,23 +9,30 @@ import (
 	"os"
 	"runtime"
 	"sort"
+	"strings"
 	"sync"
 
 	"github.com/microsoft/TypeScript/tsc/internal/ast"
 	"github.com/microsoft/TypeScript/tsc/internal/bundled"
 	"github.com/microsoft/TypeScript/tsc/internal/compiler"
+	"github.com/microsoft/TypeScript/tsc/internal/contentmapper"
 	"github.com/microsoft/TypeScript/tsc/internal/core"
+	"github.com/microsoft/TypeScript/tsc/internal/locale"
 	"github.com/microsoft/TypeScript/tsc/internal/scanner"
+	"github.com/microsoft/TypeScript/tsc/internal/testutil/contentmappertest"
 	"github.com/microsoft/TypeScript/tsc/internal/tsoptions"
 	"github.com/microsoft/TypeScript/tsc/internal/tspath"
 	"github.com/microsoft/TypeScript/tsc/internal/vfs/vfstest"
 )
 
 type batchProject struct {
-	ID      string            `json:"id"`
-	Files   map[string]string `json:"files"`
-	Roots   []string          `json:"roots"`
-	Options json.RawMessage   `json:"options"`
+	ID              string            `json:"id"`
+	Config          string            `json:"config"`
+	NoConfig        bool              `json:"noConfig"`
+	Files           map[string]string `json:"files"`
+	Links           map[string]string `json:"links"`
+	IgnoreCase      bool              `json:"ignoreCase"`
+	RunExternalCode bool              `json:"runExternalCode"`
 }
 
 type fileTrace struct {
@@ -34,49 +41,75 @@ type fileTrace struct {
 }
 
 type batchResult struct {
-	ID          string               `json:"id"`
-	ConfigError string               `json:"configError,omitempty"`
-	Files       map[string]fileTrace `json:"files,omitempty"`
+	ID    string `json:"id"`
+	Error string `json:"error,omitempty"`
+	// ConfigErrors do not stop the check, but are not compared yet.
+	ConfigErrors []int32              `json:"configErrors,omitempty"`
+	Files        map[string]fileTrace `json:"files,omitempty"`
 }
 
 func checkOne(input batchProject) (res batchResult) {
 	res.ID = input.ID
 	defer func() {
 		if r := recover(); r != nil {
-			res.ConfigError = fmt.Sprintf("panic: %v", r)
+			res.Error = fmt.Sprintf("panic: %v", r)
 			res.Files = nil
 		}
 	}()
-	files := make(map[string]string, len(input.Files)+1)
+	entries := make(map[string]any, len(input.Files)+len(input.Links))
 	for name, text := range input.Files {
-		files["/"+name] = text
+		entries[name] = text
 	}
-	config := map[string]any{"files": input.Roots, "compilerOptions": input.Options}
-	encoded, err := json.Marshal(config)
-	if err != nil {
-		res.ConfigError = err.Error()
+	for link, target := range input.Links {
+		entries[link] = vfstest.Symlink(target)
+	}
+	sensitivity := tspath.CaseSensitive
+	if input.IgnoreCase {
+		sensitivity = tspath.CaseInsensitive
+	}
+	fs := bundled.WrapFS(vfstest.FromMap(entries, sensitivity))
+	existing := &core.CompilerOptions{}
+	if input.RunExternalCode {
+		existing.RunExternalCode = core.TSTrue
+	}
+	config, errs := tsoptions.GetParsedCommandLineOfConfigFile(tspath.RootedFilePathFromNormalized(input.Config), existing, nil, tsoptions.NewDefaultParseConfigHost(fs), nil)
+	if config == nil {
+		res.Error = fmt.Sprintf("no configuration: %v", errs)
 		return res
 	}
-	files["/tsconfig.json"] = string(encoded)
-	fs := bundled.WrapFS(vfstest.FromMap(files, tspath.CaseSensitive))
-	opts, errs := tsoptions.GetParsedCommandLineOfConfigFile("/tsconfig.json", &core.CompilerOptions{}, nil, tsoptions.NewDefaultParseConfigHost(fs), nil)
-	if len(errs) > 0 {
-		res.ConfigError = fmt.Sprintf("TS%d", errs[0].Code())
-		return res
+	for _, d := range config.GetConfigFileParsingDiagnostics() {
+		res.ConfigErrors = append(res.ConfigErrors, d.Code())
+	}
+	// Upstream compiles a fixture without a tsconfig as if its files and options
+	// were given on the command line, which changes how some paths are resolved.
+	if input.NoConfig {
+		options := config.CompilerOptions().Clone()
+		options.ConfigFilePath = ""
+		config = tsoptions.NewParsedCommandLine(options, config.FileNames(), nil, config.BaseDirectory(), sensitivity)
 	}
 	ctx := context.Background()
-	program, err := compiler.NewProgram(ctx, compiler.ProgramOptions{Config: opts, Host: compiler.NewCompilerHost(fs, bundled.LibPath(), nil, nil, nil)})
+	// The mapper upstream's own tests use runs inside this process.
+	var mappers contentmapper.Project
+	if input.RunExternalCode && len(config.ContentMappers()) > 0 {
+		host := contentmapper.NewHost(ctx, contentmappertest.NewSpawner(), locale.Default)
+		defer host.Close()
+		mappers = host.Project(contentmapper.ProjectSpec{
+			ConfigFileName: config.ConfigName(), Mappers: config.ContentMappers(), CompilerOptions: config.CompilerOptions(),
+		})
+		defer mappers.Close()
+	}
+	program, err := compiler.NewProgram(ctx, compiler.ProgramOptions{Config: config, Host: compiler.NewCompilerHost(fs, bundled.LibPath(), nil, nil, mappers)})
 	if err != nil {
-		res.ConfigError = err.Error()
+		res.Error = err.Error()
 		return res
 	}
 	program.BindSourceFiles()
-	res.Files = make(map[string]fileTrace, len(input.Roots))
+	res.Files = make(map[string]fileTrace)
 	c, done := program.GetTypeChecker(ctx)
 	defer done()
-	for _, name := range input.Roots {
-		file := program.GetSourceFile(tspath.RootedFilePathFromNormalized("/" + name))
-		if file == nil {
+	for _, file := range program.GetSourceFiles() {
+		name := file.FileName().AsString()
+		if _, ok := input.Files[name]; !ok || strings.HasPrefix(name, "/.lib/") {
 			continue
 		}
 		var diags []string
@@ -85,6 +118,13 @@ func checkOne(input batchProject) (res batchResult) {
 		}
 		for _, d := range program.GetSemanticDiagnostics(ctx, file) {
 			diags = append(diags, fmt.Sprintf("error %d %d %d", d.Code(), d.Pos(), d.End()))
+		}
+		// Upstream also expects the diagnostics of writing declarations. Compare
+		// those of isolatedDeclarations, which tsb reports while checking.
+		if options := program.Options(); options.IsolatedDeclarations.IsTrue() && options.GetEmitDeclarations() {
+			for _, d := range program.GetDeclarationDiagnostics(ctx, file) {
+				diags = append(diags, fmt.Sprintf("error %d %d %d", d.Code(), d.Pos(), d.End()))
+			}
 		}
 		sort.Strings(diags)
 		var types []string

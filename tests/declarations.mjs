@@ -6,7 +6,7 @@ import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { availableParallelism, tmpdir } from 'node:os'
 import { dirname, join, relative, resolve } from 'node:path'
-import { buildReference, emitRegressions, git, revision, writeLedger } from './upstream.mjs'
+import { buildReference, countReason, emitRegressions, git, incompleteReason, printReasons, revision, writeLedger } from './upstream.mjs'
 import { bounds, sources } from './virtual.mjs'
 
 const tsbBin = resolve('tsb')
@@ -188,6 +188,7 @@ try {
   }
 
   const pending = {}
+  const incompleteReasons = {}
   const totals = {
     inputs: prepared.length, checked: 0, exact: 0, normalized: 0,
     tsgoAccepted: 0, tsgoChecked: 0, mapsValid: 0, incomplete: 0, crashes: 0, skipped: 0,
@@ -215,9 +216,10 @@ try {
           pending[proj.id] = '!'
           continue
         }
-        // tsb exits 1 with a message when it declines the options or inputs.
-        if (got.code === 3 || (got.code === 1 && got.stderr.startsWith('tsb: '))) {
+        const incomplete = incompleteReason(got)
+        if (incomplete) {
           totals.incomplete++
+          countReason(incompleteReasons, incomplete, proj.id)
           pending[proj.id] = 'I'
           continue
         }
@@ -350,6 +352,7 @@ export { wrong };
 
   const digest = inventory.digest('hex')
   console.log('Declaration (.d.ts) emit summary:', totals)
+  printReasons('Not compiled by tsb', incompleteReasons)
   assert.equal(totals.crashes, 0, 'Compiler crashes detected during declaration emit')
 
   if (!prior && !record) throw Error('Missing declarations manifest ' + manifest + ' (run with --record)')
