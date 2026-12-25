@@ -25,7 +25,7 @@ type Project struct {
 	Files    map[string]string `json:"files,omitempty"`
 	Links    map[string]string `json:"links,omitempty"`
 	LibFiles []string          `json:"libFiles,omitempty"`
-	// Configuration names the variation that was chosen, as upstream names it.
+	// Configuration names the variation, as upstream names it.
 	Configuration string `json:"configuration,omitempty"`
 	// Skipped says why upstream does not run the fixture.
 	Skipped         string `json:"skipped,omitempty"`
@@ -82,81 +82,86 @@ func configValue(option *tsoptions.CommandLineOption, value string, cwd tspath.R
 	return value
 }
 
-// Pick one of the configurations upstream runs: the one closest to the last
-// value listed for each option.
-func chooseConfiguration(settings rawCompilerSettings, supported func(harnessutil.TestConfiguration) bool) (string, harnessutil.TestConfiguration, bool) {
-	last := make(harnessutil.TestConfiguration, len(settings))
-	for name, value := range settings {
-		last[name] = value
-		if compilerTestVaryBy.Has(name) {
-			parts := strings.Split(value, ",")
-			last[name] = strings.TrimSpace(parts[len(parts)-1])
-		}
-	}
-	var configurations []*harnessutil.NamedTestConfiguration
-	if !completes(func(t *testing.T) {
-		configurations = harnessutil.GetFileBasedTestConfigurations(t, settings, compilerTestVaryBy)
-	}) {
-		return "", last, false
-	}
-	if len(configurations) == 0 {
-		return "", last, supported(last)
-	}
-	// Upstream lists them in the random order of a Go map.
-	slices.SortFunc(configurations, func(a, b *harnessutil.NamedTestConfiguration) int { return strings.Compare(a.Name, b.Name) })
-	var best *harnessutil.NamedTestConfiguration
-	bestScore, bestSupported := -1, false
-	for _, candidate := range configurations {
-		score := 0
-		for name, value := range candidate.Config {
-			if strings.EqualFold(last[name], value) {
-				score++
+// List the configurations upstream runs, sorted because upstream lists them in
+// the random order of a Go map.
+func configurations(settings rawCompilerSettings) (list []*harnessutil.NamedTestConfiguration, ok bool) {
+	ok = completes(func(t *testing.T) {
+		list = harnessutil.GetFileBasedTestConfigurations(t, settings, compilerTestVaryBy)
+	})
+	if len(list) == 0 {
+		// Upstream refuses to vary by a value it does not support. Use the last
+		// value of each option.
+		last := make(harnessutil.TestConfiguration, len(settings))
+		for name, value := range settings {
+			last[name] = value
+			if compilerTestVaryBy.Has(name) {
+				last[name] = strings.TrimSpace(value[strings.LastIndex(value, ",")+1:])
 			}
 		}
-		ok := supported(candidate.Config)
-		if best == nil || ok && !bestSupported || ok == bestSupported && score >= bestScore {
-			best, bestScore, bestSupported = candidate, score, ok
-		}
+		list = []*harnessutil.NamedTestConfiguration{{Config: last}}
 	}
-	return best.Name, best.Config, bestSupported
+	slices.SortFunc(list, func(a, b *harnessutil.NamedTestConfiguration) int { return strings.Compare(a.Name, b.Name) })
+	return list, ok
 }
 
-func NewProject(path string, source string) (project Project) {
+// NewProjects makes one project for each configuration of a fixture. Some
+// configurations only change how upstream's runner checks, such as checkOrder.
+// Their projects are the same, so only the first is kept. Configurations that
+// upstream skips are kept only for a fixture that has no others.
+func NewProjects(path string, source string) (projects []Project) {
+	defer func() {
+		if caught := recover(); caught != nil {
+			projects = []Project{{ID: path, Error: fmt.Sprint(caught)}}
+		}
+	}()
+	source = strings.TrimPrefix(source, "\ufeff")
+	list, ok := configurations(extractCompilerSettings(source))
+	seen := make(map[string]bool, len(list))
+	for _, configuration := range list {
+		project := newProject(path, source, configuration.Config, ok)
+		encoded, err := json.Marshal(project)
+		if err != nil {
+			panic(err)
+		}
+		if seen[string(encoded)] {
+			continue
+		}
+		seen[string(encoded)] = true
+		project.Configuration = configuration.Name
+		projects = append(projects, project)
+	}
+	if run := core.Filter(projects, func(project Project) bool { return project.Skipped == "" }); len(run) > 0 {
+		return run
+	}
+	return projects
+}
+
+func newProject(path string, source string, configuration harnessutil.TestConfiguration, supported bool) (project Project) {
 	project.ID = path
 	defer func() {
 		if caught := recover(); caught != nil {
 			project = Project{ID: path, Error: fmt.Sprint(caught)}
 		}
 	}()
-	source = strings.TrimPrefix(source, "\ufeff")
-	settings := extractCompilerSettings(source)
-	directory := func(configuration harnessutil.TestConfiguration) tspath.RootedDirectoryPath {
-		if name := configuration["currentdirectory"]; name != "" {
-			return tspath.ToRootedDirectoryPath(name, srcFolder)
-		}
-		return srcFolder
+	cwd := srcFolder
+	if name := configuration["currentdirectory"]; name != "" {
+		cwd = tspath.ToRootedDirectoryPath(name, srcFolder)
 	}
-	var harness harnessutil.HarnessOptions
-	name, configuration, supported := chooseConfiguration(settings, func(configuration harnessutil.TestConfiguration) bool {
-		return completes(func(t *testing.T) {
-			options := &core.CompilerOptions{}
-			if parsed := makeUnitsFromTest(source, path, configuration).tsConfig; parsed != nil {
-				options = parsed.ParsedConfig.CompilerOptions.Clone()
-			}
-			harness = harnessutil.HarnessOptions{}
-			harnessutil.SetOptionsFromTestConfig(t, configuration, options, &harness, directory(configuration), false)
-			harnessutil.SkipUnsupportedCompilerOptions(t, options)
-		})
+	content := makeUnitsFromTest(source, path, configuration)
+	supported = supported && completes(func(t *testing.T) {
+		options := &core.CompilerOptions{}
+		if content.tsConfig != nil {
+			options = content.tsConfig.ParsedConfig.CompilerOptions.Clone()
+		}
+		harnessutil.SetOptionsFromTestConfig(t, configuration, options, &harnessutil.HarnessOptions{}, cwd, false)
+		harnessutil.SkipUnsupportedCompilerOptions(t, options)
 	})
-	project.Configuration = name
 	if slices.Contains(skippedTests, tspath.GetBaseFileName(path)) {
 		project.Skipped = "on upstream's skip list"
 	} else if !supported {
 		project.Skipped = "options upstream does not support"
 	}
 
-	cwd := directory(configuration)
-	content := makeUnitsFromTest(source, path, configuration)
 	project.Files = make(map[string]string, len(content.testUnitData)+2)
 	project.Links = make(map[string]string, len(content.symlinks))
 	for link, target := range content.symlinks {
