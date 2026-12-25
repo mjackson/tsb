@@ -14,6 +14,8 @@ priv struct LowerCtx {
     used_names: Set<str> = Set.new()
     temp_seq: u64 = 0
     scopes: Vec<TempScope> = []
+    ns_receiver_count: u64 = 0
+    ns_refs: Map<u64, (str, str)> = Map.new()
     enabled: bool = false
 }
 
@@ -89,6 +91,11 @@ priv fn block_temp_insert_pos(source: str, block: Node) -> u64 {
 }
 
 priv fn open_temp_scope(mut ctx: LowerCtx, insert_at: u64) -> u64 {
+    if insert_at > 0 {
+        for i in 1..ctx.scopes.len() {
+            if ctx.scopes[i].insert_at == insert_at { return i }
+        }
+    }
     let id = ctx.scopes.len()
     ctx.scopes.push(TempScope { insert_at })
     id
@@ -113,6 +120,9 @@ priv fn is_simple_expr(ctx: LowerCtx, source: str, n: Node) -> bool {
     let u = unwrap_ts_expr(n)
     if ctx.define.enabled && match_define_node(ctx.define, source, u) is .Some(raw) {
         return is_define_simple_value(raw)
+    }
+    if !ctx.ns_refs.is_empty() && u.kind == .Identifier && ctx.ns_refs.contains(u.start) {
+        return false
     }
     u.kind is .Identifier | .ThisKeyword | .SuperKeyword | .NullKeyword | .TrueKeyword |
         .FalseKeyword | .StringLiteral | .BigIntLiteral | .NoSubstitutionTemplateLiteral
@@ -180,6 +190,10 @@ priv fn lower_target_parts(mut plan: Transform, mut ctx: LowerCtx, source: str, 
     scope_id: u64) -> (str, str, bool) fails { Unsupported } {
     let u = unwrap_ts_expr(target)
     if u.kind == .Identifier {
+        if !ctx.ns_refs.is_empty() && ctx.ns_refs.lookup(u.start) is .Some((owner, name)) {
+            let acc = "$owner.$name"
+            return (acc.clone(), move acc, false)
+        }
         let name = spelling(source, u)
         return (name.clone(), move name, true)
     }
@@ -353,7 +367,20 @@ priv fn render_nested_function_block(mut plan: Transform, mut ctx: LowerCtx, sou
     sub.edits.push(Edit { start: body.start, end: body.span.end, replacement: move rendered })
 }
 
+priv fn merge_helpers(mut dst: HelperFlags, src: HelperFlags) {
+    if src.import_default { dst.import_default = true }
+    if src.import_star { dst.import_star = true }
+    if src.decorate { dst.decorate = true }
+    if src.metadata { dst.metadata = true }
+    if src.private_get { dst.private_get = true }
+    if src.private_set { dst.private_set = true }
+    if src.add_disposable { dst.add_disposable = true }
+    if src.dispose_resources { dst.dispose_resources = true }
+    if src.rest { dst.rest = true }
+}
+
 priv fn merge_sub_jsx(mut plan: Transform, sub: Transform) {
+    merge_helpers(mut plan.helpers, sub.helpers)
     if !sub.runtime.jsx.is_empty() && plan.runtime.jsx.is_empty() { plan.runtime.jsx = sub.runtime.jsx.clone() }
     if !sub.runtime.jsxs.is_empty() && plan.runtime.jsxs.is_empty() { plan.runtime.jsxs = sub.runtime.jsxs.clone() }
     if !sub.runtime.jsx_dev.is_empty() && plan.runtime.jsx_dev.is_empty() { plan.runtime.jsx_dev = sub.runtime.jsx_dev.clone() }
@@ -382,6 +409,7 @@ priv fn drain_plan_edits(mut plan: Transform, start: u64, end: u64, mut sub: Tra
 priv fn render_lowered_into(mut plan: Transform, mut ctx: LowerCtx, source: str, root: Node,
     scope_id: u64, root_parent_kind: Syntax, root_parent_op: Syntax, root_is_lhs: bool,
     mut sub: Transform, root_in_target: bool = false) fails { Unsupported } {
+    collect_expr_identifiers(source, root, mut plan.jsx_names)
     drain_plan_edits(mut plan, root.start, root.span.end, mut sub)
     let lower_jsx = lowers_jsx(ctx.jsx.mode)
     let pending: Vec<(view Node, Syntax, Syntax, bool, bool)> = []
@@ -389,7 +417,7 @@ priv fn render_lowered_into(mut plan: Transform, mut ctx: LowerCtx, source: str,
     pending.push((first, root_parent_kind, root_parent_op, root_is_lhs, root_in_target))
     while !pending.is_empty() {
         let (n, pkind, pop, is_lhs, in_target) = pending.pop() ?? { break }
-        if sub.erased_nodes.contains(n.start) || plan.erased_nodes.contains(n.start) { continue }
+        if sub.erased_nodes.contains((n.start, n.span.end)) || plan.erased_nodes.contains((n.start, n.span.end)) { continue }
         if !ctx.facts.values.is_empty() && n.kind is .PropertyAccessExpression | .ElementAccessExpression &&
             ctx.facts.values.lookup((n.start, n.span.end)) is .Some(literal) {
             sub.edits.push(Edit { start: n.start, end: n.span.end, replacement: move literal })
@@ -401,6 +429,12 @@ priv fn render_lowered_into(mut plan: Transform, mut ctx: LowerCtx, source: str,
                 continue
             }
         }
+        if !ctx.ns_refs.is_empty() && n.kind == .Identifier {
+            if ctx.ns_refs.lookup(n.start) is .Some((owner, name)) {
+                sub.edits.push(Edit { start: n.start, end: n.span.end, replacement: "$owner.$name" })
+                continue
+            }
+        }
         if ctx.enabled {
             if try_lower_expr_node(mut plan, mut ctx, source, n, scope_id, pkind, pop, is_lhs)? is .Some(repl) {
                 sub.edits.push(Edit { start: n.start, end: n.span.end, replacement: move repl })
@@ -408,7 +442,19 @@ priv fn render_lowered_into(mut plan: Transform, mut ctx: LowerCtx, source: str,
             }
         }
         if lower_jsx && n.kind is .JsxElement | .JsxFragment | .JsxSelfClosingElement {
-            jsx_edits(mut sub, source, n, ctx.jsx)?
+            jsx_edits(mut sub, mut ctx, scope_id, source, n, ctx.jsx)?
+        }
+        if !ctx.ns_refs.is_empty() && n.kind == .ShorthandPropertyAssignment && !n.children.is_empty() {
+            let key_node = n.children[0]
+            if ctx.ns_refs.lookup(key_node.start) is .Some((owner, name)) {
+                sub.edits.push(Edit { start: key_node.start, end: key_node.span.end, replacement: "$name: $owner.$name" })
+                if n.children.len() > 1 {
+                    let def_node: view Node = n.children[1]
+                    let child_target = if ctx.define.enabled { define_child_in_target(n, 1, def_node, in_target) } else { false }
+                    pending.push((def_node, n.kind, .EndOfFile, false, child_target))
+                }
+                continue
+            }
         }
         if type_only_statement(n, ctx.facts.preserve_enums) {
             erase(mut sub, n.start, n.span.end)
@@ -471,14 +517,20 @@ priv fn render_lowered_into(mut plan: Transform, mut ctx: LowerCtx, source: str,
 priv fn render_lowered(mut plan: Transform, mut ctx: LowerCtx, source: str, root: Node,
     scope_id: u64, parent_kind: Syntax = .ParenthesizedExpression, parent_op: Syntax = .EndOfFile,
     is_lhs: bool = false, in_target: bool = false) -> str fails { Unsupported } {
-    if !plan.erased_nodes.contains(root.start) {
+    if !plan.erased_nodes.contains((root.start, root.span.end)) {
         if ctx.define.enabled {
             if try_define_node(ctx.define, source, root, in_target, parent_kind, is_lhs) is .Some(repl) {
                 return move repl
             }
         }
+        if !ctx.ns_refs.is_empty() && root.kind == .Identifier {
+            if ctx.ns_refs.lookup(root.start) is .Some((owner, name)) {
+                return "$owner.$name"
+            }
+        }
         if ctx.enabled {
             if try_lower_expr_node(mut plan, mut ctx, source, root, scope_id, parent_kind, parent_op, is_lhs)? is .Some(repl) {
+                collect_expr_identifiers(source, root, mut plan.jsx_names)
                 return move repl
             }
         }
