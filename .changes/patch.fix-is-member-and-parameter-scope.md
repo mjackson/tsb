@@ -1,1 +1,1 @@
-Fix a false syntax error when a member named `is` follows a line that ends in a keyword or named type without a semicolon, and resolve names in parameter initializers to the outer variable instead of a `var`, `let`, or `const` of the function body.
+Fix a false syntax error when a member named `is` follows a line that ends in a keyword or named type without a semicolon. Names in parameter initializers now resolve to the outer variable instead of a variable of the function body, except in parameter lists that use `??`, `?.`, object rest, or static class fields.
