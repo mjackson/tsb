@@ -1805,6 +1805,15 @@ const sum: number = team + installed + styles;`
   })
   assert.deepEqual(projectInputs(missing, tsb), projectInputs(missing, tsc))
   missing.run(tsb, ['-p', '.'], 0)
+  // So is one that is a file.
+  missing.write('types', '')
+  assert.deepEqual(projectInputs(missing, tsb), projectInputs(missing, tsc))
+  // A link to a folder is a type root, so `../x` now finds the outer file.
+  rmSync(join(missing.cwd, 'types'))
+  missing.write('real/notes.md', '')
+  missing.write('src/sub/a.ts', '/// <reference types="../x" />\nconst n: number = outer;')
+  symlinkSync('real', join(missing.cwd, 'types'))
+  assert.deepEqual(projectInputs(missing, tsb), projectInputs(missing, tsc))
 })
 
 test('libReplacement resolves @typescript/lib-* overrides only when enabled matching tsgo', t => {
