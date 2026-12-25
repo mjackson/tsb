@@ -994,6 +994,25 @@ main();
       },
       entry: 'main.js',
     })),
+    ...['es2015', 'es2021', 'es2022'].map(target => ({
+      name: `using-next-to-exported-patterns-${target}`,
+      options: { target, module: 'esnext', strict: false, lib: ['esnext', 'dom'] },
+      pkg: { type: 'module' },
+      files: {
+        'values.ts': `const k: any = { x: 5 }
+using a = null
+export const { name } = () => k?.x
+export const { z } = { z: 1 } as any
+export const [{ b, ...r }] = [{ b: 1, c: 2 }] as any
+export const [{ d, ...s }] = [{ d: 3, e: k?.x ?? 0 }] as any, last = 4
+export let { [k?.x]: v = 7, ...t } = { 5: undefined, u: 1 } as any // comment
+`,
+        'main.ts': `import * as values from './values.js'
+console.log(JSON.stringify(values), values.name)
+`,
+      },
+      entry: 'main.js',
+    })),
     {
       name: 'minify-scope-and-asi-hazards',
       options: { target: 'es2022', module: 'esnext', allowJs: true, checkJs: false },
