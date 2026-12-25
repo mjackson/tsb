@@ -185,7 +185,7 @@ Items are ordered by user-facing impact and how cleanly each builds on existing
   chained-transform remapping tests pass `make test && make bandage`.
 
 ### 9. Broader JS downlevel & bundler transforms
-- [ ] **Goal:** Expand `EmitOptions` / `DownlevelOptions` for older JS targets
+- [x] **Goal:** Expand `EmitOptions` / `DownlevelOptions` for older JS targets
   and bundler workflows.
 - **User-facing API:**
   - Target lowers for optional chaining (`?.`), nullish coalescing (`??`),

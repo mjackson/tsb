@@ -104,8 +104,8 @@ pub fn render_report(path: str, source: str, diagnostics: Vec<tsb.Diagnostic>) -
 
 ### 2. Single-file compilation, transpilation, AST codegen, `.d.ts` emit & source patching
 Defined in `src/compiler.blood`, `src/emit/modern.blood`,
-`src/emit/codegen.blood`, `src/emit/source_map.blood`,
-`src/emit/source_map_decode.blood`, and
+`src/emit/codegen.blood`, `src/emit/downlevel.blood`, `src/emit/define.blood`,
+`src/emit/source_map.blood`, `src/emit/source_map_decode.blood`, and
 `src/emit/declarations.blood`:
 
 - `compile(source: str) -> Output fails { Unsupported }`
@@ -115,6 +115,11 @@ Defined in `src/compiler.blood`, `src/emit/modern.blood`,
 - Direct AST-to-source printing (JS, TS, JSX, operator precedence, ASI safety,
   comment preservation, and Source Map v3 VLQ mappings): `CodegenOptions`,
   `default_codegen_options`, `print_ast(source: str, root: Node, options: CodegenOptions = CodegenOptions {}) -> JavaScript`
+- Target downleveling & compile-time constant substitution: `DownlevelOptions`
+  (`downlevel_exponentiation`, `downlevel_object_rest_spread`,
+  `downlevel_optional_chaining`, `downlevel_nullish_coalescing`,
+  `downlevel_logical_assignment`), `downlevel_options_for_target(target: str) -> DownlevelOptions`,
+  and `EmitOptions.define: Map<str, str>`
 - Source Map v3 JSON & custom source patching: `SourceMapOptions`,
   `source_map_json`, `SourceEdit`, `apply_source_edits`
 - Source Map v3 decoding, binary-search lookup, re-encoding & remapping
@@ -132,9 +137,13 @@ namespace my_tool
 
 // Fast type-erasure with automatic JSX lowering and complete Source Map v3 JSON.
 pub fn transpile_tsx(source: str) -> (str, str) fails { tsb.Unsupported } {
+    let define: Map<str, str> = Map.new()
+    define.insert("process.env.NODE_ENV", "\"production\"")
     let out = tsb.transpile(source, tsb.EmitOptions {
         jsx: tsb.JsxEmit { mode: "react-jsx" },
         source_map: true,
+        downlevel: tsb.downlevel_options_for_target("es2015"),
+        define,
     })?
     let map = tsb.source_map_json(source, out.mappings, tsb.SourceMapOptions {
         file: "app.js",
