@@ -713,7 +713,18 @@ priv fn compatible_or_undefined(c: Checker, mut path: Vec<(u64,u64)>, target: u6
 }
 
 priv fn compare_function_target(c: Checker, mut path: Vec<(u64,u64)>, to: u64, a: Type, ae: TypeExtra, from: u64, b: Type, be: TypeExtra, next_depth: u64, method_callback: bool) -> bool {
-    if b.form == .Record && b.base != BAD { return compatible(c, mut path, to, b.base, next_depth) }
+    if b.form == .Record {
+        if type_flag(b, TF_LAZY_MEMBERS) { set_demand_miss(c, true, from) }
+        let has_overload = false
+        for f in b.fields {
+            if f.name.is_empty() && type_at(c, f.ty).form == .Function {
+                has_overload = true
+                if compatible(c, mut path, to, f.ty, next_depth) { return true }
+            }
+        }
+        if has_overload { return false }
+        if b.base != BAD { return compatible(c, mut path, to, b.base, next_depth) }
+    }
     if a.construct && b.form == .ClassValue { return compare_construct_class_value(c, mut path, a, b, next_depth) }
     if b.form != .Function || a.construct != b.construct { return false }
     if a.construct && !type_flag(a, TF_ABSTRACT_CONSTRUCTOR) && type_flag(b, TF_ABSTRACT_CONSTRUCTOR) { return false }
@@ -1058,32 +1069,79 @@ priv fn compare_record_target(c: Checker, mut path: Vec<(u64,u64)>, to: u64, a: 
     true
 }
 
-priv fn base_constraint_ro(c: Checker, id: u64, depth: u64 = 0) -> u64 {
+priv fn is_non_null_marker(c: Checker, id: u64) -> bool {
+    let u = identity_type(c, id)
+    let t = type_at(c, u)
+    t.form == .Record && t.fields.is_empty() && t.base == BAD && t.name.is_empty() &&
+        extra_of(c, u).bases.is_empty() &&
+        !type_flag(t, TF_IS_SHELL) && !type_flag(t, TF_LAZY_MEMBERS) && !type_flag(t, TF_DEFERRED_SHAPE)
+}
+
+priv fn base_constraint_ro(c: Checker, id: u64, depth: u64 = 0, non_null: bool = false) -> u64 {
     if depth > 8 || id == BAD { return id }
     let cur = identity_type(c, id)
     let t = type_at(c, cur)
     if t.form == .Parameter && t.base != BAD {
-        return base_constraint_ro(c, t.base, depth + 1)
+        return base_constraint_ro(c, t.base, depth + 1, non_null)
+    }
+    if t.form == .Intersection && !t.parts.is_empty() {
+        let has_empty = false
+        let kept = BAD
+        let count: u64 = 0
+        for p in t.parts {
+            if is_non_null_marker(c, p) {
+                has_empty = true
+            } else {
+                kept = p
+                count += 1
+            }
+        }
+        if count == 1 {
+            return base_constraint_ro(c, kept, depth + 1, non_null || has_empty)
+        }
+    }
+    if t.form == .Union && non_null {
+        let kept = BAD
+        let count: u64 = 0
+        for p in t.parts {
+            let pu = identity_type(c, p)
+            if pu == UNDEFINED || pu == NULL { continue }
+            kept = p
+            count += 1
+            if count > 1 { break }
+        }
+        if count == 1 { return base_constraint_ro(c, kept, depth + 1, true) }
     }
     if t.form == .Indexed && t.parts.len() >= 2 {
-        let obj = base_constraint_ro(c, t.parts[0], depth + 1)
-        let key = base_constraint_ro(c, t.parts[1], depth + 1)
+        let obj = base_constraint_ro(c, t.parts[0], depth + 1, false)
+        let key = base_constraint_ro(c, t.parts[1], depth + 1, false)
         let kt = type_at(c, key)
         if kt.form == .Literal {
             let kname = if kt.base == STRING && kt.name.len() >= 2 && (kt.name.byte(0) == 34 || kt.name.byte(0) == 39) {
                 kt.name[1..kt.name.len() - 1].clone()
             } else { kt.name.clone() }
-            if field_of(c, obj, kname) is .Some(f) && !(f.optional && c.options.strict_nulls) {
-                return base_constraint_ro(c, f.ty, depth + 1)
+            if field_of(c, obj, kname) is .Some(f) && (non_null || !(f.optional && c.options.strict_nulls)) {
+                return base_constraint_ro(c, f.ty, depth + 1, non_null)
+            }
+            if type_at(c, obj).form == .Union && !type_at(c, obj).parts.is_empty() {
+                let common = BAD
+                let all_same = for op in type_at(c, obj).parts {
+                    let .Some(f) = field_of(c, op, kname) else { break false }
+                    if !non_null && f.optional && c.options.strict_nulls { break false }
+                    let resolved = base_constraint_ro(c, f.ty, depth + 1, non_null)
+                    if common == BAD { common = resolved }
+                    else if !same_type(c, common, resolved) { break false }
+                } else { true }
+                if all_same && common != BAD { return common }
             }
         }
         if key == NUMBER && type_at(c, obj).form == .Array {
-            return base_constraint_ro(c, type_at(c, obj).base, depth + 1)
+            return base_constraint_ro(c, type_at(c, obj).base, depth + 1, non_null)
         }
         if (key == STRING || key == NUMBER) && type_at(c, obj).form == .Record {
             let label = if key == NUMBER { "[number]" } else { "[string]" }
             if field_of(c, obj, label) is .Some(f) {
-                return base_constraint_ro(c, f.ty, depth + 1)
+                return base_constraint_ro(c, f.ty, depth + 1, non_null)
             }
         }
     }
@@ -1103,12 +1161,46 @@ priv fn literal_key_name(kt: Type) -> str {
     kt.name.clone()
 }
 
+priv fn is_non_null_intersection(c: Checker, id: u64) -> bool {
+    let cur = identity_type(c, id)
+    let t = type_at(c, cur)
+    if t.form != .Intersection { return false }
+    for p in t.parts {
+        if is_non_null_marker(c, p) { return true }
+    }
+    false
+}
+
 priv fn compare_indexed_pair(c: Checker, mut path: Vec<(u64,u64)>, to: u64, obj_id: u64, key_id: u64, next_depth: u64, idx_depth: u64) -> bool {
     if idx_depth > 8 || obj_id == BAD || key_id == BAD { return false }
-    let obj = base_constraint_ro(c, obj_id, 0)
+    let non_null = is_non_null_intersection(c, obj_id)
+    let obj = base_constraint_ro(c, obj_id, 0, non_null)
     let key = base_constraint_ro(c, key_id, 0)
     if obj == BAD || key == BAD { return false }
     if obj == ANY { return true }
+    let ot = type_at(c, obj)
+    if ot.form == .Union && !ot.parts.is_empty() {
+        for op in ot.parts {
+            let pu = identity_type(c, op)
+            if non_null && (pu == UNDEFINED || pu == NULL) { continue }
+            if !compare_indexed_pair(c, mut path, to, op, key, next_depth, idx_depth + 1) { return false }
+        }
+        return true
+    }
+    if ot.form == .Indexed && ot.parts.len() >= 2 {
+        let inner_obj = base_constraint_ro(c, ot.parts[0], 0, false)
+        let inner_key = base_constraint_ro(c, ot.parts[1], 0, false)
+        if type_at(c, inner_obj).form == .Union && !type_at(c, inner_obj).parts.is_empty() && type_at(c, inner_key).form == .Literal {
+            let inner_kname = literal_key_name(type_at(c, inner_key))
+            for op in type_at(c, inner_obj).parts {
+                let .Some(f) = field_of(c, op, inner_kname) else { return false }
+                if !non_null && f.optional && c.options.strict_nulls { return false }
+                let fty = base_constraint_ro(c, f.ty, 0, non_null)
+                if !compare_indexed_pair(c, mut path, to, fty, key, next_depth, idx_depth + 1) { return false }
+            }
+            return true
+        }
+    }
     let kt = type_at(c, key)
     if kt.form == .Literal {
         let kname = literal_key_name(kt)
@@ -2463,6 +2555,28 @@ priv fn materialize_relation_walk(mut c: Checker, target: u64, source: u64, dept
             if input is .Some(given) && output is .Some(want) {
                 materialize_relation_walk(mut c, want.ty, given.ty, depth + 1, mut seen, mut seen_origins, mut budget, mut shell_budget)
             }
+        }
+    } else if tf == .Function && ff == .Record {
+        if type_flag(type_at(c, from), TF_LAZY_MEMBERS) { load_all_members(mut c, from) }
+        let sigs: Vec<u64> = [f.ty for f in type_at(c, from).fields if f.name.is_empty() && type_at(c, f.ty).form == .Function]
+        if !sigs.is_empty() {
+            for sig in sigs {
+                if budget == 0 || shell_budget == 0 { break }
+                materialize_relation_walk(mut c, to, sig, depth, mut seen, mut seen_origins, mut budget, mut shell_budget)
+            }
+        } else if type_at(c, from).base != BAD {
+            materialize_relation_walk(mut c, to, type_at(c, from).base, depth, mut seen, mut seen_origins, mut budget, mut shell_budget)
+        }
+    } else if tf == .Record && ff == .Function {
+        if type_flag(type_at(c, to), TF_LAZY_MEMBERS) { load_all_members(mut c, to) }
+        let sigs: Vec<u64> = [f.ty for f in type_at(c, to).fields if f.name.is_empty() && type_at(c, f.ty).form == .Function]
+        if !sigs.is_empty() {
+            for sig in sigs {
+                if budget == 0 || shell_budget == 0 { break }
+                materialize_relation_walk(mut c, sig, from, depth, mut seen, mut seen_origins, mut budget, mut shell_budget)
+            }
+        } else if type_at(c, to).base != BAD {
+            materialize_relation_walk(mut c, type_at(c, to).base, from, depth, mut seen, mut seen_origins, mut budget, mut shell_budget)
         }
     }
 }
