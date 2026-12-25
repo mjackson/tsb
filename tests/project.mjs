@@ -3454,3 +3454,149 @@ test('an unnamed default class keeps what is moved out of its body', t => {
   const p = project(t, {})
   assertSameRun(p, cases, { experimentalDecorators: true, esModuleInterop: true, lib: ['esnext', 'dom'] })
 })
+
+test('export lists drop names that are only types in ESM and CommonJS', t => {
+  for (const module of ['esnext','commonjs']) for (const extra of [{},{isolatedModules:true},{verbatimModuleSyntax:true}]) {
+    // isolatedModules and verbatimModuleSyntax report these re-exports, but the output still has to match.
+    const strict = !!(extra.isolatedModules || extra.verbatimModuleSyntax)
+    if (extra.verbatimModuleSyntax && module === 'commonjs') continue
+    const model = value => `export interface I { a: 1 } export type Draft<T> = T; export const v = 1; export class C {}
+      export ${value ? 'const Turn = 2' : 'type Turn = 2'}; export interface Both { a: 1 } export const Both = 5;
+      export namespace N { export type Q = 1 } export default interface D { d: 1 }`
+    const p = project(t,{
+      'package.json': {type:module === 'esnext' ? 'module' : 'commonjs'},
+      'tsconfig.json': {compilerOptions:{module,moduleResolution:'bundler',target:'es2022',types:[],rootDir:'src',outDir:'dist',
+        skipLibCheck:true,declaration:true,incremental:true,...extra},include:['src/**/*.ts']},
+      'src/x.ts':model(false),
+      'src/direct.ts':'export { Draft, I, v, C } from "./x.js";',
+      'src/imported.ts':'import { Draft as D2, v as v2 } from "./x.js"; export { D2, v2 };',
+      'src/chain.ts':'export { D2 as D3, v2 as v3 } from "./imported.js"; export * from "./direct.js";',
+      'src/end.ts':'import { D3, v3, I, C } from "./chain.js"; export { D3, v3, I as default, C };',
+      'src/both.ts':'export { Both, N } from "./x.js"; export { default as D } from "./x.js";',
+      'src/shadow.ts':'import { I } from "./x.js"; const I = 1; export { I };',
+      'src/local.ts':'interface P {} const P = 1; interface Q {} export { P, Q as default };',
+      'src/turn.ts':'export { Turn, v } from "./x.js";',
+      'src/empty.ts':'export { I } from "./x.js";',
+      'src/typed.ts':'import type { C } from "./x.js"; export { C }; export type * as ns from "./x.js";',
+      'src/typedchain.ts':'export { C, ns } from "./typed.js"; export { v } from "./x.js";',
+      'src/star.ts':'export type * from "./x.js";',
+      'src/starchain.ts':'export { v } from "./star.js"; export { C } from "./x.js";',
+      'src/alias.ts':'import { N } from "./x.js"; import K = N.Q; export { K }; export const g = 1;',
+      'src/aliaschain.ts':'export { K, g } from "./alias.js";'
+    })
+    const compare = () => {
+      // A clean build, because tsc leaves re-exporting files stale in incremental isolatedModules builds.
+      spawnSync(tsc,['-p','.', '--outDir','ref','--incremental','false'],{cwd:p.cwd})
+      spawnSync(tsb,['-p','.'],{cwd:p.cwd,env:{...process.env,TSB_LIB_DIR:libs}})
+      const load = (dir,name) => {
+        const [type,loaded] = module === 'esnext' ? ['module','await import'] : ['commonjs','require']
+        const r = spawnSync(process.execPath,[`--input-type=${type}`,'-e',
+          `console.log(JSON.stringify(Object.keys(${loaded}("./${dir}/${name}.js")).sort()))`],{cwd:p.cwd,encoding:'utf8'})
+        return r.status ? 'error' : r.stdout
+      }
+      // verbatimModuleSyntax keeps every name, so only files whose names all exist can load.
+      const names = extra.verbatimModuleSyntax ? ['direct','imported','turn','empty','typedchain']
+        : ['direct','imported','chain','end','both','shadow','local','turn','empty','typed','typedchain','star','starchain','alias','aliaschain']
+      for (const name of names) {
+        const want = load('ref',name)
+        assert.equal(load('dist',name),want,`${module} ${JSON.stringify(extra)} ${name}`)
+        if (!strict) assert.notEqual(want,'error',name)
+      }
+    }
+    compare()
+    if (extra.isolatedModules) {
+      // A full program knows that these names are types. It reports each one, and still drops it.
+      const args = ['-p','.', '--noEmit','--pretty','false']
+      const reported = text => (text.match(/^src\/direct\.ts.*TS1205/gm) ?? []).length
+      assert.equal(reported(p.run(tsc,args,2).stdout),2)
+      assert.equal(reported(p.run(tsb,args,2).stderr),2)
+      assert.doesNotMatch(p.read('dist/direct.js'),/Draft|\bI\b/)
+    }
+    // An unchanged re-exporting file is emitted again when a type becomes a value and back.
+    p.write('src/x.ts',model(true)); compare()
+    p.write('src/x.ts',model(false)); compare()
+  }
+})
+
+test('exports keep values that a type-only star or a CommonJS default could hide', t => {
+  const cases = [
+    ['star',{module:'esnext',moduleResolution:'bundler'},{
+      'src/x.ts':'export class K {} export interface I {}',
+      'src/types.ts':'export type * from "./x.js"; export interface O {}',
+      'src/index.ts':'export * from "./types.js"; export * from "./x.js";',
+      'src/swapped.ts':'export * from "./x.js"; export * from "./types.js";',
+      'src/imported.ts':'import { K, I } from "./index.js"; export { K, I }; new K();',
+      'src/direct.ts':'export { K, I, O } from "./swapped.js";'
+    }],
+    ['commonjs default',{module:'nodenext'},{
+      'node_modules/dep/package.json':{name:'dep',version:'1.0.0',main:'./index.js',types:'./index.d.ts'},
+      'node_modules/dep/index.js':'exports.x = 1;',
+      'node_modules/dep/index.d.ts':'export default interface Dep {} export const x: number;',
+      'src/d.cts':'export default interface D {} export interface E {}',
+      'src/m.ts':'export default interface M {}',
+      'src/imported.ts':'import D, { E } from "./d.cjs"; import M from "./m.js"; export { D, E, M };',
+      'src/direct.ts':'export { default as D, E } from "./d.cjs"; export { default as M } from "./m.js";',
+      'src/package.ts':'import Dep, { x } from "dep"; export { Dep, x }; export { default } from "dep";',
+      'src/chain.ts':'export { D, E, M } from "./imported.js"; export { Dep } from "./package.js";',
+      'src/typed.ts':'import type D from "./d.cjs"; export { D };'
+    }]
+  ]
+  for (const [label,options,files] of cases) for (const verbatimModuleSyntax of [false,true]) {
+    const p = project(t,{'package.json':{type:'module'},
+      'tsconfig.json':{compilerOptions:{...options,verbatimModuleSyntax,target:'es2022',types:[],rootDir:'src',outDir:'dist',skipLibCheck:true},include:['src']},
+      ...files})
+    spawnSync(tsc,['-p','.','--outDir','ref'],{cwd:p.cwd})
+    spawnSync(tsb,['-p','.'],{cwd:p.cwd,env:{...process.env,TSB_LIB_DIR:libs}})
+    const load = (dir,name) => {
+      const r = spawnSync(process.execPath,['--input-type=module','-e',
+        `console.log(JSON.stringify(Object.keys(await import("./${dir}/${name}.js")).sort()))`],{cwd:p.cwd,encoding:'utf8'})
+      return r.status ? 'error' : r.stdout
+    }
+    for (const file of Object.keys(files)) {
+      if (!/^src\/\w+\.ts$/.test(file)) continue
+      const name = file.slice(4,-3), want = load('ref',name)
+      // verbatimModuleSyntax keeps the names of types, which it reports. Those files cannot load.
+      if (verbatimModuleSyntax && want === 'error') continue
+      assert.equal(load('dist',name),want,`${label} ${name} verbatimModuleSyntax=${verbatimModuleSyntax}`)
+      assert.notEqual(want,'error',`${label} ${name}`)
+    }
+  }
+})
+
+test('a local value that shares the name of an imported type is used and exported', t => {
+  const named = 'import { I } from "./x.js"; ', typed = 'import type { I } from "./x.js"; '
+  const files = {
+    named:named + 'const I = 4; export default I;',
+    defaulted:'import I from "./x.js"; const I = 5; export default I;',
+    list:named + 'const I = 6; export type { I }; export const r = I;',
+    called:named + 'function I() { return typeof this } export const r = I(), o = { I }.I === I;',
+    read:named + 'const I = { p: 7 }; export const r = I.p, t = `${I.p}`; export const own: I = { a: 1 };',
+    written:named + 'let I = 1; I++; I += 2; export const r = I; export { I };',
+    beside:'import { I, v } from "./x.js"; const I = v + 1; export { I, v };',
+    type:typed + 'const I = 8; export { I };',
+    item:'import { type I } from "./x.js"; const I = 9; export { I, I as twice };',
+    typedefault:typed + 'const I = 10; export default I;',
+    typeddefault:'import type I from "./x.js"; function I() {} export { I };',
+  }
+  for (const module of ['esnext','commonjs']) for (const minify of [false,true]) {
+    const p = project(t,{
+      'package.json':{type:module === 'esnext' ? 'module' : 'commonjs'},
+      'tsconfig.json':{compilerOptions:{module,moduleResolution:'bundler',target:'es2022',types:[],noImplicitThis:false,allowJs:true,jsx:'react',rootDir:'src',outDir:'dist'},include:['src']},
+      'src/x.ts':'export interface I { a: 1 } export default interface D { d: 1 } export const v = 1;',
+      // An ES module keeps the import in JavaScript, so only CommonJS output can load.
+      ...(module === 'commonjs' && {'src/element.jsx':`import { I, v } from "./x.js";
+        const React = { createElement: (type, props) => type(props) }; const I = p => p.a + v; export const r = <I a={1} />;`}),
+      ...Object.fromEntries(Object.entries(files).map(([name,text]) => ['src/'+name+'.ts',text])),
+    })
+    p.run(tsc,['-p','.','--outDir','ref'])
+    p.run(tsb,['-p','.',...(minify ? ['--minify'] : [])])
+    const load = module === 'esnext' ? 'await import' : 'require'
+    const show = dir => p.run(process.execPath,['-e',`(async () => {
+      for (const name of ${JSON.stringify(module === 'commonjs' ? [...Object.keys(files),'element'] : Object.keys(files))}) {
+        const m = { ...${load}('./${dir}/' + name + '.js') }
+        console.log(name, JSON.stringify(m, (k, v) => typeof v === 'function' ? 'function' : v))
+      }
+    })()`]).stdout
+    assert.equal(show('dist'),show('ref'),`${module} ${minify}`)
+  }
+})
