@@ -6,20 +6,283 @@ priv struct CommonJS {
     // Replaced together with their `import x = ` statement.
     alias_roots: Set<u64> = Set.new()
     imports: Map<u64,str> = Map.new()
-    // Names of the required modules, by the start of the import.
+    // Names of the required modules, by the start of the import or export.
     modules: Map<u64,str> = Map.new()
     used: Set<u64> = Set.new()
     names: ExportNames = ExportNames {}
     edits: Vec<Edit> = []
-    temp: u64 = 0
+    // File identifiers and literals collected from the AST.
+    file_ids: Set<str> = Set.new()
 }
 
-priv fn module_temp(mut state: CommonJS, source: str) -> str {
-    loop {
-        state.temp += 1
-        let name = "__tsb_mod${state.temp}"
-        if !source.contains(name) { return move name }
+priv fn ascii_letter(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn ascii_word_byte(b: u8) -> bool {
+    ascii_letter(b) || digit(b) || b == '_'
+}
+
+priv fn ascii_eq_ignore_case(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        let x = a.byte(i)
+        let y = b.byte(i)
+        let lx = if x >= 'A' && x <= 'Z' { x + 32 } else { x }
+        let ly = if y >= 'A' && y <= 'Z' { y + 32 } else { y }
+        if lx != ly { return false }
     }
+    true
+}
+
+priv fn normalize_slashes(path: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(path.len())
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        out.push_byte(if b == '\\' { '/' } else { b })
+    }
+    std.bytes.Bytes.into_str(move out) ?? path.clone()
+}
+
+priv fn file_url_volume_sep_end(url: str, start: u64) -> Option<u64> {
+    if start >= url.len() { return .None }
+    if url.byte(start) == ':' { return .Some(start + 1) }
+    if url.byte(start) == '%' && start + 2 < url.len() && url.byte(start + 1) == '3' {
+        let c = url.byte(start + 2)
+        if c == 'a' || c == 'A' { return .Some(start + 3) }
+    }
+    .None
+}
+
+// Mirrors tsgo tspath.GetRootLength on a slash-normalized path.
+priv fn path_root_length(path: str) -> u64 {
+    let ln = path.len()
+    if ln == 0 { return 0 }
+    let ch0 = path.byte(0)
+    if ch0 == '/' {
+        if ln == 1 || path.byte(1) != '/' { return 1 }
+        for i in 2..ln { if path.byte(i) == '/' { return i + 1 } }
+        return ln
+    }
+    if ascii_letter(ch0) && ln > 1 && path.byte(1) == ':' {
+        if ln == 2 { return 2 }
+        if path.byte(2) == '/' { return 3 }
+    }
+    if ch0 == '^' && ln > 1 && path.byte(1) == '/' { return 2 }
+    if (try path.find("://")) is .Ok(scheme_end) {
+        let auth_start = scheme_end + 3
+        let auth_end: Option<u64> = .None
+        for i in auth_start..ln {
+            if path.byte(i) == '/' { auth_end = .Some(i); break }
+        }
+        let .Some(end) = auth_end else { return ln }
+        let scheme = path[0..scheme_end]
+        let auth = path[auth_start..end]
+        if ascii_eq_ignore_case(scheme, "file") &&
+            (auth.is_empty() || ascii_eq_ignore_case(auth, "localhost")) &&
+            ln > end + 2 && ascii_letter(path.byte(end + 1)) {
+            if file_url_volume_sep_end(path, end + 2) is .Some(vol_end) {
+                if vol_end == ln { return vol_end }
+                if path.byte(vol_end) == '/' { return vol_end + 1 }
+            }
+        }
+        return end + 1
+    }
+    0
+}
+
+// Mirrors tsgo tspath.GetBaseFileName.
+priv fn base_file_name(raw: str) -> str {
+    let path = normalize_slashes(raw)
+    let root = path_root_length(path)
+    if root == path.len() { return "" }
+    let end = if path.len() > 0 && path.byte(path.len() - 1) == '/' { path.len() - 1 } else { path.len() }
+    let trimmed = path[0..end]
+    let start = path_root_length(trimmed)
+    let i = end
+    while i > start {
+        i -= 1
+        if trimmed.byte(i) == '/' {
+            start = i + 1
+            break
+        }
+    }
+    trimmed[start..end].clone()
+}
+
+// Mirrors tsgo printer.makeIdentifierFromModuleName, falling back to "module"
+// when the specifier has an empty base name so emitted JavaScript stays valid.
+priv fn module_identifier_base(specifier: str) -> str {
+    let name = base_file_name(specifier)
+    if name.is_empty() { return "module" }
+    let out = std.bytes.Bytes.with_capacity(name.len() + 2)
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if i == 0 && digit(b) {
+            out.push_byte('_')
+            out.push_byte(b)
+        } else if !ascii_word_byte(b) {
+            out.push_byte('_')
+        } else {
+            out.push_byte(b)
+        }
+    }
+    std.bytes.Bytes.into_str(move out) ?? "module"
+}
+
+// Mirrors tsgo ast.collectIdentifiersForSourceFile and notes JSX element/fragment presence.
+priv fn collect_file_identifiers(source: str, root: Node) -> (Set<str>, bool, bool) {
+    let seen: Set<str> = Set.new()
+    let has_jsx_element = false
+    let has_jsx_fragment = false
+    let stack: Vec<view Node> = []
+    let first: view Node = root
+    stack.push(first)
+    while !stack.is_empty() {
+        let n = stack.pop() ?? { break }
+        if n.kind is .Identifier | .PrivateIdentifier | .StringLiteral | .NumericLiteral |
+            .BigIntLiteral | .NoSubstitutionTemplateLiteral {
+            seen.insert(spelling(source, n))
+        } else if n.kind is .JsxElement | .JsxSelfClosingElement {
+            has_jsx_element = true
+        } else if n.kind == .JsxFragment {
+            has_jsx_fragment = true
+        }
+        for i in 0..n.children.len() {
+            let child: view Node = n.children[i]
+            stack.push(child)
+        }
+    }
+    (move seen, has_jsx_element, has_jsx_fragment)
+}
+
+// Mirrors tsgo NameGenerator.generateNameForImportOrExportDeclaration + makeUniqueName.
+priv fn module_temp(state: CommonJS, mut plan: Transform, source: str, spec: Node) -> str {
+    let base = if spec.kind == .StringLiteral { module_identifier_base(spelling(source, spec)) } else { "module" }
+    let prefix = if base.byte(base.len() - 1) == '_' { move base } else { "${base}_" }
+    let i: u64 = 1
+    loop {
+        let name = "$prefix$i"
+        if !state.file_ids.contains(name) && !plan.generated_names.contains(name) {
+            plan.generated_names.insert(name.clone())
+            return move name
+        }
+        i += 1
+    }
+}
+
+priv fn pure_namespace_import(clause: Node) -> Option<view Node> from { clause } {
+    if clause.children.len() == 1 && clause.children[0].kind == .NamespaceImport &&
+        !clause.children[0].children.is_empty() {
+        return .Some(clause.children[0].children[0])
+    }
+    .None
+}
+
+// Collect spans of AST subtrees that type/const-enum erasure removes so
+// references inside them (such as `typeof a`) do not reserve module name slots.
+priv fn collect_erased_spans(plan: Transform, source: str, root: Node, facts: EmitFacts) -> Vec<Edit> {
+    let erased: Vec<Edit> = []
+    let stack: Vec<view Node> = []
+    let first: view Node = root
+    stack.push(first)
+    while !stack.is_empty() {
+        let n = stack.pop() ?? { break }
+        if type_only_statement(n, facts.preserve_enums) ||
+            (n.kind == .EnumDeclaration && has_child(n, .ConstKeyword) && !facts.preserve_enums) ||
+            (n.kind == .ImportEqualsDeclaration && type_alias(facts, n)) ||
+            erased_assignment(plan, source, n, facts) ||
+            annotation_node(n.kind) || n.kind == .TypeParameter ||
+            (n.kind == .HeritageClause && n.operator == .Implements) ||
+            (!facts.values.is_empty() && n.kind is .PropertyAccessExpression | .ElementAccessExpression &&
+                facts.values.contains((n.start, n.span.end))) {
+            erased.push(Edit { start: n.start, end: n.span.end })
+            continue
+        }
+        if n.kind == .Parameter {
+            let idx = name_index(n)
+            if idx < n.children.len() && n.children[idx].kind == .Identifier && spelling(source, n.children[idx]) == "this" {
+                erased.push(Edit { start: n.start, end: n.span.end })
+                continue
+            }
+        }
+        if n.kind is .AsExpression | .SatisfiesExpression && !n.children.is_empty() {
+            erased.push(Edit { start: n.children[0].span.end, end: n.span.end })
+            let expr: view Node = n.children[0]
+            stack.push(expr)
+            continue
+        }
+        if n.kind == .TypeAssertionExpression && n.children.len() >= 2 {
+            erased.push(Edit { start: n.start, end: n.children[1].span.start })
+            let expr: view Node = n.children[1]
+            stack.push(expr)
+            continue
+        }
+        for i in 0..n.children.len() {
+            let child: view Node = n.children[i]
+            stack.push(child)
+        }
+    }
+    erased.sort_by_key { edit => edit_order(edit) }
+    move erased
+}
+
+priv fn candidate_import_uses(plan: Transform, source: str, root: Node, b: Bindings, facts: EmitFacts,
+    jsx: JsxEmit, has_jsx_element: bool, has_jsx_fragment: bool, emit_decorator_metadata: bool) -> Set<u64> {
+    let used: Set<u64> = Set.new()
+    if facts.keep_imports {
+        for id in 1..b.symbols.len() { used.insert(id) }
+        return move used
+    }
+    if !jsx.mode.is_empty() && !automatic_jsx(jsx.mode) {
+        if has_jsx_element || has_jsx_fragment {
+            let fac = jsx.factory.split(".")[0].clone()
+            let id = runtime_symbol_by_name(b, fac)
+            if id != 0 { used.insert(id) }
+        }
+        if has_jsx_fragment {
+            let frag = jsx.fragment.split(".")[0].clone()
+            let id = runtime_symbol_by_name(b, frag)
+            if id != 0 { used.insert(id) }
+        }
+    }
+    let erased = collect_erased_spans(plan, source, root, facts)
+    for r in b.references {
+        if r.symbol == 0 { continue }
+        let start = r.span.start.to_u64()
+        let keep_meta = emit_decorator_metadata && facts.metadata.uses.contains(start)
+        if keep_meta || (r.meaning.to_u64() == VALUES && !erased_at(erased, start)) {
+            used.insert(r.symbol.to_u64())
+        }
+    }
+    exported_import_uses(plan, source, root, b, facts, mut used)
+    move used
+}
+
+priv fn clause_has_candidate_use(b: Bindings, source: str, clause: Node, candidate: Set<u64>, facts: EmitFacts) -> bool {
+    for group in clause.children {
+        if group.kind == .NamedImports {
+            for item in group.children {
+                if item.operator == .Type || item.children.is_empty() { continue }
+                let local = item.children[item.children.len() - 1]
+                if import_used(b, candidate, source, local, facts) { return true }
+            }
+        } else if group.kind == .NamespaceImport && !group.children.is_empty() {
+            if import_used(b, candidate, source, group.children[0], facts) { return true }
+        } else if group.kind == .Identifier {
+            if import_used(b, candidate, source, group, facts) { return true }
+        }
+    }
+    false
+}
+
+priv fn export_declaration_is_live(source: str, group: Node, facts: EmitFacts) -> bool {
+    if group.kind != .NamedExports { return false }
+    if group.children.is_empty() { return true }
+    for item in group.children {
+        if item.operator != .Type && !item.children.is_empty() && !erased_export(facts, source, item) { return true }
+    }
+    false
 }
 
 priv fn export_getter(key: str, value: str) -> str {
@@ -79,20 +342,48 @@ priv fn import_interop(clause: Node, downlevel: DownlevelOptions) -> (bool, bool
 // Name every required module before the transforms run, so that text they
 // move out of place can refer to imports.
 priv fn commonjs_imports(mut plan: Transform, source: str, root: Node, b: Bindings, facts: EmitFacts,
-    downlevel: DownlevelOptions) -> CommonJS fails { Unsupported } {
+    jsx: JsxEmit, downlevel: DownlevelOptions) -> CommonJS fails { Unsupported } {
     if !module_source(root) { return CommonJS {} }
-    let state = CommonJS { names: commonjs_exports(source, root, b, facts, plan.type_imports)? }
+    let (file_ids, has_jsx_element, has_jsx_fragment) = collect_file_identifiers(source, root)
+    let state = CommonJS { names: commonjs_exports(source, root, b, facts, plan.type_imports)?, file_ids: move file_ids }
     for n in root.children {
-        if n.kind != .ImportDeclaration || n.children.is_empty() { continue }
-        let clause = n.children[0]
-        if clause.kind == .StringLiteral || clause.operator == .Type { continue }
-        let name = module_temp(mut state, source)
-        let (use_star, use_default) = import_interop(clause, downlevel)
-        for (local, access) in import_accesses(source, clause, name, use_star || use_default) {
-            let id = runtime_symbol(b, source, local)
-            if !local_value(b, id) { state.imports.insert(id, access.clone()) }
+        if n.kind is .FunctionDeclaration | .ClassDeclaration && has_child(n, .ExportKeyword) &&
+            has_child(n, .DefaultKeyword) && !type_only_statement(n, facts.preserve_enums) {
+            let i = name_index(n)
+            if i >= n.children.len() || n.children[i].kind != .Identifier {
+                plan.generated_names.insert(unnamed_default(source))
+            }
         }
-        state.modules.insert(n.start, move name)
+    }
+    let candidate = candidate_import_uses(plan, source, root, b, facts, jsx, has_jsx_element, has_jsx_fragment, downlevel.emit_decorator_metadata)
+    for n in root.children {
+        if n.kind == .ImportDeclaration && !n.children.is_empty() {
+            let clause = n.children[0]
+            if clause.kind == .StringLiteral || clause.operator == .Type { continue }
+            if pure_namespace_import(clause) is .Some(ns_node) {
+                let id = runtime_symbol(b, source, ns_node)
+                if !local_value(b, id) {
+                    state.modules.insert(n.start, spelling(source, ns_node))
+                    continue
+                }
+            }
+            if !clause_has_candidate_use(b, source, clause, candidate, facts) { continue }
+            let spec = n.children[module_specifier(n)]
+            let name = module_temp(state, mut plan, source, spec)
+            let (use_star, use_default) = import_interop(clause, downlevel)
+            for (local, access) in import_accesses(source, clause, name, use_star || use_default) {
+                let id = runtime_symbol(b, source, local)
+                if !local_value(b, id) { state.imports.insert(id, access.clone()) }
+            }
+            state.modules.insert(n.start, move name)
+        } else if n.kind == .ExportDeclaration && n.operator != .Type && !n.children.is_empty() {
+            let spec = n.children[module_specifier(n)]
+            if spec.kind != .StringLiteral { continue }
+            if export_declaration_is_live(source, n.children[0], facts) {
+                let name = module_temp(state, mut plan, source, spec)
+                state.modules.insert(n.start, move name)
+            }
+        }
     }
     if !state.names.aliases.is_empty() { publish_variables(mut plan, source, root, b, state.names)? }
     if state.imports.is_empty() && state.names.variables.is_empty() && state.names.aliases.is_empty() { return move state }
@@ -125,8 +416,16 @@ priv fn require_import(mut state: CommonJS, mut plan: Transform, b: Bindings, so
     let clause = n.children[0]
     if clause.kind == .StringLiteral { return "require($path);" }
     if clause.operator == .Type { return "" }
-    let name = state.modules.lookup(n.start) ?? { fail Unsupported { at: n.start } }
     let (use_star, use_default) = import_interop(clause, downlevel)
+    let name = match state.modules.lookup(n.start) {
+        .Some(existing) => existing,
+        .None => {
+            if !clause_has_candidate_use(b, source, clause, state.used, facts) {
+                return if facts.keep_imports || (b.javascript && has_empty_import_list(clause)) { "require($path);" } else { "" }
+            }
+            module_temp(state, mut plan, source, spec)
+        },
+    }
     let keep = false
     let after = ""
     for (key, access) in import_accesses(source, clause, name, use_star || use_default) {
@@ -134,7 +433,7 @@ priv fn require_import(mut state: CommonJS, mut plan: Transform, b: Bindings, so
         keep = true
         let local = spelling(source, key)
         // JSX replacements refer to their source-level factory names, which a local value may already declare.
-        if plan.jsx_names.contains(local) && !local_value(b, runtime_symbol(b, source, key)) { after.push("\nconst $local = $access;") }
+        if plan.jsx_names.contains(local) && local != name && !local_value(b, runtime_symbol(b, source, key)) { after.push("\nconst $local = $access;") }
         for exported in state.names.aliases.lookup(runtime_symbol(b, source, key)) ?? [] {
             // Only a named import can change after its module has run.
             if key_is_named(clause, key) { after.push(export_getter(exported, access)) }
@@ -168,16 +467,18 @@ priv fn forward_exports(mut state: CommonJS, mut plan: Transform, source: str, n
         }
         return "${member_access("exports", spelling(source, group.children[0]))} = $require;"
     }
-    let name = module_temp(mut state, source)
-    let out = "const $name = $require;"
     if group.kind == .StringLiteral {
+        let name = state.modules.lookup(n.start) ?? module_temp(state, mut plan, source, last)
+        let out = "const $name = $require;"
         out.push("\nfor (const key of Object.keys($name)) {\n")
         out.push("    if (key !== \"default\" && key !== \"__esModule\" && !Object.prototype.hasOwnProperty.call(exports, key))\n")
         out.push("        Object.defineProperty(exports, key, { enumerable: true, get: () => $name[key] });\n}")
         return move out
     }
     if group.kind != .NamedExports { fail Unsupported { at: n.start } }
-    let live = group.children.is_empty()
+    if !export_declaration_is_live(source, group, facts) { return "" }
+    let name = state.modules.lookup(n.start) ?? module_temp(state, mut plan, source, last)
+    let out = "var $name = $require;"
     for item in group.children {
         if item.operator == .Type || item.children.is_empty() || erased_export(facts, source, item) { continue }
         let access = member_access(name, spelling(source, item.children[0]))
@@ -186,9 +487,8 @@ priv fn forward_exports(mut state: CommonJS, mut plan: Transform, source: str, n
             access = "__importDefault($name).default"
         }
         out.push(export_getter(spelling(source, item.children[item.children.len()-1]), access))
-        live = true
     }
-    if live { move out } else { "" }
+    move out
 }
 
 priv fn drop_export_modifiers(mut state: CommonJS, source: str, n: Node, preserve_enums: bool) {
