@@ -1,0 +1,939 @@
+namespace tsb
+
+/// Options controlling JavaScript minification.
+pub struct MinifyOptions {
+    pub mangle: bool = true
+    pub compress: bool = true
+    pub source_map: bool = false
+    pub keep_fnames: bool = false
+    pub reserved: Vec<str> = []
+}
+
+/// Minify JavaScript source code by optionally folding constants, eliminating
+/// dead branches and unreachable statements, mangling local identifiers, and
+/// stripping whitespace and non-license comments.
+pub fn minify(
+    source: str,
+    options: MinifyOptions = MinifyOptions {},
+) -> JavaScript fails { Unsupported } {
+    minify_mapped(source, source, [], options)?
+}
+
+// Read `a < b > (c)` as comparisons. JSDoc is skipped: it would add nodes for
+// types that exist only in comments.
+priv fn parse_js(source: str) -> Parsed fails { Unsupported } {
+    parse_context(source, ParseOptions { javascript: true }, false, false)?
+}
+
+priv fn minify_mapped(
+    orig_source: str,
+    source: str,
+    map0: [OffsetPiece],
+    options: MinifyOptions = MinifyOptions {},
+) -> JavaScript fails { Unsupported } {
+    let parsed0 = parse_js(source)?
+    if !parsed0.errors.is_empty() { fail Unsupported { at: parsed0.errors[0].span.start } }
+
+    let stage1 = source.clone()
+    let map1: Vec<OffsetPiece> = []
+    if options.compress {
+        let compress_edits = compute_compress_edits(source, parsed0.root)
+        if !compress_edits.is_empty() {
+            let applied = apply_edits_mapped(source, compress_edits, options.source_map)?
+            stage1 = move applied.0
+            map1 = move applied.1
+        }
+    }
+
+    let stage2 = stage1.clone()
+    let map2: Vec<OffsetPiece> = []
+    if options.mangle {
+        let parsed1 = parse_js(stage1)?
+        if !parsed1.errors.is_empty() { fail Unsupported { at: parsed1.errors[0].span.start } }
+        let bindings1 = bind_file(stage1, parsed1)
+        let mangle_opts = MangleOptions {
+            source_map: false,
+            keep_fnames: options.keep_fnames,
+            reserved: options.reserved.clone(),
+        }
+        let mangle_edits = compute_mangle_edits(stage1, parsed1.root, bindings1, mangle_opts)
+        if !mangle_edits.is_empty() {
+            let applied = apply_edits_mapped(stage1, mangle_edits, options.source_map)?
+            stage2 = move applied.0
+            map2 = move applied.1
+        }
+    }
+
+    strip_whitespace_and_comments(orig_source, stage2, map0, map1.view_of(), map2.view_of(), options.source_map)?
+}
+
+// ---------- Byte-offset piece table for multi-stage source maps ----------
+
+@derive(Copy)
+priv struct OffsetPiece {
+    out_start: u64
+    out_end: u64
+    in_start: u64
+    is_copy: bool
+    unmapped: bool = false
+}
+
+priv fn apply_edits_mapped(source: str, edits: Vec<SourceEdit>, track_map: bool) -> (str, Vec<OffsetPiece>) fails { Unsupported } {
+    let ordered = order_source_edits(source, edits)?
+    let out = std.bytes.Bytes.with_capacity(source.len() + 32)
+    let pieces: Vec<OffsetPiece> = []
+    let bytes: [u8] = source
+    let pos: u64 = 0
+    for edit in ordered {
+        if edit.start < pos || edit.end > source.len() { fail Unsupported { at: edit.start } }
+        if edit.start > pos {
+            let out_start = out.len()
+            out.push_bytes(bytes[pos..edit.start])
+            if track_map {
+                pieces.push(OffsetPiece { out_start, out_end: out.len(), in_start: pos, is_copy: true })
+            }
+        }
+        if !edit.replacement.is_empty() {
+            let out_start = out.len()
+            out.push_str(edit.replacement)
+            if track_map {
+                pieces.push(OffsetPiece { out_start, out_end: out.len(), in_start: edit.start, is_copy: false })
+            }
+        }
+        pos = edit.end
+    }
+    if pos < source.len() {
+        let out_start = out.len()
+        out.push_bytes(bytes[pos..source.len()])
+        if track_map {
+            pieces.push(OffsetPiece { out_start, out_end: out.len(), in_start: pos, is_copy: true })
+        }
+    }
+    let text = std.bytes.Bytes.into_str(move out) ?? ""
+    (move text, move pieces)
+}
+
+priv fn map_offset_opt(pieces: [OffsetPiece], pos: u64) -> Option<u64> {
+    if pieces.is_empty() { return .Some(pos) }
+    let lo: u64 = 0
+    let hi = pieces.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if pieces[mid].out_end <= pos { lo = mid + 1 } else { hi = mid }
+    }
+    let idx = if lo < pieces.len() { lo } else { pieces.len() - 1 }
+    let p = pieces[idx]
+    if p.unmapped { return .None }
+    if p.is_copy && pos >= p.out_start { .Some(p.in_start + (pos - p.out_start)) } else { .Some(p.in_start) }
+}
+
+priv fn resolve_orig_offset(map0: [OffsetPiece], map1: [OffsetPiece], map2: [OffsetPiece], pos: u64) -> Option<u64> {
+    let p1 = map_offset_opt(map2, pos)?
+    let p0 = map_offset_opt(map1, p1)?
+    map_offset_opt(map0, p0)
+}
+
+// ---------- Stage 1: Constant folding & dead-code elimination ----------
+
+priv enum ConstVal {
+    Num(f64),
+    Str(str),
+    Bool(bool),
+    Null,
+    Undefined,
+}
+
+priv fn is_finite_f64(v: f64) -> bool {
+    v == v && v <= MAX_FINITE_F64 && v >= -MAX_FINITE_F64
+}
+
+priv fn is_neg_zero(v: f64) -> bool {
+    v == 0.0 && (1.0 / v) < 0.0
+}
+
+priv fn to_safe_i32(v: f64) -> Option<i32> {
+    if !is_finite_f64(v) || v < -2147483648.0 || v > 2147483647.0 { return .None }
+    let i = v.to_i64()
+    if i.to_f64() != v { return .None }
+    .Some(i.to_i32())
+}
+
+priv fn to_safe_u32(v: f64) -> Option<u32> {
+    if !is_finite_f64(v) || v < 0.0 || v > 4294967295.0 { return .None }
+    let u = v.to_u64()
+    if u.to_f64() != v { return .None }
+    .Some(u.to_u32())
+}
+
+priv fn const_truthy(v: ConstVal) -> bool {
+    match v {
+        .Bool(b) => b,
+        .Num(x) => x != 0.0 && x == x,
+        .Str(s) => !s.is_empty(),
+        .Null | .Undefined => false,
+    }
+}
+
+priv fn decode_pure_string(source: str, n: Node) -> Option<str> {
+    let s = Scanner { pos: n.start, decode_units: true }
+    let _ = scan(mut s, source)
+    if !s.errors.is_empty() || s.invalid_escape { return .None }
+    let result = ""
+    let i: u64 = 0
+    while i < s.units.len() {
+        let u = s.units[i].to_u32()
+        i += 1
+        if u >= 0xd800 && u <= 0xdbff {
+            if i >= s.units.len() { return .None }
+            let low = s.units[i].to_u32()
+            if low < 0xdc00 || low > 0xdfff { return .None }
+            i += 1
+            std.text.push_scalar(mut result, 0x10000 + (u - 0xd800) * 1024 + (low - 0xdc00))
+        } else if u >= 0xdc00 && u <= 0xdfff {
+            return .None
+        } else {
+            std.text.push_scalar(mut result, u)
+        }
+    }
+    .Some(move result)
+}
+
+priv fn encode_js_string(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 2)
+    let hex: [u8] = "0123456789abcdef"
+    out.push_byte('"')
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < 128 {
+            match b {
+                '"' => out.push_str("\\\""),
+                '\\' => out.push_str("\\\\"),
+                '<' if i + 1 < s.len() && s.byte(i + 1) == '/' => {
+                    out.push_str("<\\/")
+                    i += 2
+                    continue
+                },
+                8 => out.push_str("\\b"),
+                9 => out.push_str("\\t"),
+                10 => out.push_str("\\n"),
+                12 => out.push_str("\\f"),
+                13 => out.push_str("\\r"),
+                _ if b < 32 => {
+                    out.push_str("\\x")
+                    out.push_byte(hex[(b >> 4).to_u64()])
+                    out.push_byte(hex[(b & 15).to_u64()])
+                },
+                _ => out.push_byte(b),
+            }
+            i += 1
+        } else {
+            let d = std.text.decode_char(s, i)
+            if d.c == 0x2028 { out.push_str("\\u2028") }
+            else if d.c == 0x2029 { out.push_str("\\u2029") }
+            else { out.push_str(s[i..i + d.len]) }
+            i += d.len
+        }
+    }
+    out.push_byte('"')
+    std.bytes.Bytes.into_str(move out) ?? "\"\""
+}
+
+priv fn format_const_num(v: f64) -> Option<str> {
+    if !is_finite_f64(v) || is_neg_zero(v) { return .None }
+    let out = ""
+    std.text.push_f64_shortest_compact(mut out, v)
+    if out.is_empty() { return .None }
+    .Some(move out)
+}
+
+priv fn eval_binary_const(op: Syntax, move lhs: ConstVal, move rhs: ConstVal) -> Option<ConstVal> {
+    match op {
+        .PlusToken => match (lhs, rhs) {
+            (.Num(a), .Num(b)) => {
+                let r = a + b
+                if is_finite_f64(r) && !is_neg_zero(r) { .Some(.Num(r)) } else { .None }
+            },
+            (.Str(a), .Str(b)) => .Some(.Str("$a$b")),
+            _ => .None,
+        },
+        .MinusToken => match (lhs, rhs) {
+            (.Num(a), .Num(b)) => {
+                let r = a - b
+                if is_finite_f64(r) && !is_neg_zero(r) { .Some(.Num(r)) } else { .None }
+            },
+            _ => .None,
+        },
+        .AsteriskToken => match (lhs, rhs) {
+            (.Num(a), .Num(b)) => {
+                let r = a * b
+                if is_finite_f64(r) && !is_neg_zero(r) { .Some(.Num(r)) } else { .None }
+            },
+            _ => .None,
+        },
+        .SlashToken => match (lhs, rhs) {
+            (.Num(a), .Num(b)) if b != 0.0 => {
+                let r = a / b
+                if is_finite_f64(r) && !is_neg_zero(r) { .Some(.Num(r)) } else { .None }
+            },
+            _ => .None,
+        },
+        .PercentToken => match (lhs, rhs) {
+            (.Num(a), .Num(b)) => {
+                let ai = to_safe_i32(a)?
+                let bi = to_safe_i32(b)?
+                if bi == 0 || (ai == -2147483648 && bi == -1) { return .None }
+                let rem = ai % bi
+                if rem == 0 && (a < 0.0 || is_neg_zero(a)) { return .None }
+                .Some(.Num(rem.to_f64()))
+            },
+            _ => .None,
+        },
+        .BarToken | .AmpersandToken | .CaretToken => match (lhs, rhs) {
+            (.Num(a), .Num(b)) => {
+                let ai = to_safe_i32(a)?
+                let bi = to_safe_i32(b)?
+                let r = match op {
+                    .BarToken => ai | bi,
+                    .AmpersandToken => ai & bi,
+                    _ => ai ^ bi,
+                }
+                .Some(.Num(r.to_f64()))
+            },
+            _ => .None,
+        },
+        .LessThanLessThanToken | .GreaterThanGreaterThanToken => match (lhs, rhs) {
+            (.Num(a), .Num(b)) => {
+                let ai = to_safe_i32(a)?
+                let shift = (to_safe_u32(b)? & 31).to_i32()
+                let r = if op == .LessThanLessThanToken { ai << shift } else { ai >> shift }
+                .Some(.Num(r.to_f64()))
+            },
+            _ => .None,
+        },
+        .GreaterThanGreaterThanGreaterThanToken => match (lhs, rhs) {
+            (.Num(a), .Num(b)) => {
+                let au = to_safe_u32(a)?
+                let shift = to_safe_u32(b)? & 31
+                .Some(.Num((au >> shift).to_f64()))
+            },
+            _ => .None,
+        },
+        .EqualsEqualsToken | .EqualsEqualsEqualsToken => match (lhs, rhs) {
+            (.Num(a), .Num(b)) => .Some(.Bool(a == b)),
+            (.Bool(a), .Bool(b)) => .Some(.Bool(a == b)),
+            (.Str(a), .Str(b)) => .Some(.Bool(a == b)),
+            (.Null, .Null) | (.Undefined, .Undefined) => .Some(.Bool(true)),
+            _ => .None,
+        },
+        .ExclamationEqualsToken | .ExclamationEqualsEqualsToken => match (lhs, rhs) {
+            (.Num(a), .Num(b)) => .Some(.Bool(a != b)),
+            (.Bool(a), .Bool(b)) => .Some(.Bool(a != b)),
+            (.Str(a), .Str(b)) => .Some(.Bool(a != b)),
+            (.Null, .Null) | (.Undefined, .Undefined) => .Some(.Bool(false)),
+            _ => .None,
+        },
+        .LessThanToken => match (lhs, rhs) { (.Num(a), .Num(b)) => .Some(.Bool(a < b)), _ => .None },
+        .LessThanEqualsToken => match (lhs, rhs) { (.Num(a), .Num(b)) => .Some(.Bool(a <= b)), _ => .None },
+        .GreaterThanToken => match (lhs, rhs) { (.Num(a), .Num(b)) => .Some(.Bool(a > b)), _ => .None },
+        .GreaterThanEqualsToken => match (lhs, rhs) { (.Num(a), .Num(b)) => .Some(.Bool(a >= b)), _ => .None },
+        .AmpersandAmpersandToken => if const_truthy(lhs) { .Some(move rhs) } else { .Some(move lhs) },
+        .BarBarToken => if const_truthy(lhs) { .Some(move lhs) } else { .Some(move rhs) },
+        _ => .None,
+    }
+}
+
+priv fn eval_const(source: str, n: Node) -> Option<ConstVal> {
+    match n.kind {
+        .NumericLiteral => {
+            if n.start >= n.span.end || n.span.end > source.len() { return .None }
+            let v = numeric_value(source[n.start..n.span.end])
+            if is_finite_f64(v) { .Some(.Num(v)) } else { .None }
+        },
+        .StringLiteral | .NoSubstitutionTemplateLiteral => .Some(.Str(decode_pure_string(source, n)?)),
+        .TrueKeyword => .Some(.Bool(true)),
+        .FalseKeyword => .Some(.Bool(false)),
+        .NullKeyword => .Some(.Null),
+        .ParenthesizedExpression if n.children.len() == 1 => eval_const(source, n.children[0]),
+        .PrefixUnaryExpression if n.children.len() == 1 => {
+            let inner = eval_const(source, n.children[0])?
+            match n.operator {
+                .Not => .Some(.Bool(!const_truthy(inner))),
+                .Minus => match inner {
+                    .Num(x) => {
+                        let r = -x
+                        if is_finite_f64(r) && !is_neg_zero(r) { .Some(.Num(r)) } else { .None }
+                    },
+                    _ => .None,
+                },
+                .Plus => match inner {
+                    .Num(x) => .Some(.Num(x)),
+                    .Bool(b) => .Some(.Num(if b { 1.0 } else { 0.0 })),
+                    .Null => .Some(.Num(0.0)),
+                    _ => .None,
+                },
+                .BitNot => match inner {
+                    .Num(x) => {
+                        let i = to_safe_i32(x)?
+                        .Some(.Num((~i).to_f64()))
+                    },
+                    _ => .None,
+                },
+                _ => .None,
+            }
+        },
+        .VoidExpression if n.children.len() == 1 => {
+            let _ = eval_const(source, n.children[0])?
+            .Some(.Undefined)
+        },
+        .TypeOfExpression if n.children.len() == 1 => match eval_const(source, n.children[0])? {
+            .Num(_) => .Some(.Str("number")),
+            .Str(_) => .Some(.Str("string")),
+            .Bool(_) => .Some(.Str("boolean")),
+            .Null => .Some(.Str("object")),
+            .Undefined => .Some(.Str("undefined")),
+        },
+        .BinaryExpression if n.children.len() == 3 => {
+            let lhs = eval_const(source, n.children[0])?
+            let rhs = eval_const(source, n.children[2])?
+            eval_binary_const(n.children[1].kind, move lhs, move rhs)
+        },
+        .ConditionalExpression if n.children.len() == 5 => {
+            let cond = eval_const(source, n.children[0])?
+            if const_truthy(cond) { eval_const(source, n.children[2]) }
+            else { eval_const(source, n.children[4]) }
+        },
+        _ => .None,
+    }
+}
+
+priv fn format_const_replacement(v: ConstVal) -> Option<(str, bool)> {
+    match v {
+        .Bool(b) => .Some((if b { "!0" } else { "!1" }, true)),
+        .Num(x) => {
+            let s = format_const_num(x)?
+            let is_unary = s.starts_with("-")
+            .Some((move s, is_unary))
+        },
+        .Str(s) => .Some((encode_js_string(s), false)),
+        .Null => .Some(("null", false)),
+        .Undefined => .None,
+    }
+}
+
+priv fn can_emit_folded_here(parent_kind: Syntax, parent_bin_op: Syntax, child_idx: u64, is_unary: bool, replacement: str) -> bool {
+    if is_unary {
+        // `extends` takes a left-hand-side expression, so it cannot start with an operator.
+        if parent_kind is .HeritageClause | .ExpressionWithTypeArguments { return false }
+        if child_idx == 0 && parent_kind is .PropertyAccessExpression | .ElementAccessExpression |
+            .CallExpression | .NewExpression | .TaggedTemplateExpression | .PostfixUnaryExpression {
+            return false
+        }
+        if child_idx == 0 && parent_kind == .BinaryExpression && parent_bin_op == .AsteriskAsteriskToken {
+            return false
+        }
+        if parent_kind == .PrefixUnaryExpression && replacement.starts_with("-") {
+            return false
+        }
+    }
+    if child_idx == 0 && parent_kind == .PropertyAccessExpression &&
+        !replacement.is_empty() && digit(replacement.byte(0)) && !replacement.contains(".") {
+        return false
+    }
+    true
+}
+
+priv fn contains_hoisted_decl(n: Node) -> bool {
+    if n.kind == .FunctionDeclaration { return true }
+    if n.kind == .VariableDeclarationList && n.operator == .Var { return true }
+    if n.kind is .FunctionExpression | .ArrowFunction | .ClassDeclaration | .ClassExpression |
+        .MethodDeclaration | .Constructor | .GetAccessor | .SetAccessor | .ClassStaticBlockDeclaration {
+        return false
+    }
+    for child in n.children {
+        if contains_hoisted_decl(child) { return true }
+    }
+    false
+}
+
+priv fn stmt_ends_with_asi(source: str, n: Node) -> bool {
+    if !(n.kind is .VariableStatement | .ExpressionStatement | .ReturnStatement | .ThrowStatement |
+        .BreakStatement | .ContinueStatement | .DebuggerStatement | .ImportDeclaration |
+        .ExportDeclaration | .ExportAssignment | .DoStatement | .PropertyDeclaration) {
+        return false
+    }
+    n.span.end > n.start && n.span.end <= source.len() && source.byte(n.span.end - 1) != ';'
+}
+
+/// Whether the last statement nested in `n` relied on ASI, so whatever is placed
+/// after it could be parsed as its continuation.
+priv fn stmt_tail_is_open(source: str, n: Node) -> bool {
+    if n.kind is .IfStatement | .ForStatement | .ForInStatement | .ForOfStatement | .WhileStatement |
+        .LabeledStatement | .WithStatement {
+        return !n.children.is_empty() && stmt_tail_is_open(source, n.children[n.children.len() - 1])
+    }
+    stmt_ends_with_asi(source, n)
+}
+
+priv fn is_string_stmt(n: Node) -> bool {
+    n.kind == .ExpressionStatement && !n.children.is_empty() && n.children[0].kind == .StringLiteral
+}
+
+/// Whether unwrapping `n` could leave a bare string literal statement.
+priv fn may_unwrap_to_string(n: Node) -> bool {
+    if n.kind != .IfStatement { return is_string_stmt(n) }
+    for i in 1..n.children.len() {
+        if may_unwrap_to_string(n.children[i]) { return true }
+    }
+    false
+}
+
+/// Unwrapping or removing the `if` at `stmts[i]` must leave a `;` behind when the
+/// previous statement would otherwise absorb the next one, or when a string
+/// statement would otherwise become part of a directive prologue.
+priv fn needs_leading_semicolon(source: str, stmts: [Node], i: u64) -> bool {
+    if stmts[i].kind != .IfStatement { return false }
+    if i > 0 && stmt_tail_is_open(source, stmts[i - 1]) { return true }
+    if i + 1 < stmts.len() && is_string_stmt(stmts[i + 1]) { return true }
+    may_unwrap_to_string(stmts[i])
+}
+
+priv fn collect_names(source: str, n: Node, mut names: Set<str>) {
+    if n.kind == .Identifier { names.insert(spelling(source, n)) }
+    for child in n.children { collect_names(source, child, mut names) }
+}
+
+priv fn mentions_any(source: str, n: Node, names: Set<str>) -> bool {
+    if n.kind == .Identifier && names.contains(spelling(source, n)) { return true }
+    for child in n.children {
+        if mentions_any(source, child, names) { return true }
+    }
+    false
+}
+
+priv fn is_lexical_decl_stmt(n: Node) -> bool {
+    if n.kind == .ClassDeclaration { return true }
+    if n.kind != .VariableStatement { return false }
+    for child in n.children {
+        if child.kind == .VariableDeclarationList && child.operator != .Var { return true }
+    }
+    false
+}
+
+/// Names still mentioned by the statements that survive after the terminator at
+/// `stmts[term]`. A dead `let`/`const`/`class` sharing one of them must stay:
+/// removing it would turn a TDZ error into a read of an outer binding.
+priv fn surviving_names(source: str, stmts: [Node], term: u64) -> Set<str> {
+    let names: Set<str> = Set.new()
+    for i in 0..stmts.len() {
+        if i <= term || contains_hoisted_decl(stmts[i]) { collect_names(source, stmts[i], mut names) }
+    }
+    move names
+}
+
+priv fn can_drop_dead_stmt(source: str, dead: Node, parent_kind: Syntax, survivors: Set<str>) -> bool {
+    if dead.start >= dead.span.end || contains_hoisted_decl(dead) { return false }
+    if !is_lexical_decl_stmt(dead) { return true }
+    // The other clauses of a `switch` share this scope.
+    if parent_kind is .CaseClause | .DefaultClause || survivors.contains("eval") { return false }
+    !mentions_any(source, dead, survivors)
+}
+
+/// Whether only whitespace separates `pos` from a line break (or something that
+/// may end in one, like a comment), so a `-` placed there could continue the
+/// previous line.
+priv fn may_follow_line_break(source: str, pos: u64) -> bool {
+    let i = pos
+    while i > 0 {
+        let b = source.byte(i - 1)
+        if b != ' ' && b != '\t' { return b == '\n' || b == '\r' || b == '/' || b >= 128 }
+        i -= 1
+    }
+    false
+}
+
+priv fn is_non_expr_child(parent: Node, child_idx: u64) -> bool {
+    match parent.kind {
+        .PropertyAssignment => child_idx == 0 && parent.children[0].kind != .ComputedPropertyName,
+        .ImportAttribute | .JsxAttribute | .LabeledStatement => child_idx == 0,
+        .PropertyAccessExpression | .QualifiedName => child_idx != 0,
+        .BreakStatement | .ContinueStatement | .ImportDeclaration | .ExportDeclaration |
+        .ObjectBindingPattern | .ArrayBindingPattern => true,
+        .MethodDeclaration | .PropertyDeclaration | .GetAccessor | .SetAccessor | .EnumMember => {
+            child_idx == name_index(parent) && parent.children[child_idx].kind != .ComputedPropertyName
+        },
+        .BindingElement => parent.operator == .Colon && child_idx == 0 && parent.children[0].kind != .ComputedPropertyName,
+        _ => false,
+    }
+}
+
+priv fn bytes_would_glue(left: u8, right: u8) -> bool {
+    if is_ident_or_num_byte(left) && is_ident_or_num_byte(right) { return true }
+    if left == '-' && right == '-' { return true }
+    if left == '+' && right == '+' { return true }
+    if left == '/' && (right == '/' || right == '*' || right == '=') { return true }
+    if left == '<' && right == '!' { return true }
+    if left == '!' && right == '=' { return true }
+    if left == '.' && right == '.' { return true }
+    left == '?' && (right == '?' || right == '.')
+}
+
+priv fn try_fold_expr(
+    source: str,
+    n: Node,
+    parent_kind: Syntax,
+    parent_bin_op: Syntax,
+    child_idx: u64,
+    mut edits: Vec<SourceEdit>,
+) -> bool {
+    let foldable = n.kind is .TrueKeyword | .FalseKeyword | .BinaryExpression |
+        .PrefixUnaryExpression | .TypeOfExpression | .ConditionalExpression
+    if !foldable { return false }
+    if n.start >= n.span.end || n.span.end > source.len() { return false }
+    let .Some(val) = eval_const(source, n) else { return false }
+    // A folded string statement could become, or extend, a directive prologue.
+    if parent_kind == .ExpressionStatement && val is .Str(_) { return false }
+    let .Some((replacement, is_unary)) = format_const_replacement(val) else { return false }
+    let orig_len = n.span.end - n.start
+    if !can_emit_folded_here(parent_kind, parent_bin_op, child_idx, is_unary, replacement) { return false }
+    if replacement.starts_with("-") && source.byte(n.start) != '-' && may_follow_line_break(source, n.start) { return false }
+    let padded = move replacement
+    if n.start > 0 && !padded.is_empty() && bytes_would_glue(source.byte(n.start - 1), padded.byte(0)) {
+        padded = " $padded"
+    }
+    if n.span.end < source.len() && !padded.is_empty() && bytes_would_glue(padded.byte(padded.len() - 1), source.byte(n.span.end)) {
+        padded = "$padded "
+    }
+    if padded.len() > orig_len || padded == source[n.start..n.span.end] { return false }
+    edits.push(SourceEdit { start: n.start, end: n.span.end, replacement: move padded })
+    true
+}
+
+priv fn compress_stmt_list(source: str, stmts: [Node], start_idx: u64, parent_kind: Syntax, stop_after_term: bool, mut edits: Vec<SourceEdit>) {
+    let i = start_idx
+    while i < stmts.len() {
+        let stmt = stmts[i]
+        compress_node(source, stmt, parent_kind, .EndOfFile, false, i, needs_leading_semicolon(source, stmts, i), mut edits)
+        if stop_after_term && stmt.kind is .ReturnStatement | .ThrowStatement | .BreakStatement | .ContinueStatement {
+            let has_dead_lexical = for j in (i + 1)..stmts.len() {
+                if is_lexical_decl_stmt(stmts[j]) { break true }
+            } else { false }
+            let survivors: Set<str> = if has_dead_lexical { surviving_names(source, stmts, i) } else { Set.new() }
+            for j in (i + 1)..stmts.len() {
+                let dead = stmts[j]
+                if can_drop_dead_stmt(source, dead, parent_kind, survivors) {
+                    edits.push(SourceEdit { start: dead.start, end: dead.span.end, replacement: "" })
+                } else {
+                    compress_node(source, dead, parent_kind, .EndOfFile, false, j, false, mut edits)
+                }
+            }
+            return
+        }
+        i += 1
+    }
+}
+
+priv fn is_function_stmt(n: Node) -> bool {
+    if n.kind == .LabeledStatement {
+        return !n.children.is_empty() && is_function_stmt(n.children[n.children.len() - 1])
+    }
+    n.kind == .FunctionDeclaration
+}
+
+priv fn unwrap_if_branch(
+    source: str,
+    n: Node,
+    kept: Node,
+    parent_kind: Syntax,
+    parent_has_else: bool,
+    child_idx: u64,
+    prefix: str,
+    trim_tail: bool,
+    mut edits: Vec<SourceEdit>,
+) -> bool {
+    // A function in statement position is block-scoped: unwrapped, it would hoist its value.
+    if is_function_stmt(kept) { return false }
+    if parent_kind == .IfStatement && parent_has_else && child_idx == 1 && kept.kind != .Block {
+        return false
+    }
+    if kept.start > n.start {
+        edits.push(SourceEdit { start: n.start, end: kept.start, replacement: prefix.clone() })
+    }
+    compress_node(source, kept, parent_kind, .EndOfFile, parent_has_else, child_idx, false, mut edits)
+    let needs_semi = stmt_tail_is_open(source, kept)
+    if trim_tail && n.span.end > kept.span.end {
+        edits.push(SourceEdit { start: kept.span.end, end: n.span.end, replacement: if needs_semi { ";" } else { "" } })
+    } else if needs_semi {
+        edits.push(SourceEdit { start: kept.span.end, end: kept.span.end, replacement: ";" })
+    }
+    true
+}
+
+priv fn compress_if_stmt(
+    source: str,
+    n: Node,
+    parent_kind: Syntax,
+    parent_has_else: bool,
+    child_idx: u64,
+    lead_semi: bool,
+    mut edits: Vec<SourceEdit>,
+) -> bool {
+    if n.children.len() < 2 { return false }
+    let .Some(cond_val) = eval_const(source, n.children[0]) else { return false }
+    let truthy = const_truthy(cond_val)
+    let has_else = n.children.len() >= 3
+    let in_stmt_list = parent_kind is .SourceFile | .Block | .CaseClause | .DefaultClause | .ModuleBlock
+    let prefix = if lead_semi { ";" } else { "" }
+
+    if truthy {
+        if has_else && contains_hoisted_decl(n.children[2]) { return false }
+        return unwrap_if_branch(source, n, n.children[1], parent_kind, parent_has_else, child_idx, prefix, has_else, mut edits)
+    }
+
+    if contains_hoisted_decl(n.children[1]) { return false }
+    if has_else {
+        return unwrap_if_branch(source, n, n.children[2], parent_kind, parent_has_else, child_idx, prefix, false, mut edits)
+    }
+
+    let replacement = if in_stmt_list { prefix } else { ";" }
+    edits.push(SourceEdit { start: n.start, end: n.span.end, replacement: move replacement })
+    true
+}
+
+priv fn compress_node(
+    source: str,
+    n: Node,
+    parent_kind: Syntax,
+    parent_bin_op: Syntax,
+    parent_has_else: bool,
+    child_idx: u64,
+    lead_semi: bool,
+    mut edits: Vec<SourceEdit>,
+) {
+    if n.kind == .IfStatement {
+        if compress_if_stmt(source, n, parent_kind, parent_has_else, child_idx, lead_semi, mut edits) {
+            return
+        }
+    }
+
+    if n.kind == .Block {
+        compress_stmt_list(source, n.children.view_of(), 0, .Block, true, mut edits)
+        return
+    }
+    if n.kind is .SourceFile | .ModuleBlock {
+        compress_stmt_list(source, n.children.view_of(), 0, n.kind, false, mut edits)
+        return
+    }
+    if n.kind == .CaseClause && !n.children.is_empty() {
+        compress_node(source, n.children[0], .CaseClause, .EndOfFile, false, 0, false, mut edits)
+        compress_stmt_list(source, n.children.view_of(), 1, .CaseClause, true, mut edits)
+        return
+    }
+    if n.kind == .DefaultClause {
+        compress_stmt_list(source, n.children.view_of(), 0, .DefaultClause, true, mut edits)
+        return
+    }
+
+    if try_fold_expr(source, n, parent_kind, parent_bin_op, child_idx, mut edits) {
+        return
+    }
+
+    let bin_op: Syntax = if n.kind == .BinaryExpression && n.children.len() == 3 {
+        n.children[1].kind
+    } else { .EndOfFile }
+    let has_else = n.kind == .IfStatement && n.children.len() >= 3
+
+    for i in 0..n.children.len() {
+        if is_non_expr_child(n, i) { continue }
+        compress_node(source, n.children[i], n.kind, bin_op, has_else, i, false, mut edits)
+    }
+}
+
+priv fn compute_compress_edits(source: str, root: Node) -> Vec<SourceEdit> {
+    let edits: Vec<SourceEdit> = []
+    compress_node(source, root, .SourceFile, .EndOfFile, false, 0, false, mut edits)
+    move edits
+}
+
+// ---------- Stage 3: Whitespace & non-license comment stripping ----------
+
+priv struct StripHints {
+    opaque_spans: Map<u64, (Kind, u64)> = Map.new()
+    asi_ends: Set<u64> = Set.new()
+}
+
+priv fn collect_strip_hints(source: str, n: Node, mut hints: StripHints) {
+    match n.kind {
+        .RegularExpressionLiteral => {
+            if n.start < n.span.end && n.span.end <= source.len() {
+                hints.opaque_spans.insert(n.start, (.RegularExpressionLiteral, n.span.end))
+            }
+            return
+        },
+        .TemplateMiddle => {
+            if n.start < n.span.end && n.span.end <= source.len() {
+                hints.opaque_spans.insert(n.start, (.TemplateMiddle, n.span.end))
+            }
+            return
+        },
+        .TemplateTail => {
+            if n.start < n.span.end && n.span.end <= source.len() {
+                hints.opaque_spans.insert(n.start, (.TemplateTail, n.span.end))
+            }
+            return
+        },
+        _ => (),
+    }
+    if stmt_ends_with_asi(source, n) {
+        hints.asi_ends.insert(n.span.end)
+    }
+    for child in n.children {
+        collect_strip_hints(source, child, mut hints)
+    }
+}
+
+priv fn is_license_comment(raw: str) -> bool {
+    raw.starts_with("/*!") || raw.contains("@license") || raw.contains("@preserve")
+}
+
+priv fn is_ident_or_num_byte(b: u8) -> bool {
+    is_word_byte(b) || b == '\\'
+}
+
+priv fn minify_needs_token_space(prev_kind: Kind, prev_raw: str, curr_raw: str, had_gap: bool) -> bool {
+    if prev_raw.is_empty() || curr_raw.is_empty() { return false }
+    let last_b = prev_raw.byte(prev_raw.len() - 1)
+    let first_b = curr_raw.byte(0)
+    if bytes_would_glue(last_b, first_b) { return true }
+    if prev_kind == .RegularExpressionLiteral && is_ident_or_num_byte(first_b) { return true }
+    if prev_kind != .NumericLiteral { return false }
+    (last_b == '.' && is_ident_or_num_byte(first_b)) || (first_b == '.' && had_gap)
+}
+
+priv fn needs_asi_newline(prev_raw: str, curr_raw: str) -> bool {
+    if curr_raw == ";" || curr_raw == "}" || curr_raw == ")" { return false }
+    if prev_raw is "return" | "throw" | "break" | "continue" | "yield" | "async" { return true }
+    curr_raw is "++" | "--" | "=>"
+}
+
+priv fn emit_mapped_str(
+    mut out: std.bytes.Bytes,
+    mut m: MappingWriter,
+    orig_source: str,
+    orig_pos: Option<u64>,
+    text: str,
+    maps: bool,
+) {
+    if maps {
+        if orig_pos is .Some(pos) {
+            advance(mut m.original, orig_source, pos)
+            mark_mapping(mut m)
+        }
+        insert_js_bytes(mut out, mut m, text, true)
+    } else {
+        out.push_str(text)
+    }
+}
+
+priv fn strip_whitespace_and_comments(
+    orig_source: str,
+    text: str,
+    map0: [OffsetPiece],
+    map1: [OffsetPiece],
+    map2: [OffsetPiece],
+    source_map: bool,
+) -> JavaScript fails { Unsupported } {
+    let parsed = parse_js(text)?
+    if !parsed.errors.is_empty() { fail Unsupported { at: parsed.errors[0].span.start } }
+
+    let hints = StripHints {}
+    collect_strip_hints(text, parsed.root, mut hints)
+
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let m = mapping_writer(if source_map { text.len() } else { 0 })
+    let s = Scanner {}
+
+    if text.starts_with("#!") {
+        let nl = text.find("\n") ?? text.len()
+        let end = if nl < text.len() { nl + 1 } else { nl }
+        let orig_sb: Option<u64> = if source_map { resolve_orig_offset(map0, map1, map2, 0) } else { .None }
+        emit_mapped_str(mut out, mut m, orig_source, orig_sb, text[0..end], source_map)
+        s.pos = end
+    }
+
+    let licenses: Vec<Span> = []
+    for c in parsed.comments {
+        if c.start >= s.pos && c.end <= text.len() && c.end > c.start && is_license_comment(text[c.start..c.end]) {
+            licenses.push(c)
+        }
+    }
+    let lic_idx: u64 = 0
+
+    let has_prev = false
+    let prev_kind: Kind = .EndOfFile
+    let prev_start: u64 = 0
+    let prev_end: u64 = 0
+
+    loop {
+        let tok = scan(mut s, text)
+        if tok.kind != .EndOfFile {
+            if hints.opaque_spans.lookup(tok.span.start) is .Some(info) {
+                tok.kind = info.0
+                tok.span.end = info.1
+                s.pos = info.1
+            }
+        }
+
+        let curr_raw = if tok.kind == .EndOfFile { "" } else { text[tok.span.start..tok.span.end] }
+        let prev_raw = if has_prev { text[prev_start..prev_end] } else { "" }
+
+        let asi_emitted = false
+        if has_prev && tok.kind != .EndOfFile {
+            if tok.line_break && needs_asi_newline(prev_raw, curr_raw) {
+                insert_js_bytes(mut out, mut m, "\n", source_map)
+                asi_emitted = true
+            } else if hints.asi_ends.contains(prev_end) &&
+                curr_raw != ";" && curr_raw != "}" && curr_raw != ")" && curr_raw != "," {
+                insert_js_bytes(mut out, mut m, ";", source_map)
+                asi_emitted = true
+            }
+        }
+
+        let emitted_comment = false
+        while lic_idx < licenses.len() && licenses[lic_idx].end <= tok.span.start {
+            let c = licenses[lic_idx]
+            lic_idx += 1
+            let raw_c = text[c.start..c.end]
+            if has_prev && !asi_emitted && !emitted_comment && prev_raw.ends_with("/") {
+                insert_js_bytes(mut out, mut m, " ", source_map)
+            }
+            let orig_c: Option<u64> = if source_map { resolve_orig_offset(map0, map1, map2, c.start) } else { .None }
+            emit_mapped_str(mut out, mut m, orig_source, orig_c, raw_c, source_map)
+            if raw_c.starts_with("//") && tok.kind != .EndOfFile {
+                insert_js_bytes(mut out, mut m, "\n", source_map)
+            }
+            emitted_comment = true
+        }
+
+        if tok.kind == .EndOfFile { break }
+
+        if has_prev && !asi_emitted && !emitted_comment {
+            if minify_needs_token_space(prev_kind, prev_raw, curr_raw, tok.span.start > prev_end) {
+                insert_js_bytes(mut out, mut m, " ", source_map)
+            }
+        }
+
+        let orig_tok: Option<u64> = if source_map { resolve_orig_offset(map0, map1, map2, tok.span.start) } else { .None }
+        emit_mapped_str(mut out, mut m, orig_source, orig_tok, curr_raw, source_map)
+
+        has_prev = true
+        prev_kind = tok.kind
+        prev_start = tok.span.start
+        prev_end = tok.span.end
+    }
+
+    JavaScript {
+        js: std.bytes.Bytes.into_str(move out) ?? "",
+        mappings: finish_mappings(move m),
+    }
+}
