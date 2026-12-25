@@ -1,1 +1,1 @@
-Packages found through `typeRoots` now ignore `package.json` `exports`, as in TypeScript, and a `typeRoots` entry that is a file is skipped.
+Packages found through `typeRoots` or `node_modules/@types` now ignore `package.json` `exports`, as in TypeScript, and names such as `lib/sub` use the `package.json` in that folder. A `typeRoots` entry that is a file is skipped, and a `package.json` that starts with a byte order mark is read.
