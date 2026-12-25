@@ -42,7 +42,7 @@ Items are ordered by user-facing impact and how cleanly each builds on existing
 `tsb` internals.
 
 ### 1. Typed AST accessors, visitor & span lookup
-- [ ] **Goal:** Make walking and inspecting `Node` trees ergonomic without
+- [x] **Goal:** Make walking and inspecting `Node` trees ergonomic without
   memorizing child indices (`n.children[0]` vs `name_index(n)`).
 - **User-facing API:**
   - Typed query helpers over `Node` (e.g. `node_name`, `node_modifiers`,

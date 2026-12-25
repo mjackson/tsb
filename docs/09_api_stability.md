@@ -46,6 +46,13 @@ Defined in `src/syntax/`, `src/binder.blood`, and `src/diagnostics.blood`:
   `is_reserved_word`, `is_identifier_start`, `is_identifier_continue`,
   `operator_text`
 - Parsing, binding & AST inspection: `parse`, `bind_file`, `format_tree`
+- Typed AST accessors (`src/syntax/query.blood`): `node_name`,
+  `node_name_text`, `node_modifiers`, `has_modifier`, `is_exported`,
+  `is_type_node`, `function_params`, `function_body`, `call_callee`,
+  `call_arguments`, `import_specifier`, `export_specifier`, `class_members`
+- AST traversal & span lookup (`src/syntax/query.blood`): `WalkAction`,
+  `WalkPhase`, `walk_ast`, `walk_ast_events`, `walk_ast_post`,
+  `collect_nodes`, `find_first_node`, `node_at_offset`, `ancestors_at_offset`
 - UTF-8 byte offset ↔ one-based UTF-16 `(line, column)` mapping:
   `LineIndex`, `SourcePosition`, `line_index`, `line_count`, `position_at`,
   `offset_at`
@@ -57,6 +64,23 @@ namespace my_tool
 pub fn diagnostic_location(source: str, span: tsb.Span) -> tsb.SourcePosition {
     let idx = tsb.line_index(source)
     tsb.position_at(idx, source, span.start)
+}
+
+// Collect exported function names and inspect the deepest AST node at a cursor offset.
+pub fn exported_functions(source: str, offset: u64) -> (Vec<str>, Option<tsb.Syntax>) fails { tsb.Unsupported } {
+    let parsed = tsb.parse(source)?
+    let names: Vec<str> = []
+    tsb.walk_ast(parsed.root) { node, _ =>
+        if node.kind == .FunctionDeclaration && tsb.is_exported(node) {
+            if tsb.node_name_text(source, node) is .Some(name) { names.push(name) }
+            return .SkipChildren
+        }
+        .Continue
+    }
+    let kind: Option<tsb.Syntax> = if tsb.node_at_offset(parsed.root, offset) is .Some(n) {
+        .Some(n.kind)
+    } else { .None }
+    (names, kind)
 }
 ```
 
