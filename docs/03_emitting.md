@@ -60,11 +60,14 @@ call. Set `target` to `es2016` or later if you raise BigInts to a power.
 
 Some downleveled syntax has known limits, also **without a warning**:
 
-- `await using`, and a file-level `using` in a module with `export` statements,
-  produce code that does not parse. Keep `target` at `esnext` for these.
-- Stage 3 decorators ignore what a field, getter, setter, or accessor decorator
-  returns, and each decorator runs before the next one is evaluated. Legacy
-  decorators run in source order rather than instance members first.
+- A file-level `using` or `await using` in a module with `export` statements
+  produces code that does not parse, and `using` in the head of a `for` loop is
+  not downleveled. Keep `target` at `esnext` for these.
+- Stage 3 decorators on a field, getter, setter, or accessor always receive
+  `undefined`, and what they return is ignored. `addInitializer` callbacks of a
+  member run when the class is defined, on the prototype for an instance member.
+- A Stage 3 decorator that uses a private name of its own class cannot be
+  emitted for ES2022. `tsb` reports the file as unsupported.
 
 ### Compile-time constants
 

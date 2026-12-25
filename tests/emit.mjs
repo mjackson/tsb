@@ -837,6 +837,95 @@ log(N.v, N.a, N.r, N.get());
       },
       entry: 'main.js',
     },
+    ...['es2015', 'es2020', 'es2021', 'es2022'].flatMap(target => ['esnext', 'commonjs'].map(module => ({
+      name: `type-only-import-names-${target}-${module}`,
+      options: { target, module, strict: false },
+      pkg: { type: module === 'commonjs' ? 'commonjs' : 'module' },
+      files: {
+        // An import kept by mistake loads this module, and has no such export in ESM.
+        'types.ts': `console.log('types loaded'); export interface T { a: number }`,
+        'values.ts': `export const value = { n: 1, f() { return this.n } }; export let live = 1; export const bump = () => { live++ };
+export default function make(x?: any) { return ['made', x] }`,
+        'main.ts': `import { T } from './types.js';
+import make, { value, live as current, bump } from './values.js';
+const log = (...items: any[]) => console.log(JSON.stringify(items));
+const typed: T | null = null;
+class C {
+  #member = ({ T: 1 }).T; #arrow = (T: number) => T ** 2; #local = (() => { const T = 6; return { T } })();
+  static block: any; static { const T = 3; C.block = T ?? 0 }
+  x = { current }; made = make(value?.n); #read = value?.f?.();
+  read() { return [this.#member, this.#arrow(3), this.#local, this.#read] }
+}
+function local(o: any) { const T = o?.a ?? 2; return { ...{ T } } }
+bump();
+log(typed, new C().read(), C.block, new C().x, new C().made, local(null), current ** 2);
+`,
+      },
+      entry: 'main.js',
+    }))),
+    ...[['es2022', false], ['es2022', true], ['es2021', false], ['es2015', true]].map(([target, useDefineForClassFields]) => ({
+      name: `class-evaluation-order-${target}-${useDefineForClassFields}`,
+      options: { target, module: 'esnext', strict: false, useDefineForClassFields, lib: ['esnext', 'dom'] },
+      pkg: { type: 'module' },
+      files: {
+        'main.ts': `const log: any[] = [];
+const say = (name: string, value?: any) => { log.push(name + ' ' + String(value)); return value };
+const d = (name: string): any => (say('eval ' + name), (_: any, c: any) => { say('apply ' + name, c.kind + ' ' + String(c.name)) });
+const owner = { id: 'owner', method(_: any, __: any) { say('receiver', this?.id) } };
+class Fields {
+  static a = say('a', 1); static { say('b', Fields.a) } static #c = say('c', this.a); static { say('d', Fields.#c) }
+  static ['e' + 1] = say('e', this.#sum()); static #sum() { return this.a + this.#c }
+  first = say('first', 1); #second = say('second', this.first); accessor third = say('third', this.#second); fourth = say('fourth', this.third);
+}
+new Fields();
+@d('class') @d('class 2') class Decorated extends (say('base'), Object) {
+  @d('m') m() {} @d('acc') accessor a = 1; @d('f') f = 2; @d('s') static s() {}
+  @d('sa') static accessor b = say('static accessor', 1); @d('g') get g() { return 1 } [say('key', 'k')]() {}
+  @d('k1') @d('k2') static [say('key', 'k2')]() {} @d('sf') static c = say('static field', 1); static { say('block') } @owner.method last() {}
+}
+new Decorated();
+const Named = @d('expression') class { static x = say('x', 1) };
+say('name', Named.name);
+console.log(log.join('\\n'));
+`,
+      },
+      entry: 'main.js',
+    })),
+    {
+      name: 'legacy-decorators-instance-members-first',
+      options: { target: 'es2022', module: 'esnext', strict: false, experimentalDecorators: true, useDefineForClassFields: false },
+      pkg: { type: 'module' },
+      files: {
+        'main.ts': `const d = (name: string): any => (console.log('eval', name), () => console.log('apply', name));
+@d('class') class C { @d('static') static s() {} @d('method') m() {} @d('static field') static f = 1; @d('field') g = 2 }
+new C();
+`,
+      },
+      entry: 'main.js',
+    },
+    ...['es2015', 'es2021', 'es2022'].map(target => ({
+      name: `using-next-to-class-fields-${target}`,
+      options: { target, module: 'esnext', strict: false, lib: ['esnext', 'dom'] },
+      pkg: { type: 'module' },
+      files: {
+        'main.ts': `const make = (n: string) => ({ n, v: null as any, [Symbol.dispose]() { console.log('sync', n) },
+  async [Symbol.asyncDispose]() { console.log('start', n); await 0; console.log('end', n) } });
+class K {
+  #r = make('field'); static #s = 2; x = { ...this.#r };
+  static { using s = make('static'); console.log('static block', s?.v ?? K.#s) }
+  static async run(k: K) { await using a = k.#r, b = make('b' + (k.#r?.v ?? 'nil')); using c = k.#r; console.log('run', a.n, b.n, c?.n, k.x.n); return K.#s ** 2 }
+  async #loop() { for (const i of [1, 2, 3]) { await using d = make('d' + i); this.#r.v ??= i; if (i === 2) continue; console.log('loop', d.n, this.#r.v) } }
+  go = async () => { await using g = this.#r; await this.#loop(); return g.n };
+  sync() { for (const { n, ...rest } of [make('p'), make('q')]) { using u = rest as any, w = make('w' + n); console.log(u.v ?? 'nov', w.n) } }
+}
+console.log(await K.run(new K())); console.log(await new K().go()); new K().sync();
+await using top = make('top');
+class T { #a = top; static b = top?.n; get() { return this.#a.n } }
+console.log(new T().get(), T.b);
+`,
+      },
+      entry: 'main.js',
+    })),
   ]
 
   let runtimePassed = 0
