@@ -4,7 +4,7 @@ import { spawn, spawnSync } from 'node:child_process'
 import { once } from 'node:events'
 import { SourceMap } from 'node:module'
 import { createInterface } from 'node:readline'
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join, normalize, relative, resolve } from 'node:path'
 import test from 'node:test'
@@ -358,6 +358,186 @@ test('declaration-only builds support alternate extensions and a separate declar
   sameErrors(p, ['--emitDeclarationOnly'], /TS5069/)
 })
 
+test('an output that differs from an input only in case does not replace it', t => {
+  const files = {'src/a.js':'export const a = 1;', 'src/é/B.js':'export const b = 1;', 'src/d.json':'{"d": 1}', 'src/c.ts':'export const c = 1;'}
+  const p = project(t, {...files, 'tsconfig.json': ''})
+  const ignoresCase = existsSync(join(p.cwd,'TSCONFIG.JSON'))
+  for (const [outDir, rootDir] of [['SRC','src'], ['Src','./src'], [join(realpathSync(p.cwd),'SRC'),'src']]) {
+    p.write('tsconfig.json', {compilerOptions:{lib:['es5'], types:[], allowJs:true, sourceMap:true, declaration:true, rootDir, outDir}, files:Object.keys(files)})
+    if (ignoresCase) sameOutputErrors(p, [], /TS5055: .*a\.js/)
+    else p.run(tsb, ['-p','.'])
+    for (const [name, text] of Object.entries(files)) assert.equal(p.read(name), text)
+  }
+})
+
+test('an output outside the current folder that is an input does not replace it', t => {
+  const text = '// note\nexport const a = 1;\n'
+  const p = project(t, {'src/a.js':text, 'tsconfig.json': ''})
+  const real = realpathSync(p.cwd)
+  const name = basename(real), upper = name.toUpperCase()
+  const ignoresCase = existsSync(join(p.cwd,'TSCONFIG.JSON'))
+  const check = (outDir, args = [], folder) => {
+    p.write('tsconfig.json', {compilerOptions:{lib:['es5'], types:[], allowJs:true, removeComments:true, rootDir:'src', outDir}, include:['src'], exclude:[]})
+    sameOutputErrors(p, args, /TS5055: .*a\.js/, folder)
+    assert.equal(p.read('src/a.js'), text)
+  }
+  check('../'+name+'/src')
+  check(join(real,'src'))
+  if (ignoresCase) {
+    check('../'+upper+'/src')
+    check(join(dirname(real),upper,'src'))
+    check(join(real,'src'), [], '../'+upper)
+    check(undefined, ['--outDir','src'], '../'+upper)
+  }
+  // tsc would replace this file.
+  symlinkSync(real, join(p.cwd,'link'))
+  p.write('tsconfig.json', {compilerOptions:{lib:['es5'], types:[], allowJs:true, removeComments:true, rootDir:'src', outDir:join(p.cwd,'link/src')}, include:['src'], exclude:[]})
+  assert.match(p.run(tsb, ['-p','.'], 2).stderr, /TS5055: .*a\.js/)
+  assert.equal(p.read('src/a.js'), text)
+})
+
+test('excluded folders are found as the file system finds them', t => {
+  const p = project(t, {'src/a.ts':'export const a = 1;', 'dist/a.d.ts':'export declare const a = 1;', 'tsconfig.json': ''})
+  const ignoresCase = existsSync(join(p.cwd,'TSCONFIG.JSON'))
+  for (const [options, exclude] of [[{outDir:'Dist'}], [{outDir:'out', declarationDir:'Dist'}], [{outDir:'Dist'},['Dist']], [{outDir:'Dist'},['D*st/**']], [{outDir:'Dist'},['**/A.d.ts']]]) {
+    p.write('tsconfig.json', {compilerOptions:{lib:['es5'], types:[], rootDir:'src', declaration:true, ...options}, exclude})
+    const inputs = ignoresCase ? ['lib.decorators.d.ts','lib.decorators.legacy.d.ts','lib.es5.d.ts','src/a.ts'] : projectInputs(p, tsc, ['--noEmit'])
+    assert.deepEqual(projectInputs(p, tsc, ['--noEmit']), inputs)
+    assert.deepEqual(projectInputs(p, tsb, ['--noEmit']), inputs)
+    if (ignoresCase) p.run(tsb, ['-p','.'])
+  }
+})
+
+test('the output folders are excluded as absolute and relative paths', t => {
+  const p = project(t, {'proj/src/a.ts':'export const a = 1;', 'proj/src/d.json':'{"d": 1}'})
+  const real = join(realpathSync(p.cwd),'proj'), link = join(realpathSync(p.cwd),'link')
+  symlinkSync('proj', link)
+  const build = (binary, cwd, args, status = 0) => {
+    const r = spawnSync(binary, ['-p','.', ...args], {cwd, timeout:20000, encoding:'utf8', env:{...process.env, PWD:cwd, TSB_LIB_DIR:libs}})
+    assert.ifError(r.error)
+    assert.equal(r.status, status, [binary, cwd, ...args, r.stdout, r.stderr].join(' '))
+  }
+  const check = (options, args = []) => {
+    p.write('proj/tsconfig.json', {compilerOptions:{lib:['es5'], types:[], rootDir:'.', declaration:true, ...options}})
+    for (const cwd of [real, link]) {
+      for (const binary of [tsb, tsb, tsc]) build(binary, cwd, args)
+      for (const name of readdirSync(real)) if (!['src','tsconfig.json'].includes(name)) rmSync(join(real,name), {recursive:true})
+      assert.deepEqual(readdirSync(join(real,'src')).sort(), ['a.ts','d.json'])
+    }
+  }
+  for (const folder of [real, link]) {
+    check({}, ['--outDir',join(folder,'dist')])
+    check({outDir:join(folder,'dist')})
+    check({outDir:'dist'}, ['--declarationDir',join(folder,'types')])
+    check({outDir:'dist', declarationDir:join(folder,'types')})
+    check({allowJs:true, declaration:false, outDir:join(folder,'dist')})
+  }
+  check({outDir:'../proj/dist'})
+  if (existsSync(join(real,'TSCONFIG.JSON'))) {
+    p.write('proj/dist/keep.txt', '')
+    p.write('proj/tsconfig.json', {compilerOptions:{lib:['es5'], types:[], rootDir:'.', declaration:true, outDir:join(real,'Dist')}})
+    for (const binary of [tsb, tsb, tsc]) build(binary, real, [])
+    rmSync(join(real,'dist'), {recursive:true})
+  }
+  // As in tsc, an output folder is excluded only if it is written like the sources.
+  for (const rootDir of ['.', 'src']) for (const outDir of [join(link,'src'), '../link/src']) {
+    p.write('proj/tsconfig.json', {compilerOptions:{lib:['es5'], types:[], rootDir, outDir}})
+    for (const binary of [tsb, tsb, tsc]) {
+      build(binary, real, [])
+      const out = rootDir === '.' ? 'src/src' : 'src'
+      assert.ok(existsSync(join(real, out, 'a.js')))
+      if (binary === tsb) continue
+      if (rootDir === '.') rmSync(join(real,'src/src'), {recursive:true}); else rmSync(join(real,'src/a.js'))
+    }
+  }
+  // The JSON file would be written to its own place.
+  p.write('proj/tsconfig.json', {compilerOptions:{lib:['es5'], types:[], rootDir:'.', resolveJsonModule:true, outDir:link}, include:['src','src/*.json']})
+  build(tsb, real, [])
+  assert.equal(p.read('proj/src/d.json'), '{"d": 1}')
+  assert.ok(existsSync(join(real,'src/a.js')))
+})
+
+test('an output folder that is written through a link hides no sources', t => {
+  const check = (files, options, replaced) => {
+    const seen = [tsc, tsb].map(binary => {
+      const p = project(t, Object.fromEntries(Object.entries(files).map(([name, text]) => ['app/'+name, text])))
+      const root = realpathSync(p.cwd), cwd = join(root,'app')
+      symlinkSync('app', join(root,'link'))
+      const at = Object.fromEntries(Object.entries(options).map(([name, value]) => [name, typeof value === 'string' ? value.replace('LINK', join(root,'link')) : value]))
+      p.write('app/tsconfig.json', {compilerOptions:{lib:['es5'], types:[], ...at}})
+      const runs = [1, 2].map(() => {
+        const r = spawnSync(binary, ['-p','.','--pretty','false'], {cwd, timeout:20000, encoding:'utf8', env:{...process.env, PWD:cwd, TSB_LIB_DIR:libs}})
+        assert.ifError(r.error)
+        return [r.status === 0, (r.stdout + r.stderr).match(/\S+\(\d+,\d+\): error TS\d+|TS\d+(?=:)|tsb: .*/g)]
+      })
+      for (const [name, text] of Object.entries(files)) assert.ok(replaced && binary === tsc || p.read('app/'+name) === text, name)
+      return [runs, readdirSync(cwd, {recursive:true}).sort()]
+    })
+    if (!replaced) assert.deepEqual(seen[1], seen[0], JSON.stringify([files, options]))
+    else assert.deepEqual(seen[1][0][0], [false, ['TS5055']])
+  }
+  const js = {allowJs:true, checkJs:true, rootDir:'.'}, ts = {'src/a.ts':'export const a = 1;'}
+  check({'src/a.js':'export const a = 1;\na();', 'main.js':'export const m = 1;'}, {...js, outDir:'LINK/src'})
+  check({'src/a.js':'export const a = 1;'}, {...js, outDir:'LINK/src'})
+  check({'src/u.ts':'export const u: number = G;', 'types/g.d.ts':'declare const G: number;'}, {rootDir:'src', outDir:'dist', declaration:true, declarationDir:'LINK/types'})
+  for (const rootDir of ['src','.']) for (const outDir of ['LINK/src','LINK/dist','../link/src']) check(ts, {rootDir, outDir, declaration:true})
+  // Here tsc replaces the source.
+  check({'src/a.js':'// note\nexport const a = 1;'}, {allowJs:true, removeComments:true, rootDir:'src', outDir:'LINK/src'}, true)
+})
+
+test('an import in the wrong case is no output collision', t => {
+  const p = project(t, {'src/a.ts':'export const a = 1;', 'src/m.ts':'import {a} from "./A"; export const s: string = a;', 'tsconfig.json':''})
+  if (!existsSync(join(p.cwd,'TSCONFIG.JSON'))) return
+  const options = {lib:['es5'], types:[], module:'esnext', moduleResolution:'bundler', rootDir:'src', outDir:'dist'}
+  const codes = binary => {
+    const r = spawnSync(binary, ['-p','.','--pretty','false'], {cwd:p.cwd, timeout:20000, encoding:'utf8', env:{...process.env, TSB_LIB_DIR:libs}})
+    assert.ifError(r.error)
+    assert.notEqual(r.status, 0)
+    return [...new Set((r.stdout + r.stderr).match(/(?<=error )TS\d+/g))].sort()
+  }
+  for (const force of [true, false]) {
+    p.write('tsconfig.json', {compilerOptions:{...options, forceConsistentCasingInFileNames:force}, include:['src']})
+    assert.deepEqual(codes(tsb), codes(tsc))
+    assert.ok(codes(tsb).includes('TS2322'))
+  }
+  // Two files with one output are still an error.
+  for (const name of ['a.tsx','b.ts','B.tsx']) p.write('src/'+name, 'export const x = 1;')
+  for (const files of [['src/a.ts','src/a.tsx'], ['src/b.ts','src/B.tsx']]) {
+    p.write('tsconfig.json', {compilerOptions:{...options, jsx:'react-jsx'}, files})
+    assert.deepEqual(codes(tsb), ['TS5056'])
+    assert.deepEqual(codes(tsc), ['TS5056'])
+  }
+})
+
+test('outputs stay when only the case of a source name changes', t => {
+  const p = project(t, {'tsconfig.json': {compilerOptions:{lib:['es5'], types:[], incremental:true, declaration:true, rootDir:'src', outDir:'dist'}, include:['src']}})
+  for (const binary of existsSync(join(p.cwd,'TSCONFIG.JSON')) ? [tsb, tsc] : []) for (const args of [['-b'], ['-p','.']]) {
+    p.write('src/a.ts', 'export const a = 1;')
+    p.run(binary, args)
+    renameSync(join(p.cwd,'src/a.ts'), join(p.cwd,'src/A.ts'))
+    p.run(binary, args)
+    assert.match(p.read('dist/a.js'), /a = 1/)
+    assert.match(p.read('dist/a.d.ts'), /a = 1/)
+    p.run(binary, ['-b','--clean'])
+    rmSync(join(p.cwd,'dist'), {recursive:true, force:true})
+    rmSync(join(p.cwd,'src'), {recursive:true})
+  }
+})
+
+test('--clean keeps an input that an earlier build wrote', t => {
+  const p = project(t, {'tsconfig.json': ''})
+  const ignoresCase = existsSync(join(p.cwd,'TSCONFIG.JSON'))
+  for (const outDir of ignoresCase ? ['src','SRC'] : ['src']) for (const binary of [tsb, tsc]) {
+    p.write('src/a.ts', 'export const a = 1;')
+    p.write('tsconfig.json', {compilerOptions:{lib:['es5'], types:[], allowJs:true, incremental:true, rootDir:'src', outDir}, include:['src'], exclude:[]})
+    p.run(binary, ['-b'])
+    rmSync(join(p.cwd,'src/a.ts'))
+    p.run(binary, ['-b','--clean'])
+    assert.deepEqual(readdirSync(join(p.cwd,'src')), ['a.js'])
+    rmSync(join(p.cwd,'src/a.js'))
+  }
+})
+
 test('a declaration path collision cannot overwrite a compiler input', t => {
   const p = project(t, {
     'tsconfig.json': {compilerOptions:{declaration:true},files:['source.ts','source.d.ts']},
@@ -369,7 +549,7 @@ test('a declaration path collision cannot overwrite a compiler input', t => {
 
 // The errors and the written files are those of tsc, which exits with 1 when it
 // has skipped a file. The inputs stay as they are.
-function sameOutputErrors(p, args, pattern) {
+function sameOutputErrors(p, args, pattern, folder = '.') {
   const files = () => Object.fromEntries(readdirSync(p.cwd, {recursive:true}).sort()
     .filter(name => statSync(join(p.cwd,name)).isFile()).map(name => [name, p.read(name)]))
   const before = files()
@@ -382,9 +562,9 @@ function sameOutputErrors(p, args, pattern) {
     for (const name of Object.keys(all)) rmSync(join(p.cwd,name))
     return Object.keys(all).filter(name => !name.endsWith('.tsbuildinfo'))
   }
-  const actual = p.run(tsb, ['-p','.', ...args], 2).stderr
+  const actual = p.run(tsb, ['-p',folder, ...args], 2).stderr
   const actualFiles = written()
-  const r = spawnSync(tsc, ['-p','.', '--pretty','false', ...args], { cwd: p.cwd, timeout: 20000, encoding: 'utf8' })
+  const r = spawnSync(tsc, ['-p',folder, '--pretty','false', ...args], { cwd: p.cwd, timeout: 20000, encoding: 'utf8' })
   assert.ifError(r.error)
   assert.equal(actual, r.stdout)
   assert.match(actual, pattern)
