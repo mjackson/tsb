@@ -2520,7 +2520,7 @@ test('decorator metadata names only types that exist at runtime', t => {
     typeOnly: 'import type { Klass as K, Req, Choice } from "./types.js"; import { type Klass } from "./types.js"; import type * as N from "./types.js"; class P { @d m(a: K, b: Req, c: Choice, e: Klass, f: N.Klass, g: N.Req) {} }',
     reexported: 'import { Renamed, Star, Hidden } from "./barrel.js"; class P { @d m(a: Renamed, b: Star.Klass, c: Star.Req, e: Hidden) {} }',
     defaulted: 'import Def from "./types.js"; @d class P { constructor(public a: Def, ...rest: Def[]) {} }',
-    parameters: 'import { Klass } from "./types.js"; class P<T, S extends string, K extends Klass> { @d m(a: T, b: S, c: K, ...rest: Klass[]) {} @d async n() {} @d o(this: P<T, S, K>, x = 1): asserts x {} }',
+    parameters: 'import { Klass } from "./types.js"; class P<T, S extends string, K extends Klass> { @d m(a: T, b: S, c: K, ...rest: Klass[]) {} @d async n() {} @d async *v() {} @d *w() {} @d o(this: P<T, S, K>, x = 1): asserts x {} }',
     combined: 'import { Klass, Req } from "./types.js"; class P { @d m(a: Klass | null, b: Klass | Req, c: string | "x", e: Klass | Klass, f: number | string, g: undefined | null) {} }',
     library: 'class P<T> { @d m(a: Date, b: Request, c: Promise<string>, e: Map<string, Date>, f: ReadonlyArray<string>, g: Partial<Date>, h: PropertyKey, i: Iterable<string>, j: Intl.NumberFormat, k: Function, l: PromiseLike<T>) {} }',
     keywords: 'class P { @d m(a: "a", b: -1, c: true, e: null, f: 1n, g: `a${string}`, h: object, i: never, j: symbol, k: () => void, l: readonly string[], m: [string], n: { a: 1 }, o: any) {} }',
