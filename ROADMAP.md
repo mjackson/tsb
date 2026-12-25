@@ -295,8 +295,10 @@ APIs remain general-purpose and 100% pure Blood (with opt-in
   rebuilds.
 - **User-facing API & CLI:**
   - Code splitting (`--splitting`): multi-entry shared chunk extraction and
-    dynamic `import()` chunking with content-hashed filenames and rewritten
-    chunk imports.
+    dynamic `import()` chunking with content-hashed filenames, rewritten chunk
+    imports, and **cross-chunk code & method motion** (pushing functions and
+    prototype methods down into the exact lazy chunk that uses them rather than
+    bloating entry chunks).
   - Bundled declaration emit (`--dts`): generate single or chunked `.d.ts`
     bundles alongside JS outputs for library authors.
   - Watch mode (`tsb bundle -w`): incremental rebundling reusing `tsb`'s native
@@ -305,9 +307,9 @@ APIs remain general-purpose and 100% pure Blood (with opt-in
   [src/project/watch.blood](src/project/watch.blood),
   [src/project/incremental.blood](src/project/incremental.blood).
 - **Done when:** Multi-entry and dynamic-`import()` split chunks execute
-  identically under Node, emitted `--dts` bundles pass `tsgo` consumer checks,
-  watch edits rebuild incrementally without stale chunks, and
-  `make test && make bandage` pass.
+  identically under Node (including Rollup `test/chunking-form` fixtures),
+  emitted `--dts` bundles pass `tsgo` consumer checks, watch edits rebuild
+  incrementally without stale chunks, and `make test && make bandage` pass.
 
 ### 3. Type-directed whole-program optimizations (`--optimize` & `analyze_program`)
 - [ ] **Goal:** Use `tsb`'s live TypeScript 7.1.2 type arena and whole-program
@@ -317,27 +319,91 @@ APIs remain general-purpose and 100% pure Blood (with opt-in
   - Pure public Blood API (`analyze_program(program, sem)`): whole-program
     fixpoint analysis computing conservative escape states (`NoEscape` /
     `MayEscape`), closed-world object and class shapes, closure capture
-    tables, and devirtualizable call targets.
+    tables, function/constructor purity, and devirtualizable call targets.
   - CLI: opt-in `--optimize` flag (distinct from syntax-only `--minify`) plus
     `--optimize-report` explaining which shapes and symbols were proven closed
     vs. kept open and why.
   - Conservative soundness lattice: automatically taint shapes as *open* when
     they cross `any`/`unknown`, unsafe type assertions, dynamic `obj[k]`
-    indexing, reflection (`Object.keys`, `JSON.stringify`, `in`), `eval`/`with`,
-    external library boundaries, or public entry-point exports.
-  - Type-directed passes: dead-branch, dead-method, and dead-property shaking
-    (using checker control-flow narrowing and closed shapes); sound,
-    escape-analyzed property and method mangling; monomorphic devirtualization
-    and small-helper inlining; and cross-module literal/`as const` propagation.
+    indexing, reflection (`Object.keys`, `JSON.stringify`, `in`, `delete`,
+    `Proxy`), `eval`/`with`, external library boundaries, or public entry-point
+    exports.
+  - Type-directed optimization passes (intentionally skipping gzip-hostile
+    legacy Closure passes like `AliasStrings` and unsound global renaming):
+    - **Property disambiguation & ambiguation:** separate identically named
+      properties on unrelated closed types so unused ones shake independently,
+      then type-color disjoint closed shapes to reuse the same 1-char property
+      names (`.a`, `.b`, …) across the bundle.
+    - **Automatic purity & side-effect inference:** whole-program call-graph
+      fixpoint proving which functions and constructors have no observable side
+      effects, unlocking dead-call and unused-allocation elimination without
+      manual `/* @__PURE__ */` annotations.
+    - **Scalar replacement (object-literal flattening):** replace non-escaping
+      local object literals (`const opts = { a, b }`) with plain local
+      variables, eliminating heap allocations.
+    - **Namespace & static object collapsing:** flatten closed static objects,
+      `as const` config trees, static class fields, and `import * as ns`
+      namespace objects into top-level variables (`ns.math.clamp` → flat
+      mangled identifier).
+    - **Dead-branch, dead-member, write-only & signature pruning:** prune
+      unreachable narrowed union branches, unused class methods, read-never
+      (write-only) closed properties, unused parameters/return values, and
+      constant-argument parameters on internal functions.
+    - **Devirtualization, inlining & literal propagation:** devirtualize
+      monomorphic method calls, inline trivial getters/helpers, and propagate
+      cross-module literal/`as const` constants.
 - **Starting points:** [src/semantic.blood](src/semantic.blood),
   [src/checker/flow.blood](src/checker/flow.blood),
   [src/binder/symbols.blood](src/binder/symbols.blood),
   [src/emit/mangle.blood](src/emit/mangle.blood),
   [src/emit/minify.blood](src/emit/minify.blood).
-- **Done when:** Optimized bundles execute identically to unoptimized builds on
-  runtime parity and property tests (including adversarial `any`/reflection/
-  dynamic-index escape cases), `--optimize-report` accurately explains
+- **Done when:** All four verification layers below pass with zero runtime
+  divergences and zero regressions, `--optimize-report` accurately explains
   closed/open classifications, and `make test && make bandage` pass.
+
+### Verification & benchmark suites for Track 3
+Agents implementing Track 3 verify both **soundness** (identical runtime
+behavior) and **effectiveness** (optimizations actually firing) using four
+automated layers mirroring `tsb`'s existing regression-locked corpus workflow:
+
+1. **Upstream bundler conformance corpora (`make bundle-corpus`):**
+   - Pin and run **Rollup's `test/function` and `test/chunking-form`** suites
+     (`rollup/rollup` — inline Node `assert` execution across circular imports,
+     live bindings, TDZ, re-exports, `sideEffects`, `@__PURE__`, and chunks)
+     plus **esbuild's bundler scenarios** (`evanw/esbuild`
+     `internal/bundler_tests/` — CJS/ESM interop, `exports`/`imports`,
+     `__commonJS`, `--define`, `--external`, loaders) tracked via a monotonic
+     `tests/bundle-pending.json` ledger (zero regressions allowed).
+2. **3-way Node runtime equivalence oracle (`make bundle-parity`):**
+   - Execute runnable fixtures from [tests/emit.mjs](tests/emit.mjs) and the
+     17 pinned open-source repos in
+     [tests/realworld-repos.json](tests/realworld-repos.json) (running each
+     library's upstream test suite — e.g. `p-queue`, `ky`, `immer`, `marked`,
+     `hono`, `zustand`, `valibot`, `zod`) across three modes and assert
+     identical stdout, return values, and thrown error types:
+     1. Unbundled baseline (`tsgo` / Node)
+     2. Standard bundle (`tsb bundle --minify`)
+     3. Type-optimized bundle (`tsb bundle --minify --optimize`)
+3. **Ported Closure Compiler pass suites (positive + adversarial tests):**
+   - Unit/integration fixtures modeled on `google/closure-compiler`'s pass
+     suites (`DisambiguatePropertiesTest`, `AmbiguatePropertiesTest`,
+     `InlineObjectLiteralsTest` including aliasing/self-reference escape edge
+     cases, `CollapsePropertiesTest`, `PureFunctionIdentifierTest`,
+     `OptimizeParametersTest`, `OptimizeReturnsTest`, and
+     `CrossChunkCodeMotionTest`), asserting both **effectiveness** (dead names
+     absent, disjoint closed properties sharing 1-char names, `--optimize-report`
+     reporting `Closed`) and **soundness** (`any`, `JSON.stringify`,
+     `Object.keys`, `in`, `delete`, `Proxy`, dynamic `obj[k]`, `eval`, and
+     exports forcing `Open`).
+4. **Differential fuzzing & size/speed benchmark gate (`make bench-bundle`):**
+   - Extend [tests/fuzz.mjs](tests/fuzz.mjs) with a differential optimizer
+     fuzzer generating typed TS programs mixing closed classes, object
+     literals, unions, closures, `any` casts, and reflection, asserting
+     `node(unoptimized) === node(tsb bundle --optimize)` across thousands of
+     seeds.
+   - Add a head-to-head benchmark comparing `tsb bundle --minify --optimize`
+     raw/gzipped bytes and wall time against `esbuild` and `rolldown` on real
+     apps (`marked`, `immer`, `hono`, `p-queue`, `zod`).
 
 ### Future direction: Shared Typed SSA IR & native/WASM LLVM backends
 - The pure `BundleGraph` and `analyze_program` fixpoint passes above form the
