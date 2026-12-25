@@ -1,0 +1,1 @@
+Accept strings where an `Iterable<string>` is expected, as in `new Set("abc")` and `Array.from("abc")`, infer type arguments from the members of primitives and inherited interfaces, and give interfaces the members added to their base in a later declaration. With `lib` ES2025 or later, `Iterator<T>` no longer has the helper methods that only `IteratorObject` has.
