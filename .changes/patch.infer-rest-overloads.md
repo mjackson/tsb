@@ -1,0 +1,1 @@
+Fix false "Expected 3 arguments, but got 2" errors on calls such as `new Promise((resolve) => setTimeout(resolve, 100))` with `@types/node`. When a call's rest parameter is inferred from a callback, overloads that would then need more arguments are skipped.
