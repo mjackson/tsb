@@ -32,10 +32,12 @@ Package {
 ```
 
 Although `tsb`'s package manifest declares host capabilities for its CLI entry
-point, all public API layers below are pure and operate strictly on in-memory
-strings—functions that call them do not require `needs { ... }` effects.
-Front-end entry points report parser nesting limits or unsupported constructs
-through `fails { tsb.Unsupported }`.
+point, the in-memory API layers below are pure and operate strictly on strings
+without requiring `needs { ... }` effects. The opt-in filesystem resolver,
+`tsconfig.json` loader, and project discovery helpers explicitly declare
+`needs { std.sys.Fs }` while keeping all pure APIs unaffected. Front-end entry
+points report parser nesting limits or unsupported constructs through
+`fails { tsb.Unsupported }`.
 
 ### 1. Lexing, parsing, syntax utilities & line positions
 Defined in `src/syntax/`, `src/binder.blood`, and `src/diagnostics.blood`:
@@ -100,16 +102,25 @@ pub fn dts_for_file(source: str) -> tsb.DeclarationResult fails { tsb.Unsupporte
 }
 ```
 
-### 3. Module resolution & `tsconfig.json` parsing
+### 3. Module resolution, `tsconfig.json` loading & project discovery
 Defined in `src/program/resolution.blood`, `src/program/path_mappings.blood`,
 `src/project/config.blood`, and `src/project/discovery.blood`:
 
-- Module request extraction & in-memory resolution (`exports`, `imports`,
+- Pure in-memory module request extraction & resolution (`exports`, `imports`,
   `typesVersions`, `paths`, `rootDirs`, `@types/*`):
   `extract_module_requests`, `resolve_module_candidates`, `resolve_module`
 - Pure `tsconfig.json` (JSONC) parsing & glob matching:
   `strip_json_comments`, `ParsedTsConfig`, `parse_tsconfig`,
   `match_tsconfig_glob`
+- Cached filesystem module resolver (`needs { std.sys.Fs }`), wrapping probe
+  caching, `package.json` `exports`/`imports`/`typesVersions`, `@types/*`,
+  `paths`, `rootDirs`, and `node_modules` symlink deduplication:
+  `FsResolver`, `FsResolvedModule`, `new_fs_resolver`, `fs_resolve_module`,
+  `fs_clear_cache`
+- Full `extends`-aware `tsconfig.json` loader & project file discovery
+  (`needs { std.sys.Fs } fails { std.sys.IoError }`), resolving multi-level and
+  array `extends`, npm package presets, and `${configDir}` substitution:
+  `load_tsconfig`, `discover_project_files`
 
 ```rust
 pub fn load_options(tsconfig_text: str) -> tsb.ParsedTsConfig {
@@ -118,6 +129,18 @@ pub fn load_options(tsconfig_text: str) -> tsb.ParsedTsConfig {
 
 pub fn resolve_in_memory(program: tsb.Program) -> Option<u64> {
     tsb.resolve_module(program, "/workspace/app/src/index.ts", "@acme/math/sub")
+}
+
+pub fn inspect_project(project_dir: str) -> (Vec<str>, Option<str>)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let cfg = tsb.load_tsconfig(project_dir)?
+    let files = tsb.discover_project_files(cfg)?
+    let resolver = tsb.new_fs_resolver(cfg.resolution.clone())
+    let resolved = if tsb.fs_resolve_module(mut resolver, "/workspace/app/src/index.ts", "@acme/math/sub") is .Some(hit) {
+        .Some(hit.path)
+    } else { .None }
+    tsb.fs_clear_cache(mut resolver)
+    (move files, move resolved)
 }
 ```
 

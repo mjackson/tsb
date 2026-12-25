@@ -153,7 +153,7 @@ Items are ordered by user-facing impact and how cleanly each builds on existing
   property tests plus `make test && make bandage`.
 
 ### 7. Standalone filesystem resolver & `tsconfig` loader
-- [ ] **Goal:** Expose `tsb`'s cached disk module resolver and `extends`-aware
+- [x] **Goal:** Expose `tsb`'s cached disk module resolver and `extends`-aware
   `tsconfig.json` loader as standalone Blood APIs (currently only in-memory
   `resolve_module` and single-file `parse_tsconfig` are public).
 - **User-facing API:**
