@@ -296,8 +296,10 @@ Defined in `src/lint/mod.blood`, built purely in memory on top of `Program`,
 
 - Types & configuration: `LintSeverity` (`Off`, `Warn`, `Error`), `LintRule`
   (`NoFloatingPromises`, `AwaitThenable`, `NoUnnecessaryCondition`,
-  `NoUnsafeReturn`, `Eqeqeq`, `NoDebugger`, `NoUnusedVars`, `PreferConst`),
-  `LintOptions`, `LintDiagnostic` (including `fixes: Vec<SourceEdit>`)
+  `NoUnsafeReturn`, `Eqeqeq`, `NoDebugger`, `NoUnusedVars`, `PreferConst`, and
+  the non-configurable `SyntaxError` reported for files that do not parse),
+  `LintOptions` (including `jsx: JsxEmit`, which decides whether JSX counts as
+  a use of the factory import), `LintDiagnostic` (including `fixes: Vec<SourceEdit>`)
 - Rule registry & severity helpers: `lint_rule_name`, `parse_lint_rule`,
   `lint_severity_name`, `parse_lint_severity`, `all_lint_rules`,
   `default_lint_options`, `lint_rule_severity`, `set_lint_rule_severity`

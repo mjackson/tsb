@@ -1,6 +1,6 @@
 Add a native type-aware linter (`tsb lint`) and pure Blood linting API backed by `tsb`'s TypeScript 7.1.2 type checker.
 
-CLI users can run `tsb lint [--fix] [--format pretty|compact|json|sarif] [--rule <name>=off|warn|error] [-p tsconfig.json] [files...]` to check projects with eight starter rules: `no-floating-promises`, `await-thenable`, `no-unnecessary-condition`, `no-unsafe-return`, `eqeqeq`, `no-debugger`, `no-unused-vars`, and `prefer-const`. Individual lines can suppress rules with `// tsb-disable-next-line <rule>` (or bare `// tsb-disable-next-line`), and `--fix` applies non-overlapping autofixes in place before re-linting.
+CLI users can run `tsb lint [--fix] [--format pretty|compact|json|sarif] [--rule <name>=off|warn|error] [-p tsconfig.json] [files...]` to check projects with eight starter rules: `no-floating-promises`, `await-thenable`, `no-unnecessary-condition`, `no-unsafe-return`, `eqeqeq`, `no-debugger`, `no-unused-vars`, and `prefer-const`. Individual lines can suppress rules with `// tsb-disable-next-line <rule>` (or bare `// tsb-disable-next-line`), and `--fix` applies behavior-preserving, non-overlapping autofixes in place before re-linting. Files with syntax errors fail the run and are never rewritten.
 
 Blood embedders can run the linter purely in memory with `LintSeverity`, `LintRule`, `LintOptions`, `LintDiagnostic`, `lint_program`, `apply_lint_fixes`, `format_lint_diagnostics`, `lint_diagnostics_to_json`, `lint_diagnostics_to_sarif`, and `lint_diagnostics_to_diagnostic_files`.
 

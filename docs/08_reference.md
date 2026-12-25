@@ -58,12 +58,15 @@ Boolean CLI flags accept `--flag`, `--flag=true`, `--flag=false`,
 
 ### Linting (`tsb lint`)
 - `tsb lint [options] [files...]` — run type-aware, binder-aware, and syntax lint rules over a project (`-p tsconfig.json` or auto-discovered `tsconfig.json`) or explicit source files
-- `--fix` — apply non-overlapping autofixes to disk and re-lint to report any remaining diagnostics
+- `--fix` — apply non-overlapping autofixes to disk (writing through symlinks) and re-lint to report any remaining diagnostics. Only edits that keep behavior are applied: `eqeqeq` is rewritten when both operands have the same primitive type, and `await-thenable` is never rewritten
 - `--format <pretty|compact|json|sarif>`, `--diagnosticsFormat <pretty|compact|json|sarif>` — choose human-readable output on stderr or structured JSON / SARIF 2.1.0 on stdout
 - `--pretty [true|false]` — toggle ANSI colors in `pretty` mode (honors `NO_COLOR`)
 - `--rule <name>=<off|warn|error>` — override the severity of individual rules (repeatable)
 - `-p` / `--project <path>`, `--lib <name,...>`, `--libDir <dir>`, `--noLib`, `--skipLibCheck`
 - Starter rules: `no-floating-promises`, `await-thenable`, `no-unnecessary-condition`, `no-unsafe-return`, `eqeqeq`, `no-debugger`, `no-unused-vars`, `prefer-const`
+- `eqeqeq` allows `== null` and `!= null`; `no-unused-vars` ignores `_`-prefixed names, parameters before the last used one, and the classic JSX factory import; `no-floating-promises` checks `Promise` and its subtypes, not other thenables
+- `await-thenable`, `no-unnecessary-condition`, and `no-unsafe-return` judge declared types and stay silent where a type depends on control flow or could not be inferred
+- Files with syntax errors report `syntax-error` diagnostics (exit code `2`), cannot be suppressed, and are never rewritten by `--fix`
 - Inline suppression: `// tsb-disable-next-line [rule1, rule2] [-- reason]` (or `/* tsb-disable-next-line ... */`) suppresses listed rules (or all rules when omitted) on the following line
 
 ## Options removed in TypeScript 7.0

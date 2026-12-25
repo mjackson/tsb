@@ -36,32 +36,34 @@ priv fn is_callable_then(sem: SemanticProgram, ty: u64, depth: u64 = 0) -> bool 
     false
 }
 
-priv fn type_is_promise_or_thenable(sem: SemanticProgram, ty: u64, depth: u64 = 0) -> bool {
+/// Whether any constituent of `ty` is a `Promise` or a subtype of it. With
+/// `thenables`, structural thenables such as `PromiseLike` also count.
+priv fn type_is_promise(sem: SemanticProgram, ty: u64, thenables: bool, depth: u64 = 0) -> bool {
     if depth > 12 || ty == TYPE_BAD || sem.checker.is_empty() { return false }
     let c: view Checker = sem.checker[0]
     let id = identity_type(c, ty)
     if id <= TYPE_OBJECT || id >= c.arena.len() { return false }
-    if promise_payload(c, id, true).is_some() { return true }
+    if promise_payload(c, id, thenables).is_some() { return true }
     let t = type_at(c, id)
-    if t.name == "Promise" || t.name.starts_with("Promise<") ||
-        t.name == "PromiseLike" || t.name.starts_with("PromiseLike<") {
-        return true
-    }
+    if t.name == "Promise" || t.name.starts_with("Promise<") { return true }
+    if thenables && (t.name == "PromiseLike" || t.name.starts_with("PromiseLike<")) { return true }
     if t.form == .Union || t.form == .Intersection {
         for part in t.parts {
-            if type_is_promise_or_thenable(sem, part, depth + 1) { return true }
+            if type_is_promise(sem, part, thenables, depth + 1) { return true }
         }
         return false
     }
     if t.form == .Parameter {
-        return t.base != TYPE_BAD && type_is_promise_or_thenable(sem, t.base, depth + 1)
+        return t.base != TYPE_BAD && type_is_promise(sem, t.base, thenables, depth + 1)
     }
     if t.form is .Record | .ClassValue | .Namespace {
-        if semantic_field_of(sem, id, "then") is .Some(field) {
-            if is_callable_then(sem, field.ty, 0) { return true }
+        if thenables {
+            if semantic_field_of(sem, id, "then") is .Some(field) {
+                if is_callable_then(sem, field.ty, 0) { return true }
+            }
         }
         for base in extra_of(c, id).bases {
-            if type_is_promise_or_thenable(sem, base, depth + 1) { return true }
+            if type_is_promise(sem, base, thenables, depth + 1) { return true }
         }
     }
     false
@@ -75,7 +77,7 @@ priv fn type_is_awaitable(sem: SemanticProgram, ty: u64, depth: u64 = 0) -> bool
         return true
     }
     if id >= TYPE_VOID && id <= TYPE_OBJECT { return false }
-    if type_is_promise_or_thenable(sem, id, depth) { return true }
+    if type_is_promise(sem, id, true, depth) { return true }
     let t = type_at(c, id)
     if t.form == .Union || t.form == .Intersection {
         for part in t.parts {
@@ -97,14 +99,225 @@ priv fn is_nullish_literal_expr(text: str, n: Node) -> bool {
     inner.kind == .Identifier && spelling(text, inner) == "undefined"
 }
 
+/// The member name in `a.name` or `a["name"]`.
+priv fn accessed_name(text: str, n: Node) -> Option<str> {
+    if n.children.len() < 2 { return .None }
+    if n.kind == .PropertyAccessExpression {
+        return .Some(spelling(text, n.children[n.children.len() - 1]))
+    }
+    if n.kind == .ElementAccessExpression {
+        for i in 1..n.children.len() {
+            let key: view Node = n.children[i]
+            if key.kind is .StringLiteral | .NoSubstitutionTemplateLiteral && key.span.end >= key.start + 2 {
+                return .Some(text[key.start + 1..key.span.end - 1].clone())
+            }
+        }
+    }
+    .None
+}
+
+/// Inputs for judging an expression by types that do not depend on control flow.
+priv struct StaticTypes {
+    // Reference start offset to binder symbol ID.
+    symbols: Map<u64, u64>
+    // Variables and parameters with a type annotation.
+    annotated: Set<u64> = Set.new()
+    // Variables whose inferred type comes from an undependable initializer.
+    unreliable: Set<u64> = Set.new()
+}
+
+priv fn build_static_types(file: SourceFile, sem: SemanticProgram, file_id: u64) -> StaticTypes {
+    let b = file.bindings
+    let symbols: Map<u64, u64> = Map.with_capacity(b.references.len())
+    for r in b.references {
+        if r.symbol != 0 { symbols.insert(r.span.start.to_u64(), r.symbol.to_u64()) }
+    }
+    let types = StaticTypes { symbols: move symbols }
+    if file_id >= sem.files.len() || sem.checker.is_empty() { return move types }
+    let decl_by_start: Map<u64, u64> = Map.with_capacity(b.symbols.len())
+    for sid in 1..b.symbols.len() {
+        for site in declarations(b, b.symbols[sid]) { decl_by_start.insert(site.name.start.to_u64(), sid) }
+    }
+    collect_variable_origins(file, sem, file_id, decl_by_start, file.tree.root, mut types)
+    move types
+}
+
+priv fn collect_variable_origins(
+    file: SourceFile,
+    sem: SemanticProgram,
+    file_id: u64,
+    decl_by_start: Map<u64, u64>,
+    n: Node,
+    mut types: StaticTypes,
+) {
+    if n.kind is .VariableDeclaration | .Parameter {
+        let annotated = annotated_member(n)
+        let undependable = !annotated && n.kind == .VariableDeclaration && n.operator == .Equals && {
+            let init = n.children[n.children.len() - 1]
+            !type_is_dependable(file, sem, file_id, types, init) || has_type_error(sem, file_id, init)
+        }
+        if annotated || undependable {
+            let names: Vec<Span> = []
+            if node_name(n) is .Some(name) { collect_pattern_ident_spans(name, mut names) }
+            for name in names {
+                let .Some(sid) = decl_by_start.lookup(name.start) else { continue }
+                if annotated { types.annotated.insert(sid) } else { types.unreliable.insert(sid) }
+            }
+        }
+    }
+    for i in 0..n.children.len() {
+        collect_variable_origins(file, sem, file_id, decl_by_start, n.children[i], mut types)
+    }
+}
+
+/// The type of `n` before control-flow narrowing, or `.None` when it cannot be
+/// established. The checker keeps narrowings and assignments made inside
+/// closures and `try` blocks alive after them, so a recorded expression type may
+/// be narrower than the value really is; rules that claim a check is redundant
+/// must not rely on it.
+priv fn static_type_of(
+    file: SourceFile,
+    sem: SemanticProgram,
+    file_id: u64,
+    types: StaticTypes,
+    raw: Node,
+) -> Option<u64> {
+    let n = unwrap_parens_node(raw)
+    if n.kind == .Identifier {
+        let .Some(sid) = types.symbols.lookup(n.start) else {
+            return if spelling(file.text, n) == "undefined" { .Some(TYPE_UNDEFINED) } else { .None }
+        }
+        if types.unreliable.contains(sid) { return .None }
+        if sem.files[file_id].declared_types.lookup(sid) is .Some(ty) { return .Some(ty) }
+        let flags = file.bindings.symbols[sid].flags.to_u64()
+        return if (flags & (FUNCTION | CLASS | ENUM)) != 0 { semantic_symbol_type(sem, file_id, sid) } else { .None }
+    }
+    if n.kind == .PropertyAccessExpression && n.children.len() == 2 {
+        let owner = static_type_of(file, sem, file_id, types, n.children[0])?
+        let field = semantic_field_of(sem, owner, spelling(file.text, n.children[1]))?
+        return if field.optional || field.index_signature || field.ty == TYPE_BAD { .None } else { .Some(field.ty) }
+    }
+    if n.kind == .NonNullExpression || !type_is_dependable(file, sem, file_id, types, n) { return .None }
+    semantic_type_of_node(sem, file_id, n)
+}
+
+/// Whether the recorded type of `n` holds regardless of control flow. Besides
+/// narrowed reads this excludes optional chains and overloaded or generic
+/// calls, whose result types the checker can still get wrong.
+priv fn type_is_dependable(
+    file: SourceFile,
+    sem: SemanticProgram,
+    file_id: u64,
+    types: StaticTypes,
+    n: Node,
+) -> bool {
+    if function_like(n.kind) || n.kind == .ThisKeyword { return true }
+    if n.kind == .QuestionDotToken { return false }
+    if is_narrowable_reference(n) {
+        if n.kind == .Identifier {
+            if types.symbols.lookup(n.start) is .Some(sid) {
+                if types.unreliable.contains(sid) { return false }
+            }
+        }
+        let .Some(recorded) = semantic_type_of_node(sem, file_id, n) else { return true }
+        let .Some(known) = static_type_of(file, sem, file_id, types, n) else { return true }
+        return semantic_same_type(sem, recorded, known)
+    }
+    if n.kind == .CallExpression && !is_plain_call(sem, file_id, n) { return false }
+    for i in 0..n.children.len() {
+        if n.kind == .PropertyAccessExpression && i > 0 && n.children[i].kind != .QuestionDotToken { break }
+        if !type_is_dependable(file, sem, file_id, types, n.children[i]) { return false }
+    }
+    true
+}
+
+/// Whether `call` invokes a single, non-generic signature.
+priv fn is_plain_call(sem: SemanticProgram, file_id: u64, call: Node) -> bool {
+    let .Some(callee) = call_callee(call) else { return false }
+    let .Some(ty) = semantic_type_of_node(sem, file_id, callee) else { return false }
+    let c: view Checker = sem.checker[0]
+    let id = identity_type(c, ty)
+    if id >= c.arena.len() { return false }
+    type_at(c, id).form == .Function && extra_of(c, id).generics.is_empty()
+}
+
+/// Whether `n` is `any` because the source says so: an annotation, an assertion,
+/// a declared member or signature, or a member of such a value. The checker
+/// also falls back to `any` where it cannot infer a type.
+priv fn is_declared_any(
+    file: SourceFile,
+    sem: SemanticProgram,
+    file_id: u64,
+    types: StaticTypes,
+    raw: Node,
+) -> bool {
+    let n = unwrap_parens_node(raw)
+    if n.children.is_empty() && n.kind != .Identifier { return false }
+    let c: view Checker = sem.checker[0]
+    match n.kind {
+        .Identifier => {
+            let .Some(sid) = types.symbols.lookup(n.start) else { return false }
+            types.annotated.contains(sid) && sem.files[file_id].declared_types.lookup(sid) == .Some(TYPE_ANY)
+        },
+        .AsExpression | .TypeAssertionExpression => {
+            for child in n.children { if child.kind == .AnyKeyword { return true } }
+            false
+        },
+        .NonNullExpression | .AwaitExpression => is_declared_any(file, sem, file_id, types, n.children[0]),
+        .ConditionalExpression => n.children.len() >= 5 &&
+            (is_declared_any(file, sem, file_id, types, n.children[2]) ||
+             is_declared_any(file, sem, file_id, types, n.children[4])),
+        .BinaryExpression => {
+            let op = binary_op_index(n)
+            if op + 1 >= n.children.len() { return false }
+            let right = is_declared_any(file, sem, file_id, types, n.children[op + 1])
+            if n.children[op].kind is .BarBarToken | .QuestionQuestionToken | .AmpersandAmpersandToken {
+                return right || is_declared_any(file, sem, file_id, types, n.children[0])
+            }
+            right && n.children[op].kind is .CommaToken | .EqualsToken
+        },
+        .PropertyAccessExpression | .ElementAccessExpression => {
+            if is_declared_any(file, sem, file_id, types, n.children[0]) { return true }
+            let .Some(name) = accessed_name(file.text, n) else { return false }
+            let .Some(owner) = static_type_of(file, sem, file_id, types, n.children[0]) else { return false }
+            let .Some(field) = semantic_field_of(sem, owner, name) else { return false }
+            field.ty == TYPE_ANY
+        },
+        .CallExpression => {
+            let .Some(callee) = call_callee(n) else { return false }
+            if is_declared_any(file, sem, file_id, types, callee) { return true }
+            let .Some(ty) = semantic_type_of_node(sem, file_id, callee) else { return false }
+            let id = identity_type(c, ty)
+            if id >= c.arena.len() { return false }
+            let t = type_at(c, id)
+            if t.form != .Function || !type_flag(t, TF_ANNOTATED_RETURN) { return false }
+            t.base == TYPE_ANY || promise_payload(c, t.base, true) == .Some(TYPE_ANY)
+        },
+        _ => false,
+    }
+}
+
+/// `x` or `x.y.z`, optionally rooted at `this`.
+priv fn is_narrowable_reference(n: Node) -> bool {
+    let cur: view Node = n
+    while cur.kind == .PropertyAccessExpression && cur.children.len() == 2 { cur = cur.children[0] }
+    cur.kind == .Identifier || (cur.kind == .ThisKeyword && n.kind == .PropertyAccessExpression)
+}
+
+/// Whether the checker reported an error inside `n`, which makes its type a guess.
+priv fn has_type_error(sem: SemanticProgram, file_id: u64, n: Node) -> bool {
+    for d in sem.files[file_id].diagnostics {
+        if d.span.start >= n.span.end { break }
+        if d.span.start >= n.start { return true }
+    }
+    false
+}
+
 priv fn is_handled_promise_call(text: str, n: Node) -> bool {
     let inner = unwrap_parens_node(n)
     if inner.kind != .CallExpression { return false }
     let .Some(callee) = call_callee(inner) else { return false }
-    if callee.kind != .PropertyAccessExpression || callee.children.len() < 2 { return false }
-    let prop = callee.children[callee.children.len() - 1]
-    if prop.kind != .Identifier { return false }
-    let method = spelling(text, prop)
+    let .Some(method) = accessed_name(text, callee) else { return false }
     let args = call_arguments(inner)
     if method == "catch" {
         return !args.is_empty() && !is_nullish_literal_expr(text, args[0])
@@ -151,7 +364,7 @@ priv fn check_floating_expression(
     if is_handled_promise_call(file.text, expr) { return }
     let ty = if semantic_type_of_node(sem, file_id, expr) is .Some(t) { t }
         else { semantic_type_of_node(sem, file_id, raw_expr) ?? TYPE_BAD }
-    if type_is_promise_or_thenable(sem, ty, 0) {
+    if type_is_promise(sem, ty, false, 0) {
         report_lint(
             mut ctx,
             .NoFloatingPromises,
@@ -161,82 +374,24 @@ priv fn check_floating_expression(
     }
 }
 
-priv fn leftmost_primary_kind(n: Node) -> Syntax {
-    let cur: view Node = n
-    loop {
-        match cur.kind {
-            .PropertyAccessExpression | .ElementAccessExpression | .CallExpression |
-            .TaggedTemplateExpression | .NonNullExpression | .PostfixUnaryExpression |
-            .BinaryExpression | .ConditionalExpression | .AsExpression |
-            .SatisfiesExpression | .AwaitExpression => {
-                if cur.children.is_empty() { return cur.kind }
-                cur = cur.children[0]
-            },
-            _ => return cur.kind,
-        }
-    }
-}
-
-priv fn await_removal_edits(text: str, n: Node, operand: Node, ancestors: [view Node]) -> Vec<SourceEdit> {
-    if n.start + 5 > operand.start || operand.start > text.len() || operand.span.end > text.len() {
-        return []
-    }
-    if !std.text.is_char_boundary(text, n.start) || !std.text.is_char_boundary(text, n.start + 5) {
-        return []
-    }
-    if text[n.start..n.start + 5] != "await" { return [] }
-    let bytes: [u8] = text
-    let i = n.start + 5
-    while i < operand.start {
-        if bytes[i] != ' ' && bytes[i] != '\t' { return [] }
-        i += 1
-    }
-    let leftmost = leftmost_primary_kind(operand)
-    let need_parens = false
-    if !ancestors.is_empty() {
-        let parent: view Node = ancestors[ancestors.len() - 1]
-        if parent.kind == .ExpressionStatement &&
-            leftmost is .ObjectLiteralExpression | .FunctionExpression | .ClassExpression {
-            need_parens = true
-        } else if parent.kind == .ArrowFunction && leftmost == .ObjectLiteralExpression {
-            if function_body(parent) is .Some(body) &&
-                body.start == n.start && body.span.end == n.span.end {
-                need_parens = true
-            }
-        } else if parent.kind == .PrefixUnaryExpression && operand.kind == .PrefixUnaryExpression &&
-            ((parent.operator == .Plus && (operand.operator is .Plus | .Increment)) ||
-             (parent.operator == .Minus && (operand.operator is .Minus | .Decrement))) {
-            need_parens = true
-        }
-    }
-    if need_parens {
-        return [
-            SourceEdit { start: n.start, end: operand.start, replacement: "(" },
-            SourceEdit { start: operand.span.end, end: operand.span.end, replacement: ")" },
-        ]
-    }
-    [SourceEdit { start: n.start, end: operand.start, replacement: "" }]
-}
-
 priv fn check_await_thenable_node(
     file: SourceFile,
     sem: SemanticProgram,
     file_id: u64,
+    types: StaticTypes,
     n: Node,
-    ancestors: [view Node],
     mut ctx: LintContext,
 ) {
     if n.kind != .AwaitExpression || n.children.is_empty() { return }
     let operand = n.children[0]
-    let .Some(ty) = semantic_type_of_node(sem, file_id, operand) else { return }
-    if !type_is_awaitable(sem, ty, 0) {
-        let fixes = await_removal_edits(file.text, n, operand, ancestors)
+    let .Some(ty) = static_type_of(file, sem, file_id, types, operand) else { return }
+    if !type_is_awaitable(sem, ty, 0) && !has_type_error(sem, file_id, operand) {
+        // No autofix: even a redundant `await` defers the code after it.
         report_lint(
             mut ctx,
             .AwaitThenable,
             Span { start: n.start, end: n.span.end },
             "Unexpected 'await' of a non-Promise (non-\"Thenable\") value.",
-            move fixes,
         )
     }
 }
@@ -277,7 +432,9 @@ priv fn classify_truthiness(sem: SemanticProgram, ty: u64, depth: u64 = 0) -> Li
         id == TYPE_BOOLEAN || id == TYPE_NUMBER || id == TYPE_STRING || id == TYPE_BIGINT {
         return .Unknown
     }
-    if id == TYPE_NEVER || id == TYPE_VOID || id == TYPE_UNDEFINED || id == TYPE_NULL {
+    // `never` marks unreachable code or a failed inference, not a falsy value.
+    if id == TYPE_NEVER { return .Unknown }
+    if id == TYPE_VOID || id == TYPE_UNDEFINED || id == TYPE_NULL {
         return .AlwaysFalsy
     }
     if id == TYPE_SYMBOL || id == TYPE_OBJECT { return .AlwaysTruthy }
@@ -324,13 +481,13 @@ priv fn classify_nullishness(sem: SemanticProgram, ty: u64, depth: u64 = 0) -> L
     if depth > 12 || ty == TYPE_BAD || sem.checker.is_empty() { return .MaybeNullish }
     let c: view Checker = sem.checker[0]
     let id = identity_type(c, ty)
-    if id >= c.arena.len() || id == TYPE_BAD || id == TYPE_ANY || id == TYPE_UNKNOWN {
+    if id >= c.arena.len() || id == TYPE_BAD || id == TYPE_ANY || id == TYPE_UNKNOWN || id == TYPE_NEVER {
         return .MaybeNullish
     }
     if id == TYPE_NULL || id == TYPE_UNDEFINED || id == TYPE_VOID {
         return .AlwaysNullish
     }
-    if id == TYPE_NEVER || (id >= TYPE_BOOLEAN && id <= TYPE_OBJECT) {
+    if id >= TYPE_BOOLEAN && id <= TYPE_OBJECT {
         return .NeverNullish
     }
     let t = type_at(c, id)
@@ -382,8 +539,10 @@ priv fn is_index_access_expr(n: Node) -> bool {
 }
 
 priv fn check_truthy_condition(
+    file: SourceFile,
     sem: SemanticProgram,
     file_id: u64,
+    types: StaticTypes,
     cond: Node,
     allow_true_literal: bool,
     mut ctx: LintContext,
@@ -391,7 +550,8 @@ priv fn check_truthy_condition(
     let inner = unwrap_parens_node(cond)
     if allow_true_literal && inner.kind == .TrueKeyword { return }
     if is_index_access_expr(inner) { return }
-    let .Some(ty) = semantic_type_of_node(sem, file_id, cond) else { return }
+    let .Some(ty) = static_type_of(file, sem, file_id, types, cond) else { return }
+    if has_type_error(sem, file_id, cond) { return }
     let span = Span { start: cond.start, end: cond.span.end }
     match classify_truthiness(sem, ty, 0) {
         .AlwaysTruthy => report_lint(
@@ -466,23 +626,24 @@ priv fn check_unnecessary_condition_node(
     file: SourceFile,
     sem: SemanticProgram,
     file_id: u64,
+    types: StaticTypes,
     n: Node,
     mut ctx: LintContext,
 ) {
     match n.kind {
         .IfStatement => {
             if !n.children.is_empty() {
-                check_truthy_condition(sem, file_id, n.children[0], false, mut ctx)
+                check_truthy_condition(file, sem, file_id, types, n.children[0], false, mut ctx)
             }
         },
         .WhileStatement => {
             if !n.children.is_empty() {
-                check_truthy_condition(sem, file_id, n.children[0], true, mut ctx)
+                check_truthy_condition(file, sem, file_id, types, n.children[0], true, mut ctx)
             }
         },
         .DoStatement => {
             if n.children.len() >= 2 {
-                check_truthy_condition(sem, file_id, n.children[1], true, mut ctx)
+                check_truthy_condition(file, sem, file_id, types, n.children[1], true, mut ctx)
             }
         },
         .ForStatement => {
@@ -491,7 +652,7 @@ priv fn check_unnecessary_condition_node(
                     for i in 0..(n.children.len() - 1) {
                         let ch = n.children[i]
                         if ch.start > s1 && ch.span.end <= s2 {
-                            check_truthy_condition(sem, file_id, ch, true, mut ctx)
+                            check_truthy_condition(file, sem, file_id, types, ch, true, mut ctx)
                             break
                         }
                     }
@@ -500,7 +661,7 @@ priv fn check_unnecessary_condition_node(
         },
         .ConditionalExpression => {
             if !n.children.is_empty() {
-                check_truthy_condition(sem, file_id, n.children[0], false, mut ctx)
+                check_truthy_condition(file, sem, file_id, types, n.children[0], false, mut ctx)
             }
         },
         .BinaryExpression => {
@@ -508,8 +669,8 @@ priv fn check_unnecessary_condition_node(
                 let op_idx = binary_op_index(n)
                 if op_idx < n.children.len() && n.children[op_idx].kind == .QuestionQuestionToken {
                     let lhs = n.children[0]
-                    if !is_index_access_expr(lhs) {
-                        if semantic_type_of_node(sem, file_id, lhs) is .Some(ty) {
+                    if !is_index_access_expr(lhs) && !has_type_error(sem, file_id, lhs) {
+                        if static_type_of(file, sem, file_id, types, lhs) is .Some(ty) {
                             let span = Span { start: lhs.start, end: lhs.span.end }
                             match classify_nullishness(sem, ty, 0) {
                                 .NeverNullish => report_lint(
@@ -534,8 +695,8 @@ priv fn check_unnecessary_condition_node(
         .PropertyAccessExpression | .ElementAccessExpression | .CallExpression => {
             if n.children.len() >= 2 && n.children[1].kind == .QuestionDotToken {
                 let base = n.children[0]
-                if !is_index_access_expr(base) {
-                    if semantic_type_of_node(sem, file_id, base) is .Some(ty) {
+                if !is_index_access_expr(base) && !has_type_error(sem, file_id, base) {
+                    if static_type_of(file, sem, file_id, types, base) is .Some(ty) {
                         if classify_nullishness(sem, ty, 0) == .NeverNullish {
                             let qdot = n.children[1]
                             report_lint(
@@ -629,11 +790,19 @@ priv fn resolve_function_return_info(
     FunctionReturnInfo { check: true, async_fn }
 }
 
-priv fn expr_is_unsafe_any_return(sem: SemanticProgram, file_id: u64, expr: Node, async_fn: bool) -> bool {
-    if sem.checker.is_empty() { return false }
+priv fn expr_is_unsafe_any_return(
+    file: SourceFile,
+    sem: SemanticProgram,
+    file_id: u64,
+    types: StaticTypes,
+    expr: Node,
+    async_fn: bool,
+) -> bool {
+    if sem.checker.is_empty() || !is_declared_any(file, sem, file_id, types, expr) { return false }
     let .Some(ty) = semantic_type_of_node(sem, file_id, expr) else { return false }
     let c: view Checker = sem.checker[0]
     let id = identity_type(c, ty)
+    if has_type_error(sem, file_id, expr) { return false }
     if id == TYPE_ANY { return true }
     if async_fn {
         if promise_payload(c, id, true) is .Some(inner) {
@@ -661,7 +830,7 @@ priv fn any_type_rule_enabled(options: LintOptions) -> bool {
     lint_rule_severity(options, .NoUnsafeReturn) != .Off
 }
 
-priv fn run_type_aware_rules(file: SourceFile, sem: SemanticProgram, file_id: u64, mut ctx: LintContext) {
+priv fn run_type_aware_rules(file: SourceFile, sem: SemanticProgram, file_id: u64, types: StaticTypes, mut ctx: LintContext) {
     if file_id >= sem.files.len() || sem.checker.is_empty() { return }
     let want_floating = lint_rule_severity(ctx.options, .NoFloatingPromises) != .Off
     let want_await = lint_rule_severity(ctx.options, .AwaitThenable) != .Off
@@ -670,7 +839,7 @@ priv fn run_type_aware_rules(file: SourceFile, sem: SemanticProgram, file_id: u6
     if !want_floating && !want_await && !want_unnecessary && !want_unsafe_return { return }
     let decl_by_start = if want_unsafe_return { build_decl_symbol_map(file.bindings) } else { Map.new<u64, u64>() }
     let fn_stack: Vec<FunctionReturnInfo> = []
-    walk_ast_events(file.tree.root) { phase, n, ancestors =>
+    walk_ast_events(file.tree.root) { phase, n, _ =>
         if phase == .Leave {
             if want_unsafe_return && is_function_body_owner(n.kind) && !fn_stack.is_empty() {
                 let _ = fn_stack.pop() ?? FunctionReturnInfo {}
@@ -682,7 +851,7 @@ priv fn run_type_aware_rules(file: SourceFile, sem: SemanticProgram, file_id: u6
             fn_stack.push(info)
             if info.check && n.kind == .ArrowFunction {
                 if function_body(n) is .Some(body) && body.kind != .Block {
-                    if expr_is_unsafe_any_return(sem, file_id, body, info.async_fn) {
+                    if expr_is_unsafe_any_return(file, sem, file_id, types, body, info.async_fn) {
                         report_lint(
                             mut ctx,
                             .NoUnsafeReturn,
@@ -695,7 +864,7 @@ priv fn run_type_aware_rules(file: SourceFile, sem: SemanticProgram, file_id: u6
         }
         if want_unsafe_return && n.kind == .ReturnStatement && !n.children.is_empty() && !fn_stack.is_empty() {
             let top = fn_stack[fn_stack.len() - 1]
-            if top.check && expr_is_unsafe_any_return(sem, file_id, n.children[0], top.async_fn) {
+            if top.check && expr_is_unsafe_any_return(file, sem, file_id, types, n.children[0], top.async_fn) {
                 report_lint(
                     mut ctx,
                     .NoUnsafeReturn,
@@ -708,11 +877,28 @@ priv fn run_type_aware_rules(file: SourceFile, sem: SemanticProgram, file_id: u6
             check_floating_expression(file, sem, file_id, n.children[0], mut ctx)
         }
         if want_await && n.kind == .AwaitExpression {
-            check_await_thenable_node(file, sem, file_id, n, ancestors, mut ctx)
+            check_await_thenable_node(file, sem, file_id, types, n, mut ctx)
         }
         if want_unnecessary {
-            check_unnecessary_condition_node(file, sem, file_id, n, mut ctx)
+            check_unnecessary_condition_node(file, sem, file_id, types, n, mut ctx)
         }
         .Continue
     }
+}
+
+/// The single primitive type every value of `n` has, for example `TYPE_STRING`.
+priv fn static_primitive_of(sem: SemanticProgram, ty: u64, depth: u64 = 0) -> Option<u64> {
+    if depth > 12 || sem.checker.is_empty() { return .None }
+    let c: view Checker = sem.checker[0]
+    let id = identity_type(c, ty)
+    if id >= TYPE_BOOLEAN && id <= TYPE_SYMBOL { return .Some(id) }
+    if id <= TYPE_OBJECT || id >= c.arena.len() { return .None }
+    let t = type_at(c, id)
+    if t.form == .Literal { return static_primitive_of(sem, t.base, depth + 1) }
+    if t.form != .Union || t.parts.is_empty() { return .None }
+    let kind = static_primitive_of(sem, t.parts[0], depth + 1)?
+    for part in t.parts {
+        if static_primitive_of(sem, part, depth + 1) != .Some(kind) { return .None }
+    }
+    .Some(kind)
 }

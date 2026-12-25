@@ -63,13 +63,16 @@ priv fn debugger_removal_edit(text: str, comments: [Span], n: Node, parent_kind:
     let next = next_code_byte(text, comments, n.span.end)
     let prev_terminates = match prev {
         .None => true,
-        .Some(b) => b == ';' || b == '{' || b == '}',
+        // `}` may end an object literal or function expression, so it is not a terminator.
+        .Some(b) => b == ';' || b == '{',
     }
     let next_continues = match next {
-        .Some(b) => b == '(' || b == '[' || b == '`' || b == '+' || b == '-' || b == '/',
+        .Some(b) => b == '(' || b == '[' || b == '`' || b == '+' || b == '-' || b == '/' || b == '<' || b == '.',
         .None => false,
     }
-    if !prev_terminates && next_continues {
+    // Without the statement before it, a string expression could become a directive.
+    let next_is_string = next == .Some('"') || next == .Some(39)
+    if (!prev_terminates && next_continues) || next_is_string {
         return SourceEdit { start: n.start, end: n.span.end, replacement: ";" }
     }
     let bytes: [u8] = text
@@ -86,7 +89,46 @@ priv fn debugger_removal_edit(text: str, comments: [Span], n: Node, parent_kind:
     SourceEdit { start: n.start, end: n.span.end, replacement: "" }
 }
 
-priv fn check_eqeqeq_node(n: Node, mut ctx: LintContext) {
+priv fn operand_primitive(
+    file: SourceFile,
+    sem: SemanticProgram,
+    file_id: u64,
+    types: StaticTypes,
+    n: Node,
+) -> Option<u64> {
+    if n.kind == .TypeOfExpression { return .Some(TYPE_STRING) }
+    static_primitive_of(sem, static_type_of(file, sem, file_id, types, n)?)
+}
+
+/// Whether `==` and `===` always agree: both operands have the same primitive type.
+priv fn strict_equality_is_equivalent(
+    file: SourceFile,
+    sem: SemanticProgram,
+    file_id: u64,
+    types: StaticTypes,
+    lhs: Node,
+    rhs: Node,
+) -> bool {
+    if file_id >= sem.files.len() || has_type_error(sem, file_id, lhs) || has_type_error(sem, file_id, rhs) { return false }
+    let .Some(left) = operand_primitive(file, sem, file_id, types, lhs) else { return false }
+    if operand_primitive(file, sem, file_id, types, rhs) != .Some(left) { return false }
+    // Without strictNullChecks both sides may be nullish, where `==` and `===` differ.
+    strict_nulls_enabled(sem) || is_never_nullish_operand(lhs) || is_never_nullish_operand(rhs)
+}
+
+priv fn is_never_nullish_operand(n: Node) -> bool {
+    n.kind is .TypeOfExpression | .StringLiteral | .NoSubstitutionTemplateLiteral | .TemplateExpression |
+        .NumericLiteral | .BigIntLiteral | .TrueKeyword | .FalseKeyword
+}
+
+priv fn check_eqeqeq_node(
+    file: SourceFile,
+    sem: SemanticProgram,
+    file_id: u64,
+    types: StaticTypes,
+    n: Node,
+    mut ctx: LintContext,
+) {
     if n.kind != .BinaryExpression || n.children.len() < 3 { return }
     let op_idx = binary_op_index(n)
     if op_idx + 1 >= n.children.len() { return }
@@ -97,23 +139,11 @@ priv fn check_eqeqeq_node(n: Node, mut ctx: LintContext) {
     // Smart mode: allow idiomatic `x == null` / `x != null` nullish checks.
     if lhs.kind == .NullKeyword || rhs.kind == .NullKeyword { return }
     let span = Span { start: op.start, end: op.span.end }
-    if op.kind == .EqualsEqualsToken {
-        report_lint(
-            mut ctx,
-            .Eqeqeq,
-            span,
-            "Expected '===' and instead saw '=='.",
-            [SourceEdit { start: op.start, end: op.span.end, replacement: "===" }],
-        )
-    } else {
-        report_lint(
-            mut ctx,
-            .Eqeqeq,
-            span,
-            "Expected '!==' and instead saw '!='.",
-            [SourceEdit { start: op.start, end: op.span.end, replacement: "!==" }],
-        )
-    }
+    let (strict, loose) = if op.kind == .EqualsEqualsToken { ("===", "==") } else { ("!==", "!=") }
+    let fixes: Vec<SourceEdit> = if strict_equality_is_equivalent(file, sem, file_id, types, lhs, rhs) {
+        [SourceEdit { start: op.start, end: op.span.end, replacement: strict.clone() }]
+    } else { [] }
+    report_lint(mut ctx, .Eqeqeq, span, "Expected '$strict' and instead saw '$loose'.", move fixes)
 }
 
 priv fn collect_ambient_decl_starts(n: Node, in_ambient: bool, mut out: Set<u64>) {
@@ -208,6 +238,52 @@ priv fn collect_local_reexport_symbols(text: str, root: Node, b: Bindings, mut e
     }
 }
 
+/// Name offsets of parameters `no-unused-vars` must not report: those without a
+/// body to use them, setter parameters, and those before a parameter that is used.
+priv fn collect_required_params(root: Node, b: Bindings, used: Set<u64>, param_props: Set<u64>) -> Set<u64> {
+    let used_starts: Set<u64> = Set.new()
+    for id in 1..b.symbols.len() {
+        if !used.contains(id) { continue }
+        for site in declarations(b, b.symbols[id]) { used_starts.insert(site.name.start.to_u64()) }
+    }
+    let out: Set<u64> = Set.new()
+    walk_ast(root) { n, _ =>
+        if !function_like(n.kind) { return .Continue }
+        let all = n.kind == .SetAccessor || function_body(n).is_none()
+        let needed = all
+        for i in 0..n.children.len() {
+            let param: view Node = n.children[n.children.len() - 1 - i]
+            if param.kind != .Parameter { continue }
+            let .Some(name) = node_name(param) else { continue }
+            let idents: Vec<Span> = []
+            collect_pattern_ident_spans(name, mut idents)
+            // Destructured names are only positional when the whole parameter is unneeded.
+            if all || (needed && name.kind == .Identifier) {
+                for id in idents { out.insert(id.start) }
+            }
+            for id in idents {
+                if used_starts.contains(id.start) || param_props.contains(id.start) { needed = true }
+            }
+        }
+        .Continue
+    }
+    move out
+}
+
+/// Names the classic JSX runtime reads implicitly, if `file` contains JSX.
+priv fn implicit_jsx_names(file: SourceFile, options: LintOptions) -> Vec<str> {
+    let has_jsx = false
+    walk_ast(file.tree.root) { n, _ =>
+        if n.kind is .JsxElement | .JsxSelfClosingElement | .JsxFragment { has_jsx = true }
+        if has_jsx { .Stop } else { .Continue }
+    }
+    if !has_jsx { return [] }
+    let jsx = options.jsx.clone()
+    apply_jsx_pragmas(file.text, file.tree.comments, mut jsx)
+    if automatic_jsx(jsx.mode) { return [] }
+    [jsx.factory.split(".")[0].clone(), jsx.fragment.split(".")[0].clone()]
+}
+
 priv fn check_no_unused_vars(file: SourceFile, mut ctx: LintContext) {
     let b = file.bindings
     if b.scopes.is_empty() || b.scopes[0].ambient || declaration_file(file.path) { return }
@@ -220,6 +296,8 @@ priv fn check_no_unused_vars(file: SourceFile, mut ctx: LintContext) {
     if file.text.contains("constructor") {
         collect_param_properties(file.tree.root, mut param_props)
     }
+    let required_params = collect_required_params(file.tree.root, b, used, param_props)
+    let jsx_names = implicit_jsx_names(file, ctx.options)
     for id in 1..b.symbols.len() {
         if used.contains(id) || exempt.contains(id) { continue }
         let sym = b.symbols[id]
@@ -229,10 +307,9 @@ priv fn check_no_unused_vars(file: SourceFile, mut ctx: LintContext) {
         if decls.is_empty() { continue }
         let first = decls[0]
         let name_start = first.name.start.to_u64()
-        if ambient_decls.contains(name_start) { continue }
+        if ambient_decls.contains(name_start) || required_params.contains(name_start) || jsx_names.contains(sym.name) { continue }
         if first.kind == .Parameter {
             if sym.name == "this" || param_props.contains(name_start) { continue }
-            if is_ambient_or_signature_param(file.tree.root, first.span.start.to_u64()) { continue }
             report_lint(
                 mut ctx,
                 .NoUnusedVars,
@@ -363,6 +440,15 @@ priv fn check_prefer_const_list(
         let .Some(sid) = decl_by_start.lookup(id.start) else { return }
         if reassigned.contains(sid) { return }
     }
+    let exported = parent_kind == .VariableStatement && has_modifier(ancestors[ancestors.len() - 1], .ExportKeyword)
+    let container = if ancestors.len() >= 2 { ancestors[ancestors.len() - 2].kind } else { parent_kind }
+    // `namespace N { export let x }` can be assigned as `N.x` from anywhere.
+    if exported && container == .ModuleBlock { return }
+    // Another script may assign a script's top-level variable, so do not rewrite it.
+    let shared_global = container == .SourceFile && !file.bindings.module_file && !is_for_in_of
+    let fixes: Vec<SourceEdit> = if shared_global { [] } else {
+        [SourceEdit { start: n.start, end: n.start + 3, replacement: "const" }]
+    }
     let span = Span { start: n.start, end: n.start + 3 }
     let message = if bound.len() == 1 &&
         bound[0].end <= file.text.len() &&
@@ -378,11 +464,11 @@ priv fn check_prefer_const_list(
         .PreferConst,
         span,
         move message,
-        [SourceEdit { start: n.start, end: n.start + 3, replacement: "const" }],
+        move fixes,
     )
 }
 
-priv fn run_syntax_and_binder_rules(file: SourceFile, mut ctx: LintContext) {
+priv fn run_syntax_and_binder_rules(file: SourceFile, sem: SemanticProgram, file_id: u64, types: StaticTypes, mut ctx: LintContext) {
     let want_eqeqeq = lint_rule_severity(ctx.options, .Eqeqeq) != .Off
     let want_debugger = lint_rule_severity(ctx.options, .NoDebugger) != .Off
     let want_unused = lint_rule_severity(ctx.options, .NoUnusedVars) != .Off
@@ -406,7 +492,7 @@ priv fn run_syntax_and_binder_rules(file: SourceFile, mut ctx: LintContext) {
                     [move fix],
                 )
             } else if want_eqeqeq && n.kind == .BinaryExpression {
-                check_eqeqeq_node(n, mut ctx)
+                check_eqeqeq_node(file, sem, file_id, types, n, mut ctx)
             } else if want_prefer_const && n.kind == .VariableDeclarationList {
                 check_prefer_const_list(file, n, ancestors, decl_by_start, reassigned, mut ctx)
             }

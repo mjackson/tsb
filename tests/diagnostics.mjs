@@ -2,7 +2,7 @@
 // and relatedInformation chains against the pinned TypeScript 7.1.2 oracle.
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { lstatSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import test from 'node:test'
@@ -346,11 +346,12 @@ test('CLI tsb lint --rule overrides, warning-only exit 0, and --fix rewrite', ()
       '',
     ].join('\n'))
     const fixRes = spawnSync(tsb, ['lint', '--fix', '-p', 'tsconfig.json', '--format', 'json'], { encoding: 'utf8', cwd: dir })
-    assert.equal(fixRes.status, 0, fixRes.stderr + fixRes.stdout)
-    assert.deepEqual(JSON.parse(fixRes.stdout), [])
+    assert.equal(fixRes.status, 2, fixRes.stderr + fixRes.stdout)
+    // Fixed findings disappear; the redundant await is reported but never rewritten.
+    assert.deepEqual(JSON.parse(fixRes.stdout).map(d => d.rule), ['await-thenable'])
     const updated = readFileSync(join(dir, 'fixme.ts'), 'utf8')
     assert.ok(!updated.includes('debugger'))
-    assert.ok(updated.includes('const v = a;'))
+    assert.ok(updated.includes('const v = await a;'))
     assert.ok(updated.includes('return v === b;'))
   } finally {
     rmSync(dir, { recursive: true, force: true })
@@ -365,4 +366,36 @@ test('CLI tsb lint --rule overrides, warning-only exit 0, and --fix rewrite', ()
   assert.equal(boolRes.status, 2)
   const jsxItems = JSON.parse(boolRes.stdout)
   assert.ok(jsxItems.some(d => d.rule === 'prefer-const'))
+})
+
+test('CLI tsb lint rejects syntax errors, writes through symlinks, and honors the JSX runtime', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'tsb-lint-safe-'))
+  const lint = (...args) => spawnSync(tsb, ['lint', ...args], { encoding: 'utf8', cwd: dir })
+  try {
+    // A file that does not parse fails the run and --fix leaves it alone
+    const broken = 'debugger;\nfunction ( {\n'
+    writeFileSync(join(dir, 'broken.ts'), broken)
+    const brokenRes = lint('--fix', '--format', 'json', 'broken.ts')
+    assert.equal(brokenRes.status, 2)
+    assert.ok(JSON.parse(brokenRes.stdout).every(d => d.rule === 'syntax-error'))
+    assert.equal(readFileSync(join(dir, 'broken.ts'), 'utf8'), broken)
+
+    // --fix updates a symlink's target and keeps the link
+    writeFileSync(join(dir, 'target.ts'), 'debugger;\nexport const ok = 1;\n')
+    symlinkSync('target.ts', join(dir, 'link.ts'))
+    assert.equal(lint('--fix', 'link.ts').status, 0)
+    assert.ok(lstatSync(join(dir, 'link.ts')).isSymbolicLink())
+    assert.equal(readFileSync(join(dir, 'target.ts'), 'utf8'), 'export const ok = 1;\n')
+
+    // The classic runtime reads React; the automatic runtime does not
+    writeFileSync(join(dir, 'react.ts'), 'export default {} as any;\n')
+    writeFileSync(join(dir, 'view.tsx'), "import React from './react';\nexport const v = <div />;\n")
+    for (const [jsx, count] of [['react', 0], ['react-jsx', 1]]) {
+      writeFileSync(join(dir, 'tsconfig.json'), JSON.stringify({ compilerOptions: { jsx, noEmit: true }, files: ['view.tsx'] }))
+      const res = lint('--project=tsconfig.json', '--format', 'json')
+      assert.equal(JSON.parse(res.stdout).filter(d => d.rule === 'no-unused-vars').length, count, jsx)
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
 })
