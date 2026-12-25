@@ -675,6 +675,59 @@ test('an option set to null is not set, and unsets an inherited one', t => {
   sameErrors(p, [], /TS5102: Option 'outFile'/)
 })
 
+test('inputs and type packages that cannot be used are reported and left out, as in tsc', t => {
+  const type = (name, text = 'declare const value: number;') => ({[`node_modules/@types/${name}/index.d.ts`]: text})
+  const cases = [
+    [/TS6504/, {files:['a.js','c.mjs','app.ts']}, {'a.js':'1', 'c.mjs':'1'}],
+    [/TS6504/, {files:['a.js']}, {'a.js':'1'}],
+    [/TS6054.*'\.mts', '\.d\.mts'\./, {files:['app.ts','a.txt','a.txt','k.d.css']}, {'a.txt':'', 'k.d.css':''}],
+    [/TS6054.*'\.mjs'\./, {compilerOptions:{allowJs:true, outDir:'out', resolveJsonModule:false}, files:['app.ts','a.txt','j.json']}, {'a.txt':'', 'j.json':'{}'}],
+    [/TS6231/, {files:['app','app.ts','none']}, {}],
+    [/TS6053/, {files:['app.ts','none.ts','none.js','none.txt']}, {}],
+    [/TS2688[^]*Entry point of type library '@a\/b'/, {compilerOptions:{types:['none','@a/b','','./local','../up']}}, {'local.d.ts':'declare const value: number;'}],
+    [/TS2688[^]*Entry point for implicit type library 'empty'/, {compilerOptions:{types:['*']}}, {'node_modules/@types/empty/x.txt':''}],
+    [/TS2688[^]*TS5053/, {compilerOptions:{types:['none'], sourceMap:true, inlineSourceMap:true}}, {}],
+    // Errors in files, without one about the project.
+    [/^app\.ts\(1,14\): error TS2322.*\n$/, {compilerOptions:{types:['*']}}, type('p')],
+    [/^app\.ts\(1,14\): error TS2322.*\n$/, {compilerOptions:{types:['z','*'], typeRoots:['tr','none']}}, {'tr/z/index.d.ts':'declare const value: Z;', 'tr/p/index.d.ts':'type Z = number;'}],
+    [/TS2304/, {compilerOptions:{types:['*']}}, {...type('p','export {}'), ...type('.hidden'), ...type('old'), 'node_modules/@types/old/package.json':{typings:null}}],
+  ]
+  for (const [pattern, config, files] of cases) {
+    const p = project(t, {
+      ...files,
+      'tsconfig.json': {files:['app.ts'], ...config, compilerOptions:{lib:['es5'], ...config.compilerOptions}},
+      'app.ts': 'export const answer: string = value;',
+    })
+    sameErrors(p, [], pattern)
+  }
+})
+
+test('path directives accept the same files as tsc', t => {
+  const p = project(t, {
+    'tsconfig.json': {compilerOptions:{lib:['es5']}, files:['app.ts']},
+    'a.js':'1', 'a.txt':'', 'c.d.ts':'declare const value: number;',
+    'app.ts': ['c', 'a.js', './a.txt', 'none', './none.ts', '\\\\net\\x.ts', 'app'].map(path => `/// <reference path="${path}" />\n`).join('') + 'const answer: string = value;'
+  })
+  sameErrors(p, [], /TS6504[^]*TS6054[^]*TS6231[^]*TS6053[^]*TS5116[^]*TS1006[^]*TS2322/)
+})
+
+test('a wildcard in types follows installed packages in incremental and watch builds', {timeout:45000}, async t => {
+  const p = project(t, {
+    'tsconfig.json': {compilerOptions:{lib:['es5'], types:['*'], incremental:true}, files:['app.ts']},
+    'app.ts': 'export const answer = value;'
+  })
+  const file = 'node_modules/@types/late/index.d.ts'
+  assert.match(p.run(tsb,['-p','.'],2).stderr, /TS2304/)
+  p.write(file,'declare const value: number;')
+  p.run(tsb,['-p','.'])
+  rmSync(join(p.cwd,'node_modules/@types/late'),{recursive:true})
+  await withWatcher(p,['-p','.', '--watch'],async next => {
+    assert.match(await next(2),/TS2304/)
+    p.write(file,'declare const value: number;')
+    await next(0)
+  })
+})
+
 test('noLib omits builtins and reports missing global types', t => {
   const p = project(t, {
     'tsconfig.json':{compilerOptions:{noEmit:true, noLib:true, strict:true}, files:['app.ts']},
