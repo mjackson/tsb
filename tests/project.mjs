@@ -3059,3 +3059,14 @@ test('legacy decorators run for instance members before static members', t => {
   })
   assertSameRun(p, cases, { experimentalDecorators: true })
 })
+
+test('a namespace exports the class that its decorators return', t => {
+  const p = project(t, {})
+  assertSameRun(p, {
+    classes: `function d(t: any): any { return class Replaced extends t { extra = 1 } }
+      namespace O { @d export class C { static s: number = 1 } export const inside = C.name; export class Plain { static s: number = 2 } }
+      export namespace P { export namespace Q { @d export class D {} } }
+      const made: any = O.C;
+      console.log(made.name, new made().extra, made.s, O.inside, O.Plain.s, P.Q.D.name);`
+  }, { experimentalDecorators: true, useDefineForClassFields: false })
+})
