@@ -2592,6 +2592,11 @@ function noInit() { try { for (using s of [r("t"), r("u")]) throw new Error("x" 
 function closures() { const fs: (() => string)[] = []; for (using s of [r("v"), r("w")]) fs.push(() => s.n); log.push(fs.map(f => f()).join()) }
 function* gen() { for (using g of [r("g1"), r("g2")]) yield g.n }
 async function a() { for (await using x of [ar("x"), ar("y")]) if (x.n === "x") continue; else log.push(x.n); for (await using z = ar("z"); ;) break }
+function values(value_1: any) { for (using x of value_1) log.push(x.n) }
+function outer() { const value_1 = "V"; for (using x of [r("n1")]) log.push(value_1 + x.n) }
+function env(env_1: any) { for (using x = r("n2"); ;) { log.push(env_1 + x.n); break } }
+function block(env_1: any, e_1: any) { using x = r("n3"); log.push(env_1 + e_1 + x.n) }
+values([r("n0")]); outer(); env("E"); block("E", "F");
 nest(true); nest(false); noInit(); closures(); for (const g of gen()) { log.push(g); break } await a();
 console.log(log.join(" "));
 `,
