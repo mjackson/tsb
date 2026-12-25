@@ -1758,6 +1758,17 @@ const sum: number = team + installed + styles;`
   })
   assert.deepEqual(projectInputs(roots, tsb), projectInputs(roots, tsc))
   roots.run(tsb, ['-p', '.'], 0)
+
+  // A missing type root is skipped, even when `../x` leads back out of it.
+  const missing = project(t, {
+    'tsconfig.json': {compilerOptions: {target: 'es2015', lib: ['es5'], noEmit: true, typeRoots: ['types'], types: []},
+      files: ['src/sub/a.ts']},
+    'x.d.ts': 'declare const outer: number;',
+    'src/x.d.ts': 'declare const inner: number;',
+    'src/sub/a.ts': '/// <reference types="../x" />\nconst n: number = inner;'
+  })
+  assert.deepEqual(projectInputs(missing, tsb), projectInputs(missing, tsc))
+  missing.run(tsb, ['-p', '.'], 0)
 })
 
 test('libReplacement resolves @typescript/lib-* overrides only when enabled matching tsgo', t => {
