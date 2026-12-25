@@ -30,7 +30,8 @@ priv struct ModuleLinks {
     // Namespace and import-equals aliases keep their own symbol. Their edges
     // lead to an `export =` target and only carry type-only declarations.
     module_edges: Map<u64,AliasTarget> = Map.new()
-    // The symbols named by `import X = a.b.c`.
+    // The symbols that `import X = a.b.c` and the imports and exports of
+    // ambient modules lead to. They only tell which meanings an alias has.
     entities: Map<u64,u64> = Map.new()
     namespaces: Map<u64,u64> = Map.new()
     ambient_namespaces: Map<u64,u64> = Map.new()
@@ -243,6 +244,11 @@ priv fn alias_name(file: SourceFile, state: FileState, key: Node) -> u64 {
     let b = file.bindings
     let name = spelling(file.text, key)
     let local = find_name(b, b.scopes[0].locals, name)
+    if local == 0 {
+        // `export import X = N.Y` declares no separate local symbol.
+        let exported = find_name(b, scope_exports(b, b.scopes[0]), name)
+        if exported != 0 && b.symbols[exported].first[0].kind == .ImportEqualsDeclaration { local = exported }
+    }
     state.ids[local].to_u64()
 }
 
@@ -509,6 +515,7 @@ priv fn alias_has_value(decls: [DeclarationInfo], links: ModuleLinks, alias: u64
     true
 }
 
+// Every `import x = ...` of a file, including those inside namespaces.
 priv fn collect_import_equals(n: Node, mut found: Vec<Node>) {
     for child in n.children {
         if child.kind is .ModuleDeclaration | .ModuleBlock { collect_import_equals(child, mut found) }
@@ -516,77 +523,213 @@ priv fn collect_import_equals(n: Node, mut found: Vec<Node>) {
     }
 }
 
-// The symbol named by `a.b.c`, or 0 when a part of it is not known.
-priv fn entity_symbol(c: Checker, text: str, symbols: SourceSymbols, aliases: Map<u64,AliasTarget>, links: ModuleLinks,
-    modules: Map<u64,u64>, name: Node) -> u64 {
-    if name.kind == .Identifier { return lookup_position(symbols, name.start) ?? 0 }
-    if name.kind != .QualifiedName { return 0 }
-    let owner = entity_symbol(c, text, symbols, aliases, links, modules, name.children[0])
-    let visited: Set<u64> = Set.new()
-    while owner != 0 && visited.insert(owner) {
-        owner = alias_symbol(c.declarations, aliases, owner, NAMESPACE_MEANING)
-        let edge = links.module_edges.lookup(owner) ?? AliasTarget { symbol: 0 }
-        let module = if edge.symbol == 0 { modules.lookup(owner) ?? 0 } else { 0 }
-        let space = lookup_namespace_type(c, owner) ?? value_at(c, owner) ?? module
-        if space != 0 {
-            let members = module_members_view(c, space) ?? { return 0 }
-            return members.lookup(spelling(text, name.children[1])) ?? 0
-        }
-        owner = links.entities.lookup(owner) ?? edge.symbol
-    }
-    0
+@derive(Copy)
+priv enum AliasRoot {
+    Symbol(u64)
+    Namespace(u64)
+    File(u64)
 }
 
-// Resolve every `import X = a.b.c`. A path can start at another such alias,
-// so repeat until nothing new resolves.
-priv fn link_entities(c: Checker, program: Program, states: [FileState], aliases: Map<u64,AliasTarget>, mut links: ModuleLinks) {
-    let pending: Vec<(u64, Node)> = []
-    let modules: Map<u64,u64> = Map.new()
-    for i in 0..program.files.len() {
-        if program.files[i].library { continue }
-        let found: Vec<Node> = []
-        collect_import_equals(program.files[i].tree.root, mut found)
-        for n in move found {
-            let target = n.children[name_index(n) + 1]
-            if target.kind != .ExternalModuleReference {
-                pending.push((i, move n))
+// An alias and the names to follow from a root to reach what it stands for.
+priv struct AliasPath {
+    alias: u64
+    root: AliasRoot
+    names: Vec<str> = []
+}
+
+// The member of a namespace or module. When the answer depends on an alias
+// that has no target yet, `blocked` is set to that alias.
+priv fn path_member(c: Checker, tables: Vec<ModuleTable>, aliases: Map<u64,AliasTarget>, links: ModuleLinks,
+    root: AliasRoot, name: str, mut blocked: u64) -> u64 {
+    let current = root
+    let visited: Set<u64> = Set.new()
+    loop {
+        let assigned: u64 = match current {
+            .Symbol(symbol) => {
+                if symbol == 0 || !visited.insert(symbol) { return 0 }
+                let owner = alias_symbol(c.declarations, aliases, symbol, NAMESPACE_MEANING)
+                let space = lookup_namespace_type(c, owner) ?? value_at(c, owner) ?? 0
+                let edge = links.module_edges.lookup(owner) ?? AliasTarget { symbol: 0 }
+                if space != 0 { current = .Namespace(space) }
+                else if edge.symbol != 0 { current = .Symbol(edge.symbol) }
+                else if links.ambient_namespaces.lookup(owner) is .Some(ns) { current = .Namespace(ns) }
+                else if links.namespaces.lookup(owner) is .Some(file) { current = .File(file) }
+                else if links.entities.lookup(owner) is .Some(target) { current = .Symbol(target) }
+                else {
+                    blocked = owner
+                    return 0
+                }
                 continue
+            },
+            .Namespace(ns) => {
+                let members = module_members_view(c, ns) ?? { return 0 }
+                if members.lookup(name) is .Some(found) { return found }
+                members.lookup("export=") ?? 0
+            },
+            .File(file) => {
+                if tables[file].exports.lookup(name) is .Some(found) { return found }
+                tables[file].exports.lookup("export=") ?? 0
+            },
+        }
+        if name == "default" { return assigned }
+        current = .Symbol(assigned)
+    }
+}
+
+priv fn import_equals_path(text: str, symbols: SourceSymbols, n: Node) -> AliasPath {
+    let key = name_index(n)
+    let names: Vec<str> = []
+    let part: view Node = n.children[key + 1]
+    while part.kind == .QualifiedName {
+        names.push(spelling(text, part.children[1]))
+        part = part.children[0]
+    }
+    names.reverse()
+    AliasPath { alias: lookup_position(symbols, n.children[key].start) ?? 0,
+        root: .Symbol(lookup_position(symbols, part.start) ?? 0), names: move names }
+}
+
+// The program file that a module name refers to, if it is loaded.
+priv fn loaded_module(program: Program, file: SourceFile, name: str, span: Span) -> Option<u64> {
+    let request = ModuleRequest { name: name.clone(), span, candidates: module_candidates(file.path, name, program.resolution),
+        side_effect: false, type_only: false }
+    let packages = package_paths(request, file, program)
+    let paths = if request.candidates.is_empty() { packages.view_of() } else { request.candidates.view_of() }
+    for path in paths {
+        if program.paths.lookup(path) is .Some(id) { return .Some(id) }
+    }
+    .None
+}
+
+// The checker binds imports inside `declare module 'x'` by itself, and it
+// gives the names of `export { A }` no link to A at all.
+priv fn ambient_alias_paths(c: Checker, program: Program, index: u64, state: FileState, mut links: ModuleLinks, mut paths: Vec<AliasPath>) {
+    let file = program.files[index]
+    let b = file.bindings
+    if !has_child(file.tree.root, .ModuleDeclaration) { return }
+    let scopes: Map<u64,u64> = Map.new()
+    for i in 0..b.scopes.len() {
+        if b.scopes[i].owner.kind == .ModuleDeclaration { scopes.insert(b.scopes[i].owner.span.start.to_u64(), i) }
+    }
+    for module in file.tree.root.children {
+        if module.kind != .ModuleDeclaration || !has_child(module, .StringLiteral) || !has_child(module, .ModuleBlock) { continue }
+        let .Some(si) = scopes.lookup(module.span.start) else { continue }
+        let scope = b.scopes[si]
+        let exports = scope_exports(b, b.scopes[scope.tables.to_u64()])
+        for n in module.children[module.children.len() - 1].children {
+            if !(n.kind is .ImportDeclaration | .ExportDeclaration) || n.children.is_empty() { continue }
+            let list = n.children[0]
+            let last = n.children[module_specifier(n)]
+            let source: AliasRoot = if last.kind != .StringLiteral { .Symbol(0) }
+                else {
+                    let name = spelling(file.text, last)
+                    // Relative names are not allowed here.
+                    if name.starts_with(".") { continue }
+                    if lookup_ambient_module(c, name) is .Some(ns) { .Namespace(ns) }
+                    else if loaded_module(program, file, name, name_span(last)) is .Some(id) { .File(id) }
+                    else { continue }
+                }
+            if list.kind == .NamedExports {
+                for spec in list.children {
+                    if spec.children.is_empty() { continue }
+                    let name = spelling(file.text, spec.children[0])
+                    let own = find_name(b, exports, spelling(file.text, spec.children[spec.children.len() - 1]))
+                    let alias = state.ids[own].to_u64()
+                    if last.kind == .StringLiteral {
+                        paths.push(AliasPath { alias, root: source, names: [move name] })
+                        continue
+                    }
+                    let meaning = VALUES | TYPES | NAMESPACE
+                    let local = resolve(b, si, name, meaning)
+                    if local == own { local = resolve(b, scope.parent.to_u64(), name, meaning) }
+                    let target = if local != 0 { state.ids[local].to_u64() }
+                        else if lookup_global(c, name) is .Some(global) { global.id }
+                        else { 0 }
+                    paths.push(AliasPath { alias, root: .Symbol(target) })
+                }
             }
-            if !target.children.is_empty() && states[i].import_types.lookup(target.children[0].start) is .Some(ns) {
-                modules.insert(lookup_position(states[i].symbols, n.children[name_index(n)].start) ?? 0, ns)
+            if list.kind != .ImportClause { continue }
+            for group in list.children {
+                if group.kind == .Identifier {
+                    paths.push(AliasPath { alias: lookup_position(state.symbols, group.start) ?? 0, root: source, names: ["default"] })
+                } else if group.kind == .NamespaceImport && !group.children.is_empty() {
+                    let alias = lookup_position(state.symbols, group.children[0].start) ?? 0
+                    match source {
+                        .Namespace(ns) => { links.ambient_namespaces.insert(alias, ns) },
+                        .File(id) => { links.namespaces.insert(alias, id) },
+                        .Symbol(_) => {},
+                    }
+                    paths.push(AliasPath { alias, root: source, names: ["export="] })
+                } else if group.kind == .NamedImports {
+                    for spec in group.children {
+                        if spec.children.is_empty() { continue }
+                        let key = spec.children[spec.children.len() - 1]
+                        paths.push(AliasPath { alias: lookup_position(state.symbols, key.start) ?? 0, root: source,
+                            names: [spelling(file.text, spec.children[0])] })
+                    }
+                }
             }
         }
     }
-    let changed = true
-    while changed {
-        changed = false
-        for entry in pending {
-            let symbols = states[entry.0].symbols
-            let key = name_index(entry.1)
-            let alias = lookup_position(symbols, entry.1.children[key].start) ?? 0
-            if alias == 0 || links.entities.contains(alias) { continue }
-            let target = entity_symbol(c, program.files[entry.0].text, symbols, aliases, links, modules, entry.1.children[key + 1])
-            if target != 0 {
-                links.entities.insert(alias, target)
-                changed = true
+}
+
+// Find the symbol behind every alias path. A path that goes through an alias
+// without a target waits until that alias has one.
+priv fn link_entities(c: Checker, program: Program, tables: Vec<ModuleTable>, states: [FileState], aliases: Map<u64,AliasTarget>, mut links: ModuleLinks) {
+    let paths: Vec<AliasPath> = []
+    for i in 0..program.files.len() {
+        if program.files[i].library { continue }
+        let state = states[i]
+        let found: Vec<Node> = []
+        collect_import_equals(program.files[i].tree.root, mut found)
+        for n in found {
+            let target = n.children[name_index(n) + 1]
+            if target.kind != .ExternalModuleReference { paths.push(import_equals_path(program.files[i].text, state.symbols, n)) }
+            else if !target.children.is_empty() {
+                let key = target.children[0]
+                let ns = state.import_types.lookup(key.start) ?? lookup_ambient_module(c, spelling(program.files[i].text, key)) ?? { continue }
+                let alias = lookup_position(state.symbols, n.children[name_index(n)].start) ?? 0
+                links.ambient_namespaces.insert(alias, ns)
+                paths.push(AliasPath { alias, root: .Namespace(ns), names: ["export="] })
             }
         }
+        ambient_alias_paths(c, program, i, state, mut links, mut paths)
+    }
+    let waiting: Map<u64,Vec<u64>> = Map.new()
+    let ready: Vec<u64> = [i for i in 0..paths.len()]
+    while !ready.is_empty() {
+        let index = ready.pop() ?? { break }
+        let path = paths[index]
+        if path.alias == 0 || links.entities.contains(path.alias) { continue }
+        let current = path.root
+        let blocked: u64 = 0
+        for name in path.names { current = .Symbol(path_member(c, tables, aliases, links, current, name, mut blocked)) }
+        if blocked != 0 {
+            let others = waiting.remove(blocked) ?? []
+            others.push(index)
+            waiting.insert(blocked, move others)
+            continue
+        }
+        let .Symbol(target) = current else { continue }
+        if target == 0 { continue }
+        links.entities.insert(path.alias, target)
+        for next in waiting.remove(path.alias) ?? [] { ready.push(next) }
     }
 }
 
 // The leftmost names of `import x = a.b.c`. They are namespaces, although
 // the binder records them as value references so that emit keeps their imports.
-priv fn import_equals_roots(n: Node, mut roots: Set<u64>) {
-    for child in n.children {
-        if child.kind is .ModuleDeclaration | .ModuleBlock { import_equals_roots(child, mut roots) }
-        if child.kind != .ImportEqualsDeclaration { continue }
-        for part in child.children {
-            if part.kind != .QualifiedName { continue }
-            let root: view Node = part
-            while root.kind == .QualifiedName && !root.children.is_empty() { root = root.children[0] }
-            roots.insert(root.start)
-        }
+priv fn import_equals_roots(file: Node) -> Set<u64> {
+    let found: Vec<Node> = []
+    collect_import_equals(file, mut found)
+    let roots: Set<u64> = Set.new()
+    for n in found {
+        let part: view Node = n.children[name_index(n) + 1]
+        if part.kind != .QualifiedName { continue }
+        while part.kind == .QualifiedName { part = part.children[0] }
+        roots.insert(part.start)
     }
+    move roots
 }
 
 priv fn check_star_conflicts(file: SourceFile, tables: Vec<ModuleTable>, index: u64, resolved: Map<u64,AliasTarget>,
@@ -671,15 +814,7 @@ priv fn link_module_augmentations(mut c: Checker, program: Program, mut tables: 
             let raw_name = b.symbols[scope.owner_symbol.to_u64()].name
             if raw_name.len() < 2 || (!raw_name.starts_with("\"") && !raw_name.starts_with("'")) { continue }
             let spec = raw_name[1..raw_name.len() - 1].clone()
-            let candidates = module_candidates(file.path, spec, program.resolution)
-            let req = ModuleRequest { name: move spec, span: to_span(scope.owner.span), candidates: move candidates,
-                side_effect: false, type_only: false }
-            let packages = package_paths(req, file, program)
-            let paths = if req.candidates.is_empty() { packages.view_of() } else { req.candidates.view_of() }
-            let target: Option<u64> = for path in paths {
-                if program.paths.lookup(path) is .Some(id) { break .Some(id) }
-            } else { .None }
-            let .Some(dest) = target else { continue }
+            let .Some(dest) = loaded_module(program, file, spec, to_span(scope.owner.span)) else { continue }
             if dest == i { continue }
             merge_augmentation_scope(mut c, b, scope, mut tables[dest], mut states[i], merge_existing, aliases)
         }
@@ -847,8 +982,7 @@ priv fn index_alias_references(file: SourceFile, decls: [DeclarationInfo], alias
     let b = file.bindings
     if aliases.is_empty() && links.module_edges.is_empty() { return }
     if !b.module_file && !b.javascript && !has_child(file.tree.root, .ImportEqualsDeclaration) { return }
-    let namespace_roots: Set<u64> = Set.new()
-    import_equals_roots(file.tree.root, mut namespace_roots)
+    let namespace_roots = import_equals_roots(file.tree.root)
     for r in b.references {
         let sym_id = r.symbol.to_u64()
         if sym_id == 0 || (b.symbols[sym_id].flags.to_u64() & ALIAS) == 0 { continue }
@@ -1004,7 +1138,7 @@ priv fn resolve_module_links(
             }
         }
     }
-    link_entities(c, program, states, aliases, mut links)
+    link_entities(c, program, tables, states, aliases, mut links)
     for k in aliases.keys_view() {
         if aliases.lookup(k) is .Some(res) && res.symbol == 0 {
             set_value(mut c, k, BAD)
