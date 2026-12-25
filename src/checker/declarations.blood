@@ -398,7 +398,10 @@ priv fn check_signature_parameter(mut c: Checker, n: Node, child: Node, contextu
             c.param_init_name = move outer_param
         }
     } else {
-        if symbol != 0 && symbol < decl_len(c) { set_decl_declared_type(mut c, symbol, local) }
+        if symbol != 0 && symbol < decl_len(c) {
+            set_decl_declared_type(mut c, symbol, local)
+            if !annotated_member(child) { set_decl_inferred(mut c, symbol, true) }
+        }
         set_value(mut c, symbol, starts_as)
     }
     if name == "this" {
@@ -436,6 +439,7 @@ priv fn signature_type(mut c: Checker, n: Node, expected: u64, defer_body: bool 
     let te = TypeExtra { generics: move generics }
     set_type_flag(mut t, TF_METHOD_SIGNATURE, n.kind is .MethodSignature | .MethodDeclaration)
     set_type_flag(mut t, TF_ABSTRACT_CONSTRUCTOR, n.kind == .ConstructorType && has_child(n, .AbstractKeyword))
+    set_type_flag(mut t, TF_EXPRESSION, n.kind is .ArrowFunction | .FunctionExpression)
     t.construct = n.kind is .ConstructorType | .ConstructSignature | .Constructor
     let full = full_signature(mut c, n)
     let contextual = if full == BAD { contextual_signature(mut c, expected) } else { full }
@@ -474,7 +478,8 @@ priv fn signature_type(mut c: Checker, n: Node, expected: u64, defer_body: bool 
         te.contextual_return = type_at(c, contextual).base
         has_extra = true
     }
-    t.base = if result != BAD { result } else if body { VOID } else { ANY }
+    // An annotation which could not be read has an error, and gives any.
+    t.base = if result != BAD { result } else if body && !annotated_member(n) { VOID } else { ANY }
     let id = if has_extra { add_type_extra(mut c, move t, move te) } else { add_type(mut c, move t) }
     if !c.standard && !c.skip_declaration_checks && !type_at(c, id).parameters.is_empty() {
         let pi: u64 = 0
@@ -515,9 +520,9 @@ priv fn signature_type(mut c: Checker, n: Node, expected: u64, defer_body: bool 
     id
 }
 
-priv fn check_body_return_diagnostics(mut c: Checker, n: Node, last: Node, result: u64, generator: bool) {
-    if last.kind != .Block { return }
-    if !exits(last) && !returns_value(last) {
+priv fn check_body_return_diagnostics(mut c: Checker, n: Node, last: Node, result: u64, generator: bool, falls_through: bool) {
+    if !falls_through { return }
+    if !returns_value(last) {
         if n.kind == .GetAccessor && name_index(n) < n.children.len() {
             problem(mut c, n.children[name_index(n)], 2378, "A 'get' accessor must return a value.")
         }
@@ -531,31 +536,75 @@ priv fn check_body_return_diagnostics(mut c: Checker, n: Node, last: Node, resul
         }
     }
     if c.options.no_implicit_returns && !generator && n.kind != .Constructor && n.kind != .SetAccessor &&
-        !exits(last) && returns_value(last) && result != VOID && result != UNDEFINED && result != ANY {
+        returns_checked_value(c, last, result) {
         let anchor = if name_index(n) < n.children.len() && name_syntax(n.children[name_index(n)]) {
             n.children[name_index(n)]
         } else { n }
         problem(mut c, anchor, 7030, "Not all code paths return a value.")
     }
-    if result == NEVER && !exits(last) && !has_child(last, .WhileStatement) && !has_child(last, .ForStatement) {
+    if result == NEVER {
         for child in n.children {
             if child.kind is .NeverKeyword | .FullSignature { problem(mut c, child, 2534, "A function returning 'never' cannot have a reachable end point.") }
         }
     }
 }
 
-priv fn finalize_body_return_type(mut c: Checker, n: Node, id: u64, last: Node, result: u64, contextual: u64, generator: bool, ended_never: bool) {
+// Whether a type is, or is a union containing, `target` (following aliases).
+priv fn contains_type_member(c: Checker, id: u64, target: u64, depth: u64 = 0) -> bool {
+    if depth > 8 || id == BAD { return false }
+    let ty = underlying(c, id)
+    if ty == target { return true }
+    if type_at(c, ty).form == .Union {
+        for part in type_at(c, ty).parts {
+            if contains_type_member(c, part, target, depth + 1) { return true }
+        }
+    }
+    false
+}
+
+// Whether a function returns a value which every path has to provide. Without
+// an annotation, that depends on the values it returned.
+priv fn returns_checked_value(c: Checker, body: Node, result: u64) -> bool {
+    if result != BAD {
+        let u = underlying(c, result)
+        return returns_value(body) && u != VOID && u != UNDEFINED && u != ANY &&
+            !contains_type_member(c, u, VOID)
+    }
+    let has_value = false
+    for ty in c.returns {
+        let u = underlying(c, ty)
+        if u == ANY || contains_type_member(c, u, VOID) { return false }
+        if u != UNDEFINED && u != NEVER { has_value = true }
+    }
+    has_value
+}
+
+priv fn finalize_body_return_type(mut c: Checker, n: Node, id: u64, last: Node, result: u64, contextual: u64, generator: bool, falls_through: bool, undecided: bool) {
     let prev_base = type_at(c, id).base
+    if result == BAD && undecided {
+        if generator { if (try c.generators.pop()) is .Ok(_) {} }
+        with_type_mut(mut c, id) { mut _t => _t.base = ANY }
+        if type_at(c, id).base != prev_base { bump_cache_epoch(mut c) }
+        return
+    }
     let never_infer_kind = n.kind is .FunctionExpression | .ArrowFunction ||
         (n.kind == .MethodDeclaration && c.super_context.home == .ObjectLiteral)
-    if result == BAD && never_infer_kind && last.kind == .Block &&
-        !last.children.is_empty() && c.returns.is_empty() &&
-        (last.children[last.children.len() - 1].kind == .ThrowStatement || ended_never) {
-        with_type_mut(mut c, id) { mut _t => _t.base = NEVER }
-    }
-    if result == BAD && !c.returns.is_empty() {
+    if result == BAD && last.kind == .Block && last.span.start != last.span.end && c.returns.is_empty() {
+        let never_ends = !falls_through && !c.bare_return
+        // A value which was returned but not recorded is a recursive call.
+        let inferred = if never_ends && (never_infer_kind || returns_value(last)) { NEVER }
+            else if !generator && contains_type_member(c, contextual, UNDEFINED) { UNDEFINED }
+            else { VOID }
+        with_type_mut(mut c, id) { mut _t => _t.base = inferred }
+    } else if result == BAD && !c.returns.is_empty() {
         let literal_context = if generator { type_at(c, contextual).form == .Union || expects_literal(c, contextual) } else { expected_literal_return(c, id) }
         let returns = [if literal_context { ty } else { widen(c, ty) } for ty in c.returns]
+        if c.options.strict_nulls {
+            // A result of void already covers undefined.
+            let has_void = for ty in returns { if contains_type_member(c, ty, VOID) { break true } } else { false }
+            if has_void { returns = [ty for ty in returns if underlying(c, ty) != UNDEFINED] }
+            else if falls_through || c.bare_return { returns.push(UNDEFINED) }
+        }
         let inferred = union_of(mut c, returns)
         if implicit_tuple(c, inferred) {
             if contextual == BAD && c.options.implicit_any && name_index(n) < n.children.len() {
@@ -563,8 +612,7 @@ priv fn finalize_body_return_type(mut c: Checker, n: Node, id: u64, last: Node, 
             }
             inferred = inferred_value(mut c, inferred)
         }
-        let final_ret = if inferred == NEVER && last.kind == .Block && !exits(last) { VOID }
-            else if !c.options.strict_nulls && nullable(inferred) { ANY } else { inferred }
+        let final_ret = if !c.options.strict_nulls && nullable(inferred) { ANY } else { inferred }
         with_type_mut(mut c, id) { mut _t => _t.base = final_ret }
         if type_at(c, id).base == id && (c.static_owner != BAD || n.kind == .FunctionDeclaration) {
             let idx = name_index(n)
@@ -577,11 +625,10 @@ priv fn finalize_body_return_type(mut c: Checker, n: Node, id: u64, last: Node, 
             }
         }
     }
+    if result == BAD && annotated_member(n) { with_type_mut(mut c, id) { mut _t => _t.base = ANY } }
     if generator {
         if (try c.generators.pop()) is .Ok(frame) && !type_flag(type_at(c, id), TF_ANNOTATED_RETURN) {
-            // The signature holds any while its body waits to be checked.
             let returned = type_at(c, id).base
-            if returned == UNDEFINED || (c.returns.is_empty() && returned != NEVER) { returned = VOID }
             let inferred = inferred_generator(mut c, n, move frame, returned)
             with_type_mut(mut c, id) { mut _t => _t.base = inferred }
         }
@@ -593,7 +640,7 @@ priv fn finalize_body_return_type(mut c: Checker, n: Node, id: u64, last: Node, 
     if type_at(c, id).base != prev_base { bump_cache_epoch(mut c) }
 }
 
-priv fn check_body(mut c: Checker, n: Node, id: u64) {
+priv fn check_body(mut c: Checker, n: Node, id: u64, retryable: bool = false) {
     let result = if type_flag(type_at(c, id), TF_ANNOTATED_RETURN) { type_at(c, id).base } else { BAD }
     let contextual = extra_of(c, id).contextual_return
     let outer_site = c.async_site
@@ -625,11 +672,13 @@ priv fn check_body(mut c: Checker, n: Node, id: u64) {
     c.loop_depth = 0
     c.switch_depth = 0
     c.function_depth += 1
+    let outer_values = mark_values(mut c)
     let is_inline = c.inline_iife
     c.inline_iife = false
     // A closure may run after its captured variables have been assigned.
     let old_unassigned = if is_inline { Set.new() } else { std.mem.take(mut c.unassigned) }
     let old_slots = if is_inline { Map.new() } else { std.mem.take(mut c.property_slots) }
+    if !is_inline && !c.captures.is_empty() { widen_captures(mut c, n.start) }
     let old_this = c.this_type
     let old_implicit = c.implicit_receiver
     let outer_arguments = c.arguments_available
@@ -657,6 +706,8 @@ priv fn check_body(mut c: Checker, n: Node, id: u64) {
     if c.javascript && n.kind == .Constructor { begin_constructor_flow(mut c) }
     resolve_deferred_param_inits(mut c, n, id)
     let old_returns = std.mem.take(mut c.returns)
+    let old_bare_return = c.bare_return
+    c.bare_return = false
     let old_signature = c.active_signature
     c.active_signature = id
     c.open_signatures.push(id)
@@ -664,8 +715,6 @@ priv fn check_body(mut c: Checker, n: Node, id: u64) {
     c.expected_return = result
     let old_context = c.return_context
     c.return_context = if result == BAD && (contextual != VOID || c.async_body) { contextual } else { result }
-    let old_last_never = c.last_stmt_never
-    c.last_stmt_never = false
     let last = n.children[n.children.len() - 1]
     if last.kind == .Block {
         check_block(mut c, last)
@@ -674,10 +723,14 @@ priv fn check_body(mut c: Checker, n: Node, id: u64) {
         if result != BAD { assignment(mut c, result, ty, last) }
         else { c.returns.push(ty) }
     }
-    let ended_never = c.last_stmt_never
-    c.last_stmt_never = old_last_never
-    check_body_return_diagnostics(mut c, n, last, result, generator)
-    finalize_body_return_type(mut c, n, id, last, result, contextual, generator, ended_never)
+    let missing_body = last.kind == .Block && last.span.start == last.span.end
+    let falls_through = last.kind == .Block && !missing_body && reaches_end(c, last)
+    // Until the functions it calls have types, the end may still turn out to
+    // be unreachable. A class member is checked again once they do.
+    let undecided = retryable && falls_through && !c.returns.is_empty() && calls_unpublished_function(c, last)
+    if undecided || (result == BAD && c.returns.contains(ANY)) { c.pending_reads += 1 }
+    check_body_return_diagnostics(mut c, n, last, result, generator, falls_through)
+    finalize_body_return_type(mut c, n, id, last, result, contextual, generator, falls_through, undecided)
     if n.kind == .Constructor && !branches_out(last) { record_constructor_exit(mut c) }
     c.async_site = outer_site
     c.async_body = outer_async
@@ -691,10 +744,13 @@ priv fn check_body(mut c: Checker, n: Node, id: u64) {
     c.active_signature = old_signature
     let _ = c.open_signatures.pop() ?? 0
     c.returns = move old_returns
+    c.bare_return = old_bare_return
     if !is_inline {
         c.unassigned = move old_unassigned
         c.property_slots = move old_slots
+        forget_body_narrowing(mut c, outer_values)
     }
+    keep_values(mut c)
     c.function_depth -= 1
     c.loop_depth = old_loop_depth
     c.switch_depth = old_switch_depth
@@ -744,34 +800,47 @@ priv fn check_class_bodies(mut c: Checker, n: Node) {
             resolve_deferred_param_inits(mut c, part, ty)
         }
     }
-    for part in n.children {
-        // A provisional check of the code around this class runs it again.
-        let ty = c.deferred_members.remove(part.start) ?? { continue }
-        let static_member = part.kind == .ClassStaticBlockDeclaration || has_child(part, .StaticKeyword)
-        c.static_owner = if static_member { id } else { previous_static }
-        c.this_type = if static_member { value_at(c, symbol) ?? BAD } else { extra_of(c, id).self_id }
-        if part.kind == .ClassStaticBlockDeclaration {
-            check_static_block(mut c,part,ty)
-        } else if part.kind == .PropertyDeclaration {
-            let owner = if static_member { c.this_type } else { id }
-            let init = field_initializer(mut c,part,owner,ty)
-            if ty == BAD {
-                let resolved = field_type(c, init, has_child(part, .ReadonlyKeyword))
-                let mkey = part.children[name_index(part)]
-                let mname = key_name(c.text, mkey) ?? ""
-                set_value(mut c, symbol_at(c, mkey), resolved)
-                update_field_type(mut c, owner, mname, resolved)
-            } else {
-                check_initializer(mut c, ty, init, part.children[name_index(part)], part.children[part.children.len() - 1])
-            }
-        } else {
-            check_body(mut c, part, ty)
-            if part.kind == .GetAccessor {
-                let updated = type_at(c, ty).base
-                let mkey = part.children[name_index(part)]
-                let mname = key_name(c.text, mkey) ?? ""
+    // A method can return what a later one does. Settle those which no longer
+    // read a value without a type first.
+    for last in [false, true] {
+        for part in n.children {
+            // A provisional check of the code around this class runs it again.
+            let ty = c.deferred_members.lookup(part.start) ?? { continue }
+            if !last && !(part.kind is .MethodDeclaration | .GetAccessor && type_at(c, ty).base == ANY &&
+                !type_flag(type_at(c, ty), TF_ANNOTATED_RETURN)) { continue }
+            if last { c.deferred_members.remove(part.start) }
+            let static_member = part.kind == .ClassStaticBlockDeclaration || has_child(part, .StaticKeyword)
+            c.static_owner = if static_member { id } else { previous_static }
+            c.this_type = if static_member { value_at(c, symbol) ?? BAD } else { extra_of(c, id).self_id }
+            if part.kind == .ClassStaticBlockDeclaration {
+                check_static_block(mut c,part,ty)
+            } else if part.kind == .PropertyDeclaration {
                 let owner = if static_member { c.this_type } else { id }
-                update_field_type(mut c, owner, mname, updated)
+                let init = field_initializer(mut c,part,owner,ty)
+                if ty == BAD {
+                    let resolved = field_type(c, init, has_child(part, .ReadonlyKeyword))
+                    let mkey = part.children[name_index(part)]
+                    let mname = key_name(c.text, mkey) ?? ""
+                    set_value(mut c, symbol_at(c, mkey), resolved)
+                    update_field_type(mut c, owner, mname, resolved)
+                } else {
+                    check_initializer(mut c, ty, init, part.children[name_index(part)], part.children[part.children.len() - 1])
+                }
+            } else {
+                if last { check_body(mut c, part, ty) }
+                else {
+                    let attempt = begin_member_attempt(mut c)
+                    check_body(mut c, part, ty, true)
+                    if !end_member_attempt(mut c, part, attempt) { continue }
+                    c.deferred_members.remove(part.start)
+                }
+                if part.kind == .GetAccessor {
+                    let updated = type_at(c, ty).base
+                    let mkey = part.children[name_index(part)]
+                    let mname = key_name(c.text, mkey) ?? ""
+                    let owner = if static_member { c.this_type } else { id }
+                    update_field_type(mut c, owner, mname, updated)
+                }
             }
         }
     }
@@ -1561,7 +1630,7 @@ priv fn run_deferred_member_passes(mut c: Checker, n: Node, id: u64, static_id: 
             c.this_type = if owner != id { static_id } else { extra_of(c, id).self_id }
             if later {
                 let attempt = begin_member_attempt(mut c)
-                check_body(mut c, part, sig)
+                check_body(mut c, part, sig, true)
                 if !end_member_attempt(mut c, part, attempt) { c.deferred_members.insert(part.start, sig) }
             } else { check_body(mut c, part, sig) }
             if part.kind == .GetAccessor {
@@ -2641,14 +2710,15 @@ priv fn references_unpublished_or_outer_var(c: Checker, body: Node, include_var:
     has_outer_unpublished_var(c, body, locals, include_var)
 }
 
+priv fn unpublished_function(c: Checker, sym: u64) -> bool {
+    sym != 0 && (decl_at(c, sym).flags & FUNCTION) != 0 && decl_at(c, sym).signature == BAD &&
+        (value_at(c, sym) ?? ANY) == ANY
+}
+
 priv fn references_unpublished_function(c: Checker, n: Node) -> bool {
     if n.kind == .Identifier {
         let sym = symbol_at(c, n)
-        if sym != 0 && (decl_at(c, sym).flags & FUNCTION) != 0 && decl_at(c, sym).signature == BAD {
-            if value_at(c, sym) is .Some(v) && v == ANY { return true }
-            if value_at(c, sym).is_none() { return true }
-        }
-        return false
+        return unpublished_function(c, sym)
     }
     if annotation_node(n.kind) { return false }
     for child in n.children {
