@@ -41,6 +41,9 @@ pub struct Field {
     pub index_signature: bool = false
     pub inherited: bool = false
     pub symbol_key: bool = false
+    assigned: AssignedMember = .No
+    // A base class provides the same member as this assignment.
+    restated: bool = false
 }
 
 priv struct TypeExtra {
@@ -227,6 +230,15 @@ priv struct LoopFlow {
     has_break_unassigned: bool = false
 }
 
+// A labeled statement or a switch, whose breaks each contribute the values
+// they leave in the constructor's `this` members.
+priv struct BreakTarget {
+    label: str
+    loop_depth: u64
+    tracked: Vec<u64>
+    values: Map<u64,u64> = Map.new()
+}
+
 @derive(Copy)
 priv struct RecentTypeEntry {
     lo: u64 = 0
@@ -361,7 +373,7 @@ priv struct FrozenChecker {
     interface_own_members: Set<(u64,str)>
     merged_namespaces: Map<u64,u64>
     ambient_modules: Map<str,u64>
-    exported_symbols: Vec<u64>
+    exported_symbols: Vec<ExportedSymbol>
     unnamed_classes: Vec<UnnamedClass>
     applied_names: Map<u64,AppliedName>
     omitted_types: Map<u64,InterfaceBody>
@@ -384,6 +396,13 @@ priv struct FrozenChecker {
     published_overloads: Set<u64>
     values: Vec<Option<u64>>
     declarations: Vec<DeclarationInfo>
+}
+
+// An export of a source file, kept to name its type in declaration files.
+priv struct ExportedSymbol {
+    symbol: u64
+    path: str
+    name: str
 }
 
 // The kind of declaration that makes an alias type-only.
@@ -457,7 +476,7 @@ priv struct Checker {
     globals: Map<str,GlobalBinding>
     global_object: u64
     ambient_modules: Map<str,u64>
-    exported_symbols: Vec<u64>
+    exported_symbols: Vec<ExportedSymbol>
     unnamed_classes: Vec<UnnamedClass>
     applied_names: Map<u64,AppliedName>
     // Types of unnamed classes by position in the list above, and the names for
@@ -525,6 +544,7 @@ priv struct Checker {
     outer_loop_depth: u64
     labels: Vec<(str,u64)>
     label_used: Vec<bool>
+    break_targets: Vec<BreakTarget>
     current_anchor: Span
     instantiation_depth: u64
     instantiation_steps: u64
@@ -533,6 +553,16 @@ priv struct Checker {
     guards: Map<u64,TypeofGuard>
     predicates: Map<u64,CallPredicate>
     signatures: Map<u64,u64>
+    this_writes: Map<u64,u64>
+    // Names to print for types while writing one declaration file.
+    type_labels: Map<u64,str>
+    // The printed types of the members a JavaScript class assigns.
+    assigned_types: Map<(u64,str),str>
+    // The assigned members whose types can't be printed.
+    omitted_members: Set<(u64,str)>
+    constructor_flow: Map<(u64,str),u64>
+    // How many enclosing classes are being checked only for assigned types.
+    evaluating_writes: u64
     deferred_members: Map<u64,u64>
     deferred_param_inits: Set<u64>
     // Counts reads of namespace exports whose values are not known yet.
@@ -1482,6 +1512,7 @@ priv fn new_checker(move text: str, capacity: u64, options: CheckOptions, librar
         outer_loop_depth: 0,
         labels: [],
         label_used: [],
+        break_targets: [],
         current_anchor: Span { start: 0, end: 0 },
         instantiation_depth: 0,
         instantiation_steps: 0,
@@ -1490,6 +1521,12 @@ priv fn new_checker(move text: str, capacity: u64, options: CheckOptions, librar
         guards: Map.new(),
         predicates: Map.new(),
         signatures: Map.new(),
+        this_writes: Map.new(),
+        type_labels: Map.new(),
+        assigned_types: Map.new(),
+        omitted_members: Set.new(),
+        constructor_flow: Map.new(),
+        evaluating_writes: 0,
         deferred_members: Map.new(),
         deferred_param_inits: Set.new(),
         pending_reads: 0,
@@ -1931,6 +1968,14 @@ priv fn new_leaf_checker(c: Checker, frozen: view FrozenChecker) -> Checker from
         deferred_param_inits: Set.new(),
         // Only compared with itself while one class is completed.
         pending_reads: 0,
+        // Rebuilt for each class before they are read.
+        this_writes: Map.new(),
+        constructor_flow: Map.new(),
+        evaluating_writes: 0,
+        // Filled and cleared again while one declaration file is written.
+        type_labels: Map.new(),
+        assigned_types: Map.new(),
+        omitted_members: Set.new(),
         type_only: Set.new(),
         constructor_conflicts: Map.new(),
         errors: [],
@@ -1988,6 +2033,7 @@ priv fn new_leaf_checker(c: Checker, frozen: view FrozenChecker) -> Checker from
         outer_loop_depth: 0,
         labels: [],
         label_used: [],
+        break_targets: [],
         current_anchor: Span { start: 0, end: 0 },
         instantiation_depth: 0,
         instantiation_steps: 0,
@@ -2413,6 +2459,10 @@ priv fn generic_display(c: Checker, origin: u64, args: Vec<u64>) -> str {
     generic_display_budgeted(c, origin, args, 0, mut budget)
 }
 
+priv fn type_label(c: Checker, id: u64) -> Option<str> {
+    if c.type_labels.is_empty() { .None } else { c.type_labels.lookup(id) }
+}
+
 priv fn generic_display_budgeted(c: Checker, origin: u64, args: Vec<u64>, depth: u64, mut budget: u64) -> str {
     let name = local_type_name(c, origin, type_at(c, origin))
     let count = args.len()
@@ -2427,19 +2477,25 @@ priv fn generic_display_budgeted(c: Checker, origin: u64, args: Vec<u64>, depth:
         let part = describe_type_budgeted(c, args[i], depth + 1, false, false, BAD, mut budget)
         names.push(move part)
     }
-    "$name<${std.text.join(names,", ")}>"
+    "${type_label(c, origin) ?? name}<${std.text.join(names,", ")}>"
 }
 
 priv fn unnamed_classes(c: Checker) -> [UnnamedClass] from { c } {
     if c.base is .Some(b) { b.unnamed_classes } else { c.unnamed_classes }
 }
 
-// Remember the arguments behind a name that may contain an unnamed class.
+// Remember the arguments behind a name, which declaration files can need to
+// write differently.
 priv fn apply_name(mut c: Checker, id: u64, name: str, move arguments: Vec<u64>) -> u64 {
-    if c.options.declaration && type_at(c, id).name.contains("default") {
+    if c.options.declaration {
         c.applied_names.insert(id, AppliedName { name: name.clone(), arguments: move arguments })
     }
     id
+}
+
+priv fn lookup_applied_name(c: Checker, id: u64) -> Option<AppliedName> {
+    if c.applied_names.contains(id) { return c.applied_names.lookup(id) }
+    if c.base is .Some(b) { b.applied_names.lookup(id) } else { .None }
 }
 
 priv fn applied_name(c: Checker, name: str, arguments: Vec<u64>) -> str {
@@ -2460,8 +2516,7 @@ priv fn local_type_name(c: Checker, id: u64, t: Type) -> str {
     if te.generic_origin != BAD && !te.arguments.is_empty() && t.name.starts_with("${type_at(c, te.generic_origin).name}<") {
         return applied_name(c, type_at(c, te.generic_origin).name, te.arguments)
     }
-    let applied: Option<AppliedName> = if c.applied_names.contains(id) { c.applied_names.lookup(id) } else if c.base is .Some(b) { b.applied_names.lookup(id) } else { .None }
-    if applied is .Some(app) { return applied_name(c, app.name, app.arguments) }
+    if lookup_applied_name(c, id) is .Some(app) { return applied_name(c, app.name, app.arguments) }
     t.name.clone()
 }
 
@@ -2580,6 +2635,7 @@ priv fn describe_record_budgeted(c: Checker, id: u64, t: Type, depth: u64, mut b
     let has_displays = has_field_display_owner(c, id)
     for f in t.fields {
         if budget == 0 { result.push("... "); break }
+        if f.assigned != .No && c.omitted_members.contains((id, f.name.clone())) { continue }
         if f.readonly { result.push("readonly ") }
         let custom: Option<str> = if has_displays { lookup_field_display(c, (id, f.name.clone())) } else { .None }
         if custom is .Some(display) && !display.is_empty() { result.push(display) }
@@ -2590,7 +2646,8 @@ priv fn describe_record_budgeted(c: Checker, id: u64, t: Type, depth: u64, mut b
         else { result.push(f.name) }
         if f.optional { result.push("?") }
         let _ = spend_budget(mut budget, f.name.len() + 4)
-        let value = describe_type_budgeted(c, f.ty, depth + 1, f.method, false, BAD, mut budget)
+        let printed: Option<str> = if f.assigned != .No { c.assigned_types.lookup((id, f.name.clone())) } else { .None }
+        let value = printed ?? describe_type_budgeted(c, f.ty, depth + 1, f.method, false, BAD, mut budget)
         if f.method && type_at(c, f.ty).form == .Function {
             result.push(value)
         } else {
@@ -2609,6 +2666,7 @@ priv fn describe_type_budgeted(c: Checker, id: u64, depth: u64, method: bool, st
     if id == BAD { let _ = spend_budget(mut budget, 3); return "any" }
     let t = type_at(c, id)
     if !structural {
+        if type_label(c, id) is .Some(label) { return move label }
         let te = type_extra(c, t)
         if te.generic_origin != BAD && !te.arguments.is_empty() && !t.name.is_empty() &&
             t.name == type_at(c, te.generic_origin).name {
@@ -2665,7 +2723,10 @@ priv fn describe_type_budgeted(c: Checker, id: u64, depth: u64, method: bool, st
         .Array => {
             let item = describe_type_budgeted(c, t.base, depth + 1, false, false, BAD, mut budget)
             let prefix = if type_flag(t, TF_READONLY_COLLECTION) { "readonly " } else { "" }
-            if type_at(c, t.base).form is .Union | .Intersection | .Function | .ClassValue { "$prefix($item)[]" }
+            let form = type_at(c, t.base).form
+            // `typeof import("a")[]` needs no parentheses, unlike `(typeof a)[]`.
+            let named_module = form == .Namespace && item.starts_with("typeof ") && !item.starts_with("typeof import(")
+            if named_module || form is .Union | .Intersection | .Function | .ClassValue { "$prefix($item)[]" }
             else { "$prefix$item[]" }
         },
         .Function => describe_function_budgeted(c, id, t, depth, method, visiting, mut budget),

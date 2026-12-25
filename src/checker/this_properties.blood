@@ -1,0 +1,380 @@
+namespace tsb
+
+// How an assignment to `this` declared a JavaScript class member. Control
+// flow through the constructor decides a member first assigned there. Any
+// other member takes the union of its assigned types.
+@derive(Copy, Eq)
+priv enum AssignedMember { No, Typed, Constructor, Method }
+
+// A class member's own initializers and methods can run before its bodies
+// are checked. Reserve the names first, then type them twice: early enough
+// for inferred method returns, and again once base classes and hoisted
+// functions are complete.
+@derive(Copy, Eq)
+priv enum AssignedPhase { Reserve, Provisional, Final }
+
+@derive(Copy)
+priv struct ThisWrite {
+    symbol: u64
+    // Its start also identifies the type recorded for the value.
+    span: Span
+    empty_array: bool
+    recursive: bool
+}
+
+priv struct AssignedProperty {
+    owner: u64
+    name: str
+    key: Span
+    member: AssignedMember
+    annotation: u64 = BAD
+    writes: Vec<ThisWrite> = []
+}
+
+// Properties in source order, with an index for repeated writes.
+priv struct AssignedProperties {
+    items: Vec<AssignedProperty> = []
+    index: Map<(u64,str),u64> = Map.new()
+    // The starts of the class members whose bodies decide a type.
+    bodies: Set<u64> = Set.new()
+}
+
+priv fn this_property(text: str, n: Node) -> Option<str> {
+    if !(n.kind is .PropertyAccessExpression | .ElementAccessExpression) || n.children.len() != 2 ||
+        n.children[0].kind != .ThisKeyword { return .None }
+    let key = n.children[1]
+    let named = if n.kind == .PropertyAccessExpression { key.kind == .Identifier && key.start < key.span.end }
+        else { key.kind is .StringLiteral | .NoSubstitutionTemplateLiteral | .NumericLiteral }
+    if named { .Some(spelling(text, key)) } else { .None }
+}
+
+priv fn empty_array_literal(n: Node) -> bool { n.kind == .ArrayLiteralExpression && n.children.is_empty() }
+
+// Appending to an array gives its element type to the empty literal.
+priv fn appends_to_member(text: str, n: Node, name: str) -> bool {
+    if n.kind == .PropertyAccessExpression && n.children.len() == 2 && this_property(text, n.children[0]) == .Some(name.clone()) {
+        let method = spelling(text, n.children[1])
+        if method == "push" || method == "unshift" { return true }
+    }
+    if n.kind == .BinaryExpression && n.children[binary_op_index(n)].kind == .EqualsToken &&
+        n.children[0].kind == .ElementAccessExpression &&
+        this_property(text, n.children[0].children[0]) == .Some(name.clone()) { return true }
+    if function_like(n.kind) && n.kind != .Constructor { return false }
+    for child in n.children { if appends_to_member(text, child, name) { return true } }
+    false
+}
+
+priv fn static_part(part: Node) -> bool {
+    part.kind == .ClassStaticBlockDeclaration || has_child(part, .StaticKeyword)
+}
+
+// A declaration in the class or in an interface merged with it takes
+// precedence over an assignment to the same name.
+priv fn declared_member_names(c: Checker, n: Node, owner: u64, is_static: bool) -> Set<str> {
+    let names: Set<str> = Set.new()
+    if owner == BAD { return names }
+    for field in type_at(c, owner).fields {
+        if !field.class_member && !field.inherited { names.insert(field.name.clone()) }
+    }
+    for part in n.children {
+        if !(part.kind is .MethodDeclaration | .GetAccessor | .SetAccessor | .PropertyDeclaration) ||
+            static_part(part) != is_static { continue }
+        let i = name_index(part)
+        if i < part.children.len() && key_name(c.text, part.children[i]) is .Some(name) { names.insert(move name) }
+    }
+    names
+}
+
+priv fn mentions_this_property(text: str, n: Node, name: str) -> bool {
+    if this_property(text, n) == .Some(name.clone()) { return true }
+    if function_like(n.kind) { return false }
+    for child in n.children { if mentions_this_property(text, child, name) { return true } }
+    false
+}
+
+// Arrow functions share the receiver of the member that contains them.
+priv fn collect_this_writes(mut c: Checker, n: Node, part: Node, owner: u64, declared: Set<str>, mut out: AssignedProperties) {
+    if (function_like(n.kind) && n.kind != .ArrowFunction) || n.kind is .ClassDeclaration | .ClassExpression { return }
+    if n.kind == .BinaryExpression && n.children[binary_op_index(n)].kind == .EqualsToken &&
+        this_property(c.text, n.children[0]) is .Some(name) && !declared.contains(name) {
+        let key = n.children[0].children[1]
+        let value = n.children[n.children.len() - 1]
+        let i = out.index.lookup((owner, name.clone())) ?? {
+            out.index.insert((owner, name.clone()), out.items.len())
+            out.items.push(AssignedProperty { owner, name: name.clone(), member: .Method,
+                key: Span { start: key.start, end: key.span.end } })
+            out.items.len() - 1
+        }
+        if n.children.len() == 4 {
+            out.items[i].member = .Typed
+            out.items[i].annotation = read_type(mut c, n.children[1])
+        } else {
+            out.bodies.insert(part.start)
+            if part.kind == .Constructor && out.items[i].member == .Method { out.items[i].member = .Constructor }
+        }
+        out.items[i].writes.push(ThisWrite { symbol: symbol_at(c, key), span: Span { start: n.start, end: n.span.end },
+            empty_array: empty_array_literal(value), recursive: mentions_this_property(c.text, value, name) })
+    }
+    for child in n.children { collect_this_writes(mut c, child, part, owner, declared, mut out) }
+}
+
+priv fn assigned_properties(mut c: Checker, n: Node, id: u64, static_id: u64) -> AssignedProperties {
+    let out = AssignedProperties {}
+    let instance_names = declared_member_names(c, n, id, false)
+    let static_names = declared_member_names(c, n, static_id, true)
+    // The regular pass over each body reports its annotation errors.
+    let errors = c.errors.len()
+    for part in n.children {
+        if !(part.kind is .Constructor | .MethodDeclaration | .GetAccessor | .SetAccessor | .PropertyDeclaration |
+            .ClassStaticBlockDeclaration) { continue }
+        let is_static = static_part(part)
+        let owner = if is_static { static_id } else { id }
+        if owner == BAD { continue }
+        for child in part.children {
+            collect_this_writes(mut c, child, part, owner, if is_static { static_names } else { instance_names }, mut out)
+        }
+    }
+    truncate_errors(mut c, errors)
+    out
+}
+
+// Static members look at the base instance type too, as TypeScript does.
+priv fn inherited_member_type(mut c: Checker, id: u64, name: str) -> u64 {
+    for base in extra_of(c, id).bases.clone() {
+        if member_type(mut c, base, name) is .Some(field) {
+            if field.optional && c.options.strict_nulls && !c.options.exact_optional { return union_of(mut c, [field.ty, UNDEFINED]) }
+            return field.ty
+        }
+    }
+    BAD
+}
+
+// Redeclaring such a member in a declaration file would hide a base
+// accessor or method, or repeat a property.
+priv fn restates_base_member(mut c: Checker, id: u64, p: AssignedProperty, ty: u64) -> bool {
+    for base in extra_of(c, id).bases.clone() {
+        if member_type(mut c, base, p.name) is .Some(field) {
+            if field.method || field.getter || field.setter_only { return true }
+            if !field.readonly && !field.optional && same_type(c, field.ty, ty) { return true }
+        }
+    }
+    false
+}
+
+priv fn mark_restated(mut c: Checker, owner: u64, name: str) {
+    for i in 0..type_at(c, owner).fields.len() {
+        if type_at(c, owner).fields[i].name == name { with_type_mut(mut c, owner) { mut t => t.fields[i].restated = true } }
+    }
+}
+
+priv fn has_assigned_members(c: Checker, class_value: u64) -> bool {
+    let value = type_at(c, underlying(c, class_value))
+    if value.form != .ClassValue { return false }
+    for id in [underlying(c, class_value), value.base] {
+        for field in type_at(c, id).fields { if field.assigned != .No { return true } }
+    }
+    false
+}
+
+priv fn own_assigned_member(c: Checker, lhs: Node) -> AssignedMember {
+    if !c.javascript { return .No }
+    let name = this_property(c.text, lhs) ?? { return .No }
+    if field_of(c, underlying(c, c.this_type), name) is .Some(field) && !field.inherited { return field.assigned }
+    .No
+}
+
+// Constructor-assigned members start out undefined, unless a base class
+// already initialized them.
+priv fn begin_constructor_flow(mut c: Checker) {
+    let id = underlying(c, c.this_type)
+    let names = [f.name.clone() for f in type_at(c, id).fields if f.assigned == .Constructor && !f.inherited]
+    for name in names {
+        let base = inherited_member_type(mut c, id, name)
+        let slot = property_slot(mut c, THIS_RECEIVER, name.clone())
+        set_value(mut c, slot, if base == BAD { UNDEFINED } else { base })
+    }
+}
+
+// Each exit from the constructor contributes the values it leaves behind.
+priv fn record_constructor_exit(mut c: Checker) {
+    if !c.javascript || !c.super_context.in_constructor { return }
+    let id = underlying(c, c.this_type)
+    let names = [f.name.clone() for f in type_at(c, id).fields if f.assigned == .Constructor && !f.inherited]
+    for name in names {
+        let slot = c.property_slots.lookup((THIS_RECEIVER, name.clone())) ?? { continue }
+        let ty = value_at(c, slot) ?? BAD
+        if ty == BAD { continue }
+        let earlier = c.constructor_flow.lookup((id, name.clone())) ?? ty
+        c.constructor_flow.insert((id, name.clone()), union_of(mut c, [earlier, ty]))
+    }
+}
+
+priv fn constructor_member_slot(c: Checker, target: Node) -> Option<u64> {
+    if !c.super_context.in_constructor || own_assigned_member(c, target) != .Constructor { return .None }
+    c.property_slots.lookup((THIS_RECEIVER, spelling(c.text, target.children[1])))
+}
+
+// Slots a statement can assign on some of its paths.
+priv fn constructor_slots(c: Checker, n: Node) -> Vec<u64> {
+    if !c.javascript || !c.super_context.in_constructor { return [] }
+    let tracked: Vec<u64> = []
+    collect_assigned_in_node(c, n, mut tracked)
+    [s for s in tracked if decl_at(c, s).property_slot]
+}
+
+// A literal type from an annotation keeps its precision.
+priv fn widen_fresh(mut c: Checker, id: u64) -> u64 {
+    if type_at(c, id).form == .Union {
+        return union_of(mut c, [widen_fresh(mut c, part) for part in type_at(c, id).parts.clone()])
+    }
+    if type_flag(type_at(c, id), TF_FRESH) { widen(c, id) } else { id }
+}
+
+priv fn record_this_write(mut c: Checker, lhs: Node, rhs: Node, member: AssignedMember, actual: u64) {
+    let ty = if empty_array_literal(rhs) { array_of(mut c, ANY) }
+        else { widen_fresh(mut c, actual) }
+    c.this_writes.insert(lhs.start, ty)
+    if member == .Constructor && c.super_context.in_constructor {
+        let slot = property_slot(mut c, THIS_RECEIVER, spelling(c.text, lhs.children[1]))
+        set_value(mut c, slot, ty)
+    }
+}
+
+// Check the assigning bodies for their value types only. The regular pass
+// reports their diagnostics once the class shape is known.
+priv fn evaluate_this_writes(mut c: Checker, n: Node, id: u64, static_id: u64, properties: AssignedProperties) {
+    let errors = c.errors.len()
+    let missed = demand_missed(c)
+    let unsupported_before = c.unsupported
+    let recording = c.record_observations
+    c.record_observations = false
+    c.evaluating_writes += 1
+    let mark = mark_values(mut c)
+    let old_this = c.this_type
+    let old_static = c.static_owner
+    // Positions repeat across files, so drop the types other classes left.
+    for p in properties.items {
+        let _ = c.constructor_flow.remove((id, p.name.clone()))
+        for w in p.writes { let _ = c.this_writes.remove(w.span.start) }
+    }
+    for part in n.children {
+        if !properties.bodies.contains(part.start) { continue }
+        let is_static = static_part(part)
+        c.static_owner = if is_static { id } else { old_static }
+        c.this_type = if is_static { static_id } else { extra_of(c, id).self_id }
+        if part.kind == .ClassStaticBlockDeclaration { check_static_block(mut c, part, static_id) }
+        else if part.kind == .PropertyDeclaration {
+            let _ = field_initializer(mut c, part, if is_static { static_id } else { id }, BAD)
+        } else {
+            let sig = signature_type(mut c, part, BAD, true, false)
+            check_body(mut c, part, sig)
+        }
+    }
+    c.static_owner = old_static
+    c.this_type = old_this
+    restore_values(mut c, mark)
+    c.record_observations = recording
+    c.evaluating_writes -= 1
+    truncate_errors(mut c, errors)
+    set_demand_miss(c, missed)
+    c.unsupported = unsupported_before
+}
+
+priv fn only_nullable(c: Checker, id: u64) -> bool {
+    let u = underlying(c, id)
+    if type_at(c, u).form != .Union { return nullable(u) }
+    for part in type_at(c, u).parts { if !nullable(part) { return false } }
+    true
+}
+
+priv fn assigned_member_type(mut c: Checker, id: u64, p: AssignedProperty) -> u64 {
+    if p.member == .Typed { return p.annotation }
+    if p.member == .Constructor {
+        let flow = c.constructor_flow.lookup((id, p.name.clone())) ?? BAD
+        if flow != BAD && !only_nullable(c, flow) { return flow }
+    } else {
+        let inherited = inherited_member_type(mut c, id, p.name)
+        if inherited != BAD { return inherited }
+    }
+    let types: Vec<u64> = []
+    for w in p.writes {
+        if w.recursive { continue }
+        let ty = c.this_writes.lookup(w.span.start) ?? BAD
+        types.push(if ty == BAD { ANY } else { ty })
+    }
+    if types.is_empty() { return ANY }
+    if p.member == .Method && c.options.strict_nulls { types.push(UNDEFINED) }
+    union_of(mut c, types)
+}
+
+priv fn report_implicit_member(mut c: Checker, n: Node, id: u64, p: AssignedProperty, ty: u64) {
+    if !c.options.implicit_any || p.member == .Typed { return }
+    if only_nullable(c, ty) {
+        c.errors.push(Diagnostic { span: p.writes[0].span, code: 7008, message: "Member '${p.name}' implicitly has an 'any' type." })
+        return
+    }
+    if p.member == .Constructor {
+        // A path that skips the assignment, or a base class, adds another type.
+        if ty != array_of(mut c, ANY) { return }
+        for w in p.writes { if !w.empty_array { return } }
+        for part in n.children {
+            if part.kind == .Constructor && appends_to_member(c.text, part, p.name) { return }
+        }
+    } else if inherited_member_type(mut c, id, p.name) != BAD { return }
+    for w in p.writes {
+        if !w.empty_array { continue }
+        c.errors.push(Diagnostic { span: w.span, code: 7008, message: "Member '${p.name}' implicitly has an 'any[]' type." })
+        if p.member == .Constructor { return }
+    }
+}
+
+priv fn refresh_inherited_members(mut c: Checker, id: u64) {
+    for i in 0..type_at(c, id).fields.len() {
+        if !type_at(c, id).fields[i].inherited || type_at(c, id).fields[i].assigned == .No { continue }
+        let ty = inherited_member_type(mut c, id, type_at(c, id).fields[i].name.clone())
+        if ty != BAD { with_type_mut(mut c, id) { mut _t => _t.fields[i].ty = ty } }
+    }
+}
+
+priv fn reserve_assigned_members(mut c: Checker, properties: AssignedProperties) {
+    for p in properties.items {
+        c.member_spans.insert((p.owner, p.name.clone()), p.key)
+        push_type_field(mut c, p.owner, Field { name: p.name.clone(), ty: if p.member == .Typed { p.annotation } else { ANY },
+            class_member: true, assigned: p.member })
+    }
+}
+
+// Declare the members a JavaScript class creates by assigning to `this`.
+priv fn declare_assigned_members(mut c: Checker, n: Node, id: u64, static_id: u64, phase: AssignedPhase) {
+    if !c.javascript || c.ambient { return }
+    if phase != .Reserve { refresh_inherited_members(mut c, id) }
+    let properties = assigned_properties(mut c, n, id, static_id)
+    if properties.items.is_empty() { return }
+    if phase == .Reserve {
+        reserve_assigned_members(mut c, properties)
+        return
+    }
+    // Evaluating every phase at every depth takes time exponential in the
+    // nesting of classes. Two levels are enough to type the outer class.
+    if c.evaluating_writes > 1 || c.evaluating_writes == 1 && phase == .Provisional { return }
+    // Even so the time grows with a high power of the depth, so members of
+    // deeper classes keep the type `any`.
+    if c.enclosing_classes.len() > 8 { return }
+    evaluate_this_writes(mut c, n, id, static_id, properties)
+    let changed = false
+    for p in properties.items {
+        let ty = assigned_member_type(mut c, id, p)
+        if phase == .Final { report_implicit_member(mut c, n, id, p, ty) }
+        if p.member != .Typed && only_nullable(c, ty) { ty = ANY }
+        for w in p.writes { set_value(mut c, w.symbol, ty) }
+        if phase == .Final && restates_base_member(mut c, id, p, ty) { mark_restated(mut c, p.owner, p.name.clone()) }
+        if field_of(c, p.owner, p.name) is .Some(old) && old.ty != ty {
+            update_field_type(mut c, p.owner, p.name, ty)
+            changed = true
+        }
+    }
+    if changed {
+        invalidate_origin(mut c, id)
+        bump_cache_epoch(mut c)
+    }
+}
