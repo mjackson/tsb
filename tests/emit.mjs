@@ -463,6 +463,54 @@ console.log(JSON.stringify(Registry.items));`,
       },
       entry: 'main.js',
     },
+    {
+      name: 'es2015-downlevel-operators-and-rest-spread',
+      options: { target: 'es2015', module: 'esnext', strict: true },
+      pkg: { type: 'module' },
+      files: {
+        'main.ts': `const log: string[] = [];
+let x = 2;
+x **= 3;
+const expRight = 2 ** 3 ** 2;
+
+let backing: number | null = 0;
+const holder: { v: number | null } = {
+  get v() { log.push('get'); return backing; },
+  set v(nv: number | null) { log.push('set:' + nv); backing = nv; },
+};
+const la1 = (holder.v ??= 10);
+backing = null;
+const la2 = (holder.v ??= 10);
+const la3 = (holder.v &&= 20);
+backing = 0;
+const la4 = (holder.v ||= 30);
+
+const box = {
+  val: 100,
+  add(a: number, b: number) { return this.val + a + b; },
+};
+const getBox = () => { log.push('box'); return box; };
+const getNull = (): typeof box | null => { log.push('null'); return null; };
+const oc1 = getBox().add?.(1, 2);
+const oc2 = getBox()?.add?.(3, 4);
+const oc3 = getNull()?.add(5, 6);
+const delTarget: { a?: number; b: number } = { a: 1, b: 2 };
+const delOk = delete (delTarget as typeof delTarget | null)?.a;
+
+const srcA = { get a() { log.push('spreadA'); return 1; } };
+const srcB = { get b() { log.push('spreadB'); return 2; } };
+const spread = { ...srcA, m: (log.push('mid'), 5), ...srcB };
+const { a, ...rest } = { a: 10, b: 20, c: 30 };
+function take({ k, ...others }: { k: number; p: number; q: number }) { return [k, others]; }
+
+console.log(JSON.stringify({
+  x, expRight, la1, la2, la3, la4,
+  oc1, oc2, oc3: oc3 ?? -1, delOk, delKeys: Object.keys(delTarget),
+  spread, a, rest, taken: take({ k: 1, p: 2, q: 3 }), log,
+}));`,
+      },
+      entry: 'main.js',
+    },
   ]
 
   let runtimePassed = 0
