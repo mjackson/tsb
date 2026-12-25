@@ -72,8 +72,15 @@ stdout without modifying the file; passing multiple files requires `--check` or
 `.cts`, `.js`, `.jsx`, `.mjs`, and `.cjs` files while skipping `node_modules`
 and `.git`. JSX parsing is enabled automatically for `.tsx` files and for every
 JavaScript file. Files containing syntax errors, or nested too deeply to
-format, are left unchanged and named on stderr. The command then exits `2` for a
-syntax error or `3` for the nesting limit, in every mode.
+format, are left unchanged and named on stderr, with the line and column of the
+first syntax error. The command then exits `2` for a syntax error or `3` for the
+nesting limit, in every mode. A modifier or decorator in front of something that
+cannot have one, such as `declare if (x) {}`, counts as a syntax error.
+
+When the last argument of a call is a function, object or array, the rest of the
+call stays on one line with it if it fits, as in `it("name", () => {`. The same
+goes for a function followed by one short argument, as in
+`useEffect(() => {...}, [deps])`. Otherwise each argument gets its own line.
 
 A file or directory that cannot be read, a file that cannot be written, and a
 file with another extension are reported on stderr, and the command exits `1`.
