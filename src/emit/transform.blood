@@ -39,12 +39,15 @@ priv struct Transform {
     has_module_syntax: bool = false
     runtime: JsxRuntime = JsxRuntime {}
     jsx_names: Set<str> = Set.new()
-    // Names used by expressions that were rendered to text.
-    rendered_names: Set<str> = Set.new()
     jsx_children: Set<u64> = Set.new()
     helpers: HelperFlags = HelperFlags {}
     temp_id: u64 = 0
+    // Whole nodes, by start and end, that an edit already replaced.
     erased_nodes: Set<(u64, u64)> = Set.new()
+    // Expressions that do not keep their source text, by start and end.
+    replacements: Map<(u64, u64), str> = Map.new()
+    // Starts of the identifiers in text that was rendered to be emitted elsewhere.
+    moved_refs: Set<u64> = Set.new()
 }
 
 priv fn erase(mut plan: Transform, start: u64, end: u64) {
@@ -187,6 +190,7 @@ priv fn transform_block_child(mut plan: Transform, mut ctx: LowerCtx, mut enums:
         let visit: Vec<view Node> = []
         if !dynamic.is_empty() {
             ctx.ns.receivers.insert(child.span.start, spelling(source, child.children[name_index(child)]))
+            ctx.ns_changed = true
             for idx in dynamic {
                 let item: view Node = child.children[idx]
                 let rhs: view Node = item.children[1]
@@ -216,6 +220,8 @@ priv fn transform_block_child(mut plan: Transform, mut ctx: LowerCtx, mut enums:
     .None
 }
 
+// A replacement can start with a parenthesis, which would continue the line
+// before it as a call. End each statement that relies on a line break.
 priv fn terminate_statement(mut plan: Transform, source: str, n: Node) {
     if n.kind is .VariableStatement | .ExpressionStatement | .ReturnStatement | .ThrowStatement |
         .PropertyDeclaration | .ExportAssignment && n.span.end > n.start && source.byte(n.span.end-1) != ';' {
@@ -224,11 +230,14 @@ priv fn terminate_statement(mut plan: Transform, source: str, n: Node) {
 }
 
 // Later passes rewrite references by source position, which only works while
-// the reference is still source text. Resolve the rest while rendering.
-priv fn rendered_edit(ctx: LowerCtx, source: str, n: Node, pkind: Syntax, is_lhs: bool) -> Option<Edit> {
+// the reference is still source text. Resolve the rest while rendering, and
+// record which references the text still contains.
+priv fn rendered_edit(mut plan: Transform, ctx: LowerCtx, source: str, n: Node, pkind: Syntax, is_lhs: bool) -> Option<Edit> {
     if ctx.depth == 0 { return .None }
-    if n.kind == .Identifier && ctx.refs.lookup(n.start) is .Some((access, name)) {
-        let key = if pkind == .ShorthandPropertyAssignment && is_lhs { "$name: " } else { "" }
+    if n.kind == .Identifier {
+        plan.moved_refs.insert(n.start)
+        let .Some(access) = plan.replacements.lookup((n.start, n.span.end)) else { return .None }
+        let key = if pkind == .ShorthandPropertyAssignment && is_lhs { "${spelling(source, n)}: " } else { "" }
         return .Some(Edit { start: n.start, end: n.span.end, replacement: "$key$access" })
     }
     if ctx.rewrite_extensions && n.kind == .StringLiteral && pkind == .ImportKeyword &&
@@ -238,15 +247,15 @@ priv fn rendered_edit(ctx: LowerCtx, source: str, n: Node, pkind: Syntax, is_lhs
     .None
 }
 
-priv fn substitute_node(ctx: LowerCtx, source: str, n: Node, pkind: Syntax, is_lhs: bool, in_target: bool) -> Option<Edit> {
-    if !ctx.facts.values.is_empty() && !ctx.javascript && n.kind is .PropertyAccessExpression | .ElementAccessExpression &&
-        ctx.facts.values.lookup((n.start, n.span.end)) is .Some(literal) {
+priv fn substitute_node(mut plan: Transform, ctx: LowerCtx, source: str, n: Node, pkind: Syntax, is_lhs: bool, in_target: bool) -> Option<Edit> {
+    if !ctx.javascript && n.kind is .PropertyAccessExpression | .ElementAccessExpression &&
+        plan.replacements.lookup((n.start, n.span.end)) is .Some(literal) {
         return .Some(Edit { start: n.start, end: n.span.end, replacement: move literal })
     }
     if ctx.define.enabled && try_define_node(ctx.define, source, n, in_target, pkind, is_lhs) is .Some(repl) {
         return .Some(Edit { start: n.start, end: n.span.end, replacement: move repl })
     }
-    rendered_edit(ctx, source, n, pkind, is_lhs)
+    rendered_edit(mut plan, ctx, source, n, pkind, is_lhs)
 }
 
 // Record the edits for one syntax tree. Rendering an expression to text uses
@@ -264,7 +273,7 @@ priv fn walk(mut plan: Transform, mut ctx: LowerCtx, source: str, root: Node, ro
     while !pending.is_empty() {
         let (n, scope_id, pkind, pop, is_lhs, in_target) = pending.pop() ?? { break }
         if plan.erased_nodes.contains((n.start, n.span.end)) { continue }
-        if substitute_node(ctx, source, n, pkind, is_lhs, in_target) is .Some(edit) {
+        if substitute_node(mut plan, ctx, source, n, pkind, is_lhs, in_target) is .Some(edit) {
             plan.edits.push(move edit)
             continue
         }
@@ -349,7 +358,10 @@ priv fn walk(mut plan: Transform, mut ctx: LowerCtx, source: str, root: Node, ro
             }
             if is_block && !type_only_statement(child, preserve_enums) {
                 if transform_block_child(mut plan, mut ctx, mut enums, source, n, child, owner, merges, scope_id)? is .Some(visit) {
-                    if bindings is .Some(b) { sync_namespace_refs(mut ctx, b) }
+                    if ctx.ns_changed && bindings is .Some(b) {
+                        namespace_replacements(mut plan, ctx.ns, b)
+                        ctx.ns_changed = false
+                    }
                     for item in move visit { pending.push((move item, scope_id, n.kind, .EndOfFile, false, false)) }
                     i += 1
                     continue
@@ -374,13 +386,15 @@ priv fn walk(mut plan: Transform, mut ctx: LowerCtx, source: str, root: Node, ro
 priv fn transforms(source: str, root: Node, bindings: Bindings, jsx: JsxEmit, commonjs: bool, facts: EmitFacts,
     downlevel: DownlevelOptions = DownlevelOptions {}, rewrite_extensions: bool = false,
     define: Map<str, str> = Map.new()) -> Transform fails { Unsupported } {
-    let plan = Transform {}
+    let plan = Transform { replacements: facts.values.clone() }
+    let imports = if commonjs { commonjs_imports(mut plan, source, root, bindings, downlevel) } else { CommonJS {} }
     let ctx = new_lower_ctx(source, root, bindings, jsx, facts, downlevel, define)
     plan.mark = ctx.mark.clone()
     ctx.commonjs = commonjs
     ctx.javascript = bindings.javascript
     ctx.rewrite_extensions = rewrite_extensions
-    if commonjs { commonjs_import_refs(mut ctx.refs, source, root, bindings, downlevel) }
+    if !bindings.javascript { ctx.ns.receivers = namespace_receivers(source, root) }
+    if !ctx.ns.receivers.is_empty() { namespace_replacements(mut plan, ctx.ns, bindings) }
     walk(mut plan, mut ctx, source, root, 0, .SourceFile, .EndOfFile, false, false, .Some(bindings))?
     if !ctx.scopes[0].temps.is_empty() {
         plan.temp_header.push("var ${std.text.join(ctx.scopes[0].temps, ", ")};\n")
@@ -391,7 +405,7 @@ priv fn transforms(source: str, root: Node, bindings: Bindings, jsx: JsxEmit, co
         namespace_references(mut plan, ctx.ns, bindings)
         plan.edits.sort_by_key { edit => edit_order(edit) }
     }
-    if commonjs { commonjs_edits(mut plan, source, root, bindings, facts, downlevel, rewrite_extensions)? }
+    if commonjs { commonjs_edits(mut plan, move imports, source, root, bindings, facts, downlevel, rewrite_extensions)? }
     else if bindings.javascript { plan.has_module_syntax = bindings.module_file }
     else { module_edits(mut plan, source, root, bindings, facts) }
     plan.edits.sort_by_key { edit => edit_order(edit) }
