@@ -1,0 +1,1 @@
+Fix a false syntax error when a member named `is` follows a line that ends in a keyword or named type without a semicolon, and resolve names in parameter initializers to the outer variable instead of a `var`, `let`, or `const` of the function body.
