@@ -1,0 +1,158 @@
+namespace tsb
+
+// Checks of the entries in `files` and `types`. As in tsc, one that cannot be
+// used is reported and left out, and the rest of the project is compiled.
+
+priv fn input_error(mut config: ProjectConfig, code: u64, message: str, reason: str) {
+    config.errors.push(Diagnostic { code, span: Span { start: 0, end: 0 },
+        message: "$message\n  The file is in the program because:\n    $reason" })
+}
+
+priv fn supported_extensions(allow_js: bool) -> Vec<str> {
+    if allow_js { return [".ts", ".tsx", ".d.ts", ".js", ".jsx", ".cts", ".d.cts", ".cjs", ".mts", ".d.mts", ".mjs"] }
+    [".ts", ".tsx", ".d.ts", ".cts", ".d.cts", ".mts", ".d.mts"]
+}
+
+priv fn quoted_extensions(allow_js: bool) -> str {
+    let out = ""
+    for extension in supported_extensions(allow_js) { out.push("${if out.is_empty() { "" } else { ", " }}'$extension'") }
+    move out
+}
+
+// The files that a path without an extension can stand for.
+priv fn extension_candidates(path: str, allow_js: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    let count: u64 = if allow_js { 5 } else { 3 }
+    for extension in supported_extensions(allow_js)[0..count] { out.push("$path$extension") }
+    move out
+}
+
+// Why a file with this name cannot be an input. `shown` is its path in the message.
+priv fn unsupported_input(name: str, shown: str, options: ResolutionOptions) -> Option<(u64,str)> {
+    let lower = std.text.lower(name)
+    if lower.ends_with(".json") && options.resolve_json { return .None }
+    for extension in supported_extensions(options.allow_js) { if lower.ends_with(extension) { return .None } }
+    if javascript_source(lower) {
+        return .Some((6504, "File '$shown' is a JavaScript file. Did you mean to enable the 'allowJs' option?"))
+    }
+    .Some((6054, "File '$shown' has an unsupported extension. The only supported extensions are ${quoted_extensions(options.allow_js)}."))
+}
+
+priv fn missing_input(name: str, shown: str, options: ResolutionOptions) -> (u64,str) {
+    if name.contains(".") { return (6053, "File '$shown' not found.") }
+    (6231, "Could not resolve the path '$shown' with the extensions: ${quoted_extensions(options.allow_js)}.")
+}
+
+// The files that `/// <reference path>` can mean. None when it is an error.
+priv fn path_reference_candidates(name: str, target: str, options: ResolutionOptions) -> Vec<str> {
+    if network_path(name) || name.starts_with("/??/") { return [] }
+    let file = std.path.file_name(target) ?? target
+    if !file.contains(".") { return extension_candidates(target, options.allow_js) }
+    if unsupported_input(file, name, options).is_some() { return [] }
+    [target.clone()]
+}
+
+priv fn path_reference_error(name: str, options: ResolutionOptions) -> (u64,str) {
+    if network_path(name) || name.starts_with("/??/") { return (5116, "Network path '$name' is not supported.") }
+    let file = std.path.file_name(name) ?? name
+    if file.contains(".") && unsupported_input(file, name, options) is .Some(found) { return move found }
+    missing_input(file, name, options)
+}
+
+// The file that an entry of `files` names, or the reason why there is none.
+priv fn listed_file(config: ProjectConfig, path: str, full: str) -> Result<str,(u64,str)> needs { std.sys.Fs } {
+    let name = std.path.file_name(path) ?? path
+    if !name.contains(".") {
+        for candidate in extension_candidates(path, config.lookup.allow_js) {
+            if is_regular_file(candidate) { return .Ok(candidate.clone()) }
+        }
+    } else {
+        if unsupported_input(name, full, config.lookup) is .Some(found) { return .Err(move found) }
+        if is_regular_file(path) { return .Ok(path.clone()) }
+    }
+    .Err(missing_input(name, full, config.lookup))
+}
+
+priv fn check_listed_files(mut config: ProjectConfig, move roots: Vec<str>, mut watch: WatchState) -> Vec<str> needs { std.sys.Fs } {
+    let .Some(files) = config.files else { return move roots }
+    let listed: Set<str> = Set.new()
+    for path in files { listed.insert(path.clone()) }
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    for path in move roots {
+        if !listed.contains(path) {
+            if seen.insert(path.clone()) { out.push(move path) }
+            continue
+        }
+        if watch.enabled && !(std.path.file_name(path) ?? path).contains(".") {
+            for candidate in extension_candidates(path, config.lookup.allow_js) { watch_path(mut watch, candidate) }
+        }
+        let full = canonicalize_virtual_path(path)
+        match listed_file(config, path, if full.is_empty() { path } else { full }) {
+            .Ok(found) => { if seen.insert(found.clone()) { out.push(move found) } },
+            .Err((code, message)) => input_error(mut config, code, message, "Part of 'files' list in tsconfig.json"),
+        }
+    }
+    move out
+}
+
+// `types-publisher` marks a package that has types of its own this way.
+priv fn unneeded_types(dir: str) -> bool needs { std.sys.Fs } {
+    let .Some(json) = read_package_json(std.path.join(dir, "package.json")) else { return false }
+    let .Ok(typings) = try std.json.Cursor.new(json).get_field("typings") else { return false }
+    let .Some(value) = typings else { return false }
+    (value.kind() ?? .Object) == .Null
+}
+
+// Replace "*" in `types` by the packages in the type roots.
+priv fn expand_type_wildcard(mut config: ProjectConfig, mut watch: WatchState) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(types) = config.types else { return }
+    if !types.contains("*") { return }
+    let roots = config.lookup.type_roots ?? {
+        let found: Vec<str> = []
+        for dir in ancestor_dirs(project_path(config.directory, "tsconfig.json")) { found.push(package_root(dir, "@types")) }
+        move found
+    }
+    let packages: Vec<str> = []
+    for root in roots {
+        if watch.enabled { watch_path(mut watch, root) }
+        if !is_dir(root) { continue }
+        let names: Vec<str> = []
+        for entry in std.sys.Fs.list(root)? {
+            let dir = std.path.join(root, entry.name)
+            if entry.name.starts_with(".") || !is_dir(dir) || unneeded_types(dir) { continue }
+            names.push(entry.name.clone())
+        }
+        names.sort()
+        for name in move names { packages.push(move name) }
+    }
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    for name in types {
+        let items: Vec<str> = if name == "*" { packages.clone() } else { [name.clone()] }
+        for item in items {
+            if seen.insert(item.clone()) { out.push(item.clone()) }
+        }
+    }
+    config.types = .Some(move out)
+    config.implicit_types = true
+}
+
+// Load the packages in `types`. The result is an error that ends the run.
+priv fn explicit_type_packages(mut program: Program, mut config: ProjectConfig) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(types) = config.types.clone() else { return "" }
+    let file = project_path(config.directory, "tsconfig.json")
+    for name in types {
+        if name.is_empty() { continue }
+        let .Some(candidate) = resolve_type_package(mut program, file, name, true)? else {
+            let reason = if config.implicit_types { "Entry point for implicit type library '$name'" }
+                else { "Entry point of type library '$name' specified in compilerOptions" }
+            input_error(mut config, 2688, "Cannot find type definition file for '$name'.", reason)
+            continue
+        }
+        let text = std.sys.Fs.read_text(candidate) ?? { return "Cannot read '$candidate'." }
+        add_source(mut program, candidate, without_byte_order_mark(move text)) ?? { return "Parser nesting limit exceeded in '$candidate'." }
+    }
+    ""
+}
