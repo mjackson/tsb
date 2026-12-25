@@ -3117,3 +3117,36 @@ for (const [specifier, importer, todo] of [
   test(`${importer} importing ${specifier} is checked alike from a relative and an absolute project path`, { todo },
     agreesFromBothPaths(specifier, importer))
 }
+
+test('legacy parameter decorators run with their method or class', t => {
+  const head = 'import { d, Dep, type Shape } from "./lib.js";\n'
+  const cases = {
+    constructors: 'class A { constructor(@d("c0") a: Dep, @d("c1") private b: Dep, c = 1, @d("c3") ...rest: Dep[]) {} } @d("class") class B { constructor(@d("x") @d("y") public b?: Dep) {} } console.log(A.name, new B().b)',
+    methods: 'class C { @d("m") m(@d("m0") a: Dep, b: string, @d("m2") { q }: any = {}) {} n(this: C, @d("n0") a: Shape) {} } class S { static s(@d("s0") a: number): Dep { return new Dep } } class N { [`q`](@d("i") a: Dep) {} 3(@d("j") a: Dep) {} }',
+    overloads: 'class F { constructor(a: string); constructor(@d("over") a: any) {} m(a: string): void; m(@d("mo") a: any) {} }',
+    self: '@d("G") class G { static self = "me"; constructor(@d(String(G.self)) a: Dep) {} static make() { return new G(new Dep) } } console.log(G.make().constructor === G)',
+    exported: 'export class I { constructor(@d("exp") a: Dep) {} } export default class J { constructor(@d("def") a: Dep) {} }',
+    erased: 'const x: any = "typed"; class M { m(@d(x!) a: Dep, @d(<any>x) @d((x as any) + 1) b = 2) {} }'
+  }
+  for (const name in cases) cases[name] = head + cases[name]
+  const p = project(t, {
+    'src/lib.ts': `const show = (v: any): string => Array.isArray(v) ? "[" + v.map(show) + "]" : typeof v === "function" ? v.name : String(v);
+      (Reflect as any).metadata = (key: string, value: any) => (_: any, name: any) => { console.log(key, String(name), show(value)) };
+      export function d(name: string): any { console.log("eval", name); return (target: any, key: any, index: any) => { console.log("apply", name, typeof target, String(key), typeof index === "object" ? "descriptor" : index) } }
+      export class Dep { a = 1 }
+      export interface Shape { a: 1 }\n`
+  })
+  assertSameRun(p, cases, { experimentalDecorators: true, emitDecoratorMetadata: true })
+  assertSameRun(p, {
+    setters: head + `class D { @d("set") set v(@d("v0") x: Dep) {} @d("get") get w() { return 1 } set w(@d("w0") x: any) {}
+      set s(@d("s0") x: any) {} @d("late") get s() { return 1 }
+      @d("static") static get v() { return 1 } static set v(@d("sv0") @d("sv1") x: any) {}
+      @d("name") get "a b"() { return 1 } set ["a b"](@d("n0") x: any) {} @d("num") get 1() { return 1 } set "1"(@d("n1") x: any) {}
+      get p() { return 1 } set p(@d("p0") x: any) {} }`
+  }, { experimentalDecorators: true })
+  // Without a decorated accessor tsc drops the decorators of its parameter.
+  p.write('src/a.ts', head + 'class E { get v() { return 1 } set v(@d("v0") x: any) {} @d("w") get w() { return 1 } }')
+  p.write('drop.json', { compilerOptions: { target: 'es2022', module: 'esnext', types: [], rootDir: 'src', outDir: 'drop', experimentalDecorators: true }, include: ['src'] })
+  p.run(tsb, ['-p', 'drop.json'])
+  assert.doesNotMatch(p.read('drop/a.js'), /__param|v0/)
+})
