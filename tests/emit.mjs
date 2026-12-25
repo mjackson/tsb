@@ -541,12 +541,19 @@ const { p, pr1, q, pr2, d1, k, dr } = testArrayRest();
 
 // 2. Private members with ??, **, ?., ??=, **=, &&=, ||= and private methods
 class Box {
+  #def: number | null = null;
   #x: number | null = null;
   #y: number = 3;
   static log: string[] = [];
   field = baseVal ?? 99;
+  fn = function(this: Box) { this.#x ??= 1; return this.#x; };
   static { Box.log.push(statTag); }
   #compute(fallback = 10) { return (this.#x ?? fallback) + privBonus; }
+  #withParamDefault(v = (() => null as number | null)() ?? 15) { return v; }
+  #withRestDefault(x: number = this.#def ?? 4, { a, ...r }: any = { a: this.#def ?? 6, b: 8 }) {
+    const g = ({ k, ...kr }: any) => { this.#x ??= k; return [this.#x, kr]; };
+    return [x, a, r, g({ k: 21, z: 22 })];
+  }
   run() {
     const r0 = this.#x ?? 42;
     this.#x ??= 2;
@@ -555,12 +562,21 @@ class Box {
     this.#x &&= 5;
     this.#x ||= 9;
     const r2 = this.#compute();
+    const r4 = this.#withParamDefault();
+    this.#x = null;
+    const r5 = this.#withRestDefault();
+    this.#x = null;
+    const r6 = this.fn();
     this.#x = this.#y;
     const obj: { n?: number } | null = null;
     const r3 = (obj as any)?.n;
-    return [r0, r1, r2, this.#x, r3 ?? -1, this.field, Box.log];
+    return [r0, r1, r2, this.#x, r3 ?? -1, this.field, Box.log, r4, r5, r6];
   }
 }
+
+const maybeRestFn: ((o: any) => any) | null = null;
+const rootFnExpr = maybeRestFn ?? function({ a, ...r }: any) { return [a, r]; };
+const rootFnRes = rootFnExpr({ a: 1, b: 2, c: 3 });
 
 // 3. Self-clobbering destructuring assignment & non-decimal numeric keys & empty nested pattern
 let selfA: any = { a: 11, keep: 22 };
@@ -579,10 +595,14 @@ const { [getKey()]: {}, ...emptyRest } = getObj();
 // 4. Namespace exported variables inside lowered expressions & rest declarations
 namespace NS {
   export let v: number | null = null;
+  export let d: number | null = null;
+  export let x: number = 0;
+  export let sr: any = null;
   export function read() { return v ?? 12; }
   v ??= 4;
   export const sq = v ** 2;
   export const { first, ...nsRest } = { first: v, second: 8 };
+  ({ x = d ?? 3, ...sr } = { extra: 5 } as any);
 }
 
 // 5. Single-statement for-of with rest before else, rest param ordering, delete null?.a, (a?.b).c vs a?.b.c, super.foo?.()
@@ -611,10 +631,11 @@ const fn = (maybeFn ?? (() => 'called'))();
 console.log(JSON.stringify({
   exportKeys, seen, head, ha, hr, p, pr1, q, pr2, d1, k, dr,
   box: new Box().run(),
+  rootFnRes,
   selfA, selfRest,
   nums: [n16, n100, n1, n1000, nRest],
   sideEffects, emptyRest,
-  ns: [NS.read(), NS.sq, NS.first, NS.nsRest],
+  ns: [NS.read(), NS.sq, NS.first, NS.nsRest, NS.x, NS.sr],
   loopOut,
   takeRest: takeRest({ a: 7, c: 9 }),
   delNull, parenThrew, chainShort,
