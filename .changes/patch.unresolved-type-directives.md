@@ -1,0 +1,1 @@
+Report TS2688 for unresolved `/// <reference types="..." />` directives in in-memory programs. Directives can now name relative files, and still find packages in `node_modules` when `typeRoots` is set.

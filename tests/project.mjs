@@ -1744,6 +1744,20 @@ const n: number = 1;`
   assert.match(bActual, /a\.ts\(2,23\): error TS2688: Cannot find type definition file for 'missing_pkg'\./)
   assert.match(bExpected, /a\.ts\(1,21\): error TS2726: Cannot find lib definition for 'not_a_lib'\./)
   assert.match(bExpected, /a\.ts\(2,23\): error TS2688: Cannot find type definition file for 'missing_pkg'\./)
+
+  const roots = project(t, {
+    'tsconfig.json': {compilerOptions: {target: 'es2015', lib: ['es5'], noEmit: true, typeRoots: ['ambient'], types: []},
+      files: ['a.ts']},
+    'ambient/@team/globals/index.d.ts': 'declare const team: number;',
+    'node_modules/installed/index.d.ts': 'declare const installed: number;',
+    'styles.d.css.ts': 'declare const styles: number;',
+    'a.ts': `/// <reference types="@team/globals" />
+/// <reference types="installed" />
+/// <reference types="./styles.css" />
+const sum: number = team + installed + styles;`
+  })
+  assert.deepEqual(projectInputs(roots, tsb), projectInputs(roots, tsc))
+  roots.run(tsb, ['-p', '.'], 0)
 })
 
 test('libReplacement resolves @typescript/lib-* overrides only when enabled matching tsgo', t => {
