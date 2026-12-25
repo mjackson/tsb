@@ -57,7 +57,7 @@ function parseOptions(settings) {
     const raw = text.split(',').map(t => t.trim().replace(/;+$/, '')).filter(t => t && !t.startsWith('-') && !t.startsWith('!'))
     if (!raw.length) continue
     if (name === 'lib' || name === 'types' || name === 'customConditions') {
-      options[name] = raw.map(t => t.toLowerCase())
+      options[name] = name === 'lib' ? raw.map(t => t.toLowerCase()) : raw
       continue
     }
     if (name === 'outDir' || name === 'jsxFactory' || name === 'jsxFragmentFactory' || name === 'jsxImportSource') {
@@ -82,13 +82,11 @@ function buildProject(fixture) {
   const entries = new Map()
   const roots = []
   for (const unit of fixture.files ?? []) {
-    if (unit.excluded) continue
     const name = unit.name.replace(/^\//, '')
     if (!name || name.startsWith('/') || name.includes('..')) return { skip: 'invalid-path' }
     entries.set(name, unit.source)
-    if (/\.[cm]?[jt]sx?$/.test(name) || name.endsWith('.json')) {
-      if (!name.endsWith('/package.json') && name !== 'package.json') roots.push(name)
-    }
+    // Package manifests, JSON and other files are there to be resolved.
+    if (!unit.excluded) roots.push(name)
   }
   if (!roots.length) return { skip: 'no-roots' }
   for (const source of [...entries.values()]) {

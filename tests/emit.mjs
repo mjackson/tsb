@@ -173,9 +173,8 @@ function buildProject(fixture) {
   const files = {}
   let hasEmitSource = false
   for (const u of fixture.files ?? []) {
-    if (u.excluded) continue
     const name = u.name.replace(/^\//, '')
-    if (!name || name.startsWith('/') || name.includes('..') || name.includes('node_modules/')) return null
+    if (!name || name.startsWith('/') || name.includes('..')) return null
     files[name] = u.source
     if (/\.[cm]?tsx?$/.test(name) && !name.endsWith('.d.ts')) hasEmitSource = true
   }
@@ -232,7 +231,8 @@ try {
           if (details) console.error('CRASH', proj.id, got.code, got.signal, got.stderr.slice(0, 200))
           continue
         }
-        if (got.code === 3) {
+        // tsb exits 1 with a message when it declines the options or inputs.
+        if (got.code === 3 || (got.code === 1 && got.stderr.startsWith('tsb: '))) {
           totals.incomplete++
           pending[proj.id] = 'I'
           continue
@@ -848,7 +848,8 @@ class A {
   static s = 9;
   #f?: any = function (this: any, x = 0) { return this?.v + x };
   #n?: any;
-  #o: any = { x: 3, m() { return this.x } };
+  #o: any = { x: 3, m() { return this.x }, tag(this: any, q: any) { return q[0] + this?.x } };
+  #t(q: any, ...n: any[]) { return q[0] + this?.v + n }
   #p() { return this?.v }
   static #s() { return this?.s }
   get #g() { return function (this: any) { return { x: this?.v, k: () => this?.v } } }
@@ -858,10 +859,45 @@ class A {
     out.push((this.#g as any)().k?.(), (this.#g)().k(), (this.#o)?.m(), (this.#o).m?.(), (this.#o?.m)(), (this.#o?.m)?.());
     const self: any = () => { out.push('once'); return this };
     out.push((self().#f)?.(5), (self().#g)()?.x, (self().#n)?.(out.push('unreachable')), delete (this.#g)?.()?.x);
+    const none: any = undefined;
+    out.push((this.#n?.u)?.().z ?? 'dd', 1 + ((this.#n?.u)?.().z ?? 2), (this.#o?.m)?.().toFixed(1), delete (this.#n?.u)?.().z, (none?.a)?.().z ?? 'ee');
+    out.push((this.#t)\`a\`, (this.#t as any)\`b\${1}\`, (this.#t!)\`c\`, this.#t\`d\`, (self().#t)\`e\`, (this.#o.tag)\`f\`);
   }
 }
 new A().run();
 console.log(JSON.stringify(out));
+`,
+      },
+      entry: 'main.js',
+    })),
+    ...['es2015', 'es2017', 'es2018', 'es2022'].map(target => ({
+      name: `using-loop-heads-next-to-lowered-syntax-${target}`,
+      options: { target, module: 'esnext', strict: false, lib: ['esnext', 'dom'] },
+      pkg: { type: 'module' },
+      files: {
+        'main.ts': `(Symbol as any).dispose ??= Symbol('dispose'); (Symbol as any).asyncDispose ??= Symbol('asyncDispose');
+const out: any[] = [];
+function make(n: any, more: any = {}) { return { n, ...more, [Symbol.dispose]() { out.push('end ' + n) }, async [Symbol.asyncDispose]() { out.push('async end ' + n) } } }
+const use = (...v: any[]) => { out.push(v.join()) };
+function nested(rows: any[], open: (n: any) => any[]) {
+  for (const { a, ...r } of rows) for (using y of open(a)) use(a, r.b, y.n)
+  for (using y of open(9)) for (const { a, ...r } of rows) use(y.n, a, r?.b ?? 'nil')
+  for (using y of open(8)) for (using z of open(7)) for (const { a, ...r } of rows) for (using w of open(a)) use(y.n, z.n, r.b, w.n)
+  if (rows?.length) for (using x = make('head'), k = make('k'); (x as any).i ** 2 < 4; (x as any).i++) { (x as any).i ??= 0; break }
+  else use('none')
+  for (using x of open(6)) { const { n, ...rest } = x as any; use(n, Object.keys(rest).length) }
+  use('after')
+  outer: for (using x of open(5)) for (const { a, ...r } of rows) { if (a === 2) continue outer; use(x?.n ?? 0, a, r.b) }
+}
+class Loops {
+  #x = [make('p'), make('q')];
+  static list = (() => { const seen: any[] = []; for (using v of [make('s')]) seen.push(v?.n); return seen })()
+  #run = async () => { for (await using v of this.#x) for (const { n, ...r } of this.#x) use(v.n, n, Object.keys(r).length)
+    for (using q of this.#x) use((this.#x as any)?.length ?? q.n) }
+  go() { return this.#run() }
+}
+nested([{ a: 1, b: 2 }, { a: 2, b: 3 }], n => [make(n)]);
+new Loops().go().then(() => console.log(JSON.stringify([out, Loops.list])));
 `,
       },
       entry: 'main.js',
