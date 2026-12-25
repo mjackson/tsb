@@ -68,7 +68,7 @@ Some downleveled syntax has known limits, also **without a warning**:
 - Stage 3 decorators on a field, getter, setter, or accessor always receive
   `undefined`, and what they return is ignored. `addInitializer` callbacks of a
   member run when the class is defined, on the prototype for an instance member.
-- With an ES2022 target, a Stage 3 decorator that uses a private name of its own
+- With an ES2022 or later target, a Stage 3 decorator that uses a private name of its own
   class is evaluated after the decorators that do not.
 - When a class decorator returns a replacement, uses of the class name inside the
   class body still refer to the original class.
