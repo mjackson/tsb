@@ -1,0 +1,1 @@
+Fix parsing of a statement that starts with `(` or `[` on the line after an arrow function, of a line break after `get`, `set`, or `static` in a class, of optional rest elements in tuple types, and of `f<a>(b)` in JavaScript files, which is now read as two comparisons.
