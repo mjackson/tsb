@@ -2548,3 +2548,41 @@ test('statements in moved text end before a replaced name', t => {
   })
   assertSameRun(p, cases, { useDefineForClassFields: false, experimentalDecorators: true, preserveConstEnums: true, jsx: 'react', jsxFactory: 'h' })
 })
+
+test('decorator metadata names only types that exist at runtime', t => {
+  const head = 'import { d } from "./lib.js";\n'
+  const cases = {
+    imported: 'import { Req, Klass, Abstract, Alias, Text, Both, Choice } from "./types.js"; class P { @d m(r: Req, k: Klass): Abstract { return k } @d n(a: Alias, t: Text, b: Both, c: Choice) {} }',
+    qualified: 'import * as N from "./types.js"; class P { @d m(a: N.Klass, b: N.Req, c: N.Space.Inner, e: N.Space.Shape, f: N.Choice.A) {} }',
+    typeOnly: 'import type { Klass as K, Req, Choice } from "./types.js"; import { type Klass } from "./types.js"; import type * as N from "./types.js"; class P { @d m(a: K, b: Req, c: Choice, e: Klass, f: N.Klass, g: N.Req) {} }',
+    reexported: 'import { Renamed, Star, Hidden } from "./barrel.js"; class P { @d m(a: Renamed, b: Star.Klass, c: Star.Req, e: Hidden) {} }',
+    defaulted: 'import Def from "./types.js"; @d class P { constructor(public a: Def, ...rest: Def[]) {} }',
+    parameters: 'import { Klass } from "./types.js"; class P<T, S extends string, K extends Klass> { @d m(a: T, b: S, c: K, ...rest: Klass[]) {} @d async n() {} @d async *v() {} @d *w() {} @d o(this: P<T, S, K>, x = 1): asserts x {} }',
+    combined: 'import { Klass, Req } from "./types.js"; class P { @d m(a: Klass | null, b: Klass | Req, c: string | "x", e: Klass | Klass, f: number | string, g: undefined | null) {} }',
+    library: 'class P<T> { @d m(a: Date, b: Request, c: Promise<string>, e: Map<string, Date>, f: ReadonlyArray<string>, g: Partial<Date>, h: PropertyKey, i: Iterable<string>, j: Intl.NumberFormat, k: Function, l: PromiseLike<T>) {} }',
+    keywords: 'class P { @d m(a: "a", b: -1, c: true, e: null, f: 1n, g: `a${string}`, h: object, i: never, j: symbol, k: () => void, l: readonly string[], m: [string], n: { a: 1 }, o: any) {} }',
+    local: 'interface Shape { a: 1 } class Before { a = 1 } namespace O { export class In { a = 1 } export interface II { a: 1 } class Q { @d m(a: In, b: II, c: Before) {} } void Q } class P { @d m(a: Shape, b: Before, c: O.In, e: O.II, f: P) {} }'
+  }
+  for (const name in cases) cases[name] = head + cases[name]
+  const p = project(t, {
+    'src/lib.ts': `const show = (v: any): string => Array.isArray(v) ? "[" + v.map(show) + "]" : typeof v === "function" ? v.name : String(v);
+      (Reflect as any).metadata = (key: string, value: any) => (_: any, name: any) => { console.log(key, String(name), show(value)) };
+      export function d(...args: any[]): any {}\n`,
+    'src/types.ts': `export interface Req { url: string }
+      export class Klass { a = 1 }
+      export abstract class Abstract { a = 1 }
+      export type Alias = Klass;
+      export type Text = "a" | "b";
+      export interface Both { x: 1 }
+      export const Both = class { x = 1 as const };
+      export enum Choice { A, B }
+      export namespace Space { export class Inner { a = 1 } export interface Shape { a: 1 } }
+      export default class Def { b = 1 }\n`,
+    'src/barrel.ts': 'export { Klass as Renamed } from "./types.js"; export * as Star from "./types.js"; export type { Klass as Hidden } from "./types.js";\n'
+  })
+  const options = { experimentalDecorators: true, emitDecoratorMetadata: true }
+  assertSameRun(p, cases, options)
+  p.write('src/interface.ts', 'import { d } from "./lib.js"; import { Req } from "./types.js"; export class P { @d m(r: Req) {} }\n')
+  p.run(tsb, ['-p', 'tsb-esnext-es2022.json'])
+  assert.doesNotMatch(p.read('tsb-esnext-es2022/interface.js'), /types\.js/)
+})
