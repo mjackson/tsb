@@ -1,6 +1,6 @@
 # tsb
 
-`tsb` is a small, fast TypeScript compiler written in [Blood](https://github.com/anomalyco/blood),
+`tsb` is a tiny, fast TypeScript compiler and toolchain written in [Blood](https://github.com/anomalyco/blood),
 targeting compatibility with [TypeScript 7.1.2 (`tsgo`)](https://github.com/microsoft/TypeScript/tree/715a8bf8d11b6ffac48be74167ea8caefa09e7a7).
 It compiles TypeScript to JavaScript, `.d.ts` declarations, and source maps as a
 standalone executable with no Node.js or Go runtime dependencies, and can also be
