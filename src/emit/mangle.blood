@@ -70,6 +70,7 @@ priv struct MangleScan {
     keep_fname_starts: Set<u64> = Set.new()
     jsx_tag_starts: Set<u64> = Set.new()
     decl_scopes: Map<u64, u64> = Map.new()
+    param_default_refs: Vec<(u64, str)> = []
 }
 
 priv fn build_scope_children(b: Bindings) -> Vec<Vec<u64>> {
@@ -107,6 +108,59 @@ priv fn record_decl_scope(mut scan: MangleScan, n: Node, scope: u64) {
     let idx = name_index(n)
     if idx < n.children.len() && n.children[idx].kind == .Identifier {
         scan.decl_scopes.insert(n.children[idx].start, scope)
+    }
+}
+
+priv fn collect_param_default_idents(source: str, n: Node, fn_scope: u64, mut out: Vec<(u64, str)>) {
+    if n.kind == .Identifier {
+        let name = spelling(source, n)
+        if !name.is_empty() { out.push((fn_scope, move name)) }
+        return
+    }
+    if n.kind == .PropertyAccessExpression && !n.children.is_empty() {
+        collect_param_default_idents(source, n.children[0], fn_scope, mut out)
+        return
+    }
+    if n.kind == .PropertyAssignment && n.children.len() >= 2 {
+        if n.children[0].kind == .ComputedPropertyName {
+            collect_param_default_idents(source, n.children[0], fn_scope, mut out)
+        }
+        collect_param_default_idents(source, n.children[1], fn_scope, mut out)
+        return
+    }
+    for child in n.children {
+        collect_param_default_idents(source, child, fn_scope, mut out)
+    }
+}
+
+priv fn scan_param_defaults(source: str, n: Node, fn_scope: u64, mut out: Vec<(u64, str)>) {
+    if n.kind == .Parameter {
+        if n.operator == .Equals && !n.children.is_empty() {
+            collect_param_default_idents(source, n.children[n.children.len() - 1], fn_scope, mut out)
+        }
+        let idx = name_index(n)
+        if idx < n.children.len() && n.children[idx].kind is .ObjectBindingPattern | .ArrayBindingPattern {
+            scan_param_defaults(source, n.children[idx], fn_scope, mut out)
+        }
+        return
+    }
+    if n.kind is .ObjectBindingPattern | .ArrayBindingPattern {
+        for elem in n.children {
+            scan_param_defaults(source, elem, fn_scope, mut out)
+        }
+        return
+    }
+    if n.kind == .BindingElement {
+        if n.operator == .Colon && !n.children.is_empty() && n.children[0].kind == .ComputedPropertyName {
+            collect_param_default_idents(source, n.children[0], fn_scope, mut out)
+        }
+        let idx = name_index(n)
+        if idx < n.children.len() && n.children[idx].kind is .ObjectBindingPattern | .ArrayBindingPattern {
+            scan_param_defaults(source, n.children[idx], fn_scope, mut out)
+        }
+        if idx + 1 < n.children.len() {
+            collect_param_default_idents(source, n.children[idx + 1], fn_scope, mut out)
+        }
     }
 }
 
@@ -178,8 +232,18 @@ priv fn scan_mangle_ast(mut scan: MangleScan, source: str, b: Bindings, scope_ch
         }
     }
 
-    if n.kind == .JsxOpeningElement && !n.children.is_empty() && n.children[0].kind == .Identifier {
-        scan.jsx_tag_starts.insert(n.children[0].start)
+    if n.kind == .Parameter {
+        scan_param_defaults(source, n, cur_scope, mut scan.param_default_refs)
+    }
+
+    if n.kind == .JsxOpeningElement && !n.children.is_empty() {
+        let tag: view Node = n.children[0]
+        while tag.kind == .PropertyAccessExpression && !tag.children.is_empty() {
+            tag = tag.children[0]
+        }
+        if tag.kind == .Identifier {
+            scan.jsx_tag_starts.insert(tag.start)
+        }
     }
 
     if n.kind is .VariableDeclaration | .BindingElement | .Parameter | .FunctionDeclaration |
@@ -309,6 +373,9 @@ priv fn symbol_can_mangle(
     if (flags & forbidden_flags) != 0 { return false }
     if (flags & (VAR | BLOCK_VAR | FUNCTION | CLASS | ALIAS)) == 0 { return false }
     if sc == 0 && (scan.exported_names.contains(sym.name) || export_names.contains(sym.name)) { return false }
+    if !b.module_file && sc != 0 && (flags & FUNCTION) != 0 && b.scopes[sc].owner.kind is .Block | .CaseBlock {
+        return false
+    }
     if options.keep_fnames && (is_self || (flags & (FUNCTION | CLASS)) != 0) { return false }
     if sym.name.is_empty() || is_mangle_reserved(sym.name) || reserved_set.contains(sym.name) { return false }
     if jsx_tag_symbols.contains(sid) { return false }
@@ -439,11 +506,61 @@ priv fn compute_mangle_edits(source: str, root: Node, b: Bindings, options: Mang
         }
     }
 
+    let unsafe_symbols: Set<u64> = Set.new()
+    // Exclude var re-declarations that cross a CatchClause binding of the same name (Annex B.3.5).
+    for sid in 1..num_syms {
+        if !has_owner[sid] || (b.symbols[sid].flags.to_u64() & VAR) == 0 { continue }
+        let owner = symbol_owner[sid]
+        let sym_name = b.symbols[sid].name
+        for d in declarations(b, b.symbols[sid]) {
+            if scan.decl_scopes.lookup(d.name.start.to_u64()) is .Some(decl_sc) {
+                let cur = decl_sc
+                let steps: u64 = 0
+                while cur < num_scopes && cur != owner && cur != 0 && steps <= num_scopes {
+                    if b.scopes[cur].owner.kind == .CatchClause {
+                        for raw_cid in symbol_ids(b, b.scopes[cur].locals) {
+                            let cid = raw_cid.to_u64()
+                            if cid < num_syms && b.symbols[cid].name == sym_name {
+                                unsafe_symbols.insert(sid)
+                                unsafe_symbols.insert(cid)
+                            }
+                        }
+                    }
+                    cur = b.scopes[cur].parent.to_u64()
+                    steps += 1
+                }
+            }
+        }
+    }
+    // Exclude symbols whose names are referenced in parameter default initializers
+    // along the function-to-root ancestor chain so parameter scope and body scope stay aligned.
+    for entry in scan.param_default_refs {
+        let fn_scope = entry.0
+        let ref_name = entry.1
+        let cur = fn_scope
+        let steps: u64 = 0
+        while cur < num_scopes && steps <= num_scopes {
+            for raw_id in symbol_ids(b, b.scopes[cur].locals) {
+                let sid = raw_id.to_u64()
+                if sid < num_syms && b.symbols[sid].name == ref_name {
+                    unsafe_symbols.insert(sid)
+                }
+            }
+            let self_id = b.scopes[cur].self_symbol.to_u64()
+            if self_id != 0 && self_id < num_syms && b.symbols[self_id].name == ref_name {
+                unsafe_symbols.insert(self_id)
+            }
+            if cur == 0 { break }
+            cur = b.scopes[cur].parent.to_u64()
+            steps += 1
+        }
+    }
+
     let mangleable: Vec<bool> = Vec.with_capacity(num_syms)
     mangleable.push(false)
     let candidates: Vec<u64> = []
     for sid in 1..num_syms {
-        let ok = has_owner[sid] && !conflict_names.contains(b.symbols[sid].name) && symbol_can_mangle(
+        let ok = has_owner[sid] && !unsafe_symbols.contains(sid) && !conflict_names.contains(b.symbols[sid].name) && symbol_can_mangle(
             source, b, sid, symbol_owner[sid], tainted, scan, options,
             reserved_set, export_symbols, export_names, jsx_tag_symbols,
         )
