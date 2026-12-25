@@ -60,7 +60,7 @@ Items are ordered by user-facing impact and how cleanly each builds on existing
   and pass `make test && make bandage`.
 
 ### 2. Diagnostic pretty-printer & structured output (`json` / `sarif`)
-- [ ] **Goal:** Give Blood embedders a reusable diagnostic renderer and give CLI
+- [x] **Goal:** Give Blood embedders a reusable diagnostic renderer and give CLI
   users machine-readable error output for CI/editors.
 - **User-facing API & CLI:**
   - Pure Blood API: `FormatDiagnosticOptions` (color, context lines, path) and

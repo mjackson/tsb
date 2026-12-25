@@ -42,6 +42,7 @@ Boolean CLI flags accept `--flag`, `--flag=true`, `--flag=false`,
 
 ### Diagnostics & inspection
 - `--pretty [true|false]` — ANSI colorized excerpts and squiggles (defaults to plain when piped)
+- `--diagnosticsFormat <pretty|compact|json|sarif>`, `--format <pretty|compact|json|sarif>` — select human-readable (`pretty` / `compact`) or structured machine-readable (`json` / `sarif` 2.1.0, written to stdout) diagnostic output
 - `--diagnostics`, `--extendedDiagnostics` — performance counts and per-phase timings
 - `--explainFiles`, `--listFiles`, `--listEmittedFiles` — file inclusion and emit lists
 - `--generateTrace <dir>` — Chrome Trace Event JSON profiling output

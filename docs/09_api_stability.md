@@ -58,6 +58,10 @@ Defined in `src/syntax/`, `src/binder.blood`, and `src/diagnostics.blood`:
 - UTF-8 byte offset ↔ one-based UTF-16 `(line, column)` mapping:
   `LineIndex`, `SourcePosition`, `line_index`, `line_count`, `position_at`,
   `offset_at`
+- Pure diagnostic pretty-printing, compact rendering, JSON, and SARIF 2.1.0
+  serialization (defined in `src/diagnostic_format.blood`):
+  `FormatDiagnosticOptions`, `DiagnosticFile`, `format_diagnostic`,
+  `format_diagnostics`, `diagnostics_to_json`, `diagnostics_to_sarif`
 
 ```rust
 namespace my_tool
@@ -83,6 +87,18 @@ pub fn exported_functions(source: str, offset: u64) -> (Vec<str>, Option<tsb.Syn
         .Some(n.kind)
     } else { .None }
     (names, kind)
+}
+
+// Render diagnostics with source snippets or export SARIF 2.1.0 for CI.
+pub fn render_report(path: str, source: str, diagnostics: Vec<tsb.Diagnostic>) -> (str, str) {
+    let files = [tsb.DiagnosticFile { path, source, diagnostics }]
+    let pretty = tsb.format_diagnostics(files, tsb.FormatDiagnosticOptions {
+        color: false,
+        context_lines: 1,
+        pretty: true,
+    })
+    let sarif = tsb.diagnostics_to_sarif(files)
+    (pretty, sarif)
 }
 ```
 

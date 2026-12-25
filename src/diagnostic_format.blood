@@ -1,0 +1,613 @@
+namespace tsb
+
+/// Options controlling human-readable diagnostic rendering.
+@derive(Copy)
+pub struct FormatDiagnosticOptions {
+    pub color: bool = false
+    pub context_lines: u64 = 0
+    pub pretty: bool = true
+}
+
+/// Source text and diagnostics for a single file, used for multi-file
+/// formatting, JSON export, and SARIF 2.1.0 export.
+pub struct DiagnosticFile {
+    pub path: str
+    pub source: str
+    pub diagnostics: Vec<Diagnostic>
+}
+
+priv fn digit_count(n: u64) -> u64 {
+    let v = n
+    let d: u64 = 1
+    while v >= 10 {
+        v /= 10
+        d += 1
+    }
+    d
+}
+
+priv fn clamp_boundary(source: str, offset: u64) -> u64 {
+    let pos = std.num.min(offset, source.len())
+    while pos > 0 && !std.text.is_char_boundary(source, pos) { pos -= 1 }
+    pos
+}
+
+priv fn line_byte_range(index: LineIndex, source: str, line: u64) -> (u64, u64) {
+    if index.starts.is_empty() || line == 0 || line > index.starts.len() { return (0, 0) }
+    let start = index.starts[line - 1]
+    let raw_end = if line < index.starts.len() { index.starts[line] } else { source.len() }
+    let bytes: [u8] = source
+    let end = raw_end
+    if end > start {
+        if end >= start + 2 && bytes[end - 2] == 13 && bytes[end - 1] == 10 {
+            end -= 2
+        } else if bytes[end - 1] == 10 || bytes[end - 1] == 13 {
+            end -= 1
+        } else if end >= start + 3 && bytes[end - 3] == 0xe2 && bytes[end - 2] == 0x80 &&
+            (bytes[end - 1] == 0xa8 || bytes[end - 1] == 0xa9) {
+            end -= 3
+        }
+    }
+    (start, end)
+}
+
+priv fn first_non_ws(source: str, start: u64, end: u64) -> u64 {
+    let bytes: [u8] = source
+    let i = start
+    while i < end && (bytes[i] == ' ' || bytes[i] == '\t') { i += 1 }
+    i
+}
+
+priv fn push_ansi_text(mut out: std.bytes.Bytes, code: str, text: str, color: bool) {
+    if color {
+        out.push_str("\u{001b}[")
+        out.push_str(code)
+        out.push_str("m")
+    }
+    out.push_str(text)
+    if color { out.push_str("\u{001b}[0m") }
+}
+
+priv fn push_ansi_num(mut out: std.bytes.Bytes, code: str, value: u64, color: bool) {
+    if color {
+        out.push_str("\u{001b}[")
+        out.push_str(code)
+        out.push_str("m")
+    }
+    out.push_u64(value)
+    if color { out.push_str("\u{001b}[0m") }
+}
+
+priv fn push_pretty_location(mut out: std.bytes.Bytes, path: str, pos: SourcePosition, color: bool) {
+    push_ansi_text(mut out, "96", path, color)
+    out.push_byte(':')
+    push_ansi_num(mut out, "93", pos.line, color)
+    out.push_byte(':')
+    push_ansi_num(mut out, "93", pos.column, color)
+}
+
+priv fn push_gutter_line_num(mut out: std.bytes.Bytes, indent: str, line_num: u64, width: u64, color: bool) {
+    out.push_str(indent)
+    if color { out.push_str("\u{001b}[90m") }
+    let digits = digit_count(line_num)
+    if width > digits {
+        for _ in 0..(width - digits) { out.push_byte(' ') }
+    }
+    out.push_u64(line_num)
+    out.push_str(" |")
+    if color { out.push_str("\u{001b}[0m") }
+}
+
+priv fn push_gutter_blank(mut out: std.bytes.Bytes, indent: str, width: u64, color: bool) {
+    out.push_str(indent)
+    if color { out.push_str("\u{001b}[90m") }
+    for _ in 0..width { out.push_byte(' ') }
+    out.push_str(" |")
+    if color { out.push_str("\u{001b}[0m") }
+}
+
+priv fn push_underline_prefix(mut out: std.bytes.Bytes, source: str, from: u64, to: u64) {
+    let bytes: [u8] = source
+    let i = from
+    while i < to {
+        let b = bytes[i]
+        if b < 128 {
+            if b == 9 { out.push_byte('\t') } else { out.push_byte(' ') }
+            i += 1
+        } else {
+            let d = std.text.decode_char(source, i)
+            out.push_byte(' ')
+            if d.c > 65535 { out.push_byte(' ') }
+            i += d.len
+        }
+    }
+}
+
+priv fn underline_visual_width(source: str, from: u64, to: u64) -> u64 {
+    let bytes: [u8] = source
+    let width: u64 = 0
+    let i = from
+    while i < to {
+        let b = bytes[i]
+        if b < 128 {
+            width += 1
+            i += 1
+        } else {
+            let d = std.text.decode_char(source, i)
+            width += if d.c > 65535 { 2 } else { 1 }
+            i += d.len
+        }
+    }
+    std.num.max(1, width)
+}
+
+priv fn push_source_line(mut out: std.bytes.Bytes, indent: str, line_num: u64, width: u64, source: str, lstart: u64, lend: u64, color: bool) {
+    push_gutter_line_num(mut out, indent, line_num, width, color)
+    if lstart < lend && std.text.is_char_boundary(source, lstart) && std.text.is_char_boundary(source, lend) {
+        out.push_byte(' ')
+        out.push_str(source[lstart..lend])
+    }
+    out.push_byte('\n')
+}
+
+priv fn push_underline_row(mut out: std.bytes.Bytes, indent: str, width: u64, source: str, lstart: u64, hl_start: u64, hl_end: u64, color: bool, accent: str) {
+    push_gutter_blank(mut out, indent, width, color)
+    out.push_byte(' ')
+    push_underline_prefix(mut out, source, lstart, hl_start)
+    let tilde_count = underline_visual_width(source, hl_start, hl_end)
+    if color {
+        out.push_str("\u{001b}[")
+        out.push_str(accent)
+        out.push_str("m")
+    }
+    for _ in 0..tilde_count { out.push_byte('~') }
+    if color { out.push_str("\u{001b}[0m") }
+    out.push_byte('\n')
+}
+
+priv fn append_span_line_and_underline(
+    mut out: std.bytes.Bytes,
+    indent: str,
+    line_num: u64,
+    gutter_width: u64,
+    index: LineIndex,
+    source: str,
+    clamped_start: u64,
+    clamped_end: u64,
+    start_line: u64,
+    span_end_line: u64,
+    end_pos_line: u64,
+    color: bool,
+    accent: str,
+) {
+    let bounds = line_byte_range(index, source, line_num)
+    let lstart = bounds.0
+    let lend = bounds.1
+    push_source_line(mut out, indent, line_num, gutter_width, source, lstart, lend, color)
+    if line_num < start_line || line_num > span_end_line { return }
+    if start_line == span_end_line {
+        let hl_start = std.num.min(std.num.max(clamped_start, lstart), lend)
+        let hl_end = std.num.min(std.num.max(clamped_end, hl_start), lend)
+        push_underline_row(mut out, indent, gutter_width, source, lstart, hl_start, hl_end, color, accent)
+    } else if line_num == start_line {
+        let hl_start = std.num.min(std.num.max(clamped_start, lstart), lend)
+        push_underline_row(mut out, indent, gutter_width, source, lstart, hl_start, lend, color, accent)
+    } else if line_num == span_end_line {
+        let raw_end = if end_pos_line > span_end_line { lend } else { std.num.min(std.num.max(clamped_end, lstart), lend) }
+        let content_start = first_non_ws(source, lstart, lend)
+        let hl_start = if content_start < raw_end { content_start } else { lstart }
+        push_underline_row(mut out, indent, gutter_width, source, lstart, hl_start, raw_end, color, accent)
+    } else {
+        let content_start = first_non_ws(source, lstart, lend)
+        if content_start < lend {
+            push_underline_row(mut out, indent, gutter_width, source, lstart, content_start, lend, color, accent)
+        }
+    }
+}
+
+priv fn append_snippet(
+    mut out: std.bytes.Bytes,
+    index: LineIndex,
+    source: str,
+    span: Span,
+    context_lines: u64,
+    color: bool,
+    indent: str,
+    accent: str,
+) {
+    let clamped_start = clamp_boundary(source, span.start)
+    let clamped_end = clamp_boundary(source, std.num.max(span.start, span.end))
+    let start_pos = position_at(index, source, clamped_start)
+    let end_pos = position_at(index, source, clamped_end)
+    let span_end_line = if end_pos.line > start_pos.line && end_pos.column == 1 && clamped_end > clamped_start {
+        end_pos.line - 1
+    } else {
+        end_pos.line
+    }
+    let total_lines = line_count(index)
+    let first_line = if start_pos.line > context_lines { start_pos.line - context_lines } else { 1 }
+    let last_line = if span_end_line >= total_lines || context_lines >= total_lines - span_end_line {
+        total_lines
+    } else {
+        span_end_line + context_lines
+    }
+    let gutter_width = digit_count(last_line)
+    let elide = span_end_line > start_pos.line + 5
+    if elide {
+        let head_end = start_pos.line + 2
+        let ln = first_line
+        while ln <= head_end {
+            append_span_line_and_underline(
+                mut out, indent, ln, gutter_width, index, source,
+                clamped_start, clamped_end, start_pos.line, span_end_line, end_pos.line, color, accent,
+            )
+            ln += 1
+        }
+        push_gutter_blank(mut out, indent, gutter_width, color)
+        out.push_str(" ...\n")
+        ln = span_end_line
+        while ln <= last_line {
+            append_span_line_and_underline(
+                mut out, indent, ln, gutter_width, index, source,
+                clamped_start, clamped_end, start_pos.line, span_end_line, end_pos.line, color, accent,
+            )
+            ln += 1
+        }
+    } else {
+        let ln = first_line
+        while ln <= last_line {
+            append_span_line_and_underline(
+                mut out, indent, ln, gutter_width, index, source,
+                clamped_start, clamped_end, start_pos.line, span_end_line, end_pos.line, color, accent,
+            )
+            ln += 1
+        }
+    }
+}
+
+priv fn build_file_lookup(files: Vec<DiagnosticFile>) -> (Map<str, u64>, Vec<LineIndex>) {
+    let by_path: Map<str, u64> = Map.with_capacity(files.len())
+    let indexes: Vec<LineIndex> = Vec.with_capacity(files.len())
+    for i in 0..files.len() {
+        by_path.insert(files[i].path.clone(), i)
+        indexes.push(line_index(files[i].source))
+    }
+    (move by_path, move indexes)
+}
+
+priv fn append_compact_line(mut out: std.bytes.Bytes, path: str, pos: SourcePosition, d: Diagnostic) {
+    out.push_str(path)
+    out.push_byte('(')
+    out.push_u64(pos.line)
+    out.push_byte(',')
+    out.push_u64(pos.column)
+    out.push_str("): error TS")
+    out.push_u64(d.code)
+    out.push_str(": ")
+    out.push_str(d.message)
+    out.push_byte('\n')
+}
+
+priv fn append_compact_related_line(mut out: std.bytes.Bytes, rpath: str, rpos: SourcePosition, message: str) {
+    out.push_str("  ")
+    out.push_str(rpath)
+    out.push_byte('(')
+    out.push_u64(rpos.line)
+    out.push_byte(',')
+    out.push_u64(rpos.column)
+    out.push_str("): ")
+    out.push_str(message)
+    out.push_byte('\n')
+}
+
+priv fn append_compact_related(
+    mut out: std.bytes.Bytes,
+    path: str,
+    source: str,
+    index: LineIndex,
+    d: Diagnostic,
+    files: Vec<DiagnosticFile>,
+    by_path: Map<str, u64>,
+    indexes: Vec<LineIndex>,
+) {
+    for rel in d.related {
+        let rpath = if rel.file.is_empty() { path } else { rel.file }
+        let rpos = if rel.file.is_empty() || rel.file == path {
+            position_at(index, source, clamp_boundary(source, rel.span.start))
+        } else if by_path.lookup(rpath) is .Some(fi) {
+            let rsrc = files[fi].source
+            position_at(indexes[fi], rsrc, clamp_boundary(rsrc, rel.span.start))
+        } else {
+            SourcePosition { line: 1, column: 1 }
+        }
+        append_compact_related_line(mut out, rpath, rpos, rel.message)
+    }
+}
+
+priv fn append_pretty_header(mut out: std.bytes.Bytes, path: str, pos: SourcePosition, d: Diagnostic, color: bool) {
+    push_pretty_location(mut out, path, pos, color)
+    out.push_str(" - ")
+    push_ansi_text(mut out, "91", "error", color)
+    out.push_byte(' ')
+    if color { out.push_str("\u{001b}[90m") }
+    out.push_str("TS")
+    out.push_u64(d.code)
+    out.push_byte(':')
+    if color { out.push_str("\u{001b}[0m") }
+    out.push_byte(' ')
+    out.push_str(d.message)
+    out.push_str("\n\n")
+}
+
+priv fn append_pretty_related_entry(
+    mut out: std.bytes.Bytes,
+    rpath: str,
+    rpos: SourcePosition,
+    message: str,
+    has_source: bool,
+    rindex: LineIndex,
+    rsource: str,
+    rspan: Span,
+    color: bool,
+) {
+    out.push_str("  ")
+    push_pretty_location(mut out, rpath, rpos, color)
+    out.push_str(" - ")
+    out.push_str(message)
+    out.push_byte('\n')
+    if has_source {
+        append_snippet(mut out, rindex, rsource, rspan, 0, color, "    ", "96")
+    }
+}
+
+priv fn append_formatted_diagnostic(
+    mut out: std.bytes.Bytes,
+    path: str,
+    source: str,
+    index: LineIndex,
+    diagnostic: Diagnostic,
+    options: FormatDiagnosticOptions,
+    include_related: bool,
+    files: Vec<DiagnosticFile>,
+    by_path: Map<str, u64>,
+    indexes: Vec<LineIndex>,
+) {
+    let pos = position_at(index, source, clamp_boundary(source, diagnostic.span.start))
+    if !options.pretty {
+        append_compact_line(mut out, path, pos, diagnostic)
+        if include_related {
+            append_compact_related(mut out, path, source, index, diagnostic, files, by_path, indexes)
+        }
+        return
+    }
+    append_pretty_header(mut out, path, pos, diagnostic, options.color)
+    append_snippet(mut out, index, source, diagnostic.span, options.context_lines, options.color, "", "91")
+    if include_related && !diagnostic.related.is_empty() {
+        out.push_byte('\n')
+        for rel in diagnostic.related {
+            let rpath = if rel.file.is_empty() { path } else { rel.file }
+            if rel.file.is_empty() || rel.file == path {
+                let rpos = position_at(index, source, clamp_boundary(source, rel.span.start))
+                append_pretty_related_entry(mut out, rpath, rpos, rel.message, true, index, source, rel.span, options.color)
+            } else if by_path.lookup(rpath) is .Some(fi) {
+                let rsrc = files[fi].source
+                let ridx = indexes[fi]
+                let rpos = position_at(ridx, rsrc, clamp_boundary(rsrc, rel.span.start))
+                append_pretty_related_entry(mut out, rpath, rpos, rel.message, true, ridx, rsrc, rel.span, options.color)
+            } else {
+                append_pretty_related_entry(
+                    mut out, rpath, SourcePosition { line: 1, column: 1 }, rel.message,
+                    false, index, "", rel.span, options.color,
+                )
+            }
+        }
+    }
+}
+
+/// Format a single `Diagnostic` in either pretty (with source snippet, line
+/// numbers, caret/tilde underline, optional ANSI color, and `related` chains)
+/// or compact `tsc` format.
+pub fn format_diagnostic(path: str, source: str, diagnostic: Diagnostic, options: FormatDiagnosticOptions = FormatDiagnosticOptions {}) -> str {
+    let idx = line_index(source)
+    let out = std.bytes.Bytes.new()
+    append_formatted_diagnostic(mut out, path, source, idx, diagnostic, options, true, [], Map.new(), [])
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+priv fn format_diagnostics_internal(files: Vec<DiagnosticFile>, options: FormatDiagnosticOptions, include_related: bool) -> str {
+    let (by_path, indexes) = build_file_lookup(files)
+    let out = std.bytes.Bytes.new()
+    let count: u64 = 0
+    for fi in 0..files.len() {
+        let file = files[fi]
+        let idx = indexes[fi]
+        for d in file.diagnostics {
+            if options.pretty && count > 0 { out.push_byte('\n') }
+            append_formatted_diagnostic(mut out, file.path, file.source, idx, d, options, include_related, files, by_path, indexes)
+            count += 1
+        }
+    }
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+/// Format diagnostics across multiple files, resolving cross-file `related`
+/// information spans against all files present in `files`.
+pub fn format_diagnostics(files: Vec<DiagnosticFile>, options: FormatDiagnosticOptions = FormatDiagnosticOptions {}) -> str {
+    if files.len() == 1 && files[0].diagnostics.len() == 1 {
+        return format_diagnostic(files[0].path, files[0].source, files[0].diagnostics[0], options)
+    }
+    format_diagnostics_internal(files, options, true)
+}
+
+priv fn span_positions(index: LineIndex, source: str, span: Span) -> (SourcePosition, SourcePosition) {
+    let start = clamp_boundary(source, span.start)
+    let end = clamp_boundary(source, std.num.max(span.start, span.end))
+    (position_at(index, source, start), position_at(index, source, end))
+}
+
+priv fn resolve_related_positions(
+    rel: RelatedInformation,
+    owner_path: str,
+    owner_source: str,
+    owner_index: LineIndex,
+    files: Vec<DiagnosticFile>,
+    by_path: Map<str, u64>,
+    indexes: Vec<LineIndex>,
+) -> (str, SourcePosition, SourcePosition) {
+    let rpath = if rel.file.is_empty() { owner_path.clone() } else { rel.file.clone() }
+    if rel.file.is_empty() || rel.file == owner_path {
+        let pos = span_positions(owner_index, owner_source, rel.span)
+        return (move rpath, pos.0, pos.1)
+    }
+    if by_path.lookup(rpath) is .Some(fi) {
+        let pos = span_positions(indexes[fi], files[fi].source, rel.span)
+        return (move rpath, pos.0, pos.1)
+    }
+    let fallback = SourcePosition { line: 1, column: 1 }
+    (move rpath, fallback, fallback)
+}
+
+priv fn push_json_position(mut out: std.bytes.Bytes, start: SourcePosition, end: SourcePosition) {
+    out.push_str("{\"line\":")
+    out.push_u64(start.line)
+    out.push_str(",\"column\":")
+    out.push_u64(start.column)
+    out.push_str(",\"endLine\":")
+    out.push_u64(end.line)
+    out.push_str(",\"endColumn\":")
+    out.push_u64(end.column)
+    out.push_byte('}')
+}
+
+priv fn push_json_span(mut out: std.bytes.Bytes, span: Span) {
+    out.push_str("{\"start\":")
+    out.push_u64(span.start)
+    out.push_str(",\"end\":")
+    out.push_u64(std.num.max(span.start, span.end))
+    out.push_byte('}')
+}
+
+/// Serialize diagnostics across `files` to a JSON array of structured
+/// diagnostic objects with UTF-16 line/column positions and `related` entries.
+pub fn diagnostics_to_json(files: Vec<DiagnosticFile>) -> str {
+    let (by_path, indexes) = build_file_lookup(files)
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    let first = true
+    for fi in 0..files.len() {
+        let file = files[fi]
+        let idx = indexes[fi]
+        for d in file.diagnostics {
+            if !first { out.push_byte(',') }
+            first = false
+            let (start_pos, end_pos) = span_positions(idx, file.source, d.span)
+            out.push_str("{\"file\":")
+            push_json_str(mut out, file.path)
+            out.push_str(",\"code\":")
+            out.push_u64(d.code)
+            out.push_str(",\"severity\":\"error\",\"message\":")
+            push_json_str(mut out, d.message)
+            out.push_str(",\"span\":")
+            push_json_span(mut out, d.span)
+            out.push_str(",\"position\":")
+            push_json_position(mut out, start_pos, end_pos)
+            out.push_str(",\"related\":[")
+            for ri in 0..d.related.len() {
+                if ri > 0 { out.push_byte(',') }
+                let rel = d.related[ri]
+                let (rpath, rstart, rend) = resolve_related_positions(rel, file.path, file.source, idx, files, by_path, indexes)
+                out.push_str("{\"file\":")
+                push_json_str(mut out, rpath)
+                out.push_str(",\"message\":")
+                push_json_str(mut out, rel.message)
+                out.push_str(",\"span\":")
+                push_json_span(mut out, rel.span)
+                out.push_str(",\"position\":")
+                push_json_position(mut out, rstart, rend)
+                out.push_byte('}')
+            }
+            out.push_str("]}")
+        }
+    }
+    out.push_byte(']')
+    std.bytes.Bytes.into_str(move out) ?? "[]"
+}
+
+priv fn sarif_uri(path: str) -> str {
+    let slash = if path.contains("\\") { path.replace("\\", "/") } else { path.clone() }
+    slash.replace("%", "%25").replace(" ", "%20").replace("#", "%23").replace("?", "%3F").replace("\n", "%0A").replace("\r", "%0D")
+}
+
+priv fn push_sarif_physical_location(mut out: std.bytes.Bytes, path: str, start: SourcePosition, end: SourcePosition) {
+    out.push_str("{\"artifactLocation\":{\"uri\":")
+    push_json_str(mut out, sarif_uri(path))
+    out.push_str("},\"region\":{\"startLine\":")
+    out.push_u64(start.line)
+    out.push_str(",\"startColumn\":")
+    out.push_u64(start.column)
+    out.push_str(",\"endLine\":")
+    out.push_u64(end.line)
+    out.push_str(",\"endColumn\":")
+    out.push_u64(end.column)
+    out.push_str("}}")
+}
+
+/// Serialize diagnostics across `files` to a SARIF 2.1.0 JSON log suitable for
+/// CI code scanning and editor integrations.
+pub fn diagnostics_to_sarif(files: Vec<DiagnosticFile>) -> str {
+    let (by_path, indexes) = build_file_lookup(files)
+    let seen_rules: Set<u64> = Set.new()
+    let rule_codes: Vec<u64> = []
+    for file in files {
+        for d in file.diagnostics {
+            if seen_rules.insert(d.code) { rule_codes.push(d.code) }
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"$$schema\":\"https://json.schemastore.org/sarif-2.1.0.json\",\"version\":\"2.1.0\",\"runs\":[{\"tool\":{\"driver\":{\"name\":\"tsb\",\"version\":")
+    push_json_str(mut out, tsb_version())
+    out.push_str(",\"informationUri\":\"https://github.com/mjackson/tsb\",\"rules\":[")
+    for i in 0..rule_codes.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str("{\"id\":\"TS")
+        out.push_u64(rule_codes[i])
+        out.push_str("\"}")
+    }
+    out.push_str("]}},\"columnKind\":\"utf16CodeUnits\",\"results\":[")
+    let first = true
+    for fi in 0..files.len() {
+        let file = files[fi]
+        let idx = indexes[fi]
+        for d in file.diagnostics {
+            if !first { out.push_byte(',') }
+            first = false
+            let (start_pos, end_pos) = span_positions(idx, file.source, d.span)
+            out.push_str("{\"ruleId\":\"TS")
+            out.push_u64(d.code)
+            out.push_str("\",\"level\":\"error\",\"message\":{\"text\":")
+            push_json_str(mut out, d.message)
+            out.push_str("},\"locations\":[{\"physicalLocation\":")
+            push_sarif_physical_location(mut out, file.path, start_pos, end_pos)
+            out.push_str("}]")
+            if !d.related.is_empty() {
+                out.push_str(",\"relatedLocations\":[")
+                for ri in 0..d.related.len() {
+                    if ri > 0 { out.push_byte(',') }
+                    let rel = d.related[ri]
+                    let (rpath, rstart, rend) = resolve_related_positions(rel, file.path, file.source, idx, files, by_path, indexes)
+                    out.push_str("{\"id\":")
+                    out.push_u64(ri + 1)
+                    out.push_str(",\"physicalLocation\":")
+                    push_sarif_physical_location(mut out, rpath, rstart, rend)
+                    out.push_str(",\"message\":{\"text\":")
+                    push_json_str(mut out, rel.message)
+                    out.push_str("}}")
+                }
+                out.push_byte(']')
+            }
+            out.push_byte('}')
+        }
+    }
+    out.push_str("]}]}")
+    std.bytes.Bytes.into_str(move out) ?? "{}"
+}
