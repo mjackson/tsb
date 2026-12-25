@@ -1,0 +1,1 @@
+Resolve names that ambient modules re-export. `import { EventEmitter } from "node:events"` and other imports from modules that use `export * from`, `export * as ns from`, `export { name }`, or `export =` inside `declare module` no longer report a missing export, and the imported names have their real types instead of `any`.

@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
 import { once } from 'node:events'
+import { SourceMap } from 'node:module'
 import { createInterface } from 'node:readline'
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -2825,4 +2826,275 @@ export { g }\n`
     return p.run(process.execPath, [`out${i}/a.js`]).stdout
   })
   assert.equal(outputs[1], outputs[0])
+})
+
+test('enums in nested blocks and members set from other files match tsc', t => {
+  const source = (x, s) => `export enum A { X = ${x}, S = "${s}", Y = X << 3 }\nexport const enum C { X = 3, S = "c" }\nexport const typed: number = 4;\n`
+  const p = project(t, {
+    'src/a.ts': source(1, 's'),
+    // No const enum here: only the member's value depends on the other file.
+    'src/plain.ts': 'import { A } from "./a.js"; export enum D { P = A.X, Q }\n',
+    'src/effect.ts': 'console.log("loaded"); export enum Loud { X = 5 }\n',
+    'src/direct.ts': 'import { Loud } from "./effect.js"; export enum F { P = Loud.X, Q }\n',
+    'src/z.ts': `import { A, C, typed } from "./a.js"; import * as a from "./a.js"; import { D } from "./plain.js"; import { F } from "./direct.js";
+      const seven = () => 7;
+      export enum Plain { P = A.X, Q }
+      export enum Mixed { P = A.X | 4, Q, R = ~A.X, G = seven(), H = G + A.X, Y = A.Y, Z }
+      export enum Text { S = A.S, T = \`\${A.S}x\`, U = "a" + A.S }
+      export enum Indexed { P = A["X"], Q, R = A["S"], T = a.A.X, U }
+      export enum Inlined { P = C.X, Q, S = C.S }
+      export const enum Chained { A = Plain.Q, B, S = Text.S }
+      export const chained = [Chained.A, Chained.B, Chained.S];
+      export namespace O { export enum E { A = Plain.Q, B } export enum E { C = A } if (true) { enum E { Z = 9 } console.log(E, E.Z) } }
+      export function clauses(k: number) { switch (k) { case 1: enum L { A = 1 } return L.A as number; case 2: { enum L { Z = 4 } return L.Z } default: enum M { B = 3 } return M.B } }
+      export const arrow = () => { if (true) { enum L { A, B } { enum L { Z = 9 } console.log(L) } return Object.keys(L) } };
+      export function branches(k: number): unknown {
+        if (!k) {} else if (k > 100) { const enum B { A = 1 } return B.A } else { const enum B { A = 2, S = "s" } console.log(B.A, B.S) }
+        for (let i = 0; i < 1; i++) { const enum B { A = 3 } console.log(B.A) }
+        for (const x of [1]) { const enum B { A = 4 } console.log(B.A) }
+        loop: while (true) { const enum B { A = 5 } console.log(B.A); break loop }
+        try { const enum B { A = 6 } throw B.A } catch (e) { const enum B { A = 7 } console.log(e, B.A) }
+        switch (k) {
+          case 1: enum R { A = A2.S } return R;
+          case 2: enum T { A = A2.X, B } return T;
+          case 3: const enum U { A = 8, B } return U.B;
+          case 4: class C { m() { enum V { A = A2.X, B } return V } } return new C().m();
+          default: return T.B + U.A;
+        }
+      }
+      export class K {
+        method() { enum L { A = 1 } enum L { B = L.A } const enum N { Q = Plain.Q } return [...Object.keys(L), N.Q] }
+        static moved = (() => { enum L { A = A2.X, B = seven(), C = B } const enum N { Q = 6 } return [...Object.keys(L), N.Q] })()
+      }
+      import { A as A2 } from "./a.js";
+      console.log(Plain, Mixed, Text, Indexed, Inlined, chained, O, clauses(1), clauses(2), clauses(3), arrow(), new K().method(), K.moved, typed, D, F);
+      for (const k of [1, 2, 3, 4, 101]) console.log(branches(k)); try { branches(5) } catch (e) { console.log((e as Error).name) }`
+  })
+  const compare = () => {
+    for (const module of ['esnext', 'commonjs']) {
+      for (const [name, options] of [['plain', {}], ['preserved', { preserveConstEnums: true }], ['moved', { target: 'es2015', useDefineForClassFields: false }],
+        ['isolated', { isolatedModules: true }]]) {
+        const outputs = [tsc, tsb].map((binary, i) => {
+          const out = `${module}-${name}${i}`
+          p.write(`${out}/package.json`, { type: module === 'esnext' ? 'module' : 'commonjs' })
+          p.write(`${out}.json`, { compilerOptions: { target: 'es2022', module, moduleResolution: 'bundler', strict: true, incremental: name !== 'isolated',
+            types: [], skipLibCheck: true, rootDir: 'src', outDir: out, ...options }, include: ['src'] })
+          const built = spawnSync(binary, ['-p', `${out}.json`], { cwd: p.cwd, timeout: 20000, encoding: 'utf8',
+            env: { ...process.env, TSB_LIB_DIR: libs } })
+          assert.ifError(built.error)
+          // tsc reports members that need another file (TS18055, TS18056) here, and still writes the output.
+          if (name !== 'isolated') assert.equal(built.status, 0, built.stdout)
+          return p.run(process.execPath, [`${out}/z.js`]).stdout
+        })
+        assert.equal(outputs[1], outputs[0], `${module} ${name}`)
+      }
+    }
+  }
+  compare()
+  p.write('src/a.ts', source(16, 'other'))
+  compare()
+})
+
+test('a top-level using keeps its block whole whatever statement comes last', t => {
+  const head = 'const r = (n: string) => ({ n, [Symbol.dispose]() { console.log("-" + n) } });\nusing a = r("a");\n'
+  const cases = {
+    lastFunction: 'export {};\nmain();\nfunction main() { console.log("main") }',
+    lastExportedFunction: 'console.log(f());\nexport function f() { return a.n }',
+    lastImport: 'console.log(typeof dep);\nimport * as dep from "./dep.js"',
+    lastList: 'export const x = a.n;\nexport { x as y }',
+    lastEmptyList: 'console.log(a.n);\nexport {}',
+    lastStar: 'console.log(a.n);\nexport * from "./dep.js"',
+    lastUsing: 'export {};\nusing b = r("b")',
+    constEnum: 'export const enum G { Q = 9 }\nexport enum H { Q = G.Q }\nconsole.log(G.Q)',
+    merged: 'export function F() { return F.length }\nexport namespace F { export const p = 3 }\nconsole.log(F(), F.p)',
+    names: 'const env_1 = "E", e_1 = "F"; export const x = env_1 + e_1',
+    destructured: 'export let { p, ...rest } = { p: 1, q: 2 }, late: number | undefined\nexport const [z = 4] = [] as number[]\nlate = z',
+    touchingFunction: 'function f() {}class C { static v = 1 }function g() {}class D { #p = 2; get() { return this.#p } }export { f, g, C, D };console.log(C.v, new D().get())',
+    touchingImport: 'import "./dep.js";class C {}console.log(typeof C)',
+    touchingList: 'const x = 1;export { x };class C {}console.log(typeof C)',
+    touchingMoved: 'export function f() {}export function g() {}export * from "./dep.js";let y = 1;function h() {}y++;console.log(y, typeof h)',
+    touchingClasses: 'function f() {}class A {}class B extends A {}class C extends B {}console.log(typeof f, new C() instanceof A);export {}',
+    touchingExported: 'export class A {}export class B extends A {}export abstract class C extends B {}class D extends C {}console.log(new D() instanceof A)',
+    touchingMembers: 'class A {}class B { static s = 1; #p = 2; get() { return this.#p } }class C { static #q = 3; static t = B.s; static u() { return C.#q } }export class D { #r = 4; get() { return this.#r } }class E {}console.log(new B().get(), C.t + C.u(), new D().get(), typeof E)',
+    touchingDecorated: 'const d = (c: any, _: any) => { c.tag = 1 };class A {}@d class B {}class C {}@d export class D {}class E {}console.log((B as any).tag, (D as any).tag, typeof C, typeof E)',
+    touchingOthers: 'enum K { X }class A {}enum L { X = 2 }class B {}namespace N { export const v = L.X }class C {}export enum M { Y = N.v }class D {}export namespace O { export const w = 5 }console.log(K.X, M.Y, O.w, typeof A, typeof B, typeof C, typeof D)'
+  }
+  const p = project(t, {
+    'src/dep.ts': 'export const d = 1\n',
+    'src/early.ts': 'import { read } from "./late.js";\ntry { console.log(read()) } catch (e) { console.log((e as Error).name) }\nexport {};\n',
+    'src/late.ts': 'import "./early.js";\nconst r = { [Symbol.dispose]() {} };\nexport function read() { return value }\nusing a = r;\nexport const value = 1;\n',
+    ...Object.fromEntries(Object.entries(cases).map(([name, text]) => [`src/${name}.ts`, head + text])),
+    'src/run.ts': Object.keys(cases).map(name => `import * as ${name} from "./${name}.js"; console.log("${name}", JSON.stringify(Object.entries(${name}).sort()));`).join('\n')
+  })
+  for (const [module, target] of [['esnext', 'es2022'], ['commonjs', 'es2022'], ['esnext', 'es2021']]) {
+    const outputs = [[tsc], [tsb], [tsb, '--minify']].map(([binary, ...flags]) => {
+      const out = `${module}-${target}-${binary === tsc ? 'tsc' : 'tsb'}${flags.join('')}`
+      p.write(`${out}/package.json`, { type: module === 'esnext' ? 'module' : 'commonjs' })
+      p.write(`${out}.json`, { compilerOptions: { target, module, moduleResolution: 'bundler', strict: true, noEmitOnError: false,
+        lib: ['esnext', 'dom'], types: [], skipLibCheck: true, rootDir: 'src', outDir: out }, include: ['src'] })
+      p.run(binary, ['-p', `${out}.json`, ...flags])
+      const main = p.run(process.execPath, [`${out}/run.js`]).stdout
+      // An early read of a CommonJS export goes through a getter in tsb.
+      return main + (module === 'esnext' ? p.run(process.execPath, [`${out}/late.js`]).stdout : '')
+    })
+    assert.equal(outputs[1], outputs[0], `${module} ${target}`)
+    assert.equal(outputs[2], outputs[0], `${module} ${target} minified`)
+  }
+})
+
+test('a module with a top-level using exports the same values as tsc', t => {
+  const p = project(t, {
+    'src/dep.ts': 'export const join = (...parts: string[]) => parts.join("/")\nexport interface Stats { size: number }\n',
+    'src/main.ts': `import { join as j } from "./dep.js";
+const log: string[] = [];
+export const early = () => log.length;
+export enum Early { A = 1 }
+using a = { v: 3, [Symbol.dispose]() { log.push("closed") } }, b = { w: 1, [Symbol.dispose]() { log.push("b") } };
+export enum Early { B = 2 }
+/** doc */
+export function f(k: number): string; export function f(k: any): string { return j("x", String(k + inner)) }
+const inner: number = a.v + b.w
+let { p, ...rest } = { p: 1, q: 2, r: 3 }, late: number | undefined
+export namespace N { export const m = 5; export class Q { z = 1 } }
+export abstract class Abs { abstract g(): void; static h: number = inner }
+class Priv { #x = 1; static s = 4; get() { return this.#x } }
+function deco(t: any) { t.tag = "d"; }
+export interface Gone { a: 1 }
+export type { Gone as Gone2 };
+import type { Stats } from "./dep.js";
+let st: Stats | undefined;
+{ using z = { [Symbol.dispose]() { log.push("inner") } } }
+export const arrow = () => f(1) + p + JSON.stringify(rest)
+import X = N.Q;
+export import Y = N.m;
+export default () => { late = 4; return arrow() }
+import * as me from "./main.js";
+console.log(me.default(), Early, N.m, Abs.h, new Priv().get(), Priv.s, new X().z, me.Y, st, late, Object.keys(me).sort().join(), Priv.name)
+queueMicrotask(() => console.log(log.join())) // trailing
+export { inner as renamedInner, f as g }
+const table: { [key: string]: number } = { v: inner };
+@tag class Tagged { static t: number = inner; @tag m() { return table.v } }
+function tag(value: unknown, context: { name?: string | symbol }) { console.log("tag", context.name) }
+console.log(new Tagged().m(), Tagged.t, early())
+export class Last { static w: number = inner }
+export {}
+`,
+    'src/expression.ts': 'using a = { v: 3, [Symbol.dispose]() { console.log("closed") } };\nexport default a.v + 1\n',
+    'src/anonymous.ts': 'using a = { v: 3, [Symbol.dispose]() { console.log("closed") } };\nexport default class { v: number = a.v }\n',
+    'src/run.ts': 'import value from "./expression.js"; import Made from "./anonymous.js"; import { f } from "./main.js";\nconsole.log(value, new Made().v, f(2))\n'
+  })
+  for (const module of ['esnext', 'commonjs']) {
+    for (const target of ['es2021', 'es2022']) {
+      const outputs = [tsc, tsb].map(binary => {
+        const out = `${module}-${target}-${binary === tsc ? 'tsc' : 'tsb'}`
+        p.write(`${out}/package.json`, { type: module === 'esnext' ? 'module' : 'commonjs' })
+        p.write(`${out}.json`, { compilerOptions: { target, module, moduleResolution: 'bundler', strict: true, useDefineForClassFields: true,
+          lib: ['esnext', 'dom'], types: [], skipLibCheck: true, rootDir: 'src', outDir: out }, include: ['src'] })
+        p.run(binary, ['-p', `${out}.json`])
+        return p.run(process.execPath, [`${out}/run.js`]).stdout
+      })
+      assert.equal(outputs[1], outputs[0], `${module} ${target}`)
+    }
+  }
+})
+
+test('a minified module with a top-level using behaves and maps like the plain output', t => {
+  const main = `import { join as j } from "./dep.js";
+console.log(early("first"));
+using a = { v: 3, [Symbol.dispose]() { console.log("closed") } };
+export function f(k: number): string { return j("moved", String(k + inner)) }
+const inner: number = a.v + 1;
+export function early(text: string) { return j(text, "soon") }
+export const { p, ...rest } = { p: 1, q: 2 };
+export enum E { A = 1 }
+export namespace N { export const m = "space" }
+export import Y = N.m;
+class Own { get() { return inner } }
+export default class { v = "unnamed" + new Own().get() }
+import * as me from "./main.js";
+console.log(me.f(2), me.Y, JSON.stringify(rest), new me.default().v, Object.keys(me).sort().join())
+export function fail(reason: string): never {
+  const detail = "because " + reason;
+  throw new Error(detail)
+}
+export { inner as renamed }
+try { fail("asked") } catch (e) { console.log((e as Error).stack!.split("\\n").slice(0, 3).join("\\n")) }
+`
+  const p = project(t, { 'src/dep.ts': 'export const join = (...parts: string[]) => parts.join("/")\n', 'src/main.ts': main })
+  for (const module of ['esnext', 'commonjs']) {
+    for (const target of ['es2021', 'es2022']) {
+      const outputs = [false, true].map(minify => {
+        const out = `${module}-${target}-${minify ? 'min' : 'plain'}`
+        p.write(`${out}/package.json`, { type: module === 'esnext' ? 'module' : 'commonjs' })
+        p.write(`${out}.json`, { compilerOptions: { target, module, moduleResolution: 'bundler', strict: true, sourceMap: true,
+          lib: ['esnext', 'dom'], types: [], skipLibCheck: true, rootDir: 'src', outDir: out }, include: ['src'] })
+        p.run(tsb, ['-p', `${out}.json`, ...minify ? ['--minify'] : []])
+        const map = new SourceMap(JSON.parse(p.read(`${out}/main.js.map`)))
+        const lines = p.read(`${out}/main.js`).split('\n')
+        // Moved statements come before text that precedes them in the source.
+        for (const text of ['"first"', '"moved"', '"soon"', '"space"', '"because "', '"asked"']) {
+          const line = lines.findIndex(l => l.includes(text))
+          const entry = map.findEntry(line, lines[line].indexOf(text))
+          assert.equal(main.split('\n')[entry.originalLine].indexOf(text), entry.originalColumn, `${out} ${text}`)
+        }
+        return p.run(process.execPath, ['--enable-source-maps', `${out}/main.js`]).stdout
+      })
+      assert.match(outputs[0], /main\.ts:17:9/)
+      assert.equal(outputs[1], outputs[0], `${module} ${target}`)
+    }
+  }
+})
+
+test('isolated files keep const enums as objects like tsc', t => {
+  const p = project(t, {
+    'package.json': { type: 'module' },
+    'node_modules/p/package.json': { name: 'p', version: '1.0.0', type: 'module', types: 'index.d.ts', main: 'index.js' },
+    'node_modules/p/index.d.ts': 'export declare namespace A { const enum E { Q = 1 } }\nexport declare const enum B { Z = 1 }\n',
+    'node_modules/p/index.js': 'export const A = { E: { Q: "A.E.Q" } }; export const B = { Z: "B.Z" };\n',
+    'src/local.ts': 'export const enum L { X = 1, Y = X + 1 }\nexport namespace N { export const enum M { X = 3 } }\nexport const own = [L.Y, N.M.X];\n',
+    'src/use.ts': 'import { L, N } from "./local.js";\nexport const values = [L.X, L["Y"], N.M.X];\n',
+    'src/alias.ts': 'import { N } from "./local.js";\nimport M = N.M;\nexport const value = M.X;\n',
+    'src/reexport.ts': 'export { L, N } from "./local.js";\n',
+    'src/local-list.ts': 'import { L } from "./local.js";\nexport { L };\n',
+    'src/package.ts': 'export { A, B } from "p";\n',
+    'src/package-list.ts': 'import { A, B } from "p";\nexport { A, B };\n',
+    'src/package-namespace.ts': 'import { A } from "p";\nexport default A;\n',
+    'src/package-default.ts': 'import { B } from "p";\nexport default B;\n'
+  })
+  const names = readdirSync(join(p.cwd, 'src')).map(name => name.replace(/\.ts$/, '.js'))
+  p.write('run.mjs', `for (const n of process.argv.slice(3)) {
+  try { console.log(n, JSON.stringify(await import(\`./\${process.argv[2]}/\${n}\`))) }
+  catch (e) { console.log(n, e.name) }
+}\n`)
+  for (const option of ['isolatedModules', 'verbatimModuleSyntax', 'preserveConstEnums']) {
+    const outputs = [tsc, tsb].map(binary => {
+      const out = `${option}-${binary === tsc ? 'tsc' : 'tsb'}`
+      p.write(`${out}.json`, {
+        compilerOptions: { target: 'es2022', module: 'esnext', moduleResolution: 'bundler', strict: true, lib: ['es2022'],
+          types: [], rootDir: 'src', outDir: out, [option]: true },
+        include: ['src']
+      })
+      const result = spawnSync(binary, ['-p', `${out}.json`], { cwd: p.cwd, timeout: 20000, encoding: 'utf8',
+        env: { ...process.env, TSB_LIB_DIR: libs } })
+      assert.ifError(result.error)
+      return p.run(process.execPath, ['run.mjs', out, ...names]).stdout
+    })
+    assert.equal(outputs[1], outputs[0], option)
+  }
+})
+
+test('incremental builds update enum members set from another isolated file', t => {
+  const p = project(t, { 'package.json': { type: 'module' }, 'src/z.ts': 'import { A } from "./a.js"; enum D { P = A.X, Q } console.log(D, A);\n' })
+  for (const value of [1, 20]) {
+    p.write('src/a.ts', `export const enum A { X = ${value} }\n`)
+    const outputs = [tsc, tsb].map((binary, i) => {
+      p.write(`${i}.json`, { compilerOptions: { target: 'es2022', module: 'esnext', moduleResolution: 'bundler', strict: true, incremental: true,
+        verbatimModuleSyntax: true, types: [], skipLibCheck: true, rootDir: 'src', outDir: `out${i}` }, include: ['src'] })
+      const built = spawnSync(binary, ['-p', `${i}.json`], { cwd: p.cwd, timeout: 20000, encoding: 'utf8', env: { ...process.env, TSB_LIB_DIR: libs } })
+      assert.ifError(built.error)
+      return p.run(process.execPath, [`out${i}/z.js`]).stdout
+    })
+    assert.match(outputs[0], new RegExp(`P: ${value},`))
+    assert.equal(outputs[1], outputs[0], `X = ${value}`)
+  }
 })
