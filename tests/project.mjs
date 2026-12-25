@@ -2423,6 +2423,7 @@ test('tsb fmt formats JS/TS/JSX/TSX via stdout, --check, --write, directory disc
   assert.match(help.stdout, /Usage: tsb fmt/)
   assert.match(help.stdout, /--check/)
   assert.match(help.stdout, /--write/)
+  assert.match(help.stdout, /--semi/)
   assert.match(help.stdout, /--trailing-comma/)
 
   // Single-file default mode prints formatted output to stdout without modifying disk.
@@ -2438,6 +2439,13 @@ test('tsb fmt formats JS/TS/JSX/TSX via stdout, --check, --write, directory disc
   assert.ok(!checkBefore.stdout.includes('src/broken.ts'))
   assert.ok(!checkBefore.stdout.includes('node_modules'))
   assert.ok(!checkBefore.stdout.includes('.git'))
+
+  // Trailing slash and equivalent paths normalize cleanly without double slashes or duplicates.
+  const checkSlash = p.run(tsb, ['fmt', '--check', 'src/'], 1)
+  assert.ok(!checkSlash.stdout.includes('//'))
+  assert.match(checkSlash.stdout, /src\/app\.ts/)
+  const checkDedup = p.run(tsb, ['fmt', '--check', './src/app.ts', 'src/app.ts'], 1)
+  assert.equal(checkDedup.stdout.trim().split('\n').length, 1)
 
   // --write rewrites modified files in place and leaves syntax-error and ignored files untouched.
   p.run(tsb, ['fmt', '--write', '.'], 0)
@@ -2468,6 +2476,7 @@ test('tsb fmt formats JS/TS/JSX/TSX via stdout, --check, --write, directory disc
 
   // Invalid flags / missing targets exit 1 cleanly.
   assert.match(p.run(tsb, ['fmt'], 1).stderr, /expected at least one file or directory/i)
+  assert.match(p.run(tsb, ['fmt', '--print-width=', 'src/app.ts'], 1).stderr, /invalid --print-width value/i)
   assert.match(p.run(tsb, ['fmt', '--trailing-comma', 'bogus', 'src/app.ts'], 1).stderr, /trailing-comma/i)
   assert.match(p.run(tsb, ['fmt', '--unknown-flag', 'src/app.ts'], 1).stderr, /unknown option/i)
 })
