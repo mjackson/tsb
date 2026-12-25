@@ -30,6 +30,8 @@ priv struct ModuleLinks {
     // Namespace and import-equals aliases keep their own symbol. Their edges
     // lead to an `export =` target and only carry type-only declarations.
     module_edges: Map<u64,AliasTarget> = Map.new()
+    // The symbols named by `import X = a.b.c`.
+    entities: Map<u64,u64> = Map.new()
     namespaces: Map<u64,u64> = Map.new()
     ambient_namespaces: Map<u64,u64> = Map.new()
 }
@@ -415,6 +417,9 @@ priv fn connect_file(c: Checker, program: Program, tables: Vec<ModuleTable>, ind
     }
 }
 
+// The meanings a name can have to the left of a dot in `a.b.c`.
+priv const NAMESPACE_MEANING: u64 = NAMESPACE | MODULE | ENUM | CONST_ENUM
+
 // Resolve chains once per symbol. The local path detects alias cycles
 // independently of cycles between modules that export real declarations.
 // A chain stops at an alias merged with a local declaration, because that
@@ -485,18 +490,88 @@ priv fn type_only_declaration(decls: [DeclarationInfo], links: ModuleLinks, alia
     .No
 }
 
-// Whether an alias leads to something with a value meaning, regardless of
-// type-only declarations on the way. An alias that cannot be resolved may
-// have any meaning, and a module object is a value.
+// Whether an alias leads to something with a value meaning. Type-only
+// declarations on the way are ignored. An alias that cannot be resolved may
+// have any meaning, and a module object is a value. VALUES also covers const
+// enums and namespaces that only hold them, which may have no runtime value.
 priv fn alias_has_value(decls: [DeclarationInfo], links: ModuleLinks, alias: u64) -> bool {
     let current = alias
     let visited: Set<u64> = Set.new()
     while visited.insert(current) {
         if current == 0 || current >= decls.len() || (decls[current].flags & VALUES) != 0 { return true }
+        if links.entities.lookup(current) is .Some(target) {
+            current = target
+            continue
+        }
         let edge = links.aliases.lookup(current) ?? links.module_edges.lookup(current) ?? { return (decls[current].flags & ALIAS) != 0 }
         current = edge.symbol
     }
     true
+}
+
+priv fn collect_import_equals(n: Node, mut found: Vec<Node>) {
+    for child in n.children {
+        if child.kind is .ModuleDeclaration | .ModuleBlock { collect_import_equals(child, mut found) }
+        else if child.kind == .ImportEqualsDeclaration && name_index(child) + 1 < child.children.len() { found.push(child.clone()) }
+    }
+}
+
+// The symbol named by `a.b.c`, or 0 when a part of it is not known.
+priv fn entity_symbol(c: Checker, text: str, symbols: SourceSymbols, aliases: Map<u64,AliasTarget>, links: ModuleLinks,
+    modules: Map<u64,u64>, name: Node) -> u64 {
+    if name.kind == .Identifier { return lookup_position(symbols, name.start) ?? 0 }
+    if name.kind != .QualifiedName { return 0 }
+    let owner = entity_symbol(c, text, symbols, aliases, links, modules, name.children[0])
+    let visited: Set<u64> = Set.new()
+    while owner != 0 && visited.insert(owner) {
+        owner = alias_symbol(c.declarations, aliases, owner, NAMESPACE_MEANING)
+        let edge = links.module_edges.lookup(owner) ?? AliasTarget { symbol: 0 }
+        let module = if edge.symbol == 0 { modules.lookup(owner) ?? 0 } else { 0 }
+        let space = lookup_namespace_type(c, owner) ?? value_at(c, owner) ?? module
+        if space != 0 {
+            let members = module_members_view(c, space) ?? { return 0 }
+            return members.lookup(spelling(text, name.children[1])) ?? 0
+        }
+        owner = links.entities.lookup(owner) ?? edge.symbol
+    }
+    0
+}
+
+// Resolve every `import X = a.b.c`. A path can start at another such alias,
+// so repeat until nothing new resolves.
+priv fn link_entities(c: Checker, program: Program, states: [FileState], aliases: Map<u64,AliasTarget>, mut links: ModuleLinks) {
+    let pending: Vec<(u64, Node)> = []
+    let modules: Map<u64,u64> = Map.new()
+    for i in 0..program.files.len() {
+        if program.files[i].library { continue }
+        let found: Vec<Node> = []
+        collect_import_equals(program.files[i].tree.root, mut found)
+        for n in move found {
+            let target = n.children[name_index(n) + 1]
+            if target.kind != .ExternalModuleReference {
+                pending.push((i, move n))
+                continue
+            }
+            if !target.children.is_empty() && states[i].import_types.lookup(target.children[0].start) is .Some(ns) {
+                modules.insert(lookup_position(states[i].symbols, n.children[name_index(n)].start) ?? 0, ns)
+            }
+        }
+    }
+    let changed = true
+    while changed {
+        changed = false
+        for entry in pending {
+            let symbols = states[entry.0].symbols
+            let key = name_index(entry.1)
+            let alias = lookup_position(symbols, entry.1.children[key].start) ?? 0
+            if alias == 0 || links.entities.contains(alias) { continue }
+            let target = entity_symbol(c, program.files[entry.0].text, symbols, aliases, links, modules, entry.1.children[key + 1])
+            if target != 0 {
+                links.entities.insert(alias, target)
+                changed = true
+            }
+        }
+    }
 }
 
 // The leftmost names of `import x = a.b.c`. They are namespaces, although
@@ -779,7 +854,7 @@ priv fn index_alias_references(file: SourceFile, decls: [DeclarationInfo], alias
         if sym_id == 0 || (b.symbols[sym_id].flags.to_u64() & ALIAS) == 0 { continue }
         let id = state.ids[sym_id].to_u64()
         let start = r.span.start.to_u64()
-        let meaning = if namespace_roots.contains(start) { NAMESPACE | MODULE | ENUM | CONST_ENUM } else { r.meaning.to_u64() }
+        let meaning = if namespace_roots.contains(start) { NAMESPACE_MEANING } else { r.meaning.to_u64() }
         if (decls[id].flags & meaning) != 0 || !(aliases.contains(id) || links.module_edges.contains(id)) { continue }
         // A value lookup passes over an alias of a pure type.
         let type_only: TypeOnly = if meaning == VALUES && alias_has_value(decls, links, id) { type_only_declaration(decls, links, id) } else { .No }
@@ -929,6 +1004,7 @@ priv fn resolve_module_links(
             }
         }
     }
+    link_entities(c, program, states, aliases, mut links)
     for k in aliases.keys_view() {
         if aliases.lookup(k) is .Some(res) && res.symbol == 0 {
             set_value(mut c, k, BAD)
