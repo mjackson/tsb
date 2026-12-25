@@ -112,9 +112,6 @@ reference, including `parse`, `bind_file`, `add_library`, `add_package_json`,
   `tsb`, `tsgo`, and `tsrs`.
 - **[Development Guide](DEVELOPMENT.md)** — Building from source, running tests,
   and contributing.
-- **[Roadmap](roadmap.md)** — Compatibility scoreboard, benchmark baselines, and
-  upcoming work.
-- **[Third-Party Notices](THIRD-PARTY-NOTICES.md)** — Licenses and attributions.
 
 ## License
 

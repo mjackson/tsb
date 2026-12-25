@@ -18,4 +18,4 @@ targeting Microsoft TypeScript 7.1.2 (`tsgo`) compatibility.
 
 ---
 
-See also: [Project Overview](../README.md) · [Development Guide](../DEVELOPMENT.md) · [Benchmarks](../bench/README.md) · [Roadmap](../roadmap.md)
+See also: [Project Overview](../README.md) · [Development Guide](../DEVELOPMENT.md) · [Benchmarks](../bench/README.md)
