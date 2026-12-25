@@ -2406,3 +2406,68 @@ test('Milestone 8: drop-in CLI ergonomics (--help, --init, @rsp, boolean flags, 
   assert.ok(prettyErr.includes('~'))
   assert.match(prettyErr, /Found 1 error in 1 file\./)
 })
+
+test('tsb fmt formats JS/TS/JSX/TSX via stdout, --check, --write, directory discovery, and options', t => {
+  const p = project(t, {
+    'src/app.ts': 'const   x:number=1;// keep note\nfunction add(a:number,b:number){return a+b;}\n',
+    'src/ui.tsx': 'const id=<T,>(x:T):T=>x;\nexport const View=()=><section>{/* hi */}<span>Hello</span></section>;\n',
+    'src/already.js': 'export const ok = 1;\n',
+    'src/broken.ts': 'const = ;;;\n',
+    'node_modules/pkg/index.ts': 'const   ignored=1;\n',
+    '.git/hooks/sample.js': 'const   ignored=2;\n',
+    'README.md': '# untouched\n',
+  })
+
+  // --help exits 0 and documents formatting options.
+  const help = p.run(tsb, ['fmt', '--help'], 0)
+  assert.match(help.stdout, /Usage: tsb fmt/)
+  assert.match(help.stdout, /--check/)
+  assert.match(help.stdout, /--write/)
+  assert.match(help.stdout, /--trailing-comma/)
+
+  // Single-file default mode prints formatted output to stdout without modifying disk.
+  const stdoutRes = p.run(tsb, ['fmt', 'src/app.ts'], 0)
+  assert.equal(stdoutRes.stdout, 'const x: number = 1; // keep note\nfunction add(a: number, b: number) {\n  return a + b;\n}\n')
+  assert.equal(p.read('src/app.ts'), 'const   x:number=1;// keep note\nfunction add(a:number,b:number){return a+b;}\n')
+
+  // --check recursively scans directories, skips node_modules and .git, exits 1 listing unformatted files.
+  const checkBefore = p.run(tsb, ['fmt', '--check', '.'], 1)
+  assert.match(checkBefore.stdout, /src\/app\.ts/)
+  assert.match(checkBefore.stdout, /src\/ui\.tsx/)
+  assert.ok(!checkBefore.stdout.includes('src/already.js'))
+  assert.ok(!checkBefore.stdout.includes('src/broken.ts'))
+  assert.ok(!checkBefore.stdout.includes('node_modules'))
+  assert.ok(!checkBefore.stdout.includes('.git'))
+
+  // --write rewrites modified files in place and leaves syntax-error and ignored files untouched.
+  p.run(tsb, ['fmt', '--write', '.'], 0)
+  assert.equal(p.read('src/app.ts'), 'const x: number = 1; // keep note\nfunction add(a: number, b: number) {\n  return a + b;\n}\n')
+  assert.match(p.read('src/ui.tsx'), /const id = <T,>\(x: T\): T => x;/)
+  assert.match(p.read('src/ui.tsx'), /\{\/\* hi \*\/\}/)
+  assert.equal(p.read('src/broken.ts'), 'const = ;;;\n')
+  assert.equal(p.read('node_modules/pkg/index.ts'), 'const   ignored=1;\n')
+  assert.equal(p.read('.git/hooks/sample.js'), 'const   ignored=2;\n')
+
+  // Second --check passes with exit code 0 (idempotency on disk).
+  const checkAfter = p.run(tsb, ['fmt', '-c', '.'], 0)
+  assert.equal(checkAfter.stdout, '')
+
+  // Formatting options: --no-semi, --single-quote, --use-tabs, --print-width, --trailing-comma.
+  p.write('src/opts.ts', 'const msg = "hello";\n(fn)(alpha, beta, gamma);\n')
+  const styled = p.run(tsb, [
+    'fmt',
+    '--no-semi',
+    '--single-quote',
+    '--use-tabs',
+    '--tab-width', '4',
+    '--print-width', '20',
+    '--trailing-comma', 'none',
+    'src/opts.ts',
+  ], 0)
+  assert.equal(styled.stdout, "const msg = 'hello'\n;(fn)(\n\talpha,\n\tbeta,\n\tgamma\n)\n")
+
+  // Invalid flags / missing targets exit 1 cleanly.
+  assert.match(p.run(tsb, ['fmt'], 1).stderr, /expected at least one file or directory/i)
+  assert.match(p.run(tsb, ['fmt', '--trailing-comma', 'bogus', 'src/app.ts'], 1).stderr, /trailing-comma/i)
+  assert.match(p.run(tsb, ['fmt', '--unknown-flag', 'src/app.ts'], 1).stderr, /unknown option/i)
+})
