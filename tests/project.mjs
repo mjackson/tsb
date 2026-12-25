@@ -2819,13 +2819,18 @@ test('enums in nested blocks and members set from other files match tsc', t => {
   })
   const compare = () => {
     for (const module of ['esnext', 'commonjs']) {
-      for (const [name, options] of [['plain', {}], ['preserved', { preserveConstEnums: true }], ['moved', { target: 'es2015', useDefineForClassFields: false }]]) {
+      for (const [name, options] of [['plain', {}], ['preserved', { preserveConstEnums: true }], ['moved', { target: 'es2015', useDefineForClassFields: false }],
+        ['isolated', { isolatedModules: true }]]) {
         const outputs = [tsc, tsb].map((binary, i) => {
           const out = `${module}-${name}${i}`
           p.write(`${out}/package.json`, { type: module === 'esnext' ? 'module' : 'commonjs' })
-          p.write(`${out}.json`, { compilerOptions: { target: 'es2022', module, moduleResolution: 'bundler', strict: true, incremental: true,
+          p.write(`${out}.json`, { compilerOptions: { target: 'es2022', module, moduleResolution: 'bundler', strict: true, incremental: name !== 'isolated',
             types: [], skipLibCheck: true, rootDir: 'src', outDir: out, ...options }, include: ['src'] })
-          p.run(binary, ['-p', `${out}.json`])
+          const built = spawnSync(binary, ['-p', `${out}.json`], { cwd: p.cwd, timeout: 20000, encoding: 'utf8',
+            env: { ...process.env, TSB_LIB_DIR: libs } })
+          assert.ifError(built.error)
+          // tsc reports members that need another file (TS18055, TS18056) here, and still writes the output.
+          if (name !== 'isolated') assert.equal(built.status, 0, built.stdout)
           return p.run(process.execPath, [`${out}/z.js`]).stdout
         })
         assert.equal(outputs[1], outputs[0], `${module} ${name}`)
@@ -2984,5 +2989,59 @@ try { fail("asked") } catch (e) { console.log((e as Error).stack!.split("\\n").s
       assert.match(outputs[0], /main\.ts:17:9/)
       assert.equal(outputs[1], outputs[0], `${module} ${target}`)
     }
+  }
+})
+
+test('isolated files keep const enums as objects like tsc', t => {
+  const p = project(t, {
+    'package.json': { type: 'module' },
+    'node_modules/p/package.json': { name: 'p', version: '1.0.0', type: 'module', types: 'index.d.ts', main: 'index.js' },
+    'node_modules/p/index.d.ts': 'export declare namespace A { const enum E { Q = 1 } }\nexport declare const enum B { Z = 1 }\n',
+    'node_modules/p/index.js': 'export const A = { E: { Q: "A.E.Q" } }; export const B = { Z: "B.Z" };\n',
+    'src/local.ts': 'export const enum L { X = 1, Y = X + 1 }\nexport namespace N { export const enum M { X = 3 } }\nexport const own = [L.Y, N.M.X];\n',
+    'src/use.ts': 'import { L, N } from "./local.js";\nexport const values = [L.X, L["Y"], N.M.X];\n',
+    'src/alias.ts': 'import { N } from "./local.js";\nimport M = N.M;\nexport const value = M.X;\n',
+    'src/reexport.ts': 'export { L, N } from "./local.js";\n',
+    'src/local-list.ts': 'import { L } from "./local.js";\nexport { L };\n',
+    'src/package.ts': 'export { A, B } from "p";\n',
+    'src/package-list.ts': 'import { A, B } from "p";\nexport { A, B };\n',
+    'src/package-namespace.ts': 'import { A } from "p";\nexport default A;\n',
+    'src/package-default.ts': 'import { B } from "p";\nexport default B;\n'
+  })
+  const names = readdirSync(join(p.cwd, 'src')).map(name => name.replace(/\.ts$/, '.js'))
+  p.write('run.mjs', `for (const n of process.argv.slice(3)) {
+  try { console.log(n, JSON.stringify(await import(\`./\${process.argv[2]}/\${n}\`))) }
+  catch (e) { console.log(n, e.name) }
+}\n`)
+  for (const option of ['isolatedModules', 'verbatimModuleSyntax', 'preserveConstEnums']) {
+    const outputs = [tsc, tsb].map(binary => {
+      const out = `${option}-${binary === tsc ? 'tsc' : 'tsb'}`
+      p.write(`${out}.json`, {
+        compilerOptions: { target: 'es2022', module: 'esnext', moduleResolution: 'bundler', strict: true, lib: ['es2022'],
+          types: [], rootDir: 'src', outDir: out, [option]: true },
+        include: ['src']
+      })
+      const result = spawnSync(binary, ['-p', `${out}.json`], { cwd: p.cwd, timeout: 20000, encoding: 'utf8',
+        env: { ...process.env, TSB_LIB_DIR: libs } })
+      assert.ifError(result.error)
+      return p.run(process.execPath, ['run.mjs', out, ...names]).stdout
+    })
+    assert.equal(outputs[1], outputs[0], option)
+  }
+})
+
+test('incremental builds update enum members set from another isolated file', t => {
+  const p = project(t, { 'package.json': { type: 'module' }, 'src/z.ts': 'import { A } from "./a.js"; enum D { P = A.X, Q } console.log(D, A);\n' })
+  for (const value of [1, 20]) {
+    p.write('src/a.ts', `export const enum A { X = ${value} }\n`)
+    const outputs = [tsc, tsb].map((binary, i) => {
+      p.write(`${i}.json`, { compilerOptions: { target: 'es2022', module: 'esnext', moduleResolution: 'bundler', strict: true, incremental: true,
+        verbatimModuleSyntax: true, types: [], skipLibCheck: true, rootDir: 'src', outDir: `out${i}` }, include: ['src'] })
+      const built = spawnSync(binary, ['-p', `${i}.json`], { cwd: p.cwd, timeout: 20000, encoding: 'utf8', env: { ...process.env, TSB_LIB_DIR: libs } })
+      assert.ifError(built.error)
+      return p.run(process.execPath, [`out${i}/z.js`]).stdout
+    })
+    assert.match(outputs[0], new RegExp(`P: ${value},`))
+    assert.equal(outputs[1], outputs[0], `X = ${value}`)
   }
 })
