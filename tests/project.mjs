@@ -5,9 +5,55 @@ import { once } from 'node:events'
 import { SourceMap } from 'node:module'
 import { createInterface } from 'node:readline'
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { availableParallelism, tmpdir } from 'node:os'
 import { basename, dirname, join, normalize, relative, resolve } from 'node:path'
-import test from 'node:test'
+
+if (!process.env.TSB_SHARD && process.argv.length === 2 && !process.execArgv.some(a => a.includes('test'))) {
+  const shards = Math.max(1, Math.min(4, availableParallelism()))
+  if (shards > 1) {
+    const results = await Promise.all(Array.from({ length: shards }, (_, i) => new Promise((res, rej) => {
+      const child = spawn(process.execPath, [process.argv[1]], {
+        env: { ...process.env, TSB_SHARD: `${i}/${shards}` },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      })
+      const out = []
+      const err = []
+      child.stdout.on('data', d => out.push(d))
+      child.stderr.on('data', d => err.push(d))
+      child.on('error', rej)
+      child.on('close', (code, signal) => res({
+        i, code, signal,
+        stdout: Buffer.concat(out).toString('utf8'),
+        stderr: Buffer.concat(err).toString('utf8'),
+      }))
+    })))
+    let failed = false
+    for (const r of results) {
+      if (r.code !== 0 || r.signal) {
+        failed = true
+        if (r.stdout) process.stdout.write(r.stdout)
+        if (r.stderr) process.stderr.write(r.stderr)
+        console.error(`project.mjs shard ${r.i + 1}/${shards} failed (exit=${r.code}, signal=${r.signal})`)
+      }
+    }
+    if (!failed) {
+      let total = 0
+      for (const r of results) {
+        const m = r.stdout.match(/(?:#|ℹ)\s+pass\s+(\d+)/)
+        if (m) total += Number(m[1])
+      }
+      console.log(`project.mjs: passed ${total} tests across ${shards} parallel shards.`)
+    }
+    process.exit(failed ? 1 : 0)
+  }
+}
+
+const nodeTest = (await import('node:test')).default
+const shardSpec = process.env.TSB_SHARD?.split('/').map(Number)
+let testIndex = 0
+const test = shardSpec
+  ? (name, ...rest) => { if (testIndex++ % shardSpec[1] === shardSpec[0]) return nodeTest(name, ...rest) }
+  : nodeTest
 
 const tsb = resolve('tsb')
 const tsc = resolve('.cache/oracle/node_modules/.bin/tsc')
@@ -4146,19 +4192,22 @@ test('export lists drop names that are only types in ESM and CommonJS', t => {
       // A clean build, because tsc leaves re-exporting files stale in incremental isolatedModules builds.
       spawnSync(tsc,['-p','.', '--outDir','ref','--incremental','false'],{cwd:p.cwd})
       spawnSync(tsb,['-p','.'],{cwd:p.cwd,env:{...process.env,TSB_LIB_DIR:libs}})
-      const load = (dir,name) => {
-        const [type,loaded] = module === 'esnext' ? ['module','await import'] : ['commonjs','require']
-        const r = spawnSync(process.execPath,[`--input-type=${type}`,'-e',
-          `console.log(JSON.stringify(Object.keys(${loaded}("./${dir}/${name}.js")).sort()))`],{cwd:p.cwd,encoding:'utf8'})
-        return r.status ? 'error' : r.stdout
+      const loadAll = (dir, names) => {
+        const [type, expr] = module === 'esnext' ? ['module', 'await import'] : ['commonjs', 'require']
+        const script = `const names=${JSON.stringify(names)};const out={};for(const n of names){try{out[n]=JSON.stringify(Object.keys(${expr}("./${dir}/"+n+".js")).sort())}catch{out[n]="error"}}console.log(JSON.stringify(out))`
+        const r = spawnSync(process.execPath, [`--input-type=${type}`, '-e', script], { cwd: p.cwd, encoding: 'utf8' })
+        assert.equal(r.status, 0, r.stderr)
+        return JSON.parse(r.stdout)
       }
       // verbatimModuleSyntax keeps every name, so only files whose names all exist can load.
       const names = extra.verbatimModuleSyntax ? ['direct','imported','turn','empty','typedchain']
         : ['direct','imported','chain','end','both','shadow','local','turn','empty','typed','typedchain','star','starchain','alias','aliaschain']
+      const wants = loadAll('ref', names)
+      const gots = loadAll('dist', names)
       for (const name of names) {
-        const want = load('ref',name)
-        assert.equal(load('dist',name),want,`${module} ${JSON.stringify(extra)} ${name}`)
-        if (!strict) assert.notEqual(want,'error',name)
+        const want = wants[name]
+        assert.equal(gots[name], want, `${module} ${JSON.stringify(extra)} ${name}`)
+        if (!strict) assert.notEqual(want, 'error', name)
       }
     }
     compare()

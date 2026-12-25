@@ -916,9 +916,12 @@ function printRow(row) {
 const dir = fs.realpathSync(mkdtempSync(join(tmpdir(), 'tsb-compile-')))
 try {
   const timer = join(dir, 'timer')
-  const tsb = join(dir, 'tsb')
+  const providedTsb = smoke && process.env.TSB_BIN && fs.existsSync(process.env.TSB_BIN) ? resolve(process.env.TSB_BIN) : null
+  const tsb = providedTsb ?? join(dir, 'tsb')
   run('cc', ['-O2', '-Wall', '-Werror', 'bench/process.c', '-o', timer])
-  if (process.env.TSB_PGO_PROFILE) {
+  if (providedTsb) {
+    // Reuse prebuilt binary for --smoke verification.
+  } else if (process.env.TSB_PGO_PROFILE) {
     run(compiler, ['build', '--release', '--lto', 'thin', '--opt', '3', '--pgo', 'use=' + resolve(process.env.TSB_PGO_PROFILE), '-o', tsb])
   } else if (process.env.TSB_PGO === '1') {
     run(process.execPath, [resolve('tools/pgo.mjs'), '--out', tsb], process.cwd(), 0, { ...baseEnv, BLOOD: compiler })

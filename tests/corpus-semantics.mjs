@@ -38,7 +38,26 @@ const libDir = resolve('.cache/tsb-lib')
 const libSources = {}
 const libSource = name => libSources[name] ??= read('tests/lib/' + name)
 
-function runOracleBatch(oracle, batchProjects) {
+function spawnOracle(oracle, input) {
+  return new Promise(resolvePromise => {
+    const child = spawn(oracle, [], { stdio: ['pipe', 'pipe', 'pipe'] })
+    const chunks = []
+    const timer = setTimeout(() => child.kill('SIGKILL'), 120000)
+    child.stdout.on('data', d => chunks.push(d))
+    child.stderr.on('data', () => {})
+    child.on('error', err => {
+      clearTimeout(timer)
+      resolvePromise({ error: err })
+    })
+    child.on('close', (code, signal) => {
+      clearTimeout(timer)
+      resolvePromise({ status: code, signal, stdout: Buffer.concat(chunks).toString('utf8') })
+    })
+    child.stdin.end(input)
+  })
+}
+
+async function runOracleBatch(oracle, batchProjects) {
   const input = JSON.stringify(batchProjects)
   const key = hash(oracleID + input)
   const cachePath = join(oracleCache, key + '.jsonl')
@@ -46,7 +65,7 @@ function runOracleBatch(oracle, batchProjects) {
     const rows = readFileSync(cachePath, 'utf8').trimEnd().split('\n').filter(Boolean).map(line => JSON.parse(line))
     if (rows.length === batchProjects.length) return rows
   }
-  const res = spawnSync(oracle, [], { maxBuffer: 256 * 1024 * 1024, timeout: 120000, input, encoding: 'utf8' })
+  const res = await spawnOracle(oracle, input)
   if (!res.error && !res.signal && res.status === 0) {
     const rows = res.stdout.trimEnd().split('\n').filter(Boolean).map(line => JSON.parse(line))
     if (rows.length === batchProjects.length) {
@@ -61,8 +80,8 @@ function runOracleBatch(oracle, batchProjects) {
   }
   const mid = Math.floor(batchProjects.length / 2)
   const rows = [
-    ...runOracleBatch(oracle, batchProjects.slice(0, mid)),
-    ...runOracleBatch(oracle, batchProjects.slice(mid)),
+    ...(await runOracleBatch(oracle, batchProjects.slice(0, mid))),
+    ...(await runOracleBatch(oracle, batchProjects.slice(mid))),
   ]
   writeFileSync(cachePath, rows.map(r => JSON.stringify(r)).join('\n') + '\n')
   return rows
@@ -75,7 +94,7 @@ function encodeCandidateBatch(batchProjects) {
 function runCandidateBatchSync(binary, work, tag, batchProjects) {
   const inputFile = join(work, `batch-${tag}.json`)
   writeFileSync(inputFile, encodeCandidateBatch(batchProjects))
-  const res = spawnSync(binary, [inputFile, libDir], { maxBuffer: 256 * 1024 * 1024, timeout: 60000, encoding: 'utf8' })
+  const res = spawnSync(binary, ['--corpus-semantics', inputFile, libDir], { maxBuffer: 256 * 1024 * 1024, timeout: 60000, encoding: 'utf8' })
   if (!res.error && !res.signal && res.status === 0) {
     const rows = res.stdout.trimEnd().split('\n').filter(Boolean).map(line => JSON.parse(line))
     if (rows.length === batchProjects.length) return rows
@@ -94,7 +113,7 @@ function runCandidateBatchAsync(binary, work, tag, batchProjects) {
   return new Promise(resolvePromise => {
     const inputFile = join(work, `batch-${tag}.json`)
     writeFileSync(inputFile, encodeCandidateBatch(batchProjects))
-    const child = spawn(binary, [inputFile, libDir], { stdio: ['ignore', 'pipe', 'pipe'] })
+    const child = spawn(binary, ['--corpus-semantics', inputFile, libDir], { stdio: ['ignore', 'pipe', 'pipe'] })
     const chunks = []
     const errChunks = []
     const timer = setTimeout(() => child.kill('SIGKILL'), 60000)
@@ -157,7 +176,7 @@ const work = mkdtempSync(join(dir, 'work-'))
 try {
   const split = buildReference('corpus')
   const oracle = buildReference('corpus-semantics')
-  const binary = buildDriver(work, 'corpus-semantics')
+  const binary = buildDriver()
   const invalid = new Set()
   const inventory = createHash('sha256')
   const pending = {}
@@ -228,7 +247,7 @@ try {
     while (nextIdx < batches.length) {
       const bi = nextIdx++
       const bp = batches[bi]
-      const wantRows = runOracleBatch(oracle, bp)
+      const wantRows = await runOracleBatch(oracle, bp)
       const gotRows = await runCandidateBatchAsync(binary, work, `${wid}-${bi}`, bp)
       for (let k = 0; k < bp.length; k++) {
         const path = bp[k].id

@@ -166,6 +166,21 @@ async function runOracleProject(project, workRoot) {
   }
 }
 
+async function verifyDtsWithTsgo(strict, gotKeys, gotDts, dir) {
+  const vKey = hash(JSON.stringify({ strict, dts: gotKeys.map(k => [k, gotDts[k]]) }))
+  const vCacheFile = join(cacheRoot, 'v-' + vKey + '.json')
+  if (existsSync(vCacheFile)) return JSON.parse(readFileSync(vCacheFile, 'utf8'))
+  const checkDir = join(dir, 'out')
+  writeFileSync(join(checkDir, 'tsconfig.json'), JSON.stringify({
+    compilerOptions: { noEmit: true, skipLibCheck: false, target: 'es2020', module: 'esnext', strict },
+    files: gotKeys,
+  }))
+  const verified = await runCompiler(tsgoBin, checkDir)
+  const result = { ok: verified.code === 0, stdout: verified.code === 0 ? '' : verified.stdout.slice(0, 160) }
+  writeFileSync(vCacheFile, JSON.stringify(result))
+  return result
+}
+
 const work = mkdtempSync(join(tmpdir(), 'tsb-decl-'))
 try {
   const split = buildReference('corpus')
@@ -269,14 +284,9 @@ try {
         // Independent tsgo verification of tsb-emitted .d.ts when source compiled cleanly in tsgo.
         if (want.code === 0) {
           totals.tsgoChecked++
-          const checkDir = join(dir, 'out')
-          writeFileSync(join(checkDir, 'tsconfig.json'), JSON.stringify({
-            compilerOptions: { noEmit: true, skipLibCheck: false, target: 'es2020', module: 'esnext', strict: proj.options.strict ?? false },
-            files: gotKeys,
-          }))
-          const verified = await runCompiler(tsgoBin, checkDir)
-          if (verified.code === 0) totals.tsgoAccepted++
-          else if (details) console.error('TSGO-DTS-ERR', proj.id, verified.stdout.slice(0, 160))
+          const verified = await verifyDtsWithTsgo(proj.options.strict ?? false, gotKeys, gotDts, dir)
+          if (verified.ok) totals.tsgoAccepted++
+          else if (details) console.error('TSGO-DTS-ERR', proj.id, verified.stdout)
         }
       } finally {
         rmSync(dir, { recursive: true, force: true })

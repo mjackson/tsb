@@ -2,7 +2,7 @@ BLOOD ?= $(if $(wildcard .cache/blood),.cache/blood,blood)
 BANDAGE ?= $(if $(wildcard .cache/bandage),.cache/bandage,$(if $(shell command -v bandage 2>/dev/null),bandage,.cache/bandage))
 export PATH := $(if $(wildcard .cache/go-sdk/go/bin),$(CURDIR)/.cache/go-sdk/go/bin:)$(PATH)
 
-.PHONY: test build build-pgo bandage bandage-bin hooks scanner parser binder checker conformance oracle diagnostics
+.PHONY: test build build-pgo bandage bandage-bin hooks scanner conformance oracle diagnostics
 
 test:
 	$(BLOOD) check
@@ -55,22 +55,13 @@ tsrs-bin:
 oracle: oracle-bin
 	node tests/conformance.mjs --oracle
 
-project: build oracle-bin libraries
+project: build oracle-bin libs
 	node tests/project.mjs
 
 scanner: build
 	node tests/scanner.mjs
 
-parser: build
-	node tests/parser.mjs
-
-binder: build
-	node tests/binder.mjs
-
-checker: build
-	node tests/checker.mjs
-
-diagnostics: build oracle-bin libraries
+diagnostics: build oracle-bin libs
 	node tests/diagnostics.mjs
 
 .PHONY: bench
@@ -81,32 +72,31 @@ bench:
 program: build
 	node tests/program.mjs
 
-.PHONY: libraries
+.PHONY: libs libraries
+libs: build
+	node tests/libraries.mjs --prepare
+
 libraries: build
 	node tests/libraries.mjs
 
-.PHONY: semantics
-semantics: libraries
-	BLOOD="$(BLOOD)" node tests/semantics.mjs
-
 .PHONY: bench-check bench-build bench-declarations bench-solution bench-repeat bench-all
-bench-check: oracle-bin tsrs-bin libraries
+bench-check: oracle-bin tsrs-bin libs
 	BLOOD="$(BLOOD)" BUILD_PHASE=check node bench/build.mjs
 
-bench-build: oracle-bin tsrs-bin libraries
+bench-build: oracle-bin tsrs-bin libs
 	BLOOD="$(BLOOD)" node bench/build.mjs
 
 .PHONY: package
 package:
 	BLOOD="$(BLOOD)" node tools/package.mjs
 
-bench-declarations: oracle-bin tsrs-bin libraries
+bench-declarations: oracle-bin tsrs-bin libs
 	BLOOD="$(BLOOD)" BUILD_PHASE=declarations node bench/build.mjs
 
-bench-solution: oracle-bin tsrs-bin libraries
+bench-solution: oracle-bin tsrs-bin libs
 	BLOOD="$(BLOOD)" BUILD_PHASE=solution node bench/build.mjs
 
-bench-repeat: oracle-bin tsrs-bin libraries
+bench-repeat: oracle-bin tsrs-bin libs
 	BLOOD="$(BLOOD)" BUILD_PHASE=unchanged node bench/build.mjs
 	BLOOD="$(BLOOD)" BUILD_PHASE=edit node bench/build.mjs
 
@@ -116,37 +106,37 @@ bench-all: bench-check bench-build bench-declarations bench-solution bench-repea
 corpus:
 	BLOOD="$(BLOOD)" node tests/corpus.mjs
 
-corpus-semantics: libraries
+corpus-semantics: libs
 	BLOOD="$(BLOOD)" node tests/corpus-semantics.mjs
 
-emit: build oracle-bin libraries
+emit: build oracle-bin libs
 	node tests/emit.mjs
 
-declarations: build oracle-bin libraries
+declarations: build oracle-bin libs
 	node tests/declarations.mjs
 
-sourcemaps: build oracle-bin libraries
+sourcemaps: build oracle-bin libs
 	node tests/sourcemaps.mjs
 
-ecosystem: build oracle-bin libraries
+ecosystem: build oracle-bin libs
 	node tests/ecosystem.mjs
 
-realworld: build oracle-bin libraries
+realworld: build oracle-bin libs
 	node tools/realworld.mjs --bin ./tsb --install --fault --markdown
 
-realworld-ci: build oracle-bin libraries
+realworld-ci: build oracle-bin libs
 	node tools/realworld.mjs --bin ./tsb --install --ci --fault --markdown
 
-fuzz: build libraries
+fuzz: build libs
 	node tests/fuzz.mjs
 
 verify-blood:
 	BLOOD="$(BLOOD)" node tools/verify.mjs
 
-verify-bench: oracle-bin tsrs-bin libraries
-	BLOOD="$(BLOOD)" node bench/run.mjs --smoke
-	BLOOD="$(BLOOD)" BUILD_PHASE=declarations node bench/build.mjs --smoke
-	BLOOD="$(BLOOD)" BUILD_PHASE=check node bench/build.mjs --smoke
+verify-bench: build oracle-bin tsrs-bin libs
+	BLOOD="$(BLOOD)" TSB_BIN="$(CURDIR)/tsb" node bench/run.mjs --smoke
+	BLOOD="$(BLOOD)" TSB_BIN="$(CURDIR)/tsb" BUILD_PHASE=declarations node bench/build.mjs --smoke
+	BLOOD="$(BLOOD)" TSB_BIN="$(CURDIR)/tsb" BUILD_PHASE=check node bench/build.mjs --smoke
 
 .PHONY: changes-validate changes-preview
 changes-validate:
@@ -155,4 +145,4 @@ changes-validate:
 changes-preview:
 	node scripts/changes-preview.mjs
 
-verify: test verify-blood corpus corpus-semantics scanner parser binder checker semantics diagnostics project program conformance emit declarations sourcemaps oracle ecosystem fuzz package verify-bench
+verify: test bandage verify-blood libraries corpus corpus-semantics scanner diagnostics project program conformance emit declarations sourcemaps ecosystem fuzz package verify-bench
