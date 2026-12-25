@@ -1,0 +1,1 @@
+Parse imports and exports named `type`, `as` or `from`, such as `import type from from "a"` and `export { type as as }`, a call signature on the line after `typeof x`, types in a namespace named `keyof`, `unique` or `readonly`, and next line and zero width space characters
