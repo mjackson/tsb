@@ -1,0 +1,1 @@
+`--rootDir` accepts an absolute path, and an `outDir` or `declarationDir` outside the current directory, such as `"../out"`, no longer fails with "no TypeScript inputs found". Source maps for such outputs name the right source file. `exclude` in a shared configuration outside the project folder is no longer ignored. `-p` and `-b` accept a symlink to a project folder.
