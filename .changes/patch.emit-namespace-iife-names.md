@@ -1,0 +1,1 @@
+Emit TypeScript-compatible namespace IIFE parameter names (`(function (M) { ... })` instead of synthetic `__tsb_ns*` names), disambiguating with `_1`, `_2`, ... only when a local value, exported value, or alias inside the namespace shadows its name.
