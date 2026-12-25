@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
 import { once } from 'node:events'
 import { createInterface } from 'node:readline'
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join, normalize, relative, resolve } from 'node:path'
 import test from 'node:test'
@@ -2431,8 +2431,8 @@ test('tsb fmt formats JS/TS/JSX/TSX via stdout, --check, --write, directory disc
   assert.equal(stdoutRes.stdout, 'const x: number = 1; // keep note\nfunction add(a: number, b: number) {\n  return a + b;\n}\n')
   assert.equal(p.read('src/app.ts'), 'const   x:number=1;// keep note\nfunction add(a:number,b:number){return a+b;}\n')
 
-  // --check recursively scans directories, skips node_modules and .git, exits 1 listing unformatted files.
-  const checkBefore = p.run(tsb, ['fmt', '--check', '.'], 1)
+  // --check recursively scans directories, skips node_modules and .git, and lists unformatted files.
+  const checkBefore = p.run(tsb, ['fmt', '--check', '.'], 2)
   assert.match(checkBefore.stdout, /src\/app\.ts/)
   assert.match(checkBefore.stdout, /src\/ui\.tsx/)
   assert.ok(!checkBefore.stdout.includes('src/already.js'))
@@ -2441,14 +2441,15 @@ test('tsb fmt formats JS/TS/JSX/TSX via stdout, --check, --write, directory disc
   assert.ok(!checkBefore.stdout.includes('.git'))
 
   // Trailing slash and equivalent paths normalize cleanly without double slashes or duplicates.
-  const checkSlash = p.run(tsb, ['fmt', '--check', 'src/'], 1)
+  const checkSlash = p.run(tsb, ['fmt', '--check', 'src/'], 2)
   assert.ok(!checkSlash.stdout.includes('//'))
   assert.match(checkSlash.stdout, /src\/app\.ts/)
   const checkDedup = p.run(tsb, ['fmt', '--check', './src/app.ts', 'src/app.ts'], 1)
   assert.equal(checkDedup.stdout.trim().split('\n').length, 1)
 
   // --write rewrites modified files in place and leaves syntax-error and ignored files untouched.
-  p.run(tsb, ['fmt', '--write', '.'], 0)
+  // A skipped file fails the run with the exit code for syntax errors.
+  assert.match(p.run(tsb, ['fmt', '--write', '.'], 2).stderr, /syntax errors: src\/broken\.ts/)
   assert.equal(p.read('src/app.ts'), 'const x: number = 1; // keep note\nfunction add(a: number, b: number) {\n  return a + b;\n}\n')
   assert.match(p.read('src/ui.tsx'), /const id = <T,>\(x: T\): T => x;/)
   assert.match(p.read('src/ui.tsx'), /\{\/\* hi \*\/\}/)
@@ -2456,7 +2457,11 @@ test('tsb fmt formats JS/TS/JSX/TSX via stdout, --check, --write, directory disc
   assert.equal(p.read('node_modules/pkg/index.ts'), 'const   ignored=1;\n')
   assert.equal(p.read('.git/hooks/sample.js'), 'const   ignored=2;\n')
 
+  assert.equal(p.run(tsb, ['fmt', '-c', '.'], 2).stdout, '')
+  assert.equal(p.run(tsb, ['fmt', 'src/broken.ts'], 2).stdout, 'const = ;;;\n')
+
   // Second --check passes with exit code 0 (idempotency on disk).
+  rmSync(join(p.cwd, 'src/broken.ts'))
   const checkAfter = p.run(tsb, ['fmt', '-c', '.'], 0)
   assert.equal(checkAfter.stdout, '')
 
@@ -2494,7 +2499,7 @@ test('tsb fmt keeps going after a bad file, writes through links, and refuses ot
   symlinkSync('real/target.ts', join(p.cwd, 'link.ts'))
   symlinkSync('missing.ts', join(p.cwd, 'dangling.ts'))
 
-  const written = p.run(tsb, ['fmt', '--write', 'src', 'link.ts', 'data.json'], 1)
+  const written = p.run(tsb, ['fmt', '--write', 'src', 'link.ts', 'data.json'], 2)
   assert.match(written.stderr, /expected UTF-8 in src\/bad\.ts/)
   assert.match(written.stderr, /syntax errors: src\/broken\.ts/)
   assert.match(written.stderr, /unsupported file type: data\.json/)
@@ -2505,7 +2510,36 @@ test('tsb fmt keeps going after a bad file, writes through links, and refuses ot
   assert.ok(lstatSync(join(p.cwd, 'link.ts')).isSymbolicLink())
 
   // A file that cannot be checked is a failure even when the rest are clean.
+  rmSync(join(p.cwd, 'src/broken.ts'))
   assert.equal(p.run(tsb, ['fmt', '--check', 'src'], 1).stdout, '')
   assert.match(p.run(tsb, ['fmt', '--write', 'dangling.ts'], 1).stderr, /path not found: dangling\.ts/)
   assert.match(p.run(tsb, ['fmt', '--write', ''], 1).stderr, /path not found/)
+})
+
+test('tsb fmt reports nesting limits and unreadable directories and formats the rest', t => {
+  const p = project(t, {
+    'src/chain.ts': `x = ${Array(6400).fill('a').join(' + ')}\n`,
+    'src/nested.ts': `x = ${'('.repeat(140)}a${')'.repeat(140)}\n`,
+    'src/z.ts': 'z  = 1\n',
+  })
+  const chain = p.read('src/chain.ts')
+  const limited = p.run(tsb, ['fmt', '--write', 'src'], 3)
+  assert.match(limited.stderr, /nesting limit was exceeded: src\/chain\.ts/)
+  assert.match(limited.stderr, /nesting limit was exceeded: src\/nested\.ts/)
+  assert.doesNotMatch(limited.stderr, /syntax errors/)
+  assert.equal(p.read('src/chain.ts'), chain)
+  assert.equal(p.read('src/z.ts'), 'z = 1;\n')
+
+  // Root can list any directory.
+  if (process.platform === 'win32' || process.getuid() === 0) return
+  mkdirSync(join(p.cwd, 'dirs/closed'), { recursive: true })
+  p.write('dirs/open/a.ts', 'a  = 1\n')
+  chmodSync(join(p.cwd, 'dirs/closed'), 0)
+  try {
+    assert.match(p.run(tsb, ['fmt', '--write', 'dirs'], 1).stderr, /cannot read directory dirs\/closed/)
+    assert.equal(p.read('dirs/open/a.ts'), 'a = 1;\n')
+    p.run(tsb, ['fmt', '--check', 'dirs/closed'], 1)
+  } finally {
+    chmodSync(join(p.cwd, 'dirs/closed'), 0o755)
+  }
 })

@@ -71,13 +71,22 @@ stdout without modifying the file; passing multiple files requires `--check` or
 `--write`. Directory arguments recursively discover `.ts`, `.tsx`, `.mts`,
 `.cts`, `.js`, `.jsx`, `.mjs`, and `.cjs` files while skipping `node_modules`
 and `.git`. JSX parsing is enabled automatically for `.tsx` files and for every
-JavaScript file. Files containing syntax errors are left unchanged and named on
-stderr, without affecting the exit code.
+JavaScript file. Files containing syntax errors, or nested too deeply to
+format, are left unchanged and named on stderr. The command then exits `2` for a
+syntax error or `3` for the nesting limit, in every mode.
 
-A file that cannot be read or written, or that has another extension, is
-reported on stderr. The remaining files are still processed, and the command
-exits `1`. Writing through a symbolic link changes the file it points to. Output
-uses `\n` line endings and keeps a leading byte order mark.
+A file or directory that cannot be read, a file that cannot be written, and a
+file with another extension are reported on stderr, and the command exits `1`.
+None of these problems stops the remaining files from being processed, and the
+highest exit code applies. A path that does not exist ends the command before it
+changes anything.
+
+Each changed file is replaced as a whole, so an interrupted run never leaves a
+partly written file. Writing through a symbolic link changes the file it points
+to, but a hard link is separated from its other names. Output uses `\n` line
+endings and keeps a leading byte order mark. With a very small `--print-width`,
+a file with comments in the middle of expressions can need a second run to
+settle.
 
 ## Options removed in TypeScript 7.0
 
@@ -93,7 +102,7 @@ uses `\n` line endings and keeps a leading byte order mark.
 | ---: | --- |
 | `0` | Compilation succeeded with no diagnostics |
 | `1` | CLI usage error, invalid configuration, or I/O failure |
-| `2` | TypeScript syntax or semantic diagnostics reported |
+| `2` | TypeScript syntax or semantic diagnostics reported, or `tsb fmt` skipped a file with syntax errors |
 | `3` | Safety nesting limit exceeded or unsupported construct encountered |
 
 ## Environment variables & library path
