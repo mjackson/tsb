@@ -837,6 +837,35 @@ log(N.v, N.a, N.r, N.get());
       },
       entry: 'main.js',
     },
+    ...['es2015', 'es2020', 'es2021', 'es2022'].map(target => ({
+      name: `parenthesized-private-callees-${target}`,
+      options: { target, module: 'esnext', strict: false },
+      pkg: { type: 'module' },
+      files: {
+        'main.ts': `const out: any[] = [];
+class A {
+  v = 7;
+  static s = 9;
+  #f?: any = function (this: any, x = 0) { return this?.v + x };
+  #n?: any;
+  #o: any = { x: 3, m() { return this.x } };
+  #p() { return this?.v }
+  static #s() { return this?.s }
+  get #g() { return function (this: any) { return { x: this?.v, k: () => this?.v } } }
+  run() {
+    out.push((this.#f as any)?.(1), (this.#f)?.(), (this.#f!)?.(2), (this.#p)?.(), (A.#s)?.(), (this.#g)?.()?.x);
+    out.push((this.#n)?.(), (this.#n as any)?.()?.x.y, (this.#f)(1), (this.#g)()?.x, this.#g()?.x);
+    out.push((this.#g as any)().k?.(), (this.#g)().k(), (this.#o)?.m(), (this.#o).m?.(), (this.#o?.m)(), (this.#o?.m)?.());
+    const self: any = () => { out.push('once'); return this };
+    out.push((self().#f)?.(5), (self().#g)()?.x, (self().#n)?.(out.push('unreachable')), delete (this.#g)?.()?.x);
+  }
+}
+new A().run();
+console.log(JSON.stringify(out));
+`,
+      },
+      entry: 'main.js',
+    })),
     ...['es2015', 'es2020', 'es2021', 'es2022'].flatMap(target => ['esnext', 'commonjs'].map(module => ({
       name: `type-only-import-names-${target}-${module}`,
       options: { target, module, strict: false },

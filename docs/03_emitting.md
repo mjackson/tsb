@@ -68,6 +68,11 @@ Some downleveled syntax has known limits, also **without a warning**:
   member run when the class is defined, on the prototype for an instance member.
 - With an ES2022 target, a Stage 3 decorator that uses a private name of its own
   class is evaluated after the decorators that do not.
+- When a class decorator returns a replacement, uses of the class name inside the
+  class body still refer to the original class.
+- Below ES2018, a destructuring assignment with a rest element, such as
+  `({ [key()]: target().x, ...rest } = source)`, evaluates `target()` before
+  `key()`.
 
 ### Compile-time constants
 
