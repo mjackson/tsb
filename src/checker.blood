@@ -225,10 +225,105 @@ priv fn resolve_function_signature(mut c: Checker, n: Node) -> u64 {
     ty
 }
 
+priv fn collect_fn_targets_in_node(c: Checker, n: Node, targets: Map<u64, u64>, min_idx: u64, skip_idx: u64, mut out: Vec<u64>, mut seen: Set<u64>) {
+    if n.kind == .Identifier {
+        let sym = symbol_at(c, n)
+        if sym != 0 {
+            if targets.lookup(sym) is .Some(fn_idx) && fn_idx >= min_idx && fn_idx != skip_idx && seen.insert(fn_idx) {
+                out.push(fn_idx)
+            }
+        }
+        return
+    }
+    if annotation_node(n.kind) { return }
+    for child in n.children { collect_fn_targets_in_node(c, child, targets, min_idx, skip_idx, mut out, mut seen) }
+}
+
+priv fn fn_has_unpublished_param_default(c: Checker, n: Node) -> bool {
+    for ch in n.children {
+        if ch.kind == .Parameter && ch.operator == .Equals && !ch.children.is_empty() {
+            if references_unpublished_or_outer_var(c, ch.children[ch.children.len() - 1], true) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+// Pre-check hoisted unannotated function declarations that are referenced by
+// earlier statements in the same block (in dependency order) so callers see
+// their inferred return types rather than the initial `void` placeholder.
+priv fn precheck_hoisted_functions(mut c: Checker, block_node: Node) -> Set<u64> {
+    let prechecked: Set<u64> = Set.new()
+    if c.ambient || c.skip_declaration_checks || c.function_depth != 0 || block_node.children.len() < 2 { return prechecked }
+    let targets: Map<u64, u64> = Map.new()
+    let max_idx: u64 = 0
+    for i in 0..block_node.children.len() {
+        let n: view Node = block_node.children[i]
+        if n.kind != .FunctionDeclaration || is_omitted_node(c, n) || !has_child(n, .Block) { continue }
+        let sym = function_symbol(c, n)
+        if sym == 0 || c.published_overloads.contains(sym) { continue }
+        let sig = decl_at(c, sym).signature
+        if sig == BAD || type_flag(type_at(c, sig), TF_ANNOTATED_RETURN) { continue }
+        targets.insert(sym, i)
+        max_idx = i
+    }
+    if targets.is_empty() || max_idx == 0 { return prechecked }
+    let needed: Vec<u64> = []
+    let seen_needed: Set<u64> = Set.new()
+    for stmt_idx in 0..max_idx {
+        let stmt: view Node = block_node.children[stmt_idx]
+        if is_omitted_node(c, stmt) { continue }
+        collect_fn_targets_in_node(c, stmt, targets, stmt_idx + 1, 0, mut needed, mut seen_needed)
+    }
+    if needed.is_empty() { return prechecked }
+    let visited: Set<u64> = Set.new()
+    let blocked: Set<u64> = Set.new()
+    let stack: Vec<(u64, bool)> = []
+    for fn_idx in needed {
+        stack.push((fn_idx, false))
+        while !stack.is_empty() {
+            let step = stack.pop() ?? { break }
+            let idx = step.0
+            let n: view Node = block_node.children[idx]
+            let body: view Node = n.children[n.children.len() - 1]
+            if step.1 {
+                if blocked.contains(idx) { continue }
+                let deps: Vec<u64> = []
+                let seen_deps: Set<u64> = Set.new()
+                collect_fn_targets_in_node(c, body, targets, 0, idx, mut deps, mut seen_deps)
+                let dep_blocked = for d in deps { if blocked.contains(d) { break true } } else { false }
+                if dep_blocked { blocked.insert(idx); continue }
+                let sig = decl_at(c, function_symbol(c, n)).signature
+                if sig != BAD {
+                    check_body(mut c, n, sig)
+                    prechecked.insert(idx)
+                }
+                continue
+            }
+            if !visited.insert(idx) { continue }
+            if body.kind != .Block || fn_has_unpublished_param_default(c, n) ||
+                references_unpublished_or_outer_var(c, body, true) || references_unpublished_function(c, body) {
+                blocked.insert(idx)
+                continue
+            }
+            stack.push((idx, true))
+            let deps: Vec<u64> = []
+            let seen_deps: Set<u64> = Set.new()
+            collect_fn_targets_in_node(c, body, targets, 0, idx, mut deps, mut seen_deps)
+            for d in deps {
+                if !visited.contains(d) { stack.push((d, false)) }
+            }
+        }
+    }
+    prechecked
+}
+
 priv fn check_statements(mut c: Checker, block_node: Node, skip_variables: bool = false) {
     if c.options.allow_unreachable == .Some(false) && !c.ambient && !c.skip_declaration_checks {
         report_unreachable_statements(mut c, block_node.children.view_of(), 0)
     }
+    let prechecked = precheck_hoisted_functions(mut c, block_node)
     let calls: Vec<view Node> = []
     let deferred_fns: Vec<(u64, u64)> = []
     let last_var: u64 = 0
@@ -241,6 +336,7 @@ priv fn check_statements(mut c: Checker, block_node: Node, skip_variables: bool 
         }
     }
     for i in 0..block_node.children.len() {
+        if prechecked.contains(i) { continue }
         let n: view Node = block_node.children[i]
         if skip_variables && n.kind == .VariableStatement { continue }
         if i < last_var && n.kind == .FunctionDeclaration && !is_omitted_node(c, n) && has_child(n, .Block) {
@@ -412,6 +508,7 @@ priv fn complete_block_types(mut c: Checker, block_node: Node, info: BlockDeclar
         }
     }
     complete_plain_namespace_interfaces(mut c, block_node)
+    precomplete_namespace_interfaces(mut c, block_node, true)
     check_interface_cycles(mut c, block_node)
     move var_query_aliases
 }
@@ -443,7 +540,7 @@ priv fn register_annotated_forward_values(mut c: Checker, block_node: Node, has_
                 let has_ann = (decl.operator == .Equals && decl.children.len() > index + 1) ||
                     (decl.operator != .Equals && decl.children.len() > index)
                 if !has_ann {
-                    if !is_ambient && list.operator == .Const && decl.operator == .Equals && decl.children.len() > index {
+                    if !is_ambient && list.operator is .Const | .Let | .Var && decl.operator == .Equals && decl.children.len() > index {
                         let rhs = decl.children[decl.children.len() - 1]
                         if explicit_fn_expr_signature(c, rhs) {
                             let before_err = c.errors.len()

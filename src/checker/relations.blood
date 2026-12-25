@@ -691,6 +691,27 @@ priv fn compare_function_generics(c: Checker, mut path: Vec<(u64,u64)>, ae: Type
     true
 }
 
+// Test whether `source` is assignable to `target | undefined` without
+// allocating a union type (used for optional function parameters, which
+// always accept `undefined` in TypeScript).
+priv fn compatible_or_undefined(c: Checker, mut path: Vec<(u64,u64)>, target: u64, source: u64, depth: u64, method_callback: bool) -> bool {
+    if depth > 64 { return false }
+    let from = identity_type(c, source)
+    if from == UNDEFINED { return true }
+    if compatible(c, mut path, target, source, depth, method_callback) { return true }
+    let b = type_at(c, from)
+    if b.form == .Union {
+        for part in b.parts {
+            if !compatible_or_undefined(c, mut path, target, part, depth + 1, method_callback) { return false }
+        }
+        return true
+    }
+    if b.form == .Parameter && b.base != BAD {
+        return compatible_or_undefined(c, mut path, target, b.base, depth + 1, method_callback)
+    }
+    false
+}
+
 priv fn compare_function_target(c: Checker, mut path: Vec<(u64,u64)>, to: u64, a: Type, ae: TypeExtra, from: u64, b: Type, be: TypeExtra, next_depth: u64, method_callback: bool) -> bool {
     if b.form == .Record && b.base != BAD { return compatible(c, mut path, to, b.base, next_depth) }
     if a.construct && b.form == .ClassValue { return compare_construct_class_value(c, mut path, a, b, next_depth) }
@@ -723,8 +744,20 @@ priv fn compare_function_target(c: Checker, mut path: Vec<(u64,u64)>, to: u64, a
         // Keep the original parameter kind after substituting T with a function.
         let callback = type_flag(a, TF_METHOD_SIGNATURE) && !given.parameter_type && !want.parameter_type &&
             type_at(c, underlying(c, given.ty)).form == .Function && type_at(c, underlying(c, want.ty)).form == .Function
-        if compatible(c, mut path, want.ty, given.ty, next_depth, callback) { continue }
-        if (!type_flag(a, TF_METHOD_SIGNATURE) && c.options.strict_function_types) || callback || !compatible(c, mut path, given.ty, want.ty, next_depth) { return false }
+        let contravariant = if want.optional {
+            compatible_or_undefined(c, mut path, want.ty, given.ty, next_depth, callback)
+        } else {
+            compatible(c, mut path, want.ty, given.ty, next_depth, callback)
+        }
+        if contravariant { continue }
+        let bivariant = if (!type_flag(a, TF_METHOD_SIGNATURE) && c.options.strict_function_types) || callback {
+            false
+        } else if given.optional {
+            compatible_or_undefined(c, mut path, given.ty, want.ty, next_depth, false)
+        } else {
+            compatible(c, mut path, given.ty, want.ty, next_depth)
+        }
+        if !bivariant { return false }
     }
     if ae.predicate != BAD && !type_flag(a, TF_ASSERTS_PREDICATE) {
         if be.predicate == BAD {
@@ -825,6 +858,20 @@ priv fn compare_found_field(c: Checker, mut path: Vec<(u64,u64)>, f: Field, othe
     false
 }
 
+priv fn accepts_length_value(c: Checker, target: u64, n: u64, depth: u64 = 0) -> bool {
+    if depth > 8 { return false }
+    let u = identity_type(c, target)
+    if u == NUMBER || u == ANY || u == UNKNOWN { return true }
+    let t = type_at(c, u)
+    if t.form == .Literal && t.base == NUMBER && t.name == "$n" { return true }
+    if t.form == .Union {
+        for part in t.parts {
+            if accepts_length_value(c, part, n, depth + 1) { return true }
+        }
+    }
+    false
+}
+
 priv fn compare_record_field(
     c: Checker,
     mut path: Vec<(u64,u64)>,
@@ -842,8 +889,15 @@ priv fn compare_record_field(
     }
     if f.name == "length" && b.form is .Array | .Tuple {
         if f.ty == NUMBER { return true }
-        if b.form == .Tuple && !b.rest && type_at(c, f.ty).form == .Literal &&
-            type_at(c, f.ty).name == "${b.parts.len()}" && type_at(c, f.ty).base == NUMBER { return true }
+        if b.form == .Tuple && !b.rest {
+            let min_len = tuple_min(c, b)
+            let max_len = b.parts.len()
+            if max_len >= min_len && max_len - min_len <= 16 {
+                return for k in min_len..(max_len + 1) {
+                    if !accepts_length_value(c, f.ty, k) { break false }
+                } else { true }
+            }
+        }
     }
     if f.method && f.private_owner == 0 {
         if compare_method_field(c, mut path, hint, f, b, next_depth) is .Some(result) { return result }
@@ -1201,6 +1255,14 @@ priv fn compare_types(c: Checker, mut path: Vec<(u64,u64)>, target: u64, source:
     if b.form == .Intersection && a.form != .Record {
         for part in b.parts { if compatible(c, mut path, to, part, next_depth) { return true } }
         if intersection_constraints_fit(c, mut path, to, b, next_depth) { return true }
+    }
+    if b.form == .Intersection && a.form == .Record && ae.generic_origin != BAD {
+        for part in b.parts {
+            if extra_of(c, underlying(c, part)).generic_origin == ae.generic_origin &&
+                compatible(c, mut path, to, part, next_depth) {
+                return true
+            }
+        }
     }
     if to == VOID && from == UNDEFINED { return true }
     if a.form == .Indexed && compare_indexed_target(c, mut path, a, from, b, next_depth) { return true }
@@ -2525,10 +2587,12 @@ priv fn instantiate_record_fast(mut c: Checker, id: u64, rec_origin: u64, allow_
         memo.insert(id, shell)
         return .Some(shell)
     }
-    if depth == 0 && allow_rec_cache && is_specialized && c.instantiating_origins.is_empty() &&
-        new_args.len() == orig_generic_len {
+    if c.instantiating_origins.is_empty() &&
+        ((depth == 0 && allow_rec_cache) ||
+         (!type_flag(type_at(c, id), TF_IS_SHELL) && type_at(c, id).fields.len() < type_at(c, rec_origin).fields.len())) &&
+        is_specialized && new_args.len() == orig_generic_len {
         let fresh_env = generic_env(extra_of(c, rec_origin).generics, new_args)
-        let fresh = substitute(mut c, rec_origin, fresh_env, 0)
+        let fresh = substitute(mut c, rec_origin, fresh_env, depth)
         memo.insert(id, fresh)
         return .Some(fresh)
     }
@@ -2552,6 +2616,10 @@ priv fn expand_instantiated_tuple(mut c: Checker, mut t: Type, mut te: TypeExtra
         if slot.rest {
             let elem = identity_type(c, t.parts[i])
             if type_at(c, elem).form == .Tuple && type_at(c, elem).parts.len() == extra_of(c, elem).tuple_slots.len() {
+                if expanded_parts.len() + type_at(c, elem).parts.len() > 10000 {
+                    c.instantiation_overflow = true
+                    return .Some(ANY)
+                }
                 for j in 0..type_at(c, elem).parts.len() {
                     expanded_parts.push(type_at(c, elem).parts[j])
                     let inner_slot = extra_of(c, elem).tuple_slots[j].clone()
@@ -2560,6 +2628,10 @@ priv fn expand_instantiated_tuple(mut c: Checker, mut t: Type, mut te: TypeExtra
                 }
                 continue
             }
+        }
+        if expanded_parts.len() >= 10000 {
+            c.instantiation_overflow = true
+            return .Some(ANY)
         }
         expanded_parts.push(t.parts[i])
         if slot.rest { any_rest = true }
@@ -2611,7 +2683,7 @@ priv fn instantiate(mut c: Checker, id: u64, args: Map<u64,u64>, mut memo: Map<u
         return id
     }
     if tag is .Literal | .Enum | .ClassValue | .Namespace { return id }
-    if depth > 12 { return id }
+    if depth > 16 { return id }
     if memo.lookup(id) is .Some(prior) { return prior }
     if tag == .Array {
         let base = type_at(c, id).base
@@ -2634,16 +2706,7 @@ priv fn instantiate(mut c: Checker, id: u64, args: Map<u64,u64>, mut memo: Map<u
         let out: u64 = if tag == .Union {
             union_of(mut c, new_parts)
         } else {
-            simplify_intersection(c, mut new_parts)
-            if new_parts.len() == 1 {
-                new_parts[0]
-            } else if new_parts.len() == 2 && (same_type(c, new_parts[0], new_parts[1]) || (new_parts[1] == STRING && accepts(c, new_parts[1], new_parts[0]))) {
-                new_parts[0]
-            } else if new_parts.len() == 2 && new_parts[0] == STRING && accepts(c, new_parts[0], new_parts[1]) {
-                new_parts[1]
-            } else {
-                add_type(mut c, Type { form: .Intersection, parts: move new_parts })
-            }
+            intersection_of(mut c, new_parts)
         }
         memo.insert(id, out)
         return out
@@ -3390,6 +3453,7 @@ priv fn unchanged_argument(c: Checker, id: u64, args: Map<u64,u64>, memo: Map<u6
     if t.form == .Alias && te.generics.is_empty() && t.base != BAD {
         return unchanged_argument(c, t.base, args, memo, depth + 1)
     }
+    if t.form == .KeySet { return unchanged_argument(c, t.base, args, memo, depth + 1) }
     if t.form == .Array { return unchanged_argument(c, t.base, args, memo, depth+1) }
     if t.form is .Union | .Intersection | .Tuple {
         for part in t.parts {
@@ -3408,6 +3472,11 @@ priv fn unchanged_argument(c: Checker, id: u64, args: Map<u64,u64>, memo: Map<u6
         for p in t.parameters {
             if !unchanged_argument(c, p.ty, args, memo, depth+1) { return false }
         }
+        return true
+    }
+    if t.form == .Record && te.generic_origin == BAD && !t.name.is_empty() && !type_flag(t, TF_CAPTURES_OUTER) {
+        if te.self_id != BAD && args.contains(te.self_id) { return false }
+        for g in te.generics { if args.contains(g) { return false } }
         return true
     }
     if t.form == .Record && te.generic_origin == BAD && te.self_id == BAD && te.generics.is_empty() &&

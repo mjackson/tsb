@@ -184,11 +184,24 @@ priv fn overload_access_hint(mut c: Checker, arg: Node, depth: u64 = 0) -> u64 {
         value_at(c, symbol_at(c, obj)) ?? BAD
     } else if obj.kind == .ThisKeyword {
         c.this_type
-    } else if obj.kind == .PropertyAccessExpression {
+    } else if obj.kind is .PropertyAccessExpression | .ElementAccessExpression {
         overload_access_hint(mut c, obj, depth + 1)
     } else { BAD }
     if receiver == BAD { return BAD }
-    let key = spelling(c.text, arg.children[arg.children.len() - 1])
+    let key = if arg.kind == .ElementAccessExpression {
+        if arg.children.len() < 2 { return BAD }
+        let idx = arg.children[1]
+        if idx.kind is .StringLiteral | .NumericLiteral | .NoSubstitutionTemplateLiteral {
+            spelling(c.text, idx)
+        } else if idx.kind == .Identifier {
+            let kt = underlying(c, value_at(c, symbol_at(c, idx)) ?? BAD)
+            if type_at(c, kt).form == .Literal && type_at(c, kt).base == STRING {
+                type_at(c, kt).name.replace("\"", "")
+            } else { return BAD }
+        } else { return BAD }
+    } else {
+        spelling(c.text, arg.children[arg.children.len() - 1])
+    }
     if member_type(mut c, receiver, key) is .Some(f) { f.ty } else { BAD }
 }
 
@@ -198,7 +211,7 @@ priv fn overload_arg_hints(mut c: Checker, n: Node, first: u64) -> Vec<u64> {
         let arg = n.children[i]
         let hint = if arg.kind == .Identifier {
             value_at(c, symbol_at(c, arg)) ?? BAD
-        } else if arg.kind == .PropertyAccessExpression {
+        } else if arg.kind is .PropertyAccessExpression | .ElementAccessExpression {
             overload_access_hint(mut c, arg, 0)
         } else if arg.kind == .ArrayLiteralExpression {
             overload_array(mut c, arg)
@@ -216,8 +229,22 @@ priv fn overload_arg_hints(mut c: Checker, n: Node, first: u64) -> Vec<u64> {
     move known
 }
 
+priv fn cannot_accept_function(c: Checker, id: u64, depth: u64 = 0) -> bool {
+    if depth > 8 { return false }
+    let u = underlying(c, id)
+    if u == NEVER || (u >= UNDEFINED && u <= SYMBOL) { return true }
+    let t = type_at(c, u)
+    if t.form is .Literal | .Array | .Tuple | .Template | .Enum { return true }
+    if t.form == .Union && !t.parts.is_empty() {
+        return for part in t.parts {
+            if !cannot_accept_function(c, part, depth + 1) { break false }
+        } else { true }
+    }
+    false
+}
+
 priv fn candidate_matches_args(mut c: Checker, id: u64, n: Node, first: u64,
-    known: Vec<u64>, mut failing: u64) -> Option<bool> {
+    known: Vec<u64>, expected: u64, mut failing: u64) -> Option<bool> {
     let sig = type_at(c, id).to_owned()
     let sig_generics = extra_of(c, id).generics.clone()
     let needs_any = false
@@ -252,7 +279,27 @@ priv fn candidate_matches_args(mut c: Checker, id: u64, n: Node, first: u64,
         let want = substitute(mut c, slot.ty, env, 0)
         let arg_node = n.children[first + i]
         if arg_node.kind is .ArrowFunction | .FunctionExpression {
+            if value == BAD && !sig_generics.is_empty() && !sig_generics.contains(identity_type(c, want)) {
+                let probe_env = env.clone()
+                if expected != BAD && expected != ANY && expected != UNKNOWN && sig.base != BAD {
+                    infer_arguments_demand(mut c, sig.base, expected, sig_generics, mut probe_env, true)
+                }
+                for g in sig_generics {
+                    if !probe_env.contains(g) {
+                        let def = c.defaults.lookup(g) ?? BAD
+                        let fallback_g = if def != BAD { substitute(mut c, def, probe_env, 0) }
+                            else if type_at(c, g).base != BAD { substitute(mut c, type_at(c, g).base, probe_env, 0) }
+                            else { UNKNOWN }
+                        probe_env.insert(g, fallback_g)
+                    }
+                }
+                want = substitute(mut c, slot.ty, probe_env, 0)
+            }
             let want_u = underlying(c, want)
+            if value == BAD && cannot_accept_function(c, want_u) {
+                failing = i
+                return .None
+            }
             if type_at(c, want_u).form == .Function && extra_of(c, want_u).predicate != BAD {
                 let pred_idx = extra_of(c, want_u).predicate_index
                 let param_is_any = pred_idx > 0 && pred_idx <= type_at(c, want_u).parameters.len() &&
@@ -273,7 +320,7 @@ priv fn candidate_matches_args(mut c: Checker, id: u64, n: Node, first: u64,
 
 // Select the candidate before checking context-sensitive expressions. Avoid
 // evaluating an argument twice or reporting errors from rejected candidates.
-priv fn select_signature(mut c: Checker, group: u64, n: Node, first: u64, explicit: u64) -> u64 {
+priv fn select_signature(mut c: Checker, group: u64, n: Node, first: u64, explicit: u64, expected: u64 = BAD) -> u64 {
     let construct = n.kind == .NewExpression || n.children[0].kind == .SuperKeyword
     let choices = [f.ty for f in type_at(c, group).fields if f.name.is_empty() && type_at(c, f.ty).form == .Function]
     if choices.len() <= 1 { return type_at(c, group).base }
@@ -298,7 +345,7 @@ priv fn select_signature(mut c: Checker, group: u64, n: Node, first: u64, explic
         if count < required_args(sig) || (!sig.rest && count > sig.parameters.len()) { continue }
         fallback = id
         viable += 1
-        if candidate_matches_args(mut c, id, n, first, known, mut failing) is .Some(needs_any) {
+        if candidate_matches_args(mut c, id, n, first, known, expected, mut failing) is .Some(needs_any) {
             if !needs_any { return id }
             if loose == BAD { loose = id }
         }
@@ -361,6 +408,78 @@ priv fn conflicting_returns(c: Checker, results: Vec<u64>) -> bool {
     false
 }
 
+// Synthesize a contextual type for argument `arg_pos` when calling a union of
+// signatures. When every alternative expects a non-generic callback function,
+// contravariance combines each callback parameter position as a union and the
+// return types as an intersection; otherwise intersect the parameter types.
+priv fn union_call_arg_context(mut c: Checker, choices: [u64], explicit: [u64], arg_pos: u64) -> u64 {
+    if choices.is_empty() { return BAD }
+    let param_tys: Vec<u64> = []
+    for sig in choices {
+        let t = type_at(c, sig).to_owned()
+        let .Some(slot) = argument_slot(c, t, arg_pos) else { return BAD }
+        let pty = slot.ty
+        if !explicit.is_empty() {
+            let t_generics = extra_of(c, sig).generics.clone()
+            if !t_generics.is_empty() {
+                let env: Map<u64,u64> = Map.new()
+                for j in 0..std.num.min(t_generics.len(), explicit.len()) { env.insert(t_generics[j], explicit[j]) }
+                pty = substitute(mut c, pty, env, 0)
+            }
+        }
+        if pty == BAD { return BAD }
+        param_tys.push(pty)
+    }
+    if param_tys.len() == 1 { return param_tys[0] }
+    let fn_ids: Vec<u64> = []
+    let all_fn = for pty in param_tys {
+        let u = underlying(c, pty)
+        if type_at(c, u).form != .Function {
+            let nn = without_null(mut c, pty)
+            u = underlying(c, nn)
+        }
+        let ut = type_at(c, u)
+        if ut.form != .Function || ut.construct || !extra_of(c, u).generics.is_empty() {
+            break false
+        }
+        fn_ids.push(u)
+    } else { true }
+    if all_fn && !fn_ids.is_empty() {
+        let param_count: u64 = 0
+        let have_non_rest = false
+        for fid in fn_ids {
+            let ft = type_at(c, fid)
+            if !ft.rest {
+                if !have_non_rest || ft.parameters.len() < param_count { param_count = ft.parameters.len() }
+                have_non_rest = true
+            } else if !have_non_rest && ft.parameters.len() > param_count {
+                param_count = ft.parameters.len()
+            }
+        }
+        let synth_params: Vec<Field> = []
+        for pi in 0..param_count {
+            let p_choices: Vec<u64> = []
+            let any_opt = false
+            let ok = for fid in fn_ids {
+                let ft = type_at(c, fid).to_owned()
+                let .Some(slot) = argument_slot(c, ft, pi) else { break false }
+                if slot.optional { any_opt = true }
+                p_choices.push(slot.ty)
+            } else { true }
+            if !ok || p_choices.is_empty() { break }
+            if any_opt { p_choices.push(UNDEFINED) }
+            let p_ty = union_of(mut c, p_choices)
+            synth_params.push(Field { name: "", ty: p_ty, optional: any_opt })
+        }
+        let ret_choices: Vec<u64> = [type_at(c, fid).base for fid in fn_ids]
+        let ret_ty = intersection_of(mut c, ret_choices)
+        let synth = Type { form: .Function, base: ret_ty, parameters: synth_params }
+        return add_type(mut c, move synth)
+    }
+    let combined = intersection_of(mut c, param_tys)
+    if combined == NEVER { BAD } else { combined }
+}
+
 // Every alternative of a callable union must accept the arguments. Infer
 // each argument once, then combine the result types of the selected signatures.
 priv fn union_call(mut c: Checker, n: Node, id: u64, first: u64, explicit: Vec<u64>) -> u64 {
@@ -415,20 +534,73 @@ priv fn union_call(mut c: Checker, n: Node, id: u64, first: u64, explicit: Vec<u
             variadic = false
         }
     }
-    if count < required {
-        let code: u64 = if variadic { 2555 } else { 2554 }
-        let anchor = if construct { n } else { n.children[0] }
-        problem(mut c, anchor, code, "Expected at least $required arguments, but got $count.")
-    } else if !variadic && count > maximum {
-        problem(mut c, n.children[first + maximum], 2554, "Expected at most $maximum arguments, but got $count.")
+    let has_spread = for i in first..n.children.len() {
+        if n.children[i].kind == .SpreadElement { break true }
+    } else { false }
+    if !has_spread {
+        if count < required {
+            let code: u64 = if variadic { 2555 } else { 2554 }
+            let anchor = if construct { n } else { n.children[0] }
+            problem(mut c, anchor, code, "Expected at least $required arguments, but got $count.")
+        } else if !variadic && count > maximum {
+            problem(mut c, n.children[first + maximum], 2554, "Expected at most $maximum arguments, but got $count.")
+        }
     }
-    let values: Vec<u64> = []
+    let expanded: Vec<(u64, u64, bool)> = []
+    let has_open_spread = false
+    let open_spread_node: u64 = 0
     for i in first..n.children.len() {
         let arg = n.children[i]
         if arg.kind == .SpreadElement && !arg.children.is_empty() {
-            values.push(infer(mut c, arg.children[0], BAD))
+            let spread_ty = infer(mut c, arg.children[0], BAD)
+            let su = underlying(c, spread_ty)
+            if su == ANY || su == BAD {
+                has_open_spread = true
+                expanded.push((ANY, i, true))
+            } else if type_at(c, su).form == .Tuple {
+                let st = type_at(c, su).to_owned()
+                let slots = extra_of(c, su).tuple_slots.clone()
+                for ti in 0..st.parts.len() {
+                    let is_rest = st.rest && ((ti < slots.len() && slots[ti].rest) || (slots.is_empty() && ti + 1 == st.parts.len()))
+                    if is_rest {
+                        has_open_spread = true
+                        if open_spread_node == 0 { open_spread_node = i }
+                        let part = st.parts[ti]
+                        let pu = underlying(c, part)
+                        let elem = if type_at(c, pu).form == .Array { type_at(c, pu).base } else { part }
+                        expanded.push((elem, i, true))
+                    } else {
+                        expanded.push((tuple_part(c, st, ti), i, false))
+                    }
+                }
+            } else if type_at(c, su).form == .Array {
+                has_open_spread = true
+                if open_spread_node == 0 && type_at(c, su).base != ANY { open_spread_node = i }
+                expanded.push((type_at(c, su).base, i, true))
+            } else {
+                has_open_spread = true
+                if open_spread_node == 0 { open_spread_node = i }
+                expanded.push((spread_ty, i, true))
+            }
         } else {
-            values.push(infer(mut c, arg, BAD))
+            let ctx = if !has_open_spread {
+                union_call_arg_context(mut c, choices.view_of(), explicit.view_of(), expanded.len())
+            } else { BAD }
+            expanded.push((infer(mut c, arg, ctx), i, false))
+        }
+    }
+    if has_open_spread && !variadic && open_spread_node != 0 {
+        problem(mut c, n.children[open_spread_node], 2556, "A spread argument must either have a tuple type or be passed to a rest parameter.")
+    }
+    if has_spread && !has_open_spread {
+        let ecount = expanded.len()
+        if ecount < required {
+            let code: u64 = if variadic { 2555 } else { 2554 }
+            let anchor = if construct { n } else { n.children[0] }
+            problem(mut c, anchor, code, "Expected at least $required arguments, but got $ecount.")
+        } else if !variadic && ecount > maximum {
+            let err_node = if maximum < expanded.len() { n.children[expanded[maximum].1] } else { n }
+            problem(mut c, err_node, 2554, "Expected at most $maximum arguments, but got $ecount.")
         }
     }
     let returns: Vec<u64> = []
@@ -438,21 +610,23 @@ priv fn union_call(mut c: Checker, n: Node, id: u64, first: u64, explicit: Vec<u
         let t_generics = extra_of(c, sig).generics.clone()
         let env: Map<u64,u64> = Map.new()
         for j in 0..std.num.min(t_generics.len(), explicit.len()) { env.insert(t_generics[j], explicit[j]) }
-        for i in 0..values.len() {
-            let .Some(slot) = argument_slot(c, t, i) else { continue }
-            let value = if slot.optional { optional_argument(mut c,values[i]) } else { values[i] }
+        for idx in 0..expanded.len() {
+            let (raw_val, arg_idx, is_open) = expanded[idx]
+            if is_open && raw_val == ANY { continue }
+            let .Some(slot) = argument_slot(c, t, idx) else { continue }
+            let value = if slot.optional { optional_argument(mut c, raw_val) } else { raw_val }
             infer_arguments_demand(mut c, slot.ty, value, t_generics, mut env, t.base != slot.ty)
             let param = substitute(mut c, slot.ty, env, 0)
             if c.libraries_ready {
                 request_for_relation(mut c, param, value)
             }
             materialize_for_relation(mut c, param, value)
-            if !accepts_demand(mut c, param, value) && !(slot.optional && value == UNDEFINED) && failed.insert(i) {
-                assignment(mut c, param, value, n.children[first+i], 2345)
+            if !accepts_demand(mut c, param, value) && !(slot.optional && value == UNDEFINED) && failed.insert(arg_idx) {
+                assignment(mut c, param, value, n.children[arg_idx], 2345)
             }
         }
         if type_flag(t, TF_BIND_METHOD) {
-            returns.push(bound_function(mut c, t.base, count, env))
+            returns.push(bound_function(mut c, t.base, expanded.len(), env))
         } else {
             returns.push(substitute(mut c, t.base, env, 0))
         }

@@ -251,6 +251,15 @@ priv fn index_type(mut c: Checker, object: u64, index: u64, depth: u64) -> u64 {
         if type_at(c, base).form == .Tuple {
             return tuple_index(mut c, base, key, name)
         }
+        if type_at(c, base).form == .Intersection {
+            let parts = type_at(c, base).parts.clone()
+            let result: Vec<u64> = []
+            for part in parts {
+                let item = index_type(mut c, part, key, depth + 1)
+                if item != BAD { result.push(item) }
+            }
+            if !result.is_empty() { return intersection_of(mut c, result) }
+        }
         if base == STRING { return STRING }
     }
     let field = if type_at(c, base).form is .Array | .Tuple {
@@ -317,23 +326,32 @@ priv fn mapped_annotation(mut c: Checker, n: Node) -> u64 {
 
 priv fn collect_mapped_keys(mut c: Checker, keys: u64, mapped_source: u64) -> Vec<u64> {
     let names: Vec<u64> = []
+    if keys == NEVER { return move names }
     if mapped_source != BAD && !deferred(c, mapped_source) && type_at(c, identity_type(c, mapped_source)).form == .Record {
         let source = identity_type(c, mapped_source)
         load_all_members(mut c, source)
         source = underlying(c, source)
         if type_flag(type_at(c, source), TF_IS_SHELL) { materialize_shell(mut c, source) }
         let field_count = type_at(c, source).fields.len()
+        let has_index = false
+        let kept_index = false
         for i in 0..field_count {
             let field = type_at(c, source).fields[i]
             if field.private_owner != 0 || field.protected_owner != 0 { continue }
-            if field.name == "[string]" { names.push(STRING) }
-            else if field.name == "[number]" { names.push(NUMBER) }
-            else if !field.name.is_empty() {
-                let label = std.json.encode(field.name)
-                names.push(literal_type(mut c, STRING, move label))
+            let is_idx = false
+            let k_id = if field.name == "[string]" { has_index = true; is_idx = true; STRING }
+                else if field.name == "[number]" { has_index = true; is_idx = true; NUMBER }
+                else if field.name == "[symbol]" { has_index = true; is_idx = true; SYMBOL }
+                else if !field.name.is_empty() {
+                    let label = std.json.encode(field.name)
+                    literal_type(mut c, STRING, move label)
+                } else { continue }
+            if keys == BAD || accepts(c, keys, k_id) {
+                names.push(k_id)
+                if is_idx { kept_index = true }
             }
         }
-        return move names
+        if !has_index || kept_index || keys == BAD { return move names }
     }
     let items: Vec<u64> = if type_at(c, keys).form == .Union { type_at(c, keys).parts.clone() } else { [keys] }
     for id in items {
@@ -544,15 +562,157 @@ priv fn conditional_result(mut c: Checker, move t: Type, move generics: Vec<u64>
     t.parts[3]
 }
 
-// Instantiate only the selected conditional branch so recursive conditional
-// types terminate without expanding the untaken arm.
+// Check if `branch` is a tail-recursive call to a conditional type alias,
+// returning `(orig_base, origin, new_args, orig_generics)` when it should
+// step iteratively.
+priv fn tail_conditional_step(mut c: Checker, branch: u64, args: Map<u64,u64>, mut memo: Map<u64,u64>, depth: u64) -> Option<(u64, u64, Vec<u64>, Vec<u64>)> {
+    if type_at(c, branch).form != .Alias || type_at(c, branch).base != BAD || extra_of(c, branch).generic_origin == BAD {
+        return .None
+    }
+    let origin = extra_of(c, branch).generic_origin
+    let orig_base = type_at(c, origin).base
+    let orig_generics = extra_of(c, origin).generics.clone()
+    let raw_args = extra_of(c, branch).arguments.clone()
+    if orig_base == BAD || type_at(c, orig_base).form != .Conditional ||
+        type_at(c, orig_base).parts.len() != 4 || raw_args.len() != orig_generics.len() {
+        return .None
+    }
+    let new_args: Vec<u64> = Vec.with_capacity(raw_args.len())
+    for a in raw_args {
+        new_args.push(instantiate(mut c, a, args, mut memo, depth + 1))
+    }
+    let same_as_current = for i in 0..orig_generics.len() {
+        if (args.lookup(orig_generics[i]) ?? orig_generics[i]) != new_args[i] { break false }
+    } else { true }
+    if same_as_current { return .None }
+    .Some((orig_base, origin, move new_args, move orig_generics))
+}
+
+priv fn instantiate_extends_type(mut c: Checker, id: u64, raw1: u64, args: Map<u64,u64>, mut memo: Map<u64,u64>, depth: u64) -> u64 {
+    let has_shadow = for g in extra_of(c, id).generics {
+        if args.contains(g) { break true }
+    } else { false }
+    if !has_shadow { return instantiate(mut c, raw1, args, mut memo, depth) }
+    let stripped = args.clone()
+    for g in extra_of(c, id).generics { let _ = stripped.remove(g) }
+    let fresh_memo: Map<u64,u64> = Map.new()
+    instantiate(mut c, raw1, stripped, mut fresh_memo, depth)
+}
+
+priv fn build_deferred_conditional(mut c: Checker, id: u64, p0: u64, p1: u64, p2: u64, p3: u64) -> u64 {
+    let t = type_at(c, id).to_owned()
+    let te = extra_at(c, t.extra.to_u64()).to_owned()
+    t.extra = 0
+    t.parts[0] = p0
+    t.parts[1] = p1
+    t.parts[2] = p2
+    t.parts[3] = p3
+    if !te.generics.is_empty() || te.distribute != BAD {
+        return add_type_extra(mut c, move t, TypeExtra { generics: te.generics, distribute: te.distribute })
+    }
+    add_type(mut c, move t)
+}
+
+priv fn eval_conditional_tail(mut c: Checker, first_id: u64, first_origin: u64, first_args: Vec<u64>, first_generics: Vec<u64>) -> u64 {
+    if lookup_cached_instance(c, first_origin, first_args) is .Some(prior) { return prior }
+    let cur_id = first_id
+    let cur_args = generic_env(first_generics, first_args)
+    let tail_count: u64 = 1
+    let res: u64 = BAD
+    loop {
+        let distribute = extra_of(c, cur_id).distribute
+        if distribute != BAD {
+            if cur_args.lookup(distribute) is .Some(argument) {
+                let actual = identity_type(c, argument)
+                if actual == NEVER { res = NEVER; break }
+                if type_at(c, actual).form == .Union {
+                    let parts = type_at(c, actual).parts.clone()
+                    let results: Vec<u64> = Vec.with_capacity(parts.len())
+                    for item in parts {
+                        let env = cur_args.clone()
+                        env.insert(distribute, item)
+                        results.push(substitute(mut c, cur_id, env, 0))
+                    }
+                    res = union_of(mut c, results)
+                    break
+                }
+            }
+        }
+        let cur_memo: Map<u64,u64> = Map.new()
+        let raw0 = type_at(c, cur_id).parts[0]
+        let raw1 = type_at(c, cur_id).parts[1]
+        let raw2 = type_at(c, cur_id).parts[2]
+        let raw3 = type_at(c, cur_id).parts[3]
+        let p0 = instantiate(mut c, raw0, cur_args, mut cur_memo, 1)
+        let p1 = instantiate_extends_type(mut c, cur_id, raw1, cur_args, mut cur_memo, 1)
+        let test_id = identity_type(c, p0)
+        let no_generics = extra_of(c, cur_id).generics.is_empty()
+        let p1_deferred = if no_generics { conditional_deferred(c, p1, []) }
+            else { conditional_deferred(c, p1, extra_of(c, cur_id).generics.view_of()) }
+        if conditional_deferred(c, test_id, []) || p1_deferred {
+            let p2 = instantiate(mut c, raw2, cur_args, mut cur_memo, 1)
+            let p3 = instantiate(mut c, raw3, cur_args, mut cur_memo, 1)
+            res = build_deferred_conditional(mut c, cur_id, p0, p1, p2, p3)
+            break
+        }
+        if test_id == ANY {
+            let p2 = instantiate(mut c, raw2, cur_args, mut cur_memo, 1)
+            let p3 = instantiate(mut c, raw3, cur_args, mut cur_memo, 1)
+            res = union_of(mut c, [p2, p3])
+            break
+        }
+        let generics = if no_generics { Vec.new<u64>() } else { extra_of(c, cur_id).generics.clone() }
+        let branch = raw3
+        if match_conditional(mut c, test_id, p1, generics, 0) is .Some(env) {
+            branch = raw2
+            if !env.is_empty() {
+                for k in env.keys_view() {
+                    if env.lookup(k) is .Some(v) { cur_args.insert(k, v) }
+                }
+                cur_memo = Map.new()
+            }
+        }
+        if tail_conditional_step(mut c, branch, cur_args, mut cur_memo, 0) is .Some((next_id, origin, new_args, orig_generics)) {
+            if c.instantiation_overflow { return ANY }
+            if lookup_cached_instance(c, origin, new_args) is .Some(prior) { res = prior; break }
+            tail_count += 1
+            c.instantiation_steps += 1
+            if tail_count >= 1000 || c.instantiation_steps >= 5000 {
+                c.instantiation_overflow = true
+                return ANY
+            }
+            cur_id = next_id
+            cur_args = generic_env(orig_generics, new_args)
+            continue
+        }
+        if type_at(c, branch).form == .Conditional && type_at(c, branch).parts.len() == 4 {
+            c.instantiation_steps += 1
+            if c.instantiation_steps >= 5000 {
+                c.instantiation_overflow = true
+                return ANY
+            }
+            cur_id = branch
+            continue
+        }
+        res = instantiate(mut c, branch, cur_args, mut cur_memo, 1)
+        break
+    }
+    if !c.instantiation_overflow && !c.saw_uncompleted_alias && res != BAD {
+        store_cached_instance(mut c, first_origin, first_args, res)
+    }
+    res
+}
+
+// Instantiate only the selected conditional branch and evaluate tail-recursive
+// conditional aliases iteratively (up to TypeScript's 1000-iteration tail
+// limit) without eagerly expanding non-tail recursive containers.
 priv fn instantiate_conditional_id(mut c: Checker, id: u64, args: Map<u64,u64>, mut memo: Map<u64,u64>, depth: u64) -> u64 {
     let raw0 = type_at(c, id).parts[0]
     let raw1 = type_at(c, id).parts[1]
     let raw2 = type_at(c, id).parts[2]
     let raw3 = type_at(c, id).parts[3]
     let p0 = instantiate(mut c, raw0, args, mut memo, depth + 1)
-    let p1 = instantiate(mut c, raw1, args, mut memo, depth + 1)
+    let p1 = instantiate_extends_type(mut c, id, raw1, args, mut memo, depth + 1)
     let test_id = identity_type(c, p0)
     let no_generics = extra_of(c, id).generics.is_empty()
     let p1_deferred = if no_generics { conditional_deferred(c, p1, []) }
@@ -560,17 +720,7 @@ priv fn instantiate_conditional_id(mut c: Checker, id: u64, args: Map<u64,u64>, 
     if conditional_deferred(c, test_id, []) || p1_deferred {
         let p2 = instantiate(mut c, raw2, args, mut memo, depth + 1)
         let p3 = instantiate(mut c, raw3, args, mut memo, depth + 1)
-        let t = type_at(c, id).to_owned()
-        let te = extra_at(c, t.extra.to_u64()).to_owned()
-        t.extra = 0
-        t.parts[0] = p0
-        t.parts[1] = p1
-        t.parts[2] = p2
-        t.parts[3] = p3
-        if !te.generics.is_empty() || te.distribute != BAD {
-            return add_type_extra(mut c, move t, TypeExtra { generics: te.generics, distribute: te.distribute })
-        }
-        return add_type(mut c, move t)
+        return build_deferred_conditional(mut c, id, p0, p1, p2, p3)
     }
     if test_id == ANY {
         let p2 = instantiate(mut c, raw2, args, mut memo, depth + 1)
@@ -579,15 +729,32 @@ priv fn instantiate_conditional_id(mut c: Checker, id: u64, args: Map<u64,u64>, 
     }
     let generics = if no_generics { Vec.new<u64>() } else { extra_of(c, id).generics.clone() }
     if match_conditional(mut c, test_id, p1, generics, depth) is .Some(env) {
-        let p2 = instantiate(mut c, raw2, args, mut memo, depth + 1)
-        if env.is_empty() { return p2 }
-        return substitute(mut c, p2, env, depth + 1)
+        if env.is_empty() {
+            if tail_conditional_step(mut c, raw2, args, mut memo, depth) is .Some((next_id, origin, new_args, orig_generics)) {
+                return eval_conditional_tail(mut c, next_id, origin, new_args, orig_generics)
+            }
+            return instantiate(mut c, raw2, args, mut memo, depth + 1)
+        }
+        let merged = args.clone()
+        for k in env.keys_view() {
+            if env.lookup(k) is .Some(v) { merged.insert(k, v) }
+        }
+        let fresh_memo: Map<u64,u64> = Map.new()
+        if tail_conditional_step(mut c, raw2, merged, mut fresh_memo, depth) is .Some((next_id, origin, new_args, orig_generics)) {
+            return eval_conditional_tail(mut c, next_id, origin, new_args, orig_generics)
+        }
+        return instantiate(mut c, raw2, merged, mut fresh_memo, depth + 1)
+    }
+    if tail_conditional_step(mut c, raw3, args, mut memo, depth) is .Some((next_id, origin, new_args, orig_generics)) {
+        return eval_conditional_tail(mut c, next_id, origin, new_args, orig_generics)
     }
     instantiate(mut c, raw3, args, mut memo, depth + 1)
 }
 
 priv fn instantiate_operator(mut c: Checker, id: u64, args: Map<u64,u64>, mut memo: Map<u64,u64>, depth: u64) -> u64 {
-    if c.instantiation_depth >= 50 {
+    if c.instantiation_depth == 0 { c.instantiation_steps = 0 }
+    c.instantiation_steps += 1
+    if c.instantiation_depth >= 50 || c.instantiation_steps >= 5000 {
         c.instantiation_overflow = true
         return ANY
     }
@@ -756,9 +923,41 @@ priv fn select_keys(mut c: Checker, name: str, source: u64, keys: u64) -> u64 {
     let result = Type { form: .Record, name: move display }
     materialize_shells_in(mut c, id)
     let fields = record_fields(c, id)
+    let seen_names: Set<str> = Set.new()
+    let has_index = false
     for field in move fields {
+        if field.index_signature {
+            has_index = true
+            let idx_key = if field.name == "[string]" { STRING }
+                else if field.name == "[number]" { NUMBER }
+                else if field.name == "[symbol]" { SYMBOL }
+                else { BAD }
+            if idx_key != BAD && accepts_demand(mut c, keys, idx_key) == (name == "Pick") {
+                result.fields.push(move field)
+            }
+            continue
+        }
         let key = literal_type(mut c, STRING, std.json.encode(field.name))
-        if accepts_demand(mut c, keys, key) == (name == "Pick") { result.fields.push(move field) }
+        if accepts_demand(mut c, keys, key) == (name == "Pick") {
+            seen_names.insert(field.name.clone())
+            result.fields.push(move field)
+        }
+    }
+    if name == "Pick" && has_index {
+        let ku = underlying(c, keys)
+        let key_parts: Vec<u64> = if type_at(c, ku).form == .Union { type_at(c, ku).parts.clone() } else { [ku] }
+        for kp in key_parts {
+            let kpu = underlying(c, kp)
+            if type_at(c, kpu).form == .Literal && type_at(c, kpu).base is STRING | NUMBER {
+                let kname = literal_text(c, kpu)
+                if seen_names.insert(kname.clone()) {
+                    let ty = index_type(mut c, id, kpu, 0)
+                    if ty != BAD {
+                        result.fields.push(Field { name: move kname, ty })
+                    }
+                }
+            }
+        }
     }
     let out = add_type(mut c, move result)
     copy_field_displays(mut c, id, out)
