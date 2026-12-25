@@ -2,7 +2,7 @@
 // and relatedInformation chains against the pinned TypeScript 7.1.2 oracle.
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import test from 'node:test'
@@ -231,4 +231,128 @@ test('CLI incremental cache-hit and --noLib structured JSON/SARIF output', () =>
   assert.equal(noLibSarif.stderr, '')
   const ns = JSON.parse(noLibSarif.stdout)
   assert.ok(ns.runs[0].results.length > 0 && ns.runs[0].results.every(r => r.ruleId === 'TS2318'))
+})
+
+test('CLI tsb lint reports type-aware and syntax/binder rules across pretty, compact, json, and sarif', () => {
+  const source = [
+    'async function fetchValue(): Promise<number> {',
+    '  return 1;',
+    '}',
+    'export async function demo(x: any): Promise<number> {',
+    '  let count = 1;',
+    '  fetchValue();',
+    '  const sync = await count;',
+    '  // tsb-disable-next-line no-debugger',
+    '  debugger;',
+    '  if (sync == 1) {',
+    '    const unused = 2;',
+    '  }',
+    '  return x;',
+    '}',
+    '',
+  ].join('\n')
+
+  const jsonRes = runTsb(
+    { 'index.ts': source },
+    ['lint', '-p', 'tsconfig.json', '--format', 'json'],
+    { strict: true, noEmit: true, target: 'ES2022', module: 'ESNext' },
+  )
+  assert.equal(jsonRes.status, 2)
+  assert.equal(jsonRes.stderr, '')
+  const items = JSON.parse(jsonRes.stdout)
+  const rules = items.map(item => item.rule)
+  assert.ok(rules.includes('prefer-const'), `expected prefer-const in ${rules}`)
+  assert.ok(rules.includes('no-floating-promises'), `expected no-floating-promises in ${rules}`)
+  assert.ok(rules.includes('await-thenable'), `expected await-thenable in ${rules}`)
+  assert.ok(rules.includes('eqeqeq'), `expected eqeqeq in ${rules}`)
+  assert.ok(rules.includes('no-unused-vars'), `expected no-unused-vars in ${rules}`)
+  assert.ok(rules.includes('no-unsafe-return'), `expected no-unsafe-return in ${rules}`)
+  assert.ok(!rules.includes('no-debugger'), 'suppressed no-debugger must not fire')
+  assert.ok(items.every(item => item.severity === 'error' && item.position.line >= 1))
+
+  const sarifRes = runTsb(
+    { 'index.ts': source },
+    ['lint', '-p', 'tsconfig.json', '--format', 'sarif'],
+    { strict: true, noEmit: true, target: 'ES2022', module: 'ESNext' },
+  )
+  assert.equal(sarifRes.status, 2)
+  assert.equal(sarifRes.stderr, '')
+  const sarif = JSON.parse(sarifRes.stdout)
+  assert.equal(sarif.version, '2.1.0')
+  assert.equal(sarif.runs[0].tool.driver.name, 'tsb')
+  const sarifRules = sarif.runs[0].results.map(r => r.ruleId)
+  assert.deepEqual(sarifRules, rules)
+
+  const compactRes = runTsb(
+    { 'index.ts': source },
+    ['lint', '-p', 'tsconfig.json', '--format', 'compact'],
+    { strict: true, noEmit: true, target: 'ES2022', module: 'ESNext' },
+  )
+  assert.equal(compactRes.status, 2)
+  assert.match(compactRes.stderr, /index\.ts\(6,3\): error \[no-floating-promises\]:/)
+
+  const prettyRes = runTsb(
+    { 'index.ts': source },
+    ['lint', '-p', 'tsconfig.json', '--format', 'pretty'],
+    { strict: true, noEmit: true, target: 'ES2022', module: 'ESNext' },
+    { ...process.env, NO_COLOR: '1' },
+  )
+  assert.equal(prettyRes.status, 2)
+  assert.ok(!prettyRes.stderr.includes('\u001b['))
+  assert.match(prettyRes.stderr, /index\.ts:6:3 - error \[no-floating-promises\]:/)
+  assert.match(prettyRes.stderr, /Found \d+ errors and 0 warnings in 1 file\./)
+})
+
+test('CLI tsb lint --rule overrides, warning-only exit 0, and --fix rewrite', () => {
+  // Warning-only exits 0 while emitting warnings
+  const warnRes = runTsb(
+    { 'warn.ts': 'export const ok = 1;\ndebugger;\n' },
+    ['lint', '--rule', 'no-debugger=warn', '--format', 'json', 'warn.ts'],
+    null,
+  )
+  assert.equal(warnRes.status, 0)
+  const warnItems = JSON.parse(warnRes.stdout)
+  assert.equal(warnItems.length, 1)
+  assert.equal(warnItems[0].rule, 'no-debugger')
+  assert.equal(warnItems[0].severity, 'warning')
+
+  // Disabling rule exits 0 with empty JSON
+  const offRes = runTsb(
+    { 'off.ts': 'export const ok = 1;\ndebugger;\n' },
+    ['lint', '--rule', 'no-debugger=off', '--format', 'json', 'off.ts'],
+    null,
+  )
+  assert.equal(offRes.status, 0)
+  assert.deepEqual(JSON.parse(offRes.stdout), [])
+
+  // Invalid --rule fails with exit code 1
+  for (const badArgs of [['lint', '--rule', 'badformat', 'a.ts'], ['lint', '--rule', 'unknown-rule=warn', 'a.ts'], ['lint', '--rule', 'eqeqeq=fatal', 'a.ts']]) {
+    const bad = runTsb({ 'a.ts': 'export const x = 1;\n' }, badArgs, null)
+    assert.equal(bad.status, 1)
+  }
+
+  // --fix rewrites file on disk and re-lints cleanly
+  const dir = mkdtempSync(join(tmpdir(), 'tsb-lint-fix-'))
+  try {
+    writeFileSync(join(dir, 'tsconfig.json'), JSON.stringify({
+      compilerOptions: { strict: true, noEmit: true, target: 'ES2022', module: 'ESNext' },
+    }))
+    writeFileSync(join(dir, 'fixme.ts'), [
+      'export async function run(a: number, b: number): Promise<boolean> {',
+      '  debugger;',
+      '  let v = await a;',
+      '  return v == b;',
+      '}',
+      '',
+    ].join('\n'))
+    const fixRes = spawnSync(tsb, ['lint', '--fix', '-p', 'tsconfig.json', '--format', 'json'], { encoding: 'utf8', cwd: dir })
+    assert.equal(fixRes.status, 0, fixRes.stderr + fixRes.stdout)
+    assert.deepEqual(JSON.parse(fixRes.stdout), [])
+    const updated = readFileSync(join(dir, 'fixme.ts'), 'utf8')
+    assert.ok(!updated.includes('debugger'))
+    assert.ok(updated.includes('const v = a;'))
+    assert.ok(updated.includes('return v === b;'))
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
 })
