@@ -645,6 +645,151 @@ console.log(JSON.stringify({
       },
       entry: 'main.js',
     },
+    {
+      // The oracle keeps the source syntax, so Node runs the original semantics.
+      name: 'downlevel-chains-against-native',
+      options: { target: 'es2015', module: 'esnext', strict: false, allowJs: true },
+      oracleOptions: { target: 'esnext', module: 'esnext', strict: false, allowJs: true },
+      pkg: { type: 'module' },
+      files: {
+        'plain.js': `let first = 1
+const table = { f() { return { b: 2 } }, x: 4 }
+let second = first
+table.f()?.b
+let third = () => { }
+(1, table?.x)
+export const plain = [second, typeof third]
+`,
+        'main.ts': `import { plain } from './plain.js';
+const log = (...items: any[]) => console.log(JSON.stringify(items));
+const o: any = { n: 1, m() { return this?.n; }, tag() { return this?.n; }, deep: { x: 1 } };
+log('receiver', (o?.m)(), (o.m)?.(), (o?.m)?.(), (o?.m as any)(), (o?.tag)\`t\`);
+log('delete', delete (o?.deep).x, 'x' in o.deep, delete (o?.n), 'n' in o);
+var scope: any = 'global';
+(globalThis as any).scope = 'global';
+log('eval', (function () { var scope = 'local'; return [eval?.('scope'), scope]; })());
+let third: any = null
+let fourth = third
+[1]?.toString()
+log('asi', plain, fourth);
+const missing: any = undefined;
+const Nested: any = missing ?? class { x = 1; static y = 2; #p = 3; constructor(public z: number) {} p() { return this.#p; } };
+log('nested class', new Nested(5), Nested.y, new Nested(5).p(), { ...o, k: class { static v = 4; } }.k.v);
+log('nested function', missing?.x ?? (() => { const list: any = null
+  const r = list ?? 1
+  ;[2].forEach(v => log('inner', v ** 2)); return r })());
+`,
+      },
+      entry: 'main.js',
+    },
+    {
+      name: 'downlevel-rest-against-native',
+      options: { target: 'es2015', module: 'esnext', strict: false, useDefineForClassFields: true },
+      oracleOptions: { target: 'esnext', module: 'esnext', strict: false, useDefineForClassFields: true },
+      pkg: { type: 'module' },
+      files: {
+        'main.ts': `const log = (...items: any[]) => console.log(JSON.stringify(items));
+const message = 'outer';
+try { throw { message: 'inner', code: 1 }; } catch ({ message, ...rest }: any) { log(message, rest); }
+log('catch scope', message);
+for (const { a, ...r } of [{ a: 1, b: 2 }] as any[]) { let a = 5; log('loop scope', a, r); }
+class Point { constructor({ a, ...r }: any, public p = a, public q = r) {} }
+log('parameter order', new Point({ a: 1, b: 2 }));
+const { 1n: big, ...others }: any = { 1: 'one', 2: 'two' };
+log('bigint key', big, others);
+log('length', ((x: any, { a, ...r }: any, y = 1) => r).length, (({ a, ...r }: any = {}, y = 1) => r).length);
+`,
+      },
+      entry: 'main.js',
+    },
+    ...[true, false].map(useDefineForClassFields => ({
+      name: 'downlevel-classes-against-native-' + (useDefineForClassFields ? 'define' : 'assign'),
+      options: { target: 'es2020', module: 'esnext', strict: false, useDefineForClassFields },
+      oracleOptions: { target: 'esnext', module: 'esnext', strict: false, useDefineForClassFields: true },
+      pkg: { type: 'module' },
+      files: {
+        'default.ts': `export default class { static x = 1; static n = this.name; #y = 2; y() { return this.#y; } }
+`,
+        'main.ts': `import Default from './default.js';
+const order: any[] = [];
+const log = (...items: any[]) => console.log(JSON.stringify(items));
+const mark = (name: string, value: any = name): any => { order.push(name); return value; };
+log('default export', Default.x, Default.n, new Default().y());
+
+class Members {
+  t = 7; #v = 1; static #count = 0;
+  get #acc() { return this.#v * 2; } set #acc(v: number) { this.#v = v; }
+  #m() { return this.t; } static #s(x: number) { return this.#count + x; }
+  #f: any = function (this: any) { return this.t; };
+  update() { return [this.#v++, ++this.#v, this.#v |= 8, this.#v <<= 1, this.#acc = 5, this.#acc += 1, this.#v]; }
+  targets() { [this.#v] = [3]; ({ a: this.#v } = { a: this.#v + 1 }); for (this.#v of [this.#v + 1]); return this.#v; }
+  calls() { return [this.#m(), this.#f(), this.#f?.(), Members.#s(2)]; }
+  static has(o: any) { return [#v in o, #m in o, #count in o]; }
+  nested() { const outer = this; return new (class { #v = 'inner'; read() { return [this.#v, outer.#acc]; } })().read(); }
+}
+log('private', new Members().update(), new Members().targets(), new Members().calls(), new Members().nested());
+log('private in', Members.has(new Members()), Members.has(Members), Members.has({}));
+
+class Base { static own: any; static who(): any { return ['base', this.own]; } hi() { return ['hi', (this as any).t]; } }
+const Derived = class Inner extends Base {
+  static own = 1; static fromThis = this.own; static fromSuper = super.who(); static self = Inner;
+  static arrow = () => super.who(); static { this.own = 2; (this as any).block = [super.who(), (() => this.own)()]; }
+  t = 3; #hi() { return super.hi(); } hello() { return this.#hi(); }
+};
+log('this and super', Derived.fromThis, Derived.fromSuper, Derived.self === Derived, Derived.arrow(), (Derived as any).block, new Derived().hello());
+
+const Ordered: any = class extends (mark('heritage', Base) as any) {
+  // @ts-ignore
+  static [mark('k1')] = mark('s1'); [mark('k2')] = mark('i1'); static { mark('block'); }
+  // @ts-ignore
+  [mark('k3')]() {} static #p = mark('sp'); static [mark('k4')] = mark('s2');
+};
+log('order', order.splice(0)); new Ordered(); new Ordered(); log('order', order.splice(0));
+
+const named = (c: any) => [c.name, c.n];
+let assigned: any; assigned = class { static n = this.name; };
+const parameter = (P: any = class { static n = this.name; }) => P;
+const holder: any = { prop: class { static n = this.name; }, ['comp' + 1]: class { static n = this.name; }, 5: class { static n = this.name; } };
+class Fields { static f = class { static n = this.name; }; }
+log('names', named(assigned), named(parameter()), named(holder.prop), named(holder.comp1), named(holder[5]), named(Fields.f), named([class { static n = this.name; }][0]));
+
+const made: any[] = [];
+for (let i = 0; i < 2; i++) { made.push(class { static i = i; #p = i; static s = () => this.i; p() { return this.#p; } static has(o: any) { return #p in o; } }); }
+log('loop', made.map(M => [M.i, M.s(), new M().p(), made.map(N => M.has(new N()))]));
+
+async function suspended() {
+  const wait = (v: any) => Promise.resolve(v);
+  // @ts-ignore
+  const C: any = class extends (await wait(Base)) { static [await wait('k')] = 1; [await wait('i')] = 2; };
+  return [C.k, C.who(), new C().i, C.name];
+}
+// @ts-ignore
+function* yielded(): any { const C: any = class extends (yield 1) { static [yield 2] = 5; }; yield [C.q, C.who()]; }
+const it = yielded(); it.next(); it.next(Base); log('yield', it.next('q').value);
+suspended().then(v => log('await', v));
+`,
+      },
+      entry: 'main.js',
+    })),
+    {
+      name: 'downlevel-commonjs-live-bindings-against-native',
+      options: { target: 'es2015', module: 'commonjs', strict: false },
+      oracleOptions: { target: 'esnext', module: 'commonjs', strict: false },
+      pkg: { type: 'commonjs' },
+      files: {
+        'lib.ts': `export let count: any = null; export function inc() { count = (count ?? 0) + 1; }
+export function self(this: any) { return this === undefined || this === globalThis; }
+`,
+        'main.ts': `import { count, inc, self } from './lib';
+const log = (...items: any[]) => console.log(JSON.stringify(items));
+const read = (p = count ?? 'none') => [p, { ...{ count } }];
+log(read()); inc(); log(read(), count ** 2, self?.());
+export namespace N { export let v: any = null; export const { a, ...r }: any = { a: 1, b: 2 }; v ??= count ?? 3; export const get = () => v?.valueOf() ?? 0; }
+log(N.v, N.a, N.r, N.get());
+`,
+      },
+      entry: 'main.js',
+    },
   ]
 
   let runtimePassed = 0

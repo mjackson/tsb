@@ -45,6 +45,7 @@ priv struct HelperFlags {
     metadata: bool = false
     private_get: bool = false
     private_set: bool = false
+    private_in: bool = false
     add_disposable: bool = false
     dispose_resources: bool = false
     rest: bool = false
@@ -58,6 +59,7 @@ priv fn emit_helper_imports(flags: HelperFlags, commonjs: bool) -> str {
     if flags.metadata { names.push("__metadata") }
     if flags.private_get { names.push("__classPrivateFieldGet") }
     if flags.private_set { names.push("__classPrivateFieldSet") }
+    if flags.private_in { names.push("__classPrivateFieldIn") }
     if flags.add_disposable { names.push("__addDisposableResource") }
     if flags.dispose_resources { names.push("__disposeResources") }
     if flags.rest { names.push("__rest") }
@@ -88,6 +90,9 @@ priv fn emit_inline_helpers(flags: HelperFlags) -> str {
     if flags.private_set {
         out.push("var __classPrivateFieldSet = (this && this.__classPrivateFieldSet) || function (receiver, state, value, kind, f) { if (kind === \"m\") throw new TypeError(\"Private method is not writable\"); if (kind === \"a\" && !f) throw new TypeError(\"Private accessor was defined without a setter\"); if (typeof state === \"function\" ? receiver !== state || !f : !state.has(receiver)) throw new TypeError(\"Cannot write private member to an object whose class did not declare it\"); return (kind === \"a\" ? f.call(receiver, value) : f ? f.value = value : state.set(receiver, value)), value; };\n")
     }
+    if flags.private_in {
+        out.push("var __classPrivateFieldIn = (this && this.__classPrivateFieldIn) || function (state, receiver) { if (receiver === null || (typeof receiver !== \"object\" && typeof receiver !== \"function\")) throw new TypeError(\"Cannot use 'in' operator on non-object\"); return typeof state === \"function\" ? receiver === state : state.has(receiver); };\n")
+    }
     if flags.add_disposable {
         out.push("var __addDisposableResource = (this && this.__addDisposableResource) || function (env, value, async) { if (value !== null && value !== void 0) { if (typeof value !== \"object\" && typeof value !== \"function\") throw new TypeError(\"Object expected.\"); var dispose, inner; if (async) { if (!Symbol.asyncDispose) throw new TypeError(\"Symbol.asyncDispose is not defined.\"); dispose = value[Symbol.asyncDispose]; } if (dispose === void 0) { if (!Symbol.dispose) throw new TypeError(\"Symbol.dispose is not defined.\"); dispose = value[Symbol.dispose]; if (async) inner = dispose; } if (typeof dispose !== \"function\") throw new TypeError(\"Object not disposable.\"); if (inner) dispose = function() { try { inner.call(this); } catch (e) { return Promise.reject(e); } }; env.stack.push({ value: value, dispose: dispose, async: async }); } else if (async) { env.stack.push({ async: true }); } return value; };\n")
     }
@@ -106,12 +111,13 @@ priv fn emit_helpers(flags: HelperFlags, commonjs: bool, import_helpers: bool, n
     emit_inline_helpers(flags)
 }
 
-priv fn apply_edits_slice(source: str, start: u64, end: u64, mut edits: Vec<Edit>) -> str from {} {
+priv fn apply_edits_slice(source: str, start: u64, end: u64, mut edits: Vec<Edit>) -> str from {} fails { Unsupported } {
     edits.sort_by_key { edit => edit_order(edit) }
     let out = std.bytes.Bytes.with_capacity(end - start + 32)
     let pos = start
     for edit in edits {
-        if edit.start < pos || edit.end > end { continue }
+        if (edit.start < start && edit.end <= start) || edit.start > end { continue }
+        if edit.start < pos || edit.end > end { fail Unsupported { at: edit.start } }
         if edit.start > pos { out.push_str(source[pos..edit.start]) }
         if !edit.replacement.is_empty() {
             out.push_str(edit.replacement)
@@ -145,27 +151,6 @@ priv fn collect_expr_identifiers(source: str, root: Node, mut names: Set<str>) {
                 stack.push(c)
             }
         }
-    }
-}
-
-priv fn member_access_str(mut plan: Transform, mut ctx: LowerCtx, scope_id: u64, source: str, name_node: Node) -> str fails { Unsupported } {
-    match name_node.kind {
-        .Identifier => ".${spelling(source, name_node)}",
-        .StringLiteral | .NumericLiteral => "[${source[name_node.start..name_node.span.end]}]",
-        .ComputedPropertyName if !name_node.children.is_empty() => {
-            let expr = render_lowered(mut plan, mut ctx, source, name_node.children[0], scope_id, .ComputedPropertyName, .EndOfFile, false)?
-            "[$expr]"
-        },
-        _ => fail Unsupported { at: name_node.start },
-    }
-}
-
-priv fn member_key_str(mut plan: Transform, mut ctx: LowerCtx, scope_id: u64, source: str, name_node: Node) -> str fails { Unsupported } {
-    match name_node.kind {
-        .Identifier => std.json.encode(spelling(source, name_node)),
-        .StringLiteral | .NumericLiteral => source[name_node.start..name_node.span.end].clone(),
-        .ComputedPropertyName if !name_node.children.is_empty() => render_lowered(mut plan, mut ctx, source, name_node.children[0], scope_id, .ComputedPropertyName, .EndOfFile, false)?,
-        _ => fail Unsupported { at: name_node.start },
     }
 }
 
@@ -236,164 +221,198 @@ priv fn param_metadata_list(source: str, fn_node: Node) -> str {
     "[${std.text.join(items, ", ")}]"
 }
 
-priv struct PrivateMap {
-    fields: Map<str, str> = Map.new()
-    static_fields: Map<str, str> = Map.new()
-    methods: Map<str, str> = Map.new()
-    instances_var: str = ""
-    class_name: str = ""
+// One private name of a downleveled class, as `__classPrivateFieldGet` and
+// `__classPrivateFieldSet` address it: the WeakMap, WeakSet or class holding
+// it, the member kind, and the static value or method that goes with it.
+priv struct PrivateMember {
+    state: str
+    kind: str
+    getter: str = ""
+    setter: str = ""
 }
 
 priv struct ClassDownlevel {
     pre_class: str = ""
     ctor_inits: str = ""
+    // Statements after the class. Methods and names come before initializers.
+    setup: str = ""
     post_class: str = ""
+    // How statements after the class refer to it.
+    name: str = ""
+    tag: str = ""
+    instances: str = ""
+    // Heritage and computed keys that moved out of the class, in the order the
+    // class evaluates them.
+    hoist: bool = false
+    hoisted: Vec<(str, str)> = []
+    // The class itself, under a name no parameter or local can shadow.
+    self_name: str = ""
+    members: Map<str, u64> = Map.new()
 }
 
-priv fn private_field_expr(receiver: str, is_static: bool, class_name: str, state_var: str, value: Option<str> = .None) -> str {
-    let target = if is_static { "$class_name" } else { "$state_var" }
-    let extra = if is_static { ", $state_var" } else { "" }
-    if value is .Some(v) { "__classPrivateFieldSet($receiver, $target, $v, \"f\"$extra)" }
-    else { "__classPrivateFieldGet($receiver, $target, \"f\"$extra)" }
-}
-
-priv fn is_private_access(n: Node) -> bool {
-    n.kind == .PropertyAccessExpression && n.children.len() >= 2 && n.children[1].kind == .PrivateIdentifier
-}
-
-priv fn rewrite_private_assign(mut plan: Transform, mut ctx: LowerCtx, scope_id: u64, source: str, n: Node, pm: PrivateMap) -> bool fails { Unsupported } {
-    if n.kind != .BinaryExpression || n.children.len() != 3 || !is_private_access(n.children[0]) { return false }
-    let op = n.children[1].kind
-    let is_basic_compound = op is .PlusEqualsToken | .MinusEqualsToken | .AsteriskEqualsToken | .SlashEqualsToken | .PercentEqualsToken
-    let is_exp = op == .AsteriskAsteriskEqualsToken
-    let is_logical = op is .QuestionQuestionEqualsToken | .AmpersandAmpersandEqualsToken | .BarBarEqualsToken
-    if op != .EqualsToken && !is_basic_compound && !is_exp && !is_logical {
-        return false
+priv fn temp_binding(mut ctx: LowerCtx, source: str, base: str) -> str {
+    let name = base.clone()
+    let i: u64 = 0
+    while source.contains(name) || !ctx.used_names.insert(name.clone()) {
+        i += 1
+        name = "${base}_$i"
     }
-    let lhs = n.children[0]
-    let pname = spelling(source, lhs.children[1])
-    let is_static = pm.static_fields.contains(pname)
-    let state_var = pm.fields.lookup(pname) ?? pm.static_fields.lookup(pname) ?? ""
-    if state_var.is_empty() { return false }
-    let receiver_node = lhs.children[0]
-    rewrite_private_in_node(mut plan, mut ctx, scope_id, source, receiver_node, pm)?
-    rewrite_private_in_node(mut plan, mut ctx, scope_id, source, n.children[2], pm)?
-    let receiver_js = render_lowered(mut plan, mut ctx, source, receiver_node, scope_id, .PropertyAccessExpression, .EndOfFile, true, true)?
-    let rhs = render_lowered(mut plan, mut ctx, source, n.children[2], scope_id, .BinaryExpression, .EqualsToken, false)?
+    move name
+}
+
+priv fn private_get(mut plan: Transform, ctx: LowerCtx, id: u64, receiver: str) -> str {
+    plan.helpers.private_get = true
+    let m = ctx.private_members[id]
+    let value = if m.getter.is_empty() { "" } else { ", ${m.getter}" }
+    "__classPrivateFieldGet($receiver, ${m.state}, \"${m.kind}\"$value)"
+}
+
+priv fn private_set(mut plan: Transform, ctx: LowerCtx, id: u64, receiver: str, value: str) -> str {
     plan.helpers.private_set = true
-    let repl = if op == .EqualsToken {
-        private_field_expr(receiver_js, is_static, pm.class_name, state_var, .Some(move rhs))
-    } else {
-        plan.helpers.private_get = true
-        let (recv_first, recv_ref) = if is_simple_expr(ctx, source, receiver_node) {
-            (receiver_js.clone(), move receiver_js)
-        } else {
-            let r_tmp = alloc_temp(mut ctx, scope_id)
-            ("($r_tmp = $receiver_js)", move r_tmp)
-        }
-        let getter = private_field_expr(recv_first, is_static, pm.class_name, state_var)
-        if is_logical {
-            let setter = private_field_expr(recv_ref, is_static, pm.class_name, state_var, .Some(move rhs))
-            match op {
-                .AmpersandAmpersandEqualsToken => "($getter && $setter)",
-                .BarBarEqualsToken => "($getter || $setter)",
-                _ => {
-                    let v_tmp = alloc_temp(mut ctx, scope_id)
-                    "(($v_tmp = $getter) !== null && $v_tmp !== void 0 ? $v_tmp : $setter)"
-                },
-            }
-        } else if is_exp {
-            let val_expr = if ctx.downlevel.downlevel_exponentiation {
-                "Math.pow($getter, $rhs)"
-            } else {
-                "($getter ** ($rhs))"
-            }
-            private_field_expr(recv_ref, is_static, pm.class_name, state_var, .Some(move val_expr))
-        } else {
-            let sym = match op {
-                .PlusEqualsToken => "+", .MinusEqualsToken => "-", .AsteriskEqualsToken => "*",
-                .SlashEqualsToken => "/", _ => "%",
-            }
-            private_field_expr(recv_ref, is_static, pm.class_name, state_var, .Some("($getter $sym ($rhs))"))
-        }
-    }
-    plan.edits.push(Edit { start: n.start, end: n.span.end, replacement: move repl })
-    plan.erased_nodes.insert((n.start, n.span.end))
-    true
+    let m = ctx.private_members[id]
+    let slot = if m.setter.is_empty() { "" } else { ", ${m.setter}" }
+    "__classPrivateFieldSet($receiver, ${m.state}, $value, \"${m.kind}\"$slot)"
 }
 
-priv fn rewrite_private_call(mut plan: Transform, mut ctx: LowerCtx, scope_id: u64, source: str, n: Node, pm: PrivateMap) -> bool fails { Unsupported } {
-    if n.kind != .CallExpression || n.children.is_empty() || !is_private_access(n.children[0]) { return false }
-    let callee = n.children[0]
-    let .Some(mfn) = pm.methods.lookup(spelling(source, callee.children[1])) else { return false }
-    plan.helpers.private_get = true
-    let receiver_node = callee.children[0]
-    rewrite_private_in_node(mut plan, mut ctx, scope_id, source, receiver_node, pm)?
-    let receiver_js = render_lowered(mut plan, mut ctx, source, receiver_node, scope_id, .PropertyAccessExpression, .EndOfFile, true)?
-    let (recv_first, recv_ref) = if is_simple_expr(ctx, source, receiver_node) {
-        (receiver_js.clone(), move receiver_js)
-    } else {
-        let r_tmp = alloc_temp(mut ctx, scope_id)
-        ("($r_tmp = $receiver_js)", move r_tmp)
-    }
-    let args: Vec<str> = [recv_ref]
-    for k in 1..n.children.len() {
-        if !annotation_node(n.children[k].kind) && n.children[k].kind != .QuestionDotToken {
-            rewrite_private_in_node(mut plan, mut ctx, scope_id, source, n.children[k], pm)?
-            args.push(render_lowered(mut plan, mut ctx, source, n.children[k], scope_id, .CallExpression, .EndOfFile, false)?)
+priv fn private_member_index(ctx: LowerCtx, n: Node) -> Option<u64> {
+    if n.kind != .PropertyAccessExpression || n.children.len() < 2 { return .None }
+    let name = n.children[n.children.len() - 1]
+    if name.kind != .PrivateIdentifier { return .None }
+    ctx.privates.lookup(name.start)
+}
+
+// Destructuring and for-in/of heads write to private names that no
+// assignment operator names. Find them before the pattern itself is visited.
+priv fn mark_private_targets(mut ctx: LowerCtx, n: Node) {
+    let stack: Vec<view Node> = []
+    if n.kind is .ForOfStatement | .ForInStatement {
+        let offset: u64 = if has_child(n, .AwaitKeyword) { 1 } else { 0 }
+        if offset < n.children.len() && n.children[offset].kind != .VariableDeclarationList {
+            let head: view Node = n.children[offset]
+            stack.push(head)
         }
+    } else if n.kind == .BinaryExpression && n.children.len() >= 3 && n.children[binary_op_index(n)].kind == .EqualsToken &&
+        unwrap_ts_expr(n.children[0]).kind is .ObjectLiteralExpression | .ArrayLiteralExpression {
+        let head: view Node = n.children[0]
+        stack.push(head)
     }
-    let repl = "__classPrivateFieldGet($recv_first, ${pm.instances_var}, \"m\", $mfn).call(${std.text.join(args, ", ")})"
-    plan.edits.push(Edit { start: n.start, end: n.span.end, replacement: move repl })
-    plan.erased_nodes.insert((n.start, n.span.end))
-    true
-}
-
-priv fn rewrite_private_read(mut plan: Transform, mut ctx: LowerCtx, scope_id: u64, source: str, n: Node, pm: PrivateMap) -> bool fails { Unsupported } {
-    if !is_private_access(n) { return false }
-    let pname = spelling(source, n.children[1])
-    let has_field = pm.fields.contains(pname) || pm.static_fields.contains(pname) || pm.methods.contains(pname)
-    if !has_field { return false }
-    rewrite_private_in_node(mut plan, mut ctx, scope_id, source, n.children[0], pm)?
-    let receiver = render_lowered(mut plan, mut ctx, source, n.children[0], scope_id, .PropertyAccessExpression, .EndOfFile, true)?
-    let repl = if pm.fields.lookup(pname) is .Some(wvar) {
-        private_field_expr(receiver, false, pm.class_name, wvar)
-    } else if pm.static_fields.lookup(pname) is .Some(svar) {
-        private_field_expr(receiver, true, pm.class_name, svar)
-    } else if pm.methods.lookup(pname) is .Some(mfn) {
-        "__classPrivateFieldGet($receiver, ${pm.instances_var}, \"m\", $mfn)"
-    } else { return false }
-    plan.helpers.private_get = true
-    plan.edits.push(Edit { start: n.start, end: n.span.end, replacement: move repl })
-    plan.erased_nodes.insert((n.start, n.span.end))
-    true
-}
-
-priv fn rewrite_private_in_node(mut plan: Transform, mut ctx: LowerCtx, scope_id: u64, source: str, root: Node, pm: PrivateMap) fails { Unsupported } {
-    if pm.fields.is_empty() && pm.static_fields.is_empty() && pm.methods.is_empty() { return }
-    let stack: Vec<(view Node, u64)> = []
-    let first: view Node = root
-    stack.push((first, scope_id))
     while !stack.is_empty() {
-        let (n, cur_scope) = stack.pop() ?? { break }
-        if n.kind is .ClassDeclaration | .ClassExpression && n.start != root.start { continue }
-        if rewrite_private_assign(mut plan, mut ctx, cur_scope, source, n, pm)? { continue }
-        if rewrite_private_call(mut plan, mut ctx, cur_scope, source, n, pm)? { continue }
-        if rewrite_private_read(mut plan, mut ctx, cur_scope, source, n, pm)? { continue }
-        let last_idx = if n.children.is_empty() { 0 } else { n.children.len() - 1 }
-        let is_fn_block = (n.kind is .FunctionDeclaration | .FunctionExpression | .ArrowFunction |
-            .MethodDeclaration | .Constructor | .GetAccessor | .SetAccessor | .ClassStaticBlockDeclaration) &&
-            !n.children.is_empty() && n.children[last_idx].kind == .Block
-        let i = n.children.len()
-        while i > 0 {
-            i -= 1
-            let c: view Node = n.children[i]
-            let child_scope = if is_fn_block && i == last_idx {
-                open_temp_scope(mut ctx, block_temp_insert_pos(source, c))
-            } else { cur_scope }
-            stack.push((c, child_scope))
+        let top = stack.pop() ?? { break }
+        let t = unwrap_ts_expr(top)
+        match t.kind {
+            .PropertyAccessExpression => { ctx.private_targets.insert((t.start, t.span.end)) },
+            .BinaryExpression if t.children.len() >= 3 && t.children[binary_op_index(t)].kind == .EqualsToken => {
+                ctx.pattern_defaults.insert((t.start, t.span.end))
+                let target: view Node = t.children[0]
+                stack.push(target)
+            },
+            .ArrayLiteralExpression | .ObjectLiteralExpression => {
+                for i in 0..t.children.len() {
+                    let item: view Node = t.children[i]
+                    stack.push(item)
+                }
+            },
+            .SpreadElement | .SpreadAssignment | .PropertyAssignment if !t.children.is_empty() => {
+                let target: view Node = t.children[t.children.len() - 1]
+                stack.push(target)
+            },
+            _ => {},
         }
     }
+}
+
+// Render the object of a private access: once to evaluate it, then by name.
+priv fn private_receiver(mut plan: Transform, mut ctx: LowerCtx, scope_id: u64, source: str, access: Node) -> (str, str) fails { Unsupported } {
+    let node = access.children[0]
+    let js = render_lowered(mut plan, mut ctx, source, node, scope_id, .CallExpression)?
+    if is_simple_expr(ctx, source, node) { return (js.clone(), move js) }
+    let tmp = alloc_temp(mut ctx, scope_id)
+    ("($tmp = $js)", move tmp)
+}
+
+priv fn lower_private_assign(mut plan: Transform, mut ctx: LowerCtx, scope_id: u64, source: str, n: Node,
+    access: Node, id: u64) -> str fails { Unsupported } {
+    let at = binary_op_index(n)
+    let op = n.children[at].kind
+    if op == .EqualsToken {
+        let receiver = render_lowered(mut plan, mut ctx, source, access.children[0], scope_id, .CallExpression)?
+        let value = render_lowered(mut plan, mut ctx, source, n.children[at + 1], scope_id, .CallExpression)?
+        return private_set(mut plan, ctx, id, receiver, value)
+    }
+    let (first, again) = private_receiver(mut plan, mut ctx, scope_id, source, access)?
+    let read = private_get(mut plan, ctx, id, first)
+    let rhs = render_lowered(mut plan, mut ctx, source, n.children[at + 1], scope_id, .CallExpression)?
+    match op {
+        .AmpersandAmpersandEqualsToken => "($read && ${private_set(mut plan, ctx, id, again, rhs)})",
+        .BarBarEqualsToken => "($read || ${private_set(mut plan, ctx, id, again, rhs)})",
+        .QuestionQuestionEqualsToken => {
+            let value = alloc_temp(mut ctx, scope_id)
+            "(($value = $read) !== null && $value !== void 0 ? $value : ${private_set(mut plan, ctx, id, again, rhs)})"
+        },
+        .AsteriskAsteriskEqualsToken if ctx.downlevel.downlevel_exponentiation => {
+            private_set(mut plan, ctx, id, again, "Math.pow($read, $rhs)")
+        },
+        _ => {
+            let token = n.children[at]
+            private_set(mut plan, ctx, id, again, "$read ${source[token.start..token.span.end - 1]} ($rhs)")
+        },
+    }
+}
+
+priv fn lower_private_update(mut plan: Transform, mut ctx: LowerCtx, scope_id: u64, source: str, n: Node,
+    access: Node, id: u64) -> str fails { Unsupported } {
+    let op = if n.operator == .Increment { "++" } else { "--" }
+    let (first, again) = private_receiver(mut plan, mut ctx, scope_id, source, access)?
+    let read = private_get(mut plan, ctx, id, first)
+    // Update a temp in place so that BigInt fields work too.
+    let value = alloc_temp(mut ctx, scope_id)
+    if n.kind == .PrefixUnaryExpression {
+        return private_set(mut plan, ctx, id, again, "($value = $read, $op$value)")
+    }
+    let old = alloc_temp(mut ctx, scope_id)
+    "(${private_set(mut plan, ctx, id, again, "($value = $read, $old = $value$op, $value)")}, $old)"
+}
+
+priv fn try_lower_private(mut plan: Transform, mut ctx: LowerCtx, source: str, n: Node,
+    scope_id: u64, parent_kind: Syntax, is_lhs: bool) -> Option<str> fails { Unsupported } {
+    if ctx.privates.is_empty() { return .None }
+    if n.kind == .BinaryExpression && n.children.len() >= 3 && !ctx.pattern_defaults.contains((n.start, n.span.end)) {
+        let at = binary_op_index(n)
+        if n.children[0].kind == .PrivateIdentifier && ctx.privates.lookup(n.children[0].start) is .Some(id) {
+            let object = render_lowered(mut plan, mut ctx, source, n.children[at + 1], scope_id, .CallExpression)?
+            plan.helpers.private_in = true
+            return .Some("__classPrivateFieldIn(${ctx.private_members[id].state}, $object)")
+        }
+        let target = unwrap_ts_expr(n.children[0])
+        if is_assignment(n.children[at].kind) && private_member_index(ctx, target) is .Some(id) {
+            return .Some(lower_private_assign(mut plan, mut ctx, scope_id, source, n, target, id)?)
+        }
+    }
+    if n.kind is .PrefixUnaryExpression | .PostfixUnaryExpression && n.operator is .Increment | .Decrement && !n.children.is_empty() {
+        let target = unwrap_ts_expr(n.children[0])
+        if private_member_index(ctx, target) is .Some(id) {
+            return .Some(lower_private_update(mut plan, mut ctx, scope_id, source, n, target, id)?)
+        }
+    }
+    if n.kind == .CallExpression && !has_lowered_chain(ctx, n) && private_member_index(ctx, n.children[0]) is .Some(id) {
+        let (first, again) = private_receiver(mut plan, mut ctx, scope_id, source, n.children[0])?
+        let args: Vec<str> = [again]
+        for a in chain_step_args(mut plan, mut ctx, source, n, scope_id, false)? { args.push(a.clone()) }
+        return .Some("${private_get(mut plan, ctx, id, first)}.call(${std.text.join(args, ", ")})")
+    }
+    let .Some(id) = private_member_index(ctx, n) else { return .None }
+    if has_lowered_chain(ctx, n) { return .None }
+    let (first, again) = private_receiver(mut plan, mut ctx, scope_id, source, n)?
+    if ctx.private_targets.contains((n.start, n.span.end)) {
+        // The setter has its own `this`, so the receiver goes through a temp.
+        let object = alloc_temp(mut ctx, scope_id)
+        let value = next_temp_name(mut ctx)
+        return .Some("($object = $first, { set value($value) { ${private_set(mut plan, ctx, id, object, value)}; } }).value")
+    }
+    let read = private_get(mut plan, ctx, id, first)
+    // Parentheses around the callee keep `this`, as they do for any member.
+    if is_lhs && parent_kind == .TaggedTemplateExpression { return .Some("$read.bind($again)") }
+    .Some(move read)
 }
 
 priv fn needs_class_downlevel(cls: Node, downlevel: DownlevelOptions) -> bool {
@@ -401,9 +420,13 @@ priv fn needs_class_downlevel(cls: Node, downlevel: DownlevelOptions) -> bool {
     for part in cls.children {
         if part.kind == .Decorator { return true }
         if part.kind == .ClassStaticBlockDeclaration && downlevel.downlevel_static_blocks { return true }
+        if part.kind == .Constructor && downlevel.downlevel_private && has_child(part, .Block) {
+            for param in part.children { if parameter_property(param) { return true } }
+        }
         if part.kind is .PropertyDeclaration | .MethodDeclaration | .GetAccessor | .SetAccessor {
             if has_child(part, .Decorator) || has_child(part, .AccessorKeyword) { return true }
             if downlevel.downlevel_private {
+                if part.kind == .PropertyDeclaration { return true }
                 let idx = name_index(part)
                 if idx < part.children.len() && part.children[idx].kind == .PrivateIdentifier { return true }
             }
@@ -412,155 +435,214 @@ priv fn needs_class_downlevel(cls: Node, downlevel: DownlevelOptions) -> bool {
     false
 }
 
-priv fn register_private_members(mut plan: Transform, source: str, cls: Node, tag: str,
-    mut pm: PrivateMap, mut state: ClassDownlevel) {
+// Name the storage of every private member before any body is rendered, then
+// point each use inside the class at it. Nested classes come later and take
+// back the names they declare themselves.
+priv fn register_private_members(mut ctx: LowerCtx, source: str, cls: Node, mut state: ClassDownlevel) {
     for part in cls.children {
-        if !(part.kind is .PropertyDeclaration | .MethodDeclaration) || type_only_statement(part, true) { continue }
-        if has_child(part, .AccessorKeyword) { continue }
+        if !(part.kind is .PropertyDeclaration | .MethodDeclaration | .GetAccessor | .SetAccessor) || type_only_statement(part, true) { continue }
         let nidx = name_index(part)
         if nidx >= part.children.len() || part.children[nidx].kind != .PrivateIdentifier { continue }
         let pname = spelling(source, part.children[nidx])
-        let bare = if pname.starts_with("@#") { pname[2..pname.len()] } else if pname.starts_with("#") { pname[1..pname.len()] } else { pname[0..pname.len()] }
-        plan.temp_id += 1
-        let vname = "_${tag}_${bare}_${plan.temp_id}"
-        let is_st = has_child(part, .StaticKeyword)
-        if part.kind == .PropertyDeclaration {
-            if is_st { pm.static_fields.insert(pname, move vname) }
-            else { pm.fields.insert(pname, move vname) }
-        } else if part.kind == .MethodDeclaration && has_child(part, .Block) {
-            if pm.instances_var.is_empty() {
-                plan.temp_id += 1
-                pm.instances_var = "_${tag}_instances_${plan.temp_id}"
-                state.pre_class.push("var ${pm.instances_var} = new WeakSet();\n")
-                state.ctor_inits.push("${pm.instances_var}.add(this); ")
+        let bare = part.children[nidx]
+        let base = "_${state.tag}_${source[bare.start + 1..bare.span.end]}"
+        let is_static = has_child(part, .StaticKeyword)
+        let is_field = part.kind == .PropertyDeclaration && !has_child(part, .AccessorKeyword)
+        let owner = ""
+        if is_static {
+            if state.self_name.is_empty() {
+                state.self_name = temp_binding(mut ctx, source, "_${state.tag}_class")
+                state.setup.push("\nconst ${state.self_name} = ${state.name};")
             }
-            pm.methods.insert(pname, move vname)
+            owner = state.self_name.clone()
+        } else if !is_field {
+            if state.instances.is_empty() {
+                state.instances = temp_binding(mut ctx, source, "_${state.tag}_instances")
+                state.pre_class.push("const ${state.instances} = new WeakSet();\n")
+                state.ctor_inits.push("${state.instances}.add(this); ")
+            }
+            owner = state.instances.clone()
         }
+        if is_field {
+            let store = temp_binding(mut ctx, source, base)
+            ctx.private_members.push(if is_static { PrivateMember { state: owner, kind: "f", getter: store.clone(), setter: store } }
+                else { PrivateMember { state: store, kind: "f" } })
+        } else if part.kind == .MethodDeclaration {
+            ctx.private_members.push(PrivateMember { state: owner, kind: "m", getter: temp_binding(mut ctx, source, base) })
+        } else {
+            let id = state.members.lookup(pname) ?? {
+                ctx.private_members.push(PrivateMember { state: owner, kind: "a" })
+                ctx.private_members.len() - 1
+            }
+            if part.kind != .SetAccessor { ctx.private_members[id].getter = temp_binding(mut ctx, source, "${base}_get") }
+            if part.kind != .GetAccessor { ctx.private_members[id].setter = temp_binding(mut ctx, source, "${base}_set") }
+            state.members.insert(pname, id)
+            continue
+        }
+        state.members.insert(pname, ctx.private_members.len() - 1)
+    }
+    if state.members.is_empty() { return }
+    let stack: Vec<view Node> = []
+    for i in 0..cls.children.len() {
+        let part: view Node = cls.children[i]
+        if part.kind is .HeritageClause | .Decorator { continue }
+        stack.push(part)
+    }
+    while !stack.is_empty() {
+        let n = stack.pop() ?? { break }
+        if n.kind == .PrivateIdentifier && state.members.lookup(spelling(source, n)) is .Some(id) {
+            ctx.privates.insert(n.start, id)
+        }
+        for i in 0..n.children.len() {
+            let c: view Node = n.children[i]
+            stack.push(c)
+        }
+    }
+}
+
+priv fn contains_kind(root: Node, a: Syntax, b: Syntax) -> bool {
+    if root.kind == a || root.kind == b { return true }
+    for child in root.children { if contains_kind(child, a, b) { return true } }
+    false
+}
+
+// `super` needs a home object. Code that moves out of the class body gets one
+// with the prototype chain it had there.
+priv fn super_method(state: ClassDownlevel, is_static: bool, modifiers: str, text: str) -> str {
+    let home = if is_static { state.name.clone() } else { "${state.name}.prototype" }
+    "Object.setPrototypeOf({ ${modifiers}method$text }, Object.getPrototypeOf($home)).method"
+}
+
+priv fn call_on_class(state: ClassDownlevel, code: Node, text: str) -> str {
+    let function = if contains_kind(code, .SuperKeyword, .SuperKeyword) { super_method(state, true, "", text) } else { "(function $text)" }
+    "$function.call(${state.name})"
+}
+
+// V8 lets a computed property name overwrite a static `name` member, and
+// `__proto__` names nothing unless it is computed.
+priv fn name_property(key: str) -> str {
+    let quoted = key.starts_with("\"") || key.starts_with("'")
+    if (quoted && !key.contains("__proto__")) || (key.len() > 0 && digit(key.byte(0))) { key.clone() } else { "[$key]" }
+}
+
+// `key` names an anonymous function or class, as the field would.
+priv fn member_initializer(mut plan: Transform, mut ctx: LowerCtx, scope_id: u64, ctor_scope: u64, source: str,
+    part: Node, key: str, is_static: bool, state: ClassDownlevel) -> str fails { Unsupported } {
+    if part.operator != .Equals || part.children.is_empty() { return "void 0" }
+    let init = part.children[part.children.len() - 1]
+    let value = unwrap_ts_expr(init)
+    let anonymous = value.kind == .ArrowFunction || (value.kind is .FunctionExpression | .ClassExpression && !has_child(value, .Identifier))
+    let wrapped = value.kind == .ClassExpression && needs_class_downlevel(value, ctx.downlevel)
+    if anonymous && wrapped { ctx.class_names.insert(value.start, key.clone()) }
+    let js = render_lowered(mut plan, mut ctx, source, init, if is_static { scope_id } else { ctor_scope }, .PropertyDeclaration)?
+    let assigned = !ctx.downlevel.define_fields && part.children[name_index(part)].kind != .PrivateIdentifier && !has_child(part, .AccessorKeyword)
+    if anonymous && !wrapped && !assigned { js = "{ ${name_property(key)}: $js }[$key]" }
+    if is_static && contains_kind(init, .ThisKeyword, .SuperKeyword) { return call_on_class(state, init, "() { return $js; }") }
+    move js
+}
+
+// Property access and key expression for a member name. A computed name is
+// evaluated once, with the class, and its value reused.
+priv fn member_key(mut plan: Transform, mut ctx: LowerCtx, scope_id: u64, source: str, name_node: Node,
+    mut state: ClassDownlevel) -> (str, str) fails { Unsupported } {
+    match name_node.kind {
+        .Identifier => {
+            let name = spelling(source, name_node)
+            (".$name", std.json.encode(name))
+        },
+        .StringLiteral | .NumericLiteral | .BigIntLiteral => {
+            let raw = source[name_node.start..name_node.span.end].clone()
+            ("[$raw]", move raw)
+        },
+        .ComputedPropertyName if !name_node.children.is_empty() => {
+            let expr = render_lowered(mut plan, mut ctx, source, name_node.children[0], scope_id, .ComputedPropertyName)?
+            if is_primitive_literal(name_node.children[0]) { return ("[$expr]", move expr) }
+            let key = temp_binding(mut ctx, source, "_${state.tag}_key")
+            state.hoisted.push((key.clone(), move expr))
+            ("[$key]", move key)
+        },
+        _ => fail Unsupported { at: name_node.start },
     }
 }
 
 priv fn emit_auto_accessor(mut plan: Transform, mut ctx: LowerCtx, scope_id: u64, ctor_scope: u64,
-    source: str, part: Node, name_node: Node, cls_name: str, tag: str, is_static: bool,
-    pm: PrivateMap, downlevel: DownlevelOptions, mut state: ClassDownlevel) fails { Unsupported } {
-    let prop_name = if name_node.kind == .Identifier { spelling(source, name_node) } else { "prop" }
-    let init_scope = if is_static { scope_id } else { ctor_scope }
-    let init_js = if part.operator == .Equals && !part.children.is_empty() {
-        let init_node = part.children[part.children.len() - 1]
-        if downlevel.downlevel_private { rewrite_private_in_node(mut plan, mut ctx, init_scope, source, init_node, pm)? }
-        render_lowered(mut plan, mut ctx, source, init_node, init_scope, .PropertyDeclaration, .EndOfFile, false)?
-    } else { "void 0" }
+    source: str, part: Node, name_node: Node, key: str, key_expr: str, is_static: bool,
+    mut state: ClassDownlevel) fails { Unsupported } {
+    let label = if name_node.kind == .PrivateIdentifier { std.json.encode(source[name_node.start..name_node.span.end]) } else { key_expr.clone() }
+    let init_js = member_initializer(mut plan, mut ctx, scope_id, ctor_scope, source, part, label, is_static, state)?
     let static_kw = if is_static { "static " } else { "" }
-    let raw_key = source[name_node.start..name_node.span.end]
-    if downlevel.downlevel_private {
-        plan.temp_id += 1
-        let store = "_${tag}_${prop_name}_storage_${plan.temp_id}"
-        plan.helpers.private_get = true
-        plan.helpers.private_set = true
+    let raw_key = if name_node.kind == .ComputedPropertyName { key.clone() } else { source[name_node.start..name_node.span.end].clone() }
+    let prop_name = if name_node.kind == .Identifier { spelling(source, name_node) } else { "prop" }
+    let repl = ""
+    if ctx.downlevel.downlevel_private {
+        let store = temp_binding(mut ctx, source, "_${state.tag}_${prop_name}_storage")
+        ctx.private_members.push(if is_static { PrivateMember { state: state.name.clone(), kind: "f", getter: store.clone(), setter: store.clone() } }
+            else { PrivateMember { state: store.clone(), kind: "f" } })
+        let id = ctx.private_members.len() - 1
         if is_static { state.post_class.push("\nconst $store = { value: $init_js };") }
         else {
-            state.pre_class.push("var $store = new WeakMap();\n")
+            state.pre_class.push("const $store = new WeakMap();\n")
             state.ctor_inits.push("$store.set(this, $init_js); ")
         }
-        let get_expr = private_field_expr("this", is_static, cls_name, store)
-        let set_expr = private_field_expr("this", is_static, cls_name, store, .Some("value"))
-        let repl = "${static_kw}get $raw_key() { return $get_expr; } ${static_kw}set $raw_key(value) { $set_expr; }"
-        plan.edits.push(Edit { start: part.start, end: part.span.end, replacement: move repl })
+        let read = private_get(mut plan, ctx, id, "this")
+        let write = private_set(mut plan, ctx, id, "this", "value")
+        if name_node.kind == .PrivateIdentifier {
+            let member = state.members.lookup(spelling(source, name_node)) ?? { fail Unsupported { at: part.start } }
+            state.setup.push("\nfunction ${ctx.private_members[member].getter}() { return $read; }")
+            state.setup.push("\nfunction ${ctx.private_members[member].setter}(value) { $write; }")
+        } else {
+            repl = "${static_kw}get $raw_key() { return $read; } ${static_kw}set $raw_key(value) { $write; }"
+        }
     } else {
-        let priv_store = "#${prop_name}_accessor_storage"
-        let repl = "${static_kw}$priv_store = $init_js; ${static_kw}get $raw_key() { return this.$priv_store; } ${static_kw}set $raw_key(value) { this.$priv_store = value; }"
-        plan.edits.push(Edit { start: part.start, end: part.span.end, replacement: move repl })
+        let store = "#${temp_binding(mut ctx, source, "${prop_name}_accessor_storage")}"
+        repl = "${static_kw}$store = $init_js; ${static_kw}get $raw_key() { return this.$store; } ${static_kw}set $raw_key(value) { this.$store = value; }"
     }
+    plan.edits.push(Edit { start: part.start, end: part.span.end, replacement: move repl })
 }
 
-priv fn emit_downlevel_private_method(mut plan: Transform, mut ctx: LowerCtx, scope_id: u64, source: str, part: Node, vname: str,
-    pm: PrivateMap, mut state: ClassDownlevel) fails { Unsupported } {
+// Everything from the parameter list on keeps its shape. Only the modifiers
+// and the name change when a private method becomes a function.
+priv fn emit_downlevel_private_method(mut plan: Transform, mut ctx: LowerCtx, scope_id: u64, source: str, part: Node,
+    name: str, is_static: bool, mut state: ClassDownlevel) fails { Unsupported } {
+    let from = part.children[name_index(part)].span.end
+    for child in part.children { if child.kind == .TypeParameter { from = child.span.end } }
+    let scanner = Scanner { pos: from }
+    loop {
+        let token = scan(mut scanner, source)
+        if token.kind == .EndOfFile { fail Unsupported { at: part.start } }
+        if token.value == "(" { from = token.span.start; break }
+    }
+    let text = render_region(mut plan, mut ctx, source, part, from, part.span.end, scope_id, part.kind)?
     let async_kw = if has_child(part, .AsyncKeyword) { "async " } else { "" }
     let star = if has_child(part, .AsteriskToken) { "*" } else { "" }
-    let body = part.children[part.children.len() - 1]
-    let body_scope = open_temp_scope(mut ctx, block_temp_insert_pos(source, body))
-    let sub_plan = Transform {}
-    for p in part.children {
-        if p.kind == .Parameter && !is_this_parameter(source, p) {
-            rewrite_private_in_node(mut sub_plan, mut ctx, scope_id, source, p, pm)?
-        }
-    }
-    let prelude = ""
-    let params: Vec<str> = []
-    if ctx.downlevel.downlevel_object_rest_spread && function_has_rest_param(part) {
-        let skipped_p: Set<u64> = Set.new()
-        prelude = lower_function_rest_params(mut sub_plan, mut ctx, source, part, scope_id, body_scope, mut skipped_p)?
-        for pi in 0..part.children.len() {
-            let p = part.children[pi]
-            if p.kind != .Parameter || is_this_parameter(source, p) { continue }
-            if skipped_p.contains(pi) {
-                let p_edits: Vec<Edit> = []
-                for e in sub_plan.edits {
-                    if e.start == p.start && e.end == p.span.end {
-                        p_edits.push(Edit { start: e.start, end: e.end, replacement: e.replacement.clone() })
-                    }
-                }
-                params.push(apply_edits_slice(source, p.start, p.span.end, mut p_edits))
-            } else {
-                params.push(render_lowered(mut sub_plan, mut ctx, source, p, scope_id, .MethodDeclaration, .EndOfFile, false)?)
-            }
-        }
-    } else {
-        for p in part.children {
-            if p.kind != .Parameter || is_this_parameter(source, p) { continue }
-            params.push(render_lowered(mut sub_plan, mut ctx, source, p, scope_id, .MethodDeclaration, .EndOfFile, false)?)
-        }
-    }
-    rewrite_private_in_node(mut sub_plan, mut ctx, body_scope, source, body, pm)?
-    let body_sub = Transform {}
-    render_lowered_into(mut sub_plan, mut ctx, source, body, body_scope, .MethodDeclaration, .EndOfFile, false, mut body_sub)?
-    merge_sub_jsx(mut plan, sub_plan)
-    let header = ""
-    if !ctx.scopes[body_scope].temps.is_empty() {
-        header.push(" var ${std.text.join(ctx.scopes[body_scope].temps, ", ")};")
-        ctx.scopes[body_scope].temps = []
-    }
-    if !prelude.is_empty() { header.push(prelude) }
-    if !header.is_empty() {
-        let at = ctx.scopes[body_scope].insert_at
-        body_sub.edits.push(Edit { start: at, end: at, replacement: move header })
-    }
-    let body_js = apply_edits_slice(source, body.start, body.span.end, mut body_sub.edits)
-    state.post_class.push("\n${async_kw}function $star$vname(${std.text.join(params, ", ")}) $body_js")
+    if contains_kind(part, .SuperKeyword, .SuperKeyword) {
+        state.setup.push("\nconst $name = ${super_method(state, is_static, "$async_kw$star", text)};")
+    } else { state.setup.push("\n${async_kw}function$star $name$text") }
 }
 
 priv fn emit_downlevel_private_member(mut plan: Transform, mut ctx: LowerCtx, scope_id: u64, ctor_scope: u64,
-    source: str, part: Node, name_node: Node, is_static: bool, pm: PrivateMap,
+    source: str, part: Node, name_node: Node, is_static: bool,
     mut state: ClassDownlevel) fails { Unsupported } {
-    let pname = spelling(source, name_node)
+    let id = state.members.lookup(spelling(source, name_node)) ?? { fail Unsupported { at: part.start } }
     if part.kind == .PropertyDeclaration {
-        let vname = if is_static { pm.static_fields.lookup(pname) ?? "" } else { pm.fields.lookup(pname) ?? "" }
-        let init_scope = if is_static { scope_id } else { ctor_scope }
-        let init_js = if part.operator == .Equals && !part.children.is_empty() {
-            let init_node = part.children[part.children.len() - 1]
-            rewrite_private_in_node(mut plan, mut ctx, init_scope, source, init_node, pm)?
-            render_lowered(mut plan, mut ctx, source, init_node, init_scope, .PropertyDeclaration, .EndOfFile, false)?
-        } else { "void 0" }
-        if !vname.is_empty() {
-            if is_static {
-                state.post_class.push("\nconst $vname = { value: $init_js };")
-            } else {
-                state.pre_class.push("var $vname = new WeakMap();\n")
-                state.ctor_inits.push("$vname.set(this, $init_js); ")
-            }
+        let init_js = member_initializer(mut plan, mut ctx, scope_id, ctor_scope, source, part, std.json.encode(source[name_node.start..name_node.span.end]), is_static, state)?
+        if is_static { state.post_class.push("\nconst ${ctx.private_members[id].getter} = { value: $init_js };") }
+        else {
+            let store = ctx.private_members[id].state.clone()
+            state.pre_class.push("const $store = new WeakMap();\n")
+            state.ctor_inits.push("$store.set(this, $init_js); ")
         }
-    } else if part.kind == .MethodDeclaration && has_child(part, .Block) {
-        if pm.methods.lookup(pname) is .Some(vname) && !vname.is_empty() {
-            emit_downlevel_private_method(mut plan, mut ctx, scope_id, source, part, vname, pm, mut state)?
-        }
+    } else {
+        let name = if part.kind == .SetAccessor { ctx.private_members[id].setter.clone() } else { ctx.private_members[id].getter.clone() }
+        emit_downlevel_private_method(mut plan, mut ctx, scope_id, source, part, name, is_static, mut state)?
     }
     erase(mut plan, part.start, part.span.end)
 }
 
-priv fn emit_member_decorators(mut plan: Transform, mut ctx: LowerCtx, scope_id: u64, source: str, part: Node, name_node: Node,
+priv fn emit_member_decorators(mut plan: Transform, source: str, part: Node, key_expr: str,
     cls_name: str, is_static: bool, downlevel: DownlevelOptions,
-    mut mdecs: Vec<str>, mut post_class: str) fails { Unsupported } {
+    mut mdecs: Vec<str>, mut post_class: str) {
     let target = if is_static { "$cls_name" } else { "$cls_name.prototype" }
-    let key_expr = member_key_str(mut plan, mut ctx, scope_id, source, name_node)?
     if downlevel.experimental_decorators {
         plan.helpers.decorate = true
         if downlevel.emit_decorator_metadata {
@@ -619,40 +701,27 @@ priv fn emit_class_decorators(mut plan: Transform, source: str, cls: Node, ctor_
 }
 
 priv fn collect_decorators(mut plan: Transform, mut ctx: LowerCtx, scope_id: u64, source: str,
-    parent: Node, mut skipped: Set<u64>, record_skip: bool) -> Vec<str> fails { Unsupported } {
+    parent: Node, mut skipped: Set<u64>) -> Vec<str> fails { Unsupported } {
     let decs: Vec<str> = []
     for i in 0..parent.children.len() {
         let sub = parent.children[i]
         if sub.kind != .Decorator { continue }
         if !sub.children.is_empty() {
             decs.push(render_lowered(mut plan, mut ctx, source, sub.children[0], scope_id, .Decorator, .EndOfFile, false)?)
-            collect_expr_identifiers(source, sub.children[0], mut plan.jsx_names)
         }
-        erase(mut plan, sub.start, sub.span.end)
-        if record_skip { skipped.insert(i) }
+        skipped.insert(i)
     }
     move decs
 }
 
 priv fn downlevel_class_member(mut plan: Transform, mut ctx: LowerCtx, scope_id: u64, ctor_scope: u64,
-    source: str, part: Node, idx: u64, cls_name: str, tag: str, pm: PrivateMap,
-    downlevel: DownlevelOptions, mut state: ClassDownlevel, mut skipped: Set<u64>) fails { Unsupported } {
+    source: str, part: Node, idx: u64, mut state: ClassDownlevel, mut skipped: Set<u64>) fails { Unsupported } {
+    let downlevel = ctx.downlevel
     if part.kind == .ClassStaticBlockDeclaration && downlevel.downlevel_static_blocks {
         if !part.children.is_empty() {
             let body = part.children[part.children.len() - 1]
-            let blk_scope = open_temp_scope(mut ctx, block_temp_insert_pos(source, body))
-            if downlevel.downlevel_private { rewrite_private_in_node(mut plan, mut ctx, blk_scope, source, body, pm)? }
-            let body_sub = Transform {}
-            render_lowered_into(mut plan, mut ctx, source, body, blk_scope, .ClassStaticBlockDeclaration, .EndOfFile, false, mut body_sub)?
-            if !ctx.scopes[blk_scope].temps.is_empty() {
-                let decl = " var ${std.text.join(ctx.scopes[blk_scope].temps, ", ")};"
-                let at = ctx.scopes[blk_scope].insert_at
-                body_sub.edits.push(Edit { start: at, end: at, replacement: move decl })
-                ctx.scopes[blk_scope].temps = []
-            }
-            let body_js = apply_edits_slice(source, body.start, body.span.end, mut body_sub.edits)
-            if !cls_name.is_empty() { state.post_class.push("\n(function () $body_js).call($cls_name);") }
-            else { state.post_class.push("\n(() => $body_js)();") }
+            let text = render_region(mut plan, mut ctx, source, part, body.start, body.span.end, scope_id, part.kind)?
+            state.post_class.push("\n${call_on_class(state, body, "() $text")};")
         }
         erase(mut plan, part.start, part.span.end)
         skipped.insert(idx)
@@ -665,37 +734,55 @@ priv fn downlevel_class_member(mut plan: Transform, mut ctx: LowerCtx, scope_id:
     let is_static = has_child(part, .StaticKeyword)
     let name_node = part.children[nidx]
     let is_private = name_node.kind == .PrivateIdentifier
-    let mdecs = collect_decorators(mut plan, mut ctx, scope_id, source, part, mut skipped, false)?
+    let decorators: Set<u64> = Set.new()
+    let mdecs = collect_decorators(mut plan, mut ctx, scope_id, source, part, mut decorators)?
+    let is_accessor = part.kind == .PropertyDeclaration && has_child(part, .AccessorKeyword)
+    let has_init = part.operator == .Equals && !part.children.is_empty()
+    // Native fields need the class syntax of the same edition as private names.
+    let lower_field = part.kind == .PropertyDeclaration && !is_private && !is_accessor &&
+        (!downlevel.define_fields || downlevel.downlevel_private)
+    if !is_private && !is_accessor && !lower_field {
+        for i in 0..part.children.len() { if decorators.contains(i) { erase(mut plan, part.children[i].start, part.children[i].span.end) } }
+    }
+    let access = ""
+    let key = ""
+    let computed = name_node.kind == .ComputedPropertyName && !is_primitive_literal(name_node.children[0])
+    if !is_private && ((state.hoist && computed) || is_accessor || !mdecs.is_empty() || (lower_field &&
+        (has_init || downlevel.define_fields))) {
+        let (a, k) = member_key(mut plan, mut ctx, scope_id, source, name_node, mut state)?
+        access = move a
+        key = move k
+    }
 
-    if part.kind == .PropertyDeclaration && has_child(part, .AccessorKeyword) {
-        emit_auto_accessor(mut plan, mut ctx, scope_id, ctor_scope, source, part, name_node, cls_name, tag, is_static, pm, downlevel, mut state)?
+    if is_accessor {
+        emit_auto_accessor(mut plan, mut ctx, scope_id, ctor_scope, source, part, name_node, access, key, is_static, mut state)?
         skipped.insert(idx)
     } else if is_private && downlevel.downlevel_private {
-        emit_downlevel_private_member(mut plan, mut ctx, scope_id, ctor_scope, source, part, name_node, is_static, pm, mut state)?
+        emit_downlevel_private_member(mut plan, mut ctx, scope_id, ctor_scope, source, part, name_node, is_static, mut state)?
         skipped.insert(idx)
-    } else if part.kind == .PropertyDeclaration && !is_private && !downlevel.define_fields {
-        if part.operator == .Equals && !part.children.is_empty() {
-            let init_scope = if is_static { scope_id } else { ctor_scope }
-            let init_node = part.children[part.children.len() - 1]
-            if downlevel.downlevel_private { rewrite_private_in_node(mut plan, mut ctx, init_scope, source, init_node, pm)? }
-            let init_js = render_lowered(mut plan, mut ctx, source, init_node, init_scope, .PropertyDeclaration, .EndOfFile, false)?
-            let acc = member_access_str(mut plan, mut ctx, init_scope, source, name_node)?
-            if is_static {
-                if !cls_name.is_empty() { state.post_class.push("\n$cls_name$acc = $init_js;") }
-            } else {
-                state.ctor_inits.push("this$acc = $init_js; ")
-            }
+    } else if lower_field {
+        if has_init || downlevel.define_fields {
+            let value = member_initializer(mut plan, mut ctx, scope_id, ctor_scope, source, part, key, is_static, state)?
+            let target = if is_static { state.name.clone() } else { "this" }
+            let write = if downlevel.define_fields {
+                "Object.defineProperty($target, $key, { enumerable: true, configurable: true, writable: true, value: $value });"
+            } else { "$target$access = $value;" }
+            if is_static { state.post_class.push("\n$write") } else { state.ctor_inits.push("$write ") }
         }
         erase(mut plan, part.start, part.span.end)
         skipped.insert(idx)
+    } else if computed && !key.is_empty() {
+        plan.edits.push(Edit { start: name_node.start, end: name_node.span.end, replacement: "[$key]" })
+        plan.erased_nodes.insert((name_node.start, name_node.span.end))
     }
 
-    if !mdecs.is_empty() && !cls_name.is_empty() {
-        emit_member_decorators(mut plan, mut ctx, scope_id, source, part, name_node, cls_name, is_static, downlevel, mut mdecs, mut state.post_class)?
+    if !mdecs.is_empty() {
+        if is_private { fail Unsupported { at: part.start } }
+        emit_member_decorators(mut plan, source, part, key, state.name, is_static, downlevel, mut mdecs, mut state.post_class)
     }
 }
 
-priv fn inject_ctor_inits(mut plan: Transform, source: str, cls: Node, ctor_idx: u64,
+priv fn inject_ctor_inits(mut plan: Transform, cls: Node, ctor_idx: u64,
     derived: bool, open_brace: u64, ctor_inits: str) fails { Unsupported } {
     if ctor_inits.is_empty() { return }
     if ctor_idx < cls.children.len() {
@@ -703,29 +790,131 @@ priv fn inject_ctor_inits(mut plan: Transform, source: str, cls: Node, ctor_idx:
         let body = ctor.children[ctor.children.len() - 1]
         let after = initialize_after(body, derived)?
         let at = if after == 0 { body.start + 1 } else { body.children[after - 1].span.end }
-        let lead = if after > 0 && source.byte(at - 1) != ';' { ";" } else { "" }
-        plan.edits.push(Edit { start: at, end: at, replacement: "$lead$ctor_inits" })
+        insert_at(mut plan, at, " $ctor_inits")
     } else if open_brace < cls.span.end {
         let synth = if derived {
             " constructor(...args) { super(...args); $ctor_inits}"
         } else {
             " constructor() { $ctor_inits}"
         }
-        plan.edits.push(Edit { start: open_brace + 1, end: open_brace + 1, replacement: move synth })
+        insert_at(mut plan, open_brace + 1, move synth)
     }
 }
 
+// An anonymous class takes its name from the binding or property it is
+// assigned to. Remember that name in case the class has to be wrapped.
+priv fn note_class_name(mut plan: Transform, mut ctx: LowerCtx, scope_id: u64, source: str, n: Node) {
+    if n.children.len() < 2 { return }
+    let last = unwrap_ts_expr(n.children[n.children.len() - 1])
+    if last.kind != .ClassExpression || has_child(last, .Identifier) || !needs_class_downlevel(last, ctx.downlevel) { return }
+    let at: u64 = match n.kind {
+        .PropertyDeclaration | .Parameter => name_index(n),
+        .BindingElement if n.operator == .Colon => 1,
+        .VariableDeclaration | .BindingElement | .PropertyAssignment | .ShorthandPropertyAssignment => 0,
+        .BinaryExpression if n.children[binary_op_index(n)].kind is .EqualsToken | .QuestionQuestionEqualsToken |
+            .AmpersandAmpersandEqualsToken | .BarBarEqualsToken => 0,
+        _ => return,
+    }
+    let target = n.children[at]
+    let key = match target.kind {
+        .Identifier => std.json.encode(spelling(source, target)),
+        .PrivateIdentifier => std.json.encode(source[target.start..target.span.end]),
+        .StringLiteral | .NumericLiteral | .BigIntLiteral => source[target.start..target.span.end].clone(),
+        .ComputedPropertyName => {
+            let expr = target.children[0]
+            let tmp = alloc_temp(mut ctx, scope_id)
+            // Convert the key once. The name and the property share the result.
+            insert_at(mut plan, expr.start, "$tmp = typeof ($tmp = ")
+            insert_at(mut plan, expr.span.end, ") === \"symbol\" ? $tmp : `$${$tmp}`", CLOSE_EXPR)
+            move tmp
+        },
+        _ => return,
+    }
+    ctx.class_names.insert(last.start, move key)
+}
+
+// Whether `yield` or `await` runs while the class itself is evaluated.
+priv fn suspends_class(cls: Node) -> bool {
+    for part in cls.children {
+        if part.kind == .HeritageClause && contains_kind(part, .YieldExpression, .AwaitExpression) { return true }
+        for item in part.children {
+            if item.kind == .ComputedPropertyName && contains_kind(item, .YieldExpression, .AwaitExpression) { return true }
+        }
+    }
+    false
+}
+
+// Whether a computed key outlives the member it names. Then the heritage and
+// every other key have to move with it to keep their order.
+priv fn hoists_class_keys(cls: Node, downlevel: DownlevelOptions) -> bool {
+    for part in cls.children {
+        if !(part.kind is .PropertyDeclaration | .MethodDeclaration | .GetAccessor | .SetAccessor) || type_only_statement(part, true) { continue }
+        let i = name_index(part)
+        if i >= part.children.len() { continue }
+        let name = part.children[i]
+        if name.kind != .ComputedPropertyName || is_primitive_literal(name.children[0]) { continue }
+        if has_child(part, .Decorator) || has_child(part, .AccessorKeyword) { return true }
+        if part.kind == .PropertyDeclaration && (!downlevel.define_fields || downlevel.downlevel_private) &&
+            (downlevel.define_fields || part.operator == .Equals || !(unwrap_ts_expr(name.children[0]).kind is .Identifier | .PropertyAccessExpression)) { return true }
+    }
+    false
+}
+
+priv fn hoist_heritage(mut plan: Transform, mut ctx: LowerCtx, scope_id: u64, source: str, cls: Node,
+    mut state: ClassDownlevel) fails { Unsupported } {
+    for clause in cls.children {
+        if clause.kind != .HeritageClause || clause.operator != .Extends || clause.children.is_empty() { continue }
+        let base = if clause.children[0].kind == .ExpressionWithTypeArguments { clause.children[0].children[0] } else { clause.children[0] }
+        if unwrap_ts_expr(base).kind is .Identifier | .NullKeyword { continue }
+        let js = render_lowered(mut plan, mut ctx, source, base, scope_id, .HeritageClause)?
+        let name = temp_binding(mut ctx, source, "_${state.tag}_base")
+        plan.edits.push(Edit { start: base.start, end: base.span.end, replacement: name.clone() })
+        plan.erased_nodes.insert((base.start, base.span.end))
+        state.hoisted.push((move name, move js))
+    }
+}
+
+priv fn class_keyword_pos(source: str, cls: Node) -> u64 {
+    let scanner = Scanner { pos: cls.start }
+    for child in cls.children { if is_modifier(child.kind) || child.kind == .Decorator { scanner.pos = child.span.end } }
+    loop {
+        let token = scan(mut scanner, source)
+        if token.value == "class" || token.kind == .EndOfFile { return token.span.start }
+    }
+}
+
+// A class that needs statements around it but stands where only an
+// expression fits goes into a function of its own.
+priv fn wrap_class_expression(mut plan: Transform, source: str, cls: Node, anonymous: bool, inferred: Option<str>,
+    is_lhs: bool, hoisted: Vec<(str, str)>, before: str, after: str, name: str) fails { Unsupported } {
+    for part in cls.children {
+        if part.kind == .Decorator && contains_kind(part, .YieldExpression, .AwaitExpression) { fail Unsupported { at: part.start } }
+    }
+    // The function takes the hoisted values as arguments, because `yield` and
+    // `await` cannot cross into it.
+    let params: Vec<str> = []
+    let args: Vec<str> = []
+    for (param, value) in hoisted { params.push(param.clone()); args.push(value.clone()) }
+    let open = if !anonymous { "" } else if inferred is .Some(key) { "{ ${name_property(key)}: " } else { "(0, " }
+    let close = if !anonymous { "" } else if inferred is .Some(key) { " }[$key]" } else { ")" }
+    let is_default = cls.kind == .ClassDeclaration
+    insert_at(mut plan, class_keyword_pos(source, cls), "${if is_lhs { "(" } else { "" }}((${std.text.join(params, ", ")}) => {\n${before}let $name = $open")
+    insert_at(mut plan, cls.span.end, "$close;$after\nreturn $name;\n})(${std.text.join(args, ", ")})${if is_lhs { ")" } else { "" }}${if is_default { ";" } else { "" }}", CLOSE_EXPR)
+}
+
 priv fn class_downlevel_edits(mut plan: Transform, mut ctx: LowerCtx, scope_id: u64, source: str,
-    cls: Node, downlevel: DownlevelOptions) -> Set<u64> fails { Unsupported } {
+    cls: Node, is_lhs: bool) -> Set<u64> fails { Unsupported } {
     let skipped: Set<u64> = Set.new()
+    let downlevel = ctx.downlevel
     if !needs_class_downlevel(cls, downlevel) {
         parameter_edits(mut plan, source, cls)?
         return move skipped
     }
     let cls_idx = name_index(cls)
-    let cls_name = if cls_idx < cls.children.len() && cls.children[cls_idx].kind == .Identifier {
+    let own_name = if cls_idx < cls.children.len() && cls.children[cls_idx].kind == .Identifier {
         spelling(source, cls.children[cls_idx])
     } else { "" }
+    let anonymous = own_name.is_empty()
     let derived = false
     let ctor_idx = cls.children.len()
     for i in 0..cls.children.len() {
@@ -734,55 +923,56 @@ priv fn class_downlevel_edits(mut plan: Transform, mut ctx: LowerCtx, scope_id: 
         if part.kind == .Constructor && has_child(part, .Block) { ctor_idx = i }
     }
     let open_brace = find_class_open_brace(source, cls)
-    let state = ClassDownlevel {}
-    let pm = PrivateMap { class_name: cls_name.clone() }
-    let tag = if cls_name.is_empty() { "Class" } else { cls_name.clone() }
+    let state = ClassDownlevel { tag: if anonymous { "Class" } else { own_name.clone() } }
+    state.name = if anonymous { temp_binding(mut ctx, source, "_class") } else { move own_name }
     let ctor_scope = open_temp_scope(mut ctx, 0)
 
     if ctor_idx < cls.children.len() {
-        let pnames = constructor_properties(source, cls.children[ctor_idx])?
+        let ctor = cls.children[ctor_idx]
+        let at = block_temp_insert_pos(source, ctor.children[ctor.children.len() - 1])
+        ctx.scopes[ctor_scope].insert_at = at
+        ctx.ctor_scopes.insert(at, ctor_scope)
+        let pnames = constructor_properties(source, ctor)?
         for pname in pnames {
-            if downlevel.define_fields {
-                plan.edits.push(Edit { start: open_brace + 1, end: open_brace + 1, replacement: " $pname;" })
+            if downlevel.define_fields && downlevel.downlevel_private {
+                state.ctor_inits.push("Object.defineProperty(this, ${std.json.encode(pname)}, { enumerable: true, configurable: true, writable: true, value: $pname }); ")
+                continue
             }
+            if downlevel.define_fields { insert_at(mut plan, open_brace + 1, " $pname;") }
             state.ctor_inits.push("this.$pname = $pname; ")
         }
     }
 
-    let class_decs = collect_decorators(mut plan, mut ctx, scope_id, source, cls, mut skipped, true)?
-
-    // Pre-register private member symbols so private method bodies can reference sibling private fields/methods.
-    if downlevel.downlevel_private {
-        register_private_members(mut plan, source, cls, tag, mut pm, mut state)
-    }
-
+    let class_decs = collect_decorators(mut plan, mut ctx, scope_id, source, cls, mut skipped)?
+    for i in 0..cls.children.len() { if skipped.contains(i) { erase(mut plan, cls.children[i].start, cls.children[i].span.end) } }
+    state.hoist = hoists_class_keys(cls, downlevel) || ((anonymous || cls.kind == .ClassExpression) && suspends_class(cls))
+    if state.hoist { hoist_heritage(mut plan, mut ctx, scope_id, source, cls, mut state)? }
+    if downlevel.downlevel_private { register_private_members(mut ctx, source, cls, mut state) }
     for i in 0..cls.children.len() {
-        downlevel_class_member(mut plan, mut ctx, scope_id, ctor_scope, source, cls.children[i], i, cls_name, tag, pm, downlevel, mut state, mut skipped)?
+        downlevel_class_member(mut plan, mut ctx, scope_id, ctor_scope, source, cls.children[i], i, mut state, mut skipped)?
     }
 
-    if downlevel.downlevel_private && (!pm.fields.is_empty() || !pm.static_fields.is_empty() || !pm.methods.is_empty()) {
-        for i in 0..cls.children.len() {
-            if !skipped.contains(i) { rewrite_private_in_node(mut plan, mut ctx, scope_id, source, cls.children[i], pm)? }
-        }
-    }
-
-    if !ctx.scopes[ctor_scope].temps.is_empty() {
-        let decl = "var ${std.text.join(ctx.scopes[ctor_scope].temps, ", ")}; "
+    if ctor_idx == cls.children.len() && !ctx.scopes[ctor_scope].temps.is_empty() {
+        state.ctor_inits = "var ${std.text.join(ctx.scopes[ctor_scope].temps, ", ")}; ${state.ctor_inits}"
         ctx.scopes[ctor_scope].temps = []
-        state.ctor_inits = "$decl${state.ctor_inits}"
     }
+    inject_ctor_inits(mut plan, cls, ctor_idx, derived, open_brace, state.ctor_inits)?
 
-    inject_ctor_inits(mut plan, source, cls, ctor_idx, derived, open_brace, state.ctor_inits)?
-
-    if !class_decs.is_empty() && !cls_name.is_empty() {
-        emit_class_decorators(mut plan, source, cls, ctor_idx, cls_name, downlevel, mut class_decs, mut state.post_class)
+    if !class_decs.is_empty() {
+        emit_class_decorators(mut plan, source, cls, ctor_idx, state.name, downlevel, mut class_decs, mut state.post_class)
     }
-    if !state.pre_class.is_empty() {
-        plan.edits.push(Edit { start: cls.start, end: cls.start, replacement: move state.pre_class })
+    let after = "${state.setup}${state.post_class}"
+    if state.pre_class.is_empty() && state.hoisted.is_empty() && after.is_empty() { return move skipped }
+    if cls.kind == .ClassExpression || anonymous {
+        let inferred: Option<str> = if cls.kind == .ClassDeclaration { Option.Some("\"default\"") } else { ctx.class_names.lookup(cls.start) }
+        wrap_class_expression(mut plan, source, cls, anonymous, inferred, is_lhs, state.hoisted, state.pre_class, after, state.name)?
+        return move skipped
     }
-    if !state.post_class.is_empty() {
-        plan.edits.push(Edit { start: cls.span.end, end: cls.span.end, replacement: move state.post_class })
-    }
+    let hoisted = ""
+    for (name, value) in state.hoisted { hoisted.push("const $name = $value;\n") }
+    state.pre_class = "$hoisted${state.pre_class}"
+    if !state.pre_class.is_empty() { insert_at(mut plan, cls.start, move state.pre_class) }
+    if !after.is_empty() { insert_at(mut plan, cls.span.end, move after) }
     move skipped
 }
 

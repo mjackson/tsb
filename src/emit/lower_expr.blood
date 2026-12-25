@@ -4,6 +4,8 @@ priv struct TempScope {
     insert_at: u64 = 0
     temps: Vec<str> = []
     prelude: str = ""
+    // End of a concise arrow body, which becomes a block to hold declarations.
+    arrow_end: u64 = 0
 }
 
 priv struct LowerCtx {
@@ -11,12 +13,27 @@ priv struct LowerCtx {
     downlevel: DownlevelOptions = DownlevelOptions {}
     facts: EmitFacts = EmitFacts {}
     define: DefineCtx = DefineCtx {}
+    ns: NamespaceEmit = NamespaceEmit {}
+    ns_receiver_count: u64 = 0
+    // References that do not keep their source text: position to replacement and name.
+    refs: Map<u64, (str, str)> = Map.new()
     used_names: Set<str> = Set.new()
     temp_seq: u64 = 0
     scopes: Vec<TempScope> = []
-    ns_receiver_count: u64 = 0
-    ns_refs: Map<u64, (str, str)> = Map.new()
+    ctor_scopes: Map<u64, u64> = Map.new()
+    // Downleveled private names: position of each use to its member.
+    privates: Map<u64, u64> = Map.new()
+    private_members: Vec<PrivateMember> = []
+    private_targets: Set<(u64, u64)> = Set.new()
+    pattern_defaults: Set<(u64, u64)> = Set.new()
+    // Names an anonymous class expression would infer from its position.
+    class_names: Map<u64, str> = Map.new()
+    // Nonzero while rendering a tree to text instead of recording edits.
+    depth: u64 = 0
     enabled: bool = false
+    javascript: bool = false
+    commonjs: bool = false
+    rewrite_extensions: bool = false
 }
 
 priv fn has_expr_lowering(dl: DownlevelOptions) -> bool {
@@ -43,7 +60,7 @@ priv fn collect_all_identifiers(source: str, root: Node, mut out: Set<str>) {
 
 priv fn new_lower_ctx(source: str, root: Node, bindings: Bindings, jsx: JsxEmit, facts: EmitFacts,
     downlevel: DownlevelOptions, define: Map<str, str> = Map.new()) -> LowerCtx {
-    let enabled = has_expr_lowering(downlevel)
+    let enabled = has_expr_lowering(downlevel) || downlevel.downlevel_private
     let def_ctx = new_define_ctx(root, bindings, define)
     let ctx = LowerCtx { jsx: jsx.clone(), downlevel, facts: facts.clone(), define: move def_ctx, enabled }
     ctx.scopes.push(TempScope { insert_at: 0 })
@@ -90,15 +107,32 @@ priv fn block_temp_insert_pos(source: str, block: Node) -> u64 {
     if pos > source.len() { source.len() } else { pos }
 }
 
-priv fn open_temp_scope(mut ctx: LowerCtx, insert_at: u64) -> u64 {
-    if insert_at > 0 {
-        for i in 1..ctx.scopes.len() {
-            if ctx.scopes[i].insert_at == insert_at { return i }
-        }
-    }
+priv fn open_temp_scope(mut ctx: LowerCtx, insert_at: u64, arrow_end: u64 = 0) -> u64 {
     let id = ctx.scopes.len()
-    ctx.scopes.push(TempScope { insert_at })
+    ctx.scopes.push(TempScope { insert_at, arrow_end })
     id
+}
+
+// Declarations belong to the text being built, so every scope opened since
+// `mark` closes with it. Inner arrow bodies close before outer ones.
+priv fn flush_temp_scopes(mut plan: Transform, mut ctx: LowerCtx, mark: u64) {
+    let i = ctx.scopes.len()
+    while i > mark {
+        i -= 1
+        let header = ""
+        if !ctx.scopes[i].temps.is_empty() {
+            header.push(" var ${std.text.join(ctx.scopes[i].temps, ", ")};")
+            ctx.scopes[i].temps = []
+        }
+        header.push(ctx.scopes[i].prelude)
+        ctx.scopes[i].prelude = ""
+        if header.is_empty() { continue }
+        let at = ctx.scopes[i].insert_at
+        let arrow_end = ctx.scopes[i].arrow_end
+        if arrow_end == 0 { insert_at(mut plan, at, move header, OPEN_BODY); continue }
+        insert_at(mut plan, at, "{$header return ", OPEN_BODY)
+        insert_at(mut plan, arrow_end, "; }", CLOSE_EXPR)
+    }
 }
 
 priv fn unwrap_ts_expr(n: Node) -> view Node from { n } {
@@ -121,7 +155,7 @@ priv fn is_simple_expr(ctx: LowerCtx, source: str, n: Node) -> bool {
     if ctx.define.enabled && match_define_node(ctx.define, source, u) is .Some(raw) {
         return is_define_simple_value(raw)
     }
-    if !ctx.ns_refs.is_empty() && u.kind == .Identifier && ctx.ns_refs.contains(u.start) {
+    if u.kind == .Identifier && ctx.refs.contains(u.start) {
         return false
     }
     u.kind is .Identifier | .ThisKeyword | .SuperKeyword | .NullKeyword | .TrueKeyword |
@@ -146,7 +180,7 @@ priv fn is_safe_cond_parent(parent_kind: Syntax, parent_op: Syntax, is_lhs: bool
         .SourceFile | .Block | .ModuleBlock | .ExpressionStatement | .ReturnStatement |
         .ThrowStatement | .VariableDeclaration | .ParenthesizedExpression |
         .ArrayLiteralExpression | .PropertyAssignment | .ShorthandPropertyAssignment |
-        .TemplateSpan | .IfStatement | .WhileStatement | .DoStatement | .SwitchStatement |
+        .TemplateSpan | .ArrowFunction | .IfStatement | .WhileStatement | .DoStatement | .SwitchStatement |
         .CaseClause | .ForStatement | .ForOfStatement | .ForInStatement | .JsxExpression |
         .BindingElement | .Parameter | .PropertyDeclaration | .ExportAssignment |
         .SpreadElement | .SpreadAssignment | .YieldExpression => true,
@@ -190,8 +224,7 @@ priv fn lower_target_parts(mut plan: Transform, mut ctx: LowerCtx, source: str, 
     scope_id: u64) -> (str, str, bool) fails { Unsupported } {
     let u = unwrap_ts_expr(target)
     if u.kind == .Identifier {
-        if !ctx.ns_refs.is_empty() && ctx.ns_refs.lookup(u.start) is .Some((owner, name)) {
-            let acc = "$owner.$name"
+        if ctx.refs.lookup(u.start) is .Some((acc, _)) {
             return (acc.clone(), move acc, false)
         }
         let name = spelling(source, u)
@@ -200,7 +233,7 @@ priv fn lower_target_parts(mut plan: Transform, mut ctx: LowerCtx, source: str, 
     if u.kind == .PropertyAccessExpression && u.children.len() == 2 {
         let obj_node = u.children[0]
         let prop = prop_name_js(source, u.children[1])
-        let obj_js = render_lowered(mut plan, mut ctx, source, obj_node, scope_id, .PropertyAccessExpression, .EndOfFile, true, true)?
+        let obj_js = render_lowered(mut plan, mut ctx, source, obj_node, scope_id, .PropertyAccessExpression, .EndOfFile, true, match_define_node(ctx.define, source, u) is .Some(_))?
         if is_simple_expr(ctx, source, obj_node) {
             let acc = "$obj_js.$prop"
             return (acc.clone(), move acc, false)
@@ -211,7 +244,7 @@ priv fn lower_target_parts(mut plan: Transform, mut ctx: LowerCtx, source: str, 
     if u.kind == .ElementAccessExpression && u.children.len() == 2 {
         let obj_node = u.children[0]
         let key_node = u.children[1]
-        let obj_js = render_lowered(mut plan, mut ctx, source, obj_node, scope_id, .ElementAccessExpression, .EndOfFile, true, true)?
+        let obj_js = render_lowered(mut plan, mut ctx, source, obj_node, scope_id, .ElementAccessExpression, .EndOfFile, true)?
         let key_js = render_lowered(mut plan, mut ctx, source, key_node, scope_id, .ElementAccessExpression, .EndOfFile, false, false)?
         let (obj_first, obj_ref) = if is_simple_expr(ctx, source, obj_node) {
             (obj_js.clone(), move obj_js)
@@ -288,31 +321,15 @@ priv fn lower_binary_expr(mut plan: Transform, mut ctx: LowerCtx, source: str, n
     }
 }
 
-priv fn needs_arrow_expr_lowering(n: Node, dl: DownlevelOptions) -> bool {
-    if !has_expr_lowering(dl) { return false }
-    let stack: Vec<view Node> = []
-    let first: view Node = n
-    stack.push(first)
-    while !stack.is_empty() {
-        let cur = stack.pop() ?? { break }
-        if is_lowered_binary(cur, dl) || is_optional_chain_root(cur, dl) ||
-            (dl.downlevel_object_rest_spread && (has_spread_assignment(cur) || is_rest_destructuring_assign(cur, dl))) {
-            return true
-        }
-        if cur.kind is .FunctionExpression | .FunctionDeclaration | .ArrowFunction | .ClassExpression | .ClassDeclaration && cur.start != n.start {
-            continue
-        }
-        for i in 0..cur.children.len() {
-            let c: view Node = cur.children[i]
-            stack.push(c)
-        }
-    }
-    false
-}
-
 priv fn try_lower_expr_node(mut plan: Transform, mut ctx: LowerCtx, source: str, n: Node,
     scope_id: u64, parent_kind: Syntax, parent_op: Syntax, is_lhs: bool) -> Option<str> fails { Unsupported } {
-    if is_optional_chain_root(n, ctx.downlevel) {
+    if try_lower_private(mut plan, mut ctx, source, n, scope_id, parent_kind, is_lhs)? is .Some(repl) { return .Some(move repl) }
+    if parent_kind == .TaggedTemplateExpression && is_lhs && wrapped_chain_callee(n) is .Some(callee) && has_lowered_chain(ctx, callee) {
+        let recv = ""
+        let expr = render_callee(mut plan, mut ctx, source, callee, scope_id, mut recv)?
+        return .Some("($expr).bind($recv)")
+    }
+    if is_optional_chain_root(ctx, n) {
         return .Some(lower_optional_chain(mut plan, mut ctx, source, n, scope_id, parent_kind, parent_op, is_lhs)?)
     }
     if is_rest_destructuring_assign(n, ctx.downlevel) {
@@ -331,292 +348,52 @@ priv fn try_lower_expr_node(mut plan: Transform, mut ctx: LowerCtx, source: str,
     .None
 }
 
-priv fn render_nested_arrow_body(mut plan: Transform, mut ctx: LowerCtx, source: str, body: Node,
-    mut sub: Transform, prelude: str = "", pre_scope: Option<u64> = .None) fails { Unsupported } {
-    if body.kind == .Block {
-        render_nested_function_block(mut plan, mut ctx, source, body, mut sub, prelude, pre_scope)?
-        return
-    }
-    let nested_scope = pre_scope ?? open_temp_scope(mut ctx, 0)
-    let rendered = render_lowered(mut plan, mut ctx, source, body, nested_scope, .ReturnStatement, .EndOfFile, false)?
-    let has_temps = !ctx.scopes[nested_scope].temps.is_empty()
-    let final_body = if has_temps || !prelude.is_empty() {
-        let decl = if has_temps { "var ${std.text.join(ctx.scopes[nested_scope].temps, ", ")};" } else { "" }
-        ctx.scopes[nested_scope].temps = []
-        "{ $decl$prelude return $rendered; }"
-    } else { move rendered }
-    sub.edits.push(Edit { start: body.start, end: body.span.end, replacement: move final_body })
-}
-
-priv fn render_nested_function_block(mut plan: Transform, mut ctx: LowerCtx, source: str, body: Node,
-    mut sub: Transform, prelude: str = "", pre_scope: Option<u64> = .None) fails { Unsupported } {
-    let insert_at = block_temp_insert_pos(source, body)
-    let nested_scope = pre_scope ?? open_temp_scope(mut ctx, insert_at)
-    let body_sub = Transform {}
-    render_lowered_into(mut plan, mut ctx, source, body, nested_scope, .FunctionExpression, .EndOfFile, false, mut body_sub)?
-    let header = ""
-    if !ctx.scopes[nested_scope].temps.is_empty() {
-        header.push(" var ${std.text.join(ctx.scopes[nested_scope].temps, ", ")};")
-        ctx.scopes[nested_scope].temps = []
-    }
-    if !prelude.is_empty() { header.push(prelude) }
-    if !header.is_empty() {
-        body_sub.edits.push(Edit { start: insert_at, end: insert_at, replacement: move header })
-    }
-    let rendered = apply_edits_slice(source, body.start, body.span.end, mut body_sub.edits)
-    sub.edits.push(Edit { start: body.start, end: body.span.end, replacement: move rendered })
-}
-
-priv fn merge_helpers(mut dst: HelperFlags, src: HelperFlags) {
-    if src.import_default { dst.import_default = true }
-    if src.import_star { dst.import_star = true }
-    if src.decorate { dst.decorate = true }
-    if src.metadata { dst.metadata = true }
-    if src.private_get { dst.private_get = true }
-    if src.private_set { dst.private_set = true }
-    if src.add_disposable { dst.add_disposable = true }
-    if src.dispose_resources { dst.dispose_resources = true }
-    if src.rest { dst.rest = true }
-}
-
-priv fn merge_sub_jsx(mut plan: Transform, sub: Transform) {
-    merge_helpers(mut plan.helpers, sub.helpers)
-    if !sub.runtime.jsx.is_empty() && plan.runtime.jsx.is_empty() { plan.runtime.jsx = sub.runtime.jsx.clone() }
-    if !sub.runtime.jsxs.is_empty() && plan.runtime.jsxs.is_empty() { plan.runtime.jsxs = sub.runtime.jsxs.clone() }
-    if !sub.runtime.jsx_dev.is_empty() && plan.runtime.jsx_dev.is_empty() { plan.runtime.jsx_dev = sub.runtime.jsx_dev.clone() }
-    if !sub.runtime.fragment.is_empty() && plan.runtime.fragment.is_empty() { plan.runtime.fragment = sub.runtime.fragment.clone() }
-    if !sub.runtime.create.is_empty() && plan.runtime.create.is_empty() { plan.runtime.create = sub.runtime.create.clone() }
-    for name in sub.jsx_names.items_view() {
-        plan.jsx_names.insert(name.clone())
-    }
-}
-
-priv fn drain_plan_edits(mut plan: Transform, start: u64, end: u64, mut sub: Transform) {
-    if plan.erased_nodes.is_empty() || plan.edits.is_empty() { return }
-    let kept: Vec<Edit> = []
-    let drained = false
-    for e in plan.edits {
-        if e.start >= start && e.end <= end && (e.start != e.end || (e.start > start && e.end < end)) {
-            sub.edits.push(Edit { start: e.start, end: e.end, replacement: e.replacement.clone() })
-            drained = true
-        } else {
-            kept.push(Edit { start: e.start, end: e.end, replacement: e.replacement.clone() })
-        }
-    }
-    if drained { plan.edits = move kept }
-}
-
-priv fn render_lowered_into(mut plan: Transform, mut ctx: LowerCtx, source: str, root: Node,
-    scope_id: u64, root_parent_kind: Syntax, root_parent_op: Syntax, root_is_lhs: bool,
-    mut sub: Transform, root_in_target: bool = false) fails { Unsupported } {
-    collect_expr_identifiers(source, root, mut plan.jsx_names)
-    let lower_jsx = lowers_jsx(ctx.jsx.mode)
-    let pending: Vec<(view Node, Syntax, Syntax, bool, bool)> = []
-    let first: view Node = root
-    pending.push((first, root_parent_kind, root_parent_op, root_is_lhs, root_in_target))
-    while !pending.is_empty() {
-        let (n, pkind, pop, is_lhs, in_target) = pending.pop() ?? { break }
-        if sub.erased_nodes.contains((n.start, n.span.end)) { continue }
-        if plan.erased_nodes.contains((n.start, n.span.end)) {
-            drain_plan_edits(mut plan, n.start, n.span.end, mut sub)
-            continue
-        }
-        if !ctx.facts.values.is_empty() && n.kind is .PropertyAccessExpression | .ElementAccessExpression &&
-            ctx.facts.values.lookup((n.start, n.span.end)) is .Some(literal) {
-            sub.edits.push(Edit { start: n.start, end: n.span.end, replacement: move literal })
-            continue
-        }
-        if ctx.define.enabled {
-            if try_define_node(ctx.define, source, n, in_target, pkind, is_lhs) is .Some(repl) {
-                sub.edits.push(Edit { start: n.start, end: n.span.end, replacement: move repl })
-                continue
-            }
-        }
-        if !ctx.ns_refs.is_empty() && n.kind == .Identifier {
-            if ctx.ns_refs.lookup(n.start) is .Some((owner, name)) {
-                sub.edits.push(Edit { start: n.start, end: n.span.end, replacement: "$owner.$name" })
-                continue
-            }
-        }
-        if ctx.enabled {
-            if try_lower_expr_node(mut plan, mut ctx, source, n, scope_id, pkind, pop, is_lhs)? is .Some(repl) {
-                sub.edits.push(Edit { start: n.start, end: n.span.end, replacement: move repl })
-                continue
-            }
-        }
-        if lower_jsx && n.kind is .JsxElement | .JsxFragment | .JsxSelfClosingElement {
-            jsx_edits(mut sub, mut ctx, scope_id, source, n, ctx.jsx)?
-        }
-        if !ctx.ns_refs.is_empty() && n.kind == .ShorthandPropertyAssignment && !n.children.is_empty() {
-            let key_node = n.children[0]
-            if ctx.ns_refs.lookup(key_node.start) is .Some((owner, name)) {
-                sub.edits.push(Edit { start: key_node.start, end: key_node.span.end, replacement: "$name: $owner.$name" })
-                let ci = n.children.len()
-                while ci > 1 {
-                    ci -= 1
-                    let def_node: view Node = n.children[ci]
-                    let child_target = if ctx.define.enabled { define_child_in_target(n, ci, def_node, in_target) } else { false }
-                    pending.push((def_node, n.kind, .EndOfFile, false, child_target))
-                }
-                continue
-            }
-        }
-        if type_only_statement(n, ctx.facts.preserve_enums) {
-            erase(mut sub, n.start, n.span.end)
-            continue
-        }
-        match erase_type_node(mut sub, source, n) {
-            .Skip => continue,
-            .PushChild(idx) => {
-                let inner: view Node = n.children[idx]
-                pending.push((inner, pkind, pop, is_lhs, in_target))
-                continue
-            },
-            .Continue => {},
-        }
-        let child_op: Syntax = if n.kind == .BinaryExpression && n.children.len() >= 3 {
-            n.children[binary_op_index(n)].kind
-        } else { .EndOfFile }
-        let is_arrow = n.kind == .ArrowFunction && !n.children.is_empty()
-        let is_fn_block = (n.kind is .FunctionDeclaration | .FunctionExpression | .MethodDeclaration |
-            .Constructor | .GetAccessor | .SetAccessor | .ClassStaticBlockDeclaration) &&
-            !n.children.is_empty() && n.children[n.children.len() - 1].kind == .Block
-        let skipped_sub: Set<u64> = Set.new()
-        let fn_prelude = ""
-        let fn_body_scope: Option<u64> = .None
-        if ctx.downlevel.downlevel_object_rest_spread && (is_arrow || is_fn_block) && function_has_rest_param(n) {
-            let body_node = n.children[n.children.len() - 1]
-            let b_scope = open_temp_scope(mut ctx, if body_node.kind == .Block { block_temp_insert_pos(source, body_node) } else { 0 })
-            fn_prelude = lower_function_rest_params(mut sub, mut ctx, source, n, scope_id, b_scope, mut skipped_sub)?
-            if sub.helpers.rest { plan.helpers.rest = true }
-            fn_body_scope = .Some(b_scope)
-        } else if ctx.downlevel.downlevel_object_rest_spread && n.kind == .CatchClause {
-            skipped_sub = lower_catch_rest_param(mut sub, mut ctx, source, n, scope_id)?
-            if sub.helpers.rest { plan.helpers.rest = true }
-        } else if ctx.downlevel.downlevel_object_rest_spread && n.kind == .ForOfStatement {
-            skipped_sub = lower_for_of_rest(mut sub, mut ctx, source, n, scope_id)?
-            if sub.helpers.rest { plan.helpers.rest = true }
-        }
-        let i: u64 = 0
-        while i < n.children.len() {
-            if skipped_sub.contains(i) { i += 1; continue }
-            if erase_type_child(mut sub, source, n, mut i, lower_jsx, false)? { continue }
-            let child: view Node = n.children[i]
-            if is_arrow && i == n.children.len() - 1 {
-                render_nested_arrow_body(mut plan, mut ctx, source, child, mut sub, fn_prelude, fn_body_scope)?
-                i += 1
-                continue
-            }
-            if is_fn_block && i == n.children.len() - 1 {
-                render_nested_function_block(mut plan, mut ctx, source, child, mut sub, fn_prelude, fn_body_scope)?
-                i += 1
-                continue
-            }
-            let child_target = if ctx.define.enabled { define_child_in_target(n, i, child, in_target) } else { false }
-            pending.push((child, n.kind, child_op, i == 0, child_target))
-            i += 1
-        }
-    }
-    merge_sub_jsx(mut plan, sub)
+// Render a tree through the main walk and return its text between two source
+// positions. Edits outside that range belong to syntax the caller replaces.
+priv fn render_region(mut plan: Transform, mut ctx: LowerCtx, source: str, root: Node, start: u64, end: u64,
+    scope_id: u64, parent_kind: Syntax, parent_op: Syntax = .EndOfFile, is_lhs: bool = false,
+    in_target: bool = false, owner: str = "") -> str fails { Unsupported } {
+    if ctx.depth == 0 { collect_expr_identifiers(source, root, mut plan.rendered_names) }
+    let mark = plan.edits.len()
+    let scope_mark = ctx.scopes.len()
+    ctx.depth += 1
+    walk(mut plan, mut ctx, source, root, scope_id, parent_kind, parent_op, is_lhs, in_target)?
+    if !owner.is_empty() { namespace_pattern(mut plan, source, owner, root, false)? }
+    ctx.depth -= 1
+    flush_temp_scopes(mut plan, mut ctx, scope_mark)
+    let reversed: Vec<Edit> = []
+    while plan.edits.len() > mark { reversed.push(plan.edits.pop() ?? { break }) }
+    let edits: Vec<Edit> = Vec.with_capacity(reversed.len())
+    while !reversed.is_empty() { edits.push(reversed.pop() ?? { break }) }
+    apply_edits_slice(source, start, end, mut edits)?
 }
 
 priv fn render_lowered(mut plan: Transform, mut ctx: LowerCtx, source: str, root: Node,
     scope_id: u64, parent_kind: Syntax = .ParenthesizedExpression, parent_op: Syntax = .EndOfFile,
     is_lhs: bool = false, in_target: bool = false) -> str fails { Unsupported } {
-    if !plan.erased_nodes.contains((root.start, root.span.end)) {
-        if ctx.define.enabled {
-            if try_define_node(ctx.define, source, root, in_target, parent_kind, is_lhs) is .Some(repl) {
-                return move repl
-            }
-        }
-        if !ctx.ns_refs.is_empty() && root.kind == .Identifier {
-            if ctx.ns_refs.lookup(root.start) is .Some((owner, name)) {
-                return "$owner.$name"
-            }
-        }
-        if ctx.enabled {
-            if try_lower_expr_node(mut plan, mut ctx, source, root, scope_id, parent_kind, parent_op, is_lhs)? is .Some(repl) {
-                collect_expr_identifiers(source, root, mut plan.jsx_names)
-                return move repl
-            }
-        }
-    }
-    let sub = Transform {}
-    render_lowered_into(mut plan, mut ctx, source, root, scope_id, parent_kind, parent_op, is_lhs, mut sub, in_target)?
-    apply_edits_slice(source, root.start, root.span.end, mut sub.edits)
+    render_region(mut plan, mut ctx, source, root, root.start, root.span.end, scope_id, parent_kind, parent_op, is_lhs, in_target)?
 }
 
-priv fn lower_arrow_expr_body(mut plan: Transform, mut ctx: LowerCtx, source: str,
-    child: Node, prelude: str = "", pre_scope: Option<u64> = .None) fails { Unsupported } {
-    let arrow_scope = pre_scope ?? open_temp_scope(mut ctx, 0)
-    let rendered = render_lowered(mut plan, mut ctx, source, child, arrow_scope, .ReturnStatement, .EndOfFile, false)?
-    collect_expr_identifiers(source, child, mut plan.jsx_names)
-    let has_temps = !ctx.scopes[arrow_scope].temps.is_empty()
-    let final_body = if has_temps || !prelude.is_empty() {
-        let decl = if has_temps { "var ${std.text.join(ctx.scopes[arrow_scope].temps, ", ")};" } else { "" }
-        ctx.scopes[arrow_scope].temps = []
-        "{ $decl$prelude return $rendered; }"
-    } else { move rendered }
-    plan.edits.push(Edit { start: child.start, end: child.span.end, replacement: move final_body })
-}
-
-priv fn prepare_rest_container(mut plan: Transform, mut ctx: LowerCtx, source: str, n: Node,
-    scope_id: u64, is_fn_with_block: bool, is_arrow_expr: bool, last_idx: u64,
-    mut skipped: Set<u64>) -> (Option<u64>, str) fails { Unsupported } {
-    if !ctx.downlevel.downlevel_object_rest_spread { return (.None, "") }
-    if (is_fn_with_block || is_arrow_expr) && function_has_rest_param(n) {
-        let body = n.children[last_idx]
-        let insert_at = if is_fn_with_block { block_temp_insert_pos(source, body) } else { 0 }
-        let b_scope = open_temp_scope(mut ctx, insert_at)
-        let prelude = lower_function_rest_params(mut plan, mut ctx, source, n, scope_id, b_scope, mut skipped)?
-        if is_fn_with_block && !prelude.is_empty() {
-            ctx.scopes[b_scope].prelude.push(prelude)
-            return (.Some(b_scope), "")
-        }
-        return (.Some(b_scope), move prelude)
+// Move destructuring that needs lowering out of a function, catch or for-of
+// head, and return the temp scope of the node's last child.
+priv fn prepare_container(mut plan: Transform, mut ctx: LowerCtx, source: str, n: Node,
+    scope_id: u64, mut skipped: Set<u64>) -> u64 fails { Unsupported } {
+    if !ctx.enabled || n.children.is_empty() { return scope_id }
+    if n.kind == .CatchClause { lower_catch_rest_param(mut plan, mut ctx, source, n, scope_id, mut skipped)?; return scope_id }
+    if n.kind == .ForOfStatement { lower_for_of_rest(mut plan, mut ctx, source, n, scope_id, mut skipped)?; return scope_id }
+    if !(n.kind is .FunctionDeclaration | .FunctionExpression | .ArrowFunction | .MethodDeclaration |
+        .Constructor | .GetAccessor | .SetAccessor | .ClassStaticBlockDeclaration) { return scope_id }
+    let body = n.children[n.children.len() - 1]
+    let body_scope = scope_id
+    if body.kind == .Block {
+        let at = block_temp_insert_pos(source, body)
+        body_scope = ctx.ctor_scopes.lookup(at) ?? open_temp_scope(mut ctx, at)
+    } else if n.kind == .ArrowFunction {
+        body_scope = open_temp_scope(mut ctx, body.start, body.span.end)
+    } else { return scope_id }
+    if ctx.downlevel.downlevel_object_rest_spread && function_has_rest_param(n) {
+        let prelude = lower_function_rest_params(mut plan, mut ctx, source, n, scope_id, body_scope, mut skipped)?
+        ctx.scopes[body_scope].prelude.push(prelude)
     }
-    if n.kind == .CatchClause {
-        let sk = lower_catch_rest_param(mut plan, mut ctx, source, n, scope_id)?
-        for idx in sk.items_view() { skipped.insert(idx) }
-    } else if n.kind == .ForOfStatement {
-        let sk = lower_for_of_rest(mut plan, mut ctx, source, n, scope_id)?
-        for idx in sk.items_view() { skipped.insert(idx) }
-    }
-    (.None, "")
-}
-
-priv fn node_child_shape(n: Node, lowering: bool) -> (Syntax, u64, bool, bool) {
-    let child_op: Syntax = if n.kind == .BinaryExpression && n.children.len() >= 3 {
-        n.children[binary_op_index(n)].kind
-    } else { .EndOfFile }
-    let last_idx = if n.children.is_empty() { 0 } else { n.children.len() - 1 }
-    let is_fn_with_block = (n.kind is .FunctionDeclaration | .FunctionExpression | .ArrowFunction |
-        .MethodDeclaration | .Constructor | .GetAccessor | .SetAccessor | .ClassStaticBlockDeclaration) &&
-        !n.children.is_empty() && n.children[last_idx].kind == .Block
-    let is_arrow_expr = lowering && n.kind == .ArrowFunction && !n.children.is_empty() && n.children[last_idx].kind != .Block
-    (child_op, last_idx, is_fn_with_block, is_arrow_expr)
-}
-
-priv fn emit_scope_temp_decls(mut plan: Transform, ctx: LowerCtx) {
-    if ctx.scopes.is_empty() { return }
-    if !ctx.scopes[0].temps.is_empty() {
-        plan.temp_header.push("var ${std.text.join(ctx.scopes[0].temps, ", ")};\n")
-    }
-    for i in 1..ctx.scopes.len() {
-        let s = ctx.scopes[i]
-        let header = ""
-        if !s.temps.is_empty() {
-            header.push(" var ${std.text.join(s.temps, ", ")};")
-        }
-        if !s.prelude.is_empty() {
-            header.push(s.prelude)
-        }
-        if !header.is_empty() {
-            plan.edits.push(Edit {
-                start: s.insert_at,
-                end: s.insert_at,
-                replacement: move header,
-            })
-        }
-    }
+    body_scope
 }

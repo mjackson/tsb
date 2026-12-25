@@ -21,29 +21,41 @@ priv fn node_has_optional_chain(n: Node) -> bool {
     }
 }
 
-priv fn is_optional_delete(n: Node) -> bool {
-    n.kind == .DeleteExpression && !n.children.is_empty() && node_has_optional_chain(n.children[0])
+// A member access behind parentheses or a cast. The wrapper ends an optional
+// chain but still passes the receiver on to a call or `delete`.
+priv fn wrapped_chain_callee(n: Node) -> Option<view Node> from { n } {
+    if !(n.kind is .ParenthesizedExpression | .NonNullExpression | .AsExpression | .SatisfiesExpression | .TypeAssertionExpression) {
+        return .None
+    }
+    let inner = unwrap_ts_expr(n)
+    if inner.kind is .PropertyAccessExpression | .ElementAccessExpression { .Some(inner) } else { .None }
 }
 
-priv fn is_optional_chain_root(n: Node, dl: DownlevelOptions) -> bool {
-    if !dl.downlevel_optional_chaining { return false }
-    if is_optional_delete(n) { return true }
-    if n.kind is .PropertyAccessExpression | .ElementAccessExpression | .CallExpression {
-        return node_has_optional_chain(n)
+// Private names need helper calls, which cannot stay inside a native chain.
+priv fn has_lowered_chain(ctx: LowerCtx, n: Node) -> bool {
+    if !node_has_optional_chain(n) { return false }
+    if ctx.downlevel.downlevel_optional_chaining { return true }
+    let cur: view Node = n
+    while !cur.children.is_empty() && cur.kind is .PropertyAccessExpression | .ElementAccessExpression | .CallExpression | .NonNullExpression {
+        if private_member_index(ctx, cur) is .Some(_) { return true }
+        cur = cur.children[0]
     }
     false
 }
 
-priv fn collect_chain_nodes(plan: Transform, ctx: LowerCtx, source: str, root: Node) -> (view Node, Vec<view Node>) from { root } {
+priv fn is_optional_chain_root(ctx: LowerCtx, n: Node) -> bool {
+    if n.kind == .DeleteExpression && !n.children.is_empty() { return has_lowered_chain(ctx, unwrap_ts_expr(n.children[0])) }
+    if !(n.kind is .PropertyAccessExpression | .ElementAccessExpression | .CallExpression) { return false }
+    if has_lowered_chain(ctx, n) { return true }
+    n.kind == .CallExpression && wrapped_chain_callee(n.children[0]) is .Some(callee) && has_lowered_chain(ctx, callee)
+}
+
+priv fn collect_chain_nodes(ctx: LowerCtx, source: str, root: Node) -> (view Node, Vec<view Node>) from { root } {
     let rev: Vec<view Node> = []
     let cur: view Node = root
     loop {
-        if (cur.start != root.start || cur.span.end != root.span.end) && !is_optional_step(cur) {
-            if plan.erased_nodes.contains((cur.start, cur.span.end)) { break }
-            if ctx.define.enabled && match_define_node(ctx.define, source, cur) is .Some(_) { break }
-            if !ctx.facts.values.is_empty() && cur.kind is .PropertyAccessExpression | .ElementAccessExpression &&
-                ctx.facts.values.lookup((cur.start, cur.span.end)) is .Some(_) { break }
-        }
+        if (cur.start != root.start || cur.span.end != root.span.end) && !is_optional_step(cur) &&
+            substitute_node(ctx, source, cur, .PropertyAccessExpression, true, false) is .Some(_) { break }
         match cur.kind {
             .PropertyAccessExpression | .ElementAccessExpression | .CallExpression if !cur.children.is_empty() => {
                 rev.push(cur)
@@ -77,103 +89,113 @@ priv fn chain_step_args(mut plan: Transform, mut ctx: LowerCtx, source: str, cal
     move args
 }
 
-priv fn next_step_is_optional_call(steps: [view Node], idx: u64) -> bool {
-    if idx + 1 >= steps.len() { return false }
-    let next = steps[idx + 1]
-    next.kind == .CallExpression && is_optional_step(next)
-}
-
 priv fn receiver_for_call(expr: str) -> str {
     if expr == "super" { "this" } else { expr.clone() }
 }
 
+// `recv` holds the receiver of the last member access when a later step needs
+// it: an optional call, a private method call, or the caller of the chain.
 priv fn emit_chain_from(mut plan: Transform, mut ctx: LowerCtx, source: str, steps: Vec<view Node>,
-    idx: u64, cur_expr: str, cur_simple: bool, cur_recv: Option<str>,
+    idx: u64, cur_expr: str, cur_simple: bool, mut recv: str, keep_recv: bool,
     is_delete: bool, scope_id: u64) -> str fails { Unsupported } {
     if idx >= steps.len() {
         return if is_delete { "delete $cur_expr" } else { cur_expr.clone() }
     }
-    let opt = is_optional_step(steps[idx])
+    let step = steps[idx]
+    let opt = is_optional_step(step)
+    let expr = cur_expr.clone()
+    let simple = cur_simple
+    let check = ""
     if opt {
-        let check_first = ""
-        let check_ref = ""
-        if cur_simple {
-            check_first = cur_expr.clone()
-            check_ref = cur_expr.clone()
-        } else {
+        let tested = expr.clone()
+        if !simple {
             let tmp = alloc_temp(mut ctx, scope_id)
-            check_first = "($tmp = $cur_expr)"
-            check_ref = move tmp
+            tested = "($tmp = $expr)"
+            expr = move tmp
+            simple = true
         }
-        let next_expr = ""
-        let next_recv: Option<str> = .None
-        match steps[idx].kind {
-            .PropertyAccessExpression => {
-                let prop = prop_name_js(source, steps[idx].children[2])
-                next_expr = "$check_ref.$prop"
-                next_recv = .Some(receiver_for_call(check_ref))
-            },
-            .ElementAccessExpression => {
-                let key = render_lowered(mut plan, mut ctx, source, steps[idx].children[2], scope_id, .ElementAccessExpression, .EndOfFile, false)?
-                next_expr = "$check_ref[$key]"
-                next_recv = .Some(receiver_for_call(check_ref))
-            },
-            _ => {
-                let args = chain_step_args(mut plan, mut ctx, source, steps[idx], scope_id, true)?
-                if cur_recv is .Some(recv) {
-                    let call_args: Vec<str> = [recv.clone()]
-                    for a in move args { call_args.push(move a) }
-                    next_expr = "$check_ref.call(${std.text.join(call_args, ", ")})"
-                } else {
-                    next_expr = "$check_ref(${std.text.join(args, ", ")})"
-                }
-            },
-        }
-        let tail = emit_chain_from(mut plan, mut ctx, source, steps, idx + 1, next_expr, false, next_recv, is_delete, scope_id)?
-        let null_val = if is_delete { "true" } else { "void 0" }
-        return "$check_first === null || $check_ref === void 0 ? $null_val : $tail"
+        check = "$tested === null || $expr === void 0 ? ${if is_delete { "true" } else { "void 0" }} : "
     }
-    let need_recv = (steps[idx].kind is .PropertyAccessExpression | .ElementAccessExpression) && next_step_is_optional_call(steps.view_of(), idx)
-    let base_expr = ""
-    let next_recv: Option<str> = .None
-    if need_recv {
-        if cur_simple {
-            base_expr = cur_expr.clone()
-            next_recv = .Some(receiver_for_call(cur_expr))
-        } else {
+    if step.kind == .CallExpression {
+        let args = std.text.join(chain_step_args(mut plan, mut ctx, source, step, scope_id, opt)?, ", ")
+        // A bare optional call of `eval` is an indirect eval.
+        let callee = if opt && expr == "eval" { "(0, eval)" } else { move expr }
+        let call = if !opt || recv.is_empty() { "$callee($args)" }
+            else if args.is_empty() { "$callee.call($recv)" } else { "$callee.call($recv, $args)" }
+        recv = ""
+        let tail = emit_chain_from(mut plan, mut ctx, source, steps, idx + 1, call, false, mut recv, keep_recv, is_delete, scope_id)?
+        return "$check$tail"
+    }
+    let private_member = private_member_index(ctx, step)
+    let next_is_call = idx + 1 < steps.len() && steps[idx + 1].kind == .CallExpression
+    let next_is_optional = next_is_call && is_optional_step(steps[idx + 1])
+    let needs_recv = next_is_optional || (next_is_call && private_member is .Some(_)) || (keep_recv && idx + 1 == steps.len())
+    recv = ""
+    if needs_recv {
+        let tested = expr.clone()
+        if !simple {
             let tmp = alloc_temp(mut ctx, scope_id)
-            base_expr = "($tmp = $cur_expr)"
-            next_recv = .Some(move tmp)
+            tested = "($tmp = $expr)"
+            expr = move tmp
         }
+        recv = receiver_for_call(expr)
+        expr = move tested
+    }
+    let member = if step.kind == .ElementAccessExpression {
+        let key = render_lowered(mut plan, mut ctx, source, step.children[if opt { 2 } else { 1 }], scope_id, .ElementAccessExpression, .EndOfFile, false)?
+        "$expr[$key]"
+    } else if private_member is .Some(id) {
+        private_get(mut plan, ctx, id, expr)
     } else {
-        base_expr = cur_expr.clone()
+        "$expr.${prop_name_js(source, step.children[if opt { 2 } else { 1 }])}"
     }
-    let next_expr = ""
-    match steps[idx].kind {
-        .PropertyAccessExpression => {
-            let prop = prop_name_js(source, steps[idx].children[1])
-            next_expr = "$base_expr.$prop"
-        },
-        .ElementAccessExpression => {
-            let key = render_lowered(mut plan, mut ctx, source, steps[idx].children[1], scope_id, .ElementAccessExpression, .EndOfFile, false)?
-            next_expr = "$base_expr[$key]"
-        },
-        _ => {
-            let args = chain_step_args(mut plan, mut ctx, source, steps[idx], scope_id, false)?
-            next_expr = "$base_expr(${std.text.join(args, ", ")})"
-        },
+    let next = idx + 1
+    if private_member is .Some(_) && next_is_call && !next_is_optional {
+        let args: Vec<str> = [recv.clone()]
+        for a in chain_step_args(mut plan, mut ctx, source, steps[next], scope_id, false)? { args.push(a.clone()) }
+        member = "$member.call(${std.text.join(args, ", ")})"
+        recv = ""
+        next += 1
     }
-    emit_chain_from(mut plan, mut ctx, source, steps, idx + 1, next_expr, false, next_recv, is_delete, scope_id)?
+    let tail = emit_chain_from(mut plan, mut ctx, source, steps, next, member, false, mut recv, keep_recv, is_delete, scope_id)?
+    "$check$tail"
+}
+
+// Render a member access and leave the object to call it on in `recv`.
+priv fn render_callee(mut plan: Transform, mut ctx: LowerCtx, source: str, callee: Node, scope_id: u64,
+    mut recv: str) -> str fails { Unsupported } {
+    let (base, steps) = collect_chain_nodes(ctx, source, callee)
+    emit_chain(mut plan, mut ctx, source, base, steps, scope_id, mut recv, true, false)?
+}
+
+priv fn emit_chain(mut plan: Transform, mut ctx: LowerCtx, source: str, base: Node, steps: Vec<view Node>,
+    scope_id: u64, mut recv: str, keep_recv: bool, is_delete: bool) -> str fails { Unsupported } {
+    if !steps.is_empty() && steps[0].kind == .CallExpression && wrapped_chain_callee(base) is .Some(callee) &&
+        (is_optional_step(steps[0]) || has_lowered_chain(ctx, callee)) {
+        let this_arg = ""
+        let expr = "(${render_callee(mut plan, mut ctx, source, callee, scope_id, mut this_arg)?})"
+        if is_optional_step(steps[0]) {
+            recv = move this_arg
+            return emit_chain_from(mut plan, mut ctx, source, steps, 0, expr, false, mut recv, keep_recv, is_delete, scope_id)?
+        }
+        let args: Vec<str> = [this_arg]
+        for a in chain_step_args(mut plan, mut ctx, source, steps[0], scope_id, false)? { args.push(a.clone()) }
+        let call = "$expr.call(${std.text.join(args, ", ")})"
+        return emit_chain_from(mut plan, mut ctx, source, steps, 1, call, false, mut recv, keep_recv, is_delete, scope_id)?
+    }
+    let base_js = render_lowered(mut plan, mut ctx, source, base, scope_id, .PropertyAccessExpression, .EndOfFile, true)?
+    let simple = is_simple_expr(ctx, source, base)
+    emit_chain_from(mut plan, mut ctx, source, steps, 0, base_js, simple, mut recv, keep_recv, is_delete, scope_id)?
 }
 
 priv fn lower_optional_chain(mut plan: Transform, mut ctx: LowerCtx, source: str, n: Node,
     scope_id: u64, parent_kind: Syntax, parent_op: Syntax, is_lhs: bool) -> str fails { Unsupported } {
     let is_delete = n.kind == .DeleteExpression
-    let chain_root: view Node = if is_delete { n.children[0] } else { n }
-    let (base, steps) = collect_chain_nodes(plan, ctx, source, chain_root)
-    let base_js = render_lowered(mut plan, mut ctx, source, base, scope_id, .PropertyAccessExpression, .EndOfFile, true)?
-    let base_simple = is_simple_expr(ctx, source, base)
-    let result = emit_chain_from(mut plan, mut ctx, source, steps, 0, base_js, base_simple, .None, is_delete, scope_id)?
+    let chain_root: view Node = if is_delete { unwrap_ts_expr(n.children[0]) } else { n }
+    let (base, steps) = collect_chain_nodes(ctx, source, chain_root)
+    let recv = ""
+    let result = emit_chain(mut plan, mut ctx, source, base, steps, scope_id, mut recv, false, is_delete)?
+    if n.kind == .CallExpression && !has_lowered_chain(ctx, n) { return move result }
     maybe_wrap_cond(move result, parent_kind, parent_op, is_lhs)
 }
 
@@ -298,6 +320,11 @@ priv fn static_prop_key_info(source: str, key: Node) -> (str, str, str) {
             let cooked = spelling(source, key)
             (raw.clone(), "[$raw]", std.json.encode(cooked))
         },
+        // The property name is the decimal value, whatever the literal's radix.
+        .BigIntLiteral => {
+            let raw = source[key.start..key.span.end].clone()
+            (raw.clone(), "[$raw]", "$raw + \"\"")
+        },
         _ => {
             let raw = source[key.start..key.span.end].clone()
             (raw.clone(), "[$raw]", std.json.encode(raw))
@@ -326,16 +353,54 @@ priv fn init_rest_state(mut ctx: LowerCtx, src_expr: str, src_is_simple: bool, s
     RestState { src_first: "($tmp = $src_expr)", src_ref: move tmp }
 }
 
-priv fn prepend_loop_body_stmt(mut plan: Transform, source: str, body: Node, stmt_str: str) {
-    if body.kind == .Block {
-        plan.edits.push(Edit { start: body.start + 1, end: body.start + 1, replacement: " $stmt_str" })
+// Names the statements of a block declare in its own scope.
+priv fn block_declares(source: str, block: Node) -> Set<str> {
+    let names: Set<str> = Set.new()
+    for stmt in block.children {
+        if stmt.kind is .ClassDeclaration | .FunctionDeclaration {
+            let i = name_index(stmt)
+            if i < stmt.children.len() && stmt.children[i].kind == .Identifier { names.insert(spelling(source, stmt.children[i])) }
+        }
+        if stmt.kind != .VariableStatement { continue }
+        for list in stmt.children {
+            if list.kind == .VariableDeclarationList && list.operator != .Var { bound_names(source, list, mut names) }
+        }
+    }
+    move names
+}
+
+priv fn bound_names(source: str, n: Node, mut names: Set<str>) {
+    if n.kind == .Identifier { names.insert(spelling(source, n)) }
+    match n.kind {
+        .VariableDeclarationList | .ObjectBindingPattern | .ArrayBindingPattern => {
+            for child in n.children { bound_names(source, child, mut names) }
+        },
+        .VariableDeclaration if !n.children.is_empty() => bound_names(source, n.children[0], mut names),
+        .BindingElement if !n.children.is_empty() => {
+            let (_, target, _) = binding_element_parts(n)
+            bound_names(source, target, mut names)
+        },
+        _ => {},
+    }
+}
+
+// Destructuring moved into a block must not see that block's declarations.
+priv fn block_shadows(source: str, moved: Node, block: Node) -> bool {
+    if block.kind != .Block { return false }
+    let declared = block_declares(source, block)
+    if declared.is_empty() { return false }
+    let used: Set<str> = Set.new()
+    collect_expr_identifiers(source, moved, mut used)
+    for name in used.items_view() { if declared.contains(name) { return true } }
+    false
+}
+
+priv fn prepend_loop_body_stmt(mut plan: Transform, source: str, moved: Node, body: Node, stmt_str: str) {
+    if body.kind == .Block && !block_shadows(source, moved, body) {
+        insert_at(mut plan, body.start + 1, " $stmt_str")
     } else {
-        let needs_semi = body.kind is .VariableStatement | .ExpressionStatement | .ReturnStatement | .ThrowStatement &&
-            body.span.end > body.start && source.byte(body.span.end - 1) != ';'
-        let tail = if needs_semi { "; }" } else { " }" }
-        plan.wrapped_bodies.insert((body.start, body.span.end))
-        plan.edits.push(Edit { start: body.start, end: body.start, replacement: "{ $stmt_str " })
-        plan.edits.push(Edit { start: body.span.end, end: body.span.end, replacement: tail })
+        insert_at(mut plan, body.start, "{ $stmt_str ")
+        insert_at(mut plan, body.span.end, " }", CLOSE_LOOP)
     }
 }
 
@@ -372,10 +437,7 @@ priv fn render_binding_target(mut plan: Transform, mut ctx: LowerCtx, source: st
     if owner.is_empty() {
         return render_lowered(mut plan, mut ctx, source, target, scope_id, .BindingElement, .EndOfFile, true, true)?
     }
-    let sub = Transform {}
-    render_lowered_into(mut plan, mut ctx, source, target, scope_id, .BindingElement, .EndOfFile, true, mut sub, true)?
-    namespace_pattern(mut sub, source, owner, target, false)?
-    apply_edits_slice(source, target.start, target.span.end, mut sub.edits)
+    render_region(mut plan, mut ctx, source, target, target.start, target.span.end, scope_id, .BindingElement, .EndOfFile, true, true, owner)?
 }
 
 priv fn emit_binding_decls(mut plan: Transform, mut ctx: LowerCtx, source: str, pattern: Node,
@@ -711,7 +773,6 @@ priv fn lower_function_rest_params(mut plan: Transform, mut ctx: LowerCtx, sourc
             } else { "" }
             let dots = if has_child(param, .DotDotDotToken) { "..." } else { "" }
             plan.edits.push(Edit { start: param.start, end: param.span.end, replacement: "$dots$tmp$def_js" })
-            collect_expr_identifiers(source, param, mut plan.jsx_names)
             skipped.insert(i)
             let decls: Vec<str> = []
             emit_binding_decls(mut plan, mut ctx, source, pat, tmp, true, body_scope, mut decls)?
@@ -719,20 +780,19 @@ priv fn lower_function_rest_params(mut plan: Transform, mut ctx: LowerCtx, sourc
             lowered_any = true
         } else if lowered_any && (param.operator == .Equals || pat.kind is .ObjectBindingPattern | .ArrayBindingPattern) {
             // Move subsequent defaulted or destructured params into the body so they can see earlier rest bindings.
+            // The placeholder default keeps the function's `length`.
             let has_def = param.operator == .Equals && !param.children.is_empty()
             if pat.kind == .Identifier && has_def {
                 let pname = spelling(source, pat)
                 let d = param.children[param.children.len() - 1]
                 let d_js = render_lowered(mut plan, mut ctx, source, d, body_scope, .Parameter, .EndOfFile, false)?
-                plan.edits.push(Edit { start: param.start, end: param.span.end, replacement: pname.clone() })
-                collect_expr_identifiers(source, param, mut plan.jsx_names)
+                plan.edits.push(Edit { start: param.start, end: param.span.end, replacement: "$pname = void 0" })
                 skipped.insert(i)
                 prelude.push(" if ($pname === void 0) { $pname = $d_js; }")
             } else if pat.kind is .ObjectBindingPattern | .ArrayBindingPattern {
                 let tmp = next_temp_name(mut ctx)
                 let dots = if has_child(param, .DotDotDotToken) { "..." } else { "" }
-                plan.edits.push(Edit { start: param.start, end: param.span.end, replacement: "$dots$tmp" })
-                collect_expr_identifiers(source, param, mut plan.jsx_names)
+                plan.edits.push(Edit { start: param.start, end: param.span.end, replacement: if has_def { "$tmp = void 0" } else { "$dots$tmp" } })
                 skipped.insert(i)
                 if has_def {
                     let d = param.children[param.children.len() - 1]
@@ -745,66 +805,100 @@ priv fn lower_function_rest_params(mut plan: Transform, mut ctx: LowerCtx, sourc
             }
         }
     }
+    let body = fn_node.children[fn_node.children.len() - 1]
+    if moved_params_shadowed(source, fn_node, body)? {
+        prelude.push(" {")
+        insert_at(mut plan, body.span.end - 1, " }", CLOSE_BODY)
+    }
     move prelude
 }
 
-priv fn lower_catch_rest_param(mut plan: Transform, mut ctx: LowerCtx, source: str, catch_node: Node,
-    scope_id: u64) -> Set<u64> fails { Unsupported } {
-    let skipped: Set<u64> = Set.new()
-    if !ctx.downlevel.downlevel_object_rest_spread || catch_node.kind != .CatchClause || catch_node.children.len() < 2 {
-        return move skipped
+// Parameters have their own scope. Once they move into the body, a nested
+// block keeps the body's `let`, class and function names out of their reach.
+priv fn moved_params_shadowed(source: str, fn_node: Node, body: Node) -> bool fails { Unsupported } {
+    if body.kind != .Block { return false }
+    let bound: Set<str> = Set.new()
+    let used: Set<str> = Set.new()
+    let shadowed = false
+    let moving = false
+    for param in fn_node.children {
+        if param.kind != .Parameter { continue }
+        let idx = name_index(param)
+        if idx >= param.children.len() { continue }
+        bound_names(source, param.children[idx], mut bound)
+        if has_object_rest_pattern(param.children[idx]) { moving = true }
+        if !moving { continue }
+        collect_expr_identifiers(source, param, mut used)
+        if block_shadows(source, param, body) { shadowed = true }
     }
+    // A `var` cannot be fenced off without renaming it.
+    let vars: Set<str> = Set.new()
+    collect_var_names(source, body, mut vars)
+    for name in vars.items_view() {
+        if used.contains(name) && !bound.contains(name) { fail Unsupported { at: body.start } }
+    }
+    shadowed
+}
+
+priv fn collect_var_names(source: str, root: Node, mut names: Set<str>) {
+    let stack: Vec<view Node> = []
+    let first: view Node = root
+    stack.push(first)
+    while !stack.is_empty() {
+        let n = stack.pop() ?? { break }
+        if n.kind is .FunctionDeclaration | .FunctionExpression | .ArrowFunction | .ClassDeclaration | .ClassExpression { continue }
+        if n.kind == .VariableDeclarationList && n.operator == .Var { bound_names(source, n, mut names) }
+        for i in 0..n.children.len() {
+            let c: view Node = n.children[i]
+            stack.push(c)
+        }
+    }
+}
+
+priv fn lower_catch_rest_param(mut plan: Transform, mut ctx: LowerCtx, source: str, catch_node: Node,
+    scope_id: u64, mut skipped: Set<u64>) fails { Unsupported } {
+    if !ctx.downlevel.downlevel_object_rest_spread || catch_node.children.len() < 2 { return }
     let var_decl = catch_node.children[0]
     let block = catch_node.children[catch_node.children.len() - 1]
-    if var_decl.kind != .VariableDeclaration || var_decl.children.is_empty() || block.kind != .Block {
-        return move skipped
-    }
+    if var_decl.kind != .VariableDeclaration || var_decl.children.is_empty() || block.kind != .Block { return }
     let pat = var_decl.children[0]
-    if !has_object_rest_pattern(pat) { return move skipped }
+    if !has_object_rest_pattern(pat) { return }
     let tmp = next_temp_name(mut ctx)
     plan.edits.push(Edit { start: var_decl.start, end: var_decl.span.end, replacement: tmp.clone() })
-    collect_expr_identifiers(source, var_decl, mut plan.jsx_names)
     skipped.insert(0)
     let decls: Vec<str> = []
     emit_binding_decls(mut plan, mut ctx, source, pat, tmp, true, scope_id, mut decls)?
-    let at = block.start + 1
-    plan.edits.push(Edit { start: at, end: at, replacement: " var ${std.text.join(decls, ", ")};" })
-    move skipped
+    let fence = block_shadows(source, pat, block)
+    insert_at(mut plan, block.start + 1, " let ${std.text.join(decls, ", ")};${if fence { " {" } else { "" }}")
+    if fence { insert_at(mut plan, block.span.end - 1, " }", CLOSE_BODY) }
 }
 
 priv fn lower_for_of_rest(mut plan: Transform, mut ctx: LowerCtx, source: str, for_node: Node,
-    scope_id: u64) -> Set<u64> fails { Unsupported } {
-    let skipped: Set<u64> = Set.new()
-    if !ctx.downlevel.downlevel_object_rest_spread || for_node.kind != .ForOfStatement || for_node.children.len() < 3 {
-        return move skipped
-    }
+    scope_id: u64, mut skipped: Set<u64>) fails { Unsupported } {
+    if !ctx.downlevel.downlevel_object_rest_spread || for_node.children.len() < 3 { return }
     let offset: u64 = if has_child(for_node, .AwaitKeyword) { 1 } else { 0 }
-    if offset + 2 >= for_node.children.len() { return move skipped }
+    if offset + 2 >= for_node.children.len() { return }
     let init = for_node.children[offset]
     let body = for_node.children[for_node.children.len() - 1]
     if init.kind == .VariableDeclarationList && init.children.len() == 1 && !init.children[0].children.is_empty() {
         let decl = init.children[0]
         let pat = decl.children[0]
-        if !has_object_rest_pattern(pat) { return move skipped }
+        if !has_object_rest_pattern(pat) { return }
         let kw = if init.operator == .Const { "const" } else if init.operator == .Let { "let" } else { "var" }
         let tmp = next_temp_name(mut ctx)
         plan.edits.push(Edit { start: decl.start, end: decl.span.end, replacement: tmp.clone() })
-        collect_expr_identifiers(source, decl, mut plan.jsx_names)
         skipped.insert(offset)
         let decls: Vec<str> = []
         emit_binding_decls(mut plan, mut ctx, source, pat, tmp, true, scope_id, mut decls)?
-        let stmt_str = "$kw ${std.text.join(decls, ", ")};"
-        prepend_loop_body_stmt(mut plan, source, body, stmt_str)
-        return move skipped
+        prepend_loop_body_stmt(mut plan, source, pat, body, "$kw ${std.text.join(decls, ", ")};")
+        return
     }
     if has_object_rest_assign_target(init) {
         let tmp = alloc_temp(mut ctx, scope_id)
         plan.edits.push(Edit { start: init.start, end: init.span.end, replacement: tmp.clone() })
-        collect_expr_identifiers(source, init, mut plan.jsx_names)
         skipped.insert(offset)
         let items: Vec<str> = []
         emit_assign_rest(mut plan, mut ctx, source, init, tmp, true, scope_id, mut items)?
-        prepend_loop_body_stmt(mut plan, source, body, "(${std.text.join(items, ", ")});")
+        prepend_loop_body_stmt(mut plan, source, init, body, "(${std.text.join(items, ", ")});")
     }
-    move skipped
 }

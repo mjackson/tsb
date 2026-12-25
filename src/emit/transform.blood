@@ -6,11 +6,25 @@ priv struct Edit {
     start: u64
     end: u64
     replacement: str = ""
+    rank: u64 = PLAIN
 }
+
+// Insertions that share a position follow the nesting of the syntax they
+// belong to: whatever ends there comes before whatever starts there.
+priv const CLOSE_EXPR: u64 = 0
+priv const CLOSE_STMT: u64 = 1
+priv const CLOSE_LOOP: u64 = 2
+priv const OPEN_BODY: u64 = 3
+priv const PLAIN: u64 = 4
+priv const CLOSE_BODY: u64 = 5
 
 // Insertions at the end of one statement precede replacement of the next.
 priv fn edit_order(edit: Edit) -> u64 {
-    edit.start * 2 + if edit.start == edit.end { 0 } else { 1 }
+    edit.start * 8 + if edit.start == edit.end { edit.rank } else { 7 }
+}
+
+priv fn insert_at(mut plan: Transform, at: u64, move replacement: str, rank: u64 = PLAIN) {
+    plan.edits.push(Edit { start: at, end: at, replacement: move replacement, rank })
 }
 
 priv struct Transform {
@@ -21,11 +35,12 @@ priv struct Transform {
     has_module_syntax: bool = false
     runtime: JsxRuntime = JsxRuntime {}
     jsx_names: Set<str> = Set.new()
+    // Names used by expressions that were rendered to text.
+    rendered_names: Set<str> = Set.new()
     jsx_children: Set<u64> = Set.new()
     helpers: HelperFlags = HelperFlags {}
     temp_id: u64 = 0
     erased_nodes: Set<(u64, u64)> = Set.new()
-    wrapped_bodies: Set<(u64, u64)> = Set.new()
 }
 
 priv fn erase(mut plan: Transform, start: u64, end: u64) {
@@ -155,20 +170,19 @@ priv fn namespace_import_alias(mut plan: Transform, source: str, owner: str, chi
     }
 }
 
-priv fn transform_block_child(mut plan: Transform, mut ctx: LowerCtx, mut ns: NamespaceEmit, mut enums: EnumScope,
-    source: str, parent: Node, child: Node, owner: str, merges: bool, commonjs: bool,
-    scope_id: u64) -> Option<Vec<view Node>> from { child } fails { Unsupported } {
+priv fn transform_block_child(mut plan: Transform, mut ctx: LowerCtx, mut enums: EnumScope,
+    source: str, parent: Node, child: Node, owner: str, merges: bool, scope_id: u64) -> Option<Vec<view Node>> from { child } fails { Unsupported } {
     let exported = has_child(child, .ExportKeyword)
     if child.kind == .ModuleDeclaration {
-        let body = namespace_body(mut plan, mut ns, source, child, owner, mut enums, commonjs)?
+        let body = namespace_body(mut plan, mut ctx.ns, source, child, owner, mut enums, ctx.commonjs)?
         let visit: Vec<view Node> = [body]
         return .Some(move visit)
     }
     if child.kind == .EnumDeclaration {
-        let dynamic = enum_edits(mut plan, mut enums, source, child, owner, commonjs)?
+        let dynamic = enum_edits(mut plan, mut enums, source, child, owner, ctx.commonjs)?
         let visit: Vec<view Node> = []
         if !dynamic.is_empty() {
-            ns.receivers.insert(child.span.start, spelling(source, child.children[name_index(child)]))
+            ctx.ns.receivers.insert(child.span.start, spelling(source, child.children[name_index(child)]))
             for idx in dynamic {
                 let item: view Node = child.children[idx]
                 let rhs: view Node = item.children[1]
@@ -198,38 +212,62 @@ priv fn transform_block_child(mut plan: Transform, mut ctx: LowerCtx, mut ns: Na
     .None
 }
 
-priv fn next_child_state(mut ctx: LowerCtx, source: str, n: Node, i: u64, child: Node,
-    scope_id: u64, is_fn_with_block: bool, last_idx: u64, pre_body_scope: Option<u64>,
-    in_target: bool) -> (u64, bool) {
-    let child_scope = if is_fn_with_block && i == last_idx {
-        pre_body_scope ?? open_temp_scope(mut ctx, block_temp_insert_pos(source, child))
-    } else { scope_id }
-    let child_target = if ctx.define.enabled { define_child_in_target(n, i, child, in_target) } else { false }
-    (child_scope, child_target)
+priv fn terminate_statement(mut plan: Transform, source: str, n: Node) {
+    if n.kind is .VariableStatement | .ExpressionStatement | .ReturnStatement | .ThrowStatement |
+        .PropertyDeclaration | .ExportAssignment && n.span.end > n.start && source.byte(n.span.end-1) != ';' {
+        insert_at(mut plan, n.span.end, ";", CLOSE_STMT)
+    }
 }
 
-priv fn transforms(source: str, root: Node, bindings: Bindings, jsx: JsxEmit, commonjs: bool, facts: EmitFacts,
-    downlevel: DownlevelOptions = DownlevelOptions {}, rewrite_extensions: bool = false,
-    define: Map<str, str> = Map.new()) -> Transform fails { Unsupported } {
-    let plan = Transform {}
-    let ns = NamespaceEmit {}
-    let ctx = new_lower_ctx(source, root, bindings, jsx, facts, downlevel, define)
-    let lower_jsx = lowers_jsx(jsx.mode)
+// Later passes rewrite references by source position, which only works while
+// the reference is still source text. Resolve the rest while rendering.
+priv fn rendered_edit(ctx: LowerCtx, source: str, n: Node, pkind: Syntax, is_lhs: bool) -> Option<Edit> {
+    if ctx.depth == 0 { return .None }
+    if n.kind == .Identifier && ctx.refs.lookup(n.start) is .Some((access, name)) {
+        let key = if pkind == .ShorthandPropertyAssignment && is_lhs { "$name: " } else { "" }
+        return .Some(Edit { start: n.start, end: n.span.end, replacement: "$key$access" })
+    }
+    if ctx.rewrite_extensions && n.kind == .StringLiteral && pkind == .ImportKeyword &&
+        rewritten_specifier(source[n.start..n.span.end]) is .Some(next) {
+        return .Some(Edit { start: n.start, end: n.span.end, replacement: move next })
+    }
+    .None
+}
+
+priv fn substitute_node(ctx: LowerCtx, source: str, n: Node, pkind: Syntax, is_lhs: bool, in_target: bool) -> Option<Edit> {
+    if !ctx.facts.values.is_empty() && !ctx.javascript && n.kind is .PropertyAccessExpression | .ElementAccessExpression &&
+        ctx.facts.values.lookup((n.start, n.span.end)) is .Some(literal) {
+        return .Some(Edit { start: n.start, end: n.span.end, replacement: move literal })
+    }
+    if ctx.define.enabled && try_define_node(ctx.define, source, n, in_target, pkind, is_lhs) is .Some(repl) {
+        return .Some(Edit { start: n.start, end: n.span.end, replacement: move repl })
+    }
+    rendered_edit(ctx, source, n, pkind, is_lhs)
+}
+
+// Record the edits for one syntax tree. Rendering an expression to text uses
+// the same walk, so nested functions and classes get every transform.
+priv fn walk(mut plan: Transform, mut ctx: LowerCtx, source: str, root: Node, root_scope: u64,
+    root_pkind: Syntax, root_pop: Syntax, root_is_lhs: bool, root_in_target: bool,
+    bindings: Option<view Bindings> = .None) fails { Unsupported } {
+    let lower_jsx = lowers_jsx(ctx.jsx.mode)
+    let jsx = ctx.jsx.clone()
+    let downlevel = ctx.downlevel
+    let preserve_enums = ctx.facts.preserve_enums
     let pending: Vec<(view Node, u64, Syntax, Syntax, bool, bool)> = []
     let first: view Node = root
-    pending.push((first, 0, .SourceFile, .EndOfFile, false, false))
+    pending.push((first, root_scope, root_pkind, root_pop, root_is_lhs, root_in_target))
     while !pending.is_empty() {
         let (n, scope_id, pkind, pop, is_lhs, in_target) = pending.pop() ?? { break }
         if plan.erased_nodes.contains((n.start, n.span.end)) { continue }
-        if ctx.define.enabled {
-            if try_define_node(ctx.define, source, n, in_target, pkind, is_lhs) is .Some(repl) {
-                plan.edits.push(Edit { start: n.start, end: n.span.end, replacement: move repl })
-                continue
-            }
+        if substitute_node(ctx, source, n, pkind, is_lhs, in_target) is .Some(edit) {
+            plan.edits.push(move edit)
+            continue
         }
+        note_class_name(mut plan, mut ctx, scope_id, source, n)
         if ctx.enabled {
+            if !ctx.privates.is_empty() { mark_private_targets(mut ctx, n) }
             if try_lower_expr_node(mut plan, mut ctx, source, n, scope_id, pkind, pop, is_lhs)? is .Some(repl) {
-                collect_expr_identifiers(source, n, mut plan.jsx_names)
                 plan.edits.push(Edit { start: n.start, end: n.span.end, replacement: move repl })
                 continue
             }
@@ -237,122 +275,115 @@ priv fn transforms(source: str, root: Node, bindings: Bindings, jsx: JsxEmit, co
         if lower_jsx && n.kind is .JsxElement | .JsxFragment | .JsxSelfClosingElement {
             jsx_edits(mut plan, mut ctx, scope_id, source, n, jsx)?
         }
-        if (commonjs || !ns.receivers.is_empty()) && n.kind == .ShorthandPropertyAssignment && !n.children.is_empty() {
+        if ctx.depth == 0 && (ctx.commonjs || !ctx.ns.receivers.is_empty()) &&
+            n.kind == .ShorthandPropertyAssignment && !n.children.is_empty() {
             plan.shorthand.insert(n.children[0].start)
         }
-        if bindings.javascript {
-            let (child_op, last_idx, is_fn_with_block, is_arrow_expr) = node_child_shape(n, ctx.enabled)
-            let js_skipped: Set<u64> = Set.new()
-            let (pre_body_scope, arrow_prelude) = prepare_rest_container(mut plan, mut ctx, source, n, scope_id, is_fn_with_block, is_arrow_expr, last_idx, mut js_skipped)?
-            let idx = n.children.len()
-            while idx > 0 {
-                idx -= 1
-                if js_skipped.contains(idx) { continue }
-                let child: view Node = n.children[idx]
-                if is_arrow_expr && idx == last_idx && (!arrow_prelude.is_empty() || needs_arrow_expr_lowering(child, downlevel)) {
-                    lower_arrow_expr_body(mut plan, mut ctx, source, child, arrow_prelude, pre_body_scope)?
-                    continue
-                }
-                let (child_scope, child_target) = next_child_state(mut ctx, source, n, idx, child, scope_id, is_fn_with_block, last_idx, pre_body_scope, in_target)
-                pending.push((child, child_scope, n.kind, child_op, idx == 0, child_target))
-            }
-            continue
-        }
-        if !facts.values.is_empty() && n.kind is .PropertyAccessExpression | .ElementAccessExpression &&
-            facts.values.lookup((n.start,n.span.end)) is .Some(literal) {
-            plan.edits.push(Edit { start: n.start, end: n.span.end, replacement: move literal })
-            continue
-        }
-        if type_only_statement(n,facts.preserve_enums) {
-            erase(mut plan, n.start, n.span.end)
-            continue
-        }
-        if n.kind is .VariableStatement | .ExpressionStatement | .ReturnStatement | .ThrowStatement |
-            .PropertyDeclaration | .ExportAssignment {
-            if !plan.wrapped_bodies.contains((n.start, n.span.end)) &&
-                n.span.end > n.start && source.byte(n.span.end-1) != ';' {
-                plan.edits.push(Edit { start: n.span.end, end: n.span.end, replacement: ";" })
-            }
-        }
-        let skipped_children: Set<u64> = Set.new()
-        if downlevel.downlevel_using && n.kind is .Block | .SourceFile | .ModuleBlock {
-            using_block_edits(mut plan, n)
-        }
-        match n.kind {
-            .ClassDeclaration | .ClassExpression => {
-                skipped_children = class_downlevel_edits(mut plan, mut ctx, scope_id, source, n, downlevel)?
-            },
-            .ImportDeclaration | .ExportDeclaration | .Decorator => continue,
-            .ImportEqualsDeclaration => {
-                if commonjs { continue }
-                let js = internal_alias(source, n)?
-                if has_child(n, .ExportKeyword) { plan.has_module_syntax = true }
-                plan.edits.push(Edit { start: n.start, end: n.span.end, replacement: move js })
+        let skipped: Set<u64> = Set.new()
+        if lower_jsx && n.kind is .JsxOpeningElement | .JsxSelfClosingElement | .JsxClosingElement { skipped.insert(0) }
+        if ctx.javascript { terminate_statement(mut plan, source, n) }
+        else {
+            if type_only_statement(n, preserve_enums) {
+                erase(mut plan, n.start, n.span.end)
                 continue
-            },
-            .EnumDeclaration | .ModuleDeclaration | .AccessorKeyword => fail Unsupported { at: n.start },
-            .ExportAssignment => {
-                if !commonjs && n.operator == .ExportEquals { fail Unsupported { at: n.start } }
-                plan.has_module_syntax = true
-            },
-            _ => match erase_type_node(mut plan, source, n) {
-                .Skip => continue,
-                .PushChild(idx) => {
-                    let inner: view Node = n.children[idx]
-                    pending.push((inner, scope_id, pkind, pop, is_lhs, in_target))
+            }
+            terminate_statement(mut plan, source, n)
+            if downlevel.downlevel_using && n.kind is .Block | .SourceFile | .ModuleBlock {
+                using_block_edits(mut plan, n)
+            }
+            match n.kind {
+                .ClassDeclaration | .ClassExpression => {
+                    skipped = class_downlevel_edits(mut plan, mut ctx, scope_id, source, n, is_lhs)?
+                },
+                .ImportDeclaration | .ExportDeclaration | .Decorator => continue,
+                .ImportEqualsDeclaration => {
+                    if ctx.commonjs { continue }
+                    let js = internal_alias(source, n)?
+                    if has_child(n, .ExportKeyword) { plan.has_module_syntax = true }
+                    plan.edits.push(Edit { start: n.start, end: n.span.end, replacement: move js })
                     continue
                 },
-                .Continue => {},
-            },
+                .EnumDeclaration | .ModuleDeclaration | .AccessorKeyword => fail Unsupported { at: n.start },
+                .ExportAssignment => {
+                    if !ctx.commonjs && n.operator == .ExportEquals { fail Unsupported { at: n.start } }
+                    plan.has_module_syntax = true
+                },
+                _ => match erase_type_node(mut plan, source, n) {
+                    .Skip => continue,
+                    .PushChild(idx) => {
+                        let inner: view Node = n.children[idx]
+                        pending.push((inner, scope_id, pkind, pop, is_lhs, in_target))
+                        continue
+                    },
+                    .Continue => {},
+                },
+            }
         }
-        let is_block = n.kind is .SourceFile | .ModuleBlock
+        let is_block = !ctx.javascript && n.kind is .SourceFile | .ModuleBlock
         let enums = EnumScope {}
         let merges = n.kind == .ModuleBlock || (n.kind == .SourceFile && has_child(n, .ModuleDeclaration))
-        let owner = if n.kind == .ModuleBlock { ns.bodies.lookup(n.start) ?? "" } else { "" }
-        let (child_op, last_idx, is_fn_with_block, is_arrow_expr) = node_child_shape(n, ctx.enabled)
-        let (pre_body_scope, arrow_prelude) = prepare_rest_container(mut plan, mut ctx, source, n, scope_id, is_fn_with_block, is_arrow_expr, last_idx, mut skipped_children)?
-        let to_push: Vec<(u64, u64, bool)> = []
+        let owner = if n.kind == .ModuleBlock { ctx.ns.bodies.lookup(n.start) ?? "" } else { "" }
+        let child_op: Syntax = if n.kind == .BinaryExpression && n.children.len() >= 3 {
+            n.children[binary_op_index(n)].kind
+        } else { .EndOfFile }
+        let child_kind: Syntax = if n.kind == .CallExpression && !n.children.is_empty() && n.children[0].kind == .ImportKeyword {
+            .ImportKeyword
+        } else { n.kind }
+        let body_scope = prepare_container(mut plan, mut ctx, source, n, scope_id, mut skipped)?
+        let to_push: Vec<u64> = []
         let i: u64 = 0
         while i < n.children.len() {
-            if skipped_children.contains(i) { i += 1; continue }
+            if skipped.contains(i) { i += 1; continue }
+            if ctx.javascript { to_push.push(i); i += 1; continue }
             let child: view Node = n.children[i]
             if parameter_property(child) && n.kind != .Constructor { fail Unsupported { at: child.start } }
-            if (child.kind == .ImportEqualsDeclaration && facts.erased_aliases.contains(child.start)) ||
-                (child.kind == .EnumDeclaration && has_child(child, .ConstKeyword) && !facts.preserve_enums) {
+            if (child.kind == .ImportEqualsDeclaration && ctx.facts.erased_aliases.contains(child.start)) ||
+                (child.kind == .EnumDeclaration && has_child(child, .ConstKeyword) && !preserve_enums) {
                 erase(mut plan, child.start, child.span.end)
                 i += 1
                 continue
             }
-            if is_block && !type_only_statement(child, facts.preserve_enums) {
-                if transform_block_child(mut plan, mut ctx, mut ns, mut enums, source, n, child, owner, merges, commonjs, scope_id)? is .Some(visit) {
-                    sync_namespace_refs(mut ctx, ns, bindings)
+            if is_block && !type_only_statement(child, preserve_enums) {
+                if transform_block_child(mut plan, mut ctx, mut enums, source, n, child, owner, merges, scope_id)? is .Some(visit) {
+                    if bindings is .Some(b) { sync_namespace_refs(mut ctx, b) }
                     for item in move visit { pending.push((move item, scope_id, n.kind, .EndOfFile, false, false)) }
                     i += 1
                     continue
                 }
             }
             if erase_type_child(mut plan, source, n, mut i, lower_jsx, true)? { continue }
-            if is_arrow_expr && i == last_idx && (!arrow_prelude.is_empty() || needs_arrow_expr_lowering(child, downlevel)) {
-                lower_arrow_expr_body(mut plan, mut ctx, source, child, arrow_prelude, pre_body_scope)?
-                i += 1
-                continue
-            }
-            let (child_scope, child_target) = next_child_state(mut ctx, source, n, i, child, scope_id, is_fn_with_block, last_idx, pre_body_scope, in_target)
-            to_push.push((i, child_scope, child_target))
+            to_push.push(i)
             i += 1
         }
         let pi = to_push.len()
         while pi > 0 {
             pi -= 1
-            let (ci, cs, ct) = to_push[pi]
+            let ci = to_push[pi]
             let c: view Node = n.children[ci]
-            pending.push((c, cs, n.kind, child_op, ci == 0, ct))
+            let child_scope = if ci + 1 == n.children.len() { body_scope } else { scope_id }
+            let child_target = ctx.define.enabled && define_child_in_target(ctx.define, source, n, ci, c, in_target)
+            pending.push((c, child_scope, child_kind, child_op, ci == 0, child_target))
         }
     }
-    emit_scope_temp_decls(mut plan, ctx)
+}
+
+priv fn transforms(source: str, root: Node, bindings: Bindings, jsx: JsxEmit, commonjs: bool, facts: EmitFacts,
+    downlevel: DownlevelOptions = DownlevelOptions {}, rewrite_extensions: bool = false,
+    define: Map<str, str> = Map.new()) -> Transform fails { Unsupported } {
+    let plan = Transform {}
+    let ctx = new_lower_ctx(source, root, bindings, jsx, facts, downlevel, define)
+    ctx.commonjs = commonjs
+    ctx.javascript = bindings.javascript
+    ctx.rewrite_extensions = rewrite_extensions
+    if commonjs { commonjs_import_refs(mut ctx.refs, source, root, bindings, downlevel) }
+    walk(mut plan, mut ctx, source, root, 0, .SourceFile, .EndOfFile, false, false, .Some(bindings))?
+    if !ctx.scopes[0].temps.is_empty() {
+        plan.temp_header.push("var ${std.text.join(ctx.scopes[0].temps, ", ")};\n")
+    }
+    flush_temp_scopes(mut plan, mut ctx, 1)
     plan.edits.sort_by_key { edit => edit_order(edit) }
-    if !ns.receivers.is_empty() {
-        namespace_references(mut plan, ns, bindings)
+    if !ctx.ns.receivers.is_empty() {
+        namespace_references(mut plan, ctx.ns, bindings)
         plan.edits.sort_by_key { edit => edit_order(edit) }
     }
     if commonjs { commonjs_edits(mut plan, source, root, bindings, facts, downlevel, rewrite_extensions)? }
