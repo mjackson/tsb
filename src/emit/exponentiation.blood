@@ -1,0 +1,304 @@
+namespace tsb
+
+priv struct ExpScope {
+    count: u64 = 0
+    temps: Vec<str> = []
+}
+
+priv fn is_exp_assign(n: Node) -> bool {
+    n.kind == .BinaryExpression && n.children.len() == 3 && n.children[1].kind == .AsteriskAsteriskEqualsToken
+}
+
+priv fn node_contains_exponentiation(n: Node) -> bool {
+    if n.kind == .BinaryExpression && n.children.len() == 3 &&
+        (n.children[1].kind is .AsteriskAsteriskToken | .AsteriskAsteriskEqualsToken) {
+        return true
+    }
+    for child in n.children {
+        if node_contains_exponentiation(child) { return true }
+    }
+    false
+}
+
+priv fn unwrap_exp_lhs(n: Node) -> view Node from { n } {
+    let cur: view Node = n
+    loop {
+        match cur.kind {
+            .ParenthesizedExpression | .NonNullExpression | .AsExpression | .SatisfiesExpression
+                if !cur.children.is_empty() => cur = cur.children[0],
+            .TypeAssertionExpression if cur.children.len() >= 2 => cur = cur.children[1],
+            _ => return cur,
+        }
+    }
+}
+
+// Surviving subexpressions of `lhs **= rhs` after outer parentheses and type
+// assertions around the assignment target are stripped by exponentiation
+// downleveling.
+priv fn exp_assign_children(n: Node) -> Vec<view Node> from { n } {
+    let out: Vec<view Node> = []
+    let lhs = unwrap_exp_lhs(n.children[0])
+    match lhs.kind {
+        .ElementAccessExpression if lhs.children.len() >= 2 => {
+            let obj: view Node = lhs.children[0]
+            let arg: view Node = lhs.children[lhs.children.len() - 1]
+            if obj.kind != .SuperKeyword { out.push(obj) }
+            out.push(arg)
+        },
+        .PropertyAccessExpression if lhs.children.len() >= 2 => {
+            let obj: view Node = lhs.children[0]
+            if obj.kind != .SuperKeyword { out.push(obj) }
+        },
+        _ => out.push(lhs),
+    }
+    let rhs: view Node = n.children[2]
+    out.push(rhs)
+    move out
+}
+
+// Match tsgo NameGenerator.makeTempVariableName: _a.._z skipping _i (8) and
+// _n (13), followed by _0, _1, ..., avoiding any identifier present in source.
+priv fn next_exp_temp(source: str, mut scope: ExpScope) -> str {
+    loop {
+        let idx = scope.count
+        scope.count += 1
+        if idx == 8 || idx == 13 { continue }
+        let name = if idx < 26 {
+            let bytes = std.bytes.Bytes.with_capacity(2)
+            bytes.push_byte('_')
+            bytes.push_byte((97 + idx).to_u8())
+            std.bytes.Bytes.into_str(move bytes) ?? "_$idx"
+        } else {
+            "_${idx - 26}"
+        }
+        if !names_word(source, name) {
+            scope.temps.push(name.clone())
+            return move name
+        }
+    }
+}
+
+// True when a sorted non-overlapping edit list already replaces or erases the
+// entire span `[start, end]`.
+priv fn node_covered_by_edit(edits: Vec<Edit>, start: u64, end: u64) -> bool {
+    if edits.is_empty() || end <= start { return false }
+    let low: u64 = 0
+    let high = edits.len()
+    while low < high {
+        let mid = low + (high - low) / 2
+        if edits[mid].start <= start { low = mid + 1 } else { high = mid }
+    }
+    if low == 0 { return false }
+    let i = low - 1
+    while i > 0 && edits[i].start == edits[i].end { i -= 1 }
+    edits[i].end > edits[i].start && edits[i].start <= start && edits[i].end >= end
+}
+
+priv fn unwrap_paren_assertion(mut plan: Transform, arg: Node) {
+    if arg.kind != .ParenthesizedExpression || arg.children.is_empty() { return }
+    let inner = arg.children[0]
+    if inner.kind is .TypeAssertionExpression | .AsExpression | .SatisfiesExpression {
+        erase(mut plan, arg.start, inner.start)
+        erase(mut plan, inner.span.end, arg.span.end)
+    }
+}
+
+priv fn hoist_vars_into_block(mut plan: Transform, source: str, block: Node, temps: Vec<str>) {
+    if temps.is_empty() || block.start >= block.span.end || source.byte(block.start) != '{' { return }
+    let i: u64 = 0
+    while i < block.children.len() {
+        let stmt = block.children[i]
+        if stmt.kind == .ExpressionStatement && !stmt.children.is_empty() && stmt.children[0].kind == .StringLiteral {
+            i += 1
+        } else {
+            break
+        }
+    }
+    let at = if i == 0 { block.start + 1 } else { block.children[i - 1].span.end }
+    let list = std.text.join(temps, ", ")
+    insert_at(mut plan, at, " var $list;", OPEN_BODY)
+}
+
+priv fn emit_exp_obj_open(mut plan: Transform, expr_start: u64, obj_start: u64, obj_temp: str) {
+    if expr_start < obj_start {
+        plan.edits.push(Edit { start: expr_start, end: obj_start, replacement: "($obj_temp = " })
+    } else {
+        insert_at(mut plan, obj_start, "($obj_temp = ", OPEN_POW)
+    }
+}
+
+priv fn visit_exp_assign(
+    mut plan: Transform,
+    source: str,
+    n: Node,
+    jsx: JsxEmit,
+    existing: Vec<Edit>,
+    mut scope: ExpScope,
+) fails { Unsupported } {
+    let lhs = unwrap_exp_lhs(n.children[0])
+    let right = n.children[2]
+    let lead_space = if n.start > 0 && is_word_byte(source.byte(n.start - 1)) { " " } else { "" }
+    match lhs.kind {
+        .ElementAccessExpression if lhs.children.len() >= 2 => {
+            let obj = lhs.children[0]
+            let arg = lhs.children[lhs.children.len() - 1]
+            if obj.kind != .SuperKeyword { visit_exp_node(mut plan, source, obj, jsx, existing, mut scope)? }
+            visit_exp_node(mut plan, source, arg, jsx, existing, mut scope)?
+            visit_exp_node(mut plan, source, right, jsx, existing, mut scope)?
+            unwrap_paren_assertion(mut plan, right)
+            if obj.kind == .SuperKeyword {
+                let arg_temp = next_exp_temp(source, mut scope)
+                plan.edits.push(Edit { start: n.start, end: arg.start, replacement: "${lead_space}super[$arg_temp = " })
+                plan.edits.push(Edit { start: arg.span.end, end: right.start, replacement: "] = Math.pow(super[$arg_temp], " })
+                insert_at(mut plan, right.span.end, ")", CLOSE_POW)
+            } else {
+                let obj_temp = next_exp_temp(source, mut scope)
+                let arg_temp = next_exp_temp(source, mut scope)
+                emit_exp_obj_open(mut plan, n.start, obj.start, obj_temp)
+                plan.edits.push(Edit { start: obj.span.end, end: arg.start, replacement: ")[$arg_temp = " })
+                plan.edits.push(Edit { start: arg.span.end, end: right.start, replacement: "] = Math.pow($obj_temp[$arg_temp], " })
+                insert_at(mut plan, right.span.end, ")", CLOSE_POW)
+            }
+        },
+        .PropertyAccessExpression if lhs.children.len() >= 2 => {
+            let obj = lhs.children[0]
+            let prop_node = lhs.children[lhs.children.len() - 1]
+            let prop = source[prop_node.start..prop_node.span.end]
+            if obj.kind != .SuperKeyword { visit_exp_node(mut plan, source, obj, jsx, existing, mut scope)? }
+            visit_exp_node(mut plan, source, right, jsx, existing, mut scope)?
+            unwrap_paren_assertion(mut plan, right)
+            if obj.kind == .SuperKeyword {
+                plan.edits.push(Edit { start: n.start, end: right.start, replacement: "${lead_space}super.$prop = Math.pow(super.$prop, " })
+                insert_at(mut plan, right.span.end, ")", CLOSE_POW)
+            } else {
+                let obj_temp = next_exp_temp(source, mut scope)
+                emit_exp_obj_open(mut plan, n.start, obj.start, obj_temp)
+                plan.edits.push(Edit { start: obj.span.end, end: right.start, replacement: ").$prop = Math.pow($obj_temp.$prop, " })
+                insert_at(mut plan, right.span.end, ")", CLOSE_POW)
+            }
+        },
+        _ => {
+            visit_exp_node(mut plan, source, lhs, jsx, existing, mut scope)?
+            visit_exp_node(mut plan, source, right, jsx, existing, mut scope)?
+            unwrap_paren_assertion(mut plan, right)
+            let lhs_val = render_erased(mut plan, source, lhs, jsx)?
+            if n.start < lhs.start { erase(mut plan, n.start, lhs.start) }
+            plan.edits.push(Edit { start: lhs.span.end, end: right.start, replacement: " = Math.pow($lhs_val, " })
+            insert_at(mut plan, right.span.end, ")", CLOSE_POW)
+        },
+    }
+}
+
+priv fn visit_exp_node(
+    mut plan: Transform,
+    source: str,
+    n: Node,
+    jsx: JsxEmit,
+    existing: Vec<Edit>,
+    mut scope: ExpScope,
+) fails { Unsupported } {
+    if n.span.end > n.start && node_covered_by_edit(existing, n.start, n.span.end) { return }
+    if type_only_statement(n, plan.preserve_enums) { return }
+    if annotation_node(n.kind) || n.kind is .TypeParameter | .Decorator | .ImportDeclaration |
+        .ExportDeclaration | .ImportEqualsDeclaration {
+        return
+    }
+    if n.kind == .HeritageClause && n.operator == .Implements { return }
+
+    match n.kind {
+        .FunctionDeclaration | .FunctionExpression | .MethodDeclaration |
+        .Constructor | .GetAccessor | .SetAccessor => {
+            for child in n.children {
+                if child.kind == .Block {
+                    let inner = ExpScope {}
+                    for stmt in child.children { visit_exp_node(mut plan, source, stmt, jsx, existing, mut inner)? }
+                    hoist_vars_into_block(mut plan, source, child, inner.temps)
+                } else {
+                    visit_exp_node(mut plan, source, child, jsx, existing, mut scope)?
+                }
+            }
+            return
+        },
+        .ArrowFunction if !n.children.is_empty() => {
+            let last = n.children.len() - 1
+            for i in 0..last { visit_exp_node(mut plan, source, n.children[i], jsx, existing, mut scope)? }
+            let body = n.children[last]
+            let inner = ExpScope {}
+            if body.kind == .Block {
+                for stmt in body.children { visit_exp_node(mut plan, source, stmt, jsx, existing, mut inner)? }
+                hoist_vars_into_block(mut plan, source, body, inner.temps)
+            } else {
+                visit_exp_node(mut plan, source, body, jsx, existing, mut inner)?
+                if !inner.temps.is_empty() {
+                    let list = std.text.join(inner.temps, ", ")
+                    insert_at(mut plan, body.start, "{ var $list; return ", OPEN_BODY)
+                    insert_at(mut plan, body.span.end, "; }", CLOSE_EXPR)
+                }
+            }
+            return
+        },
+        .ModuleBlock => {
+            let inner = ExpScope {}
+            for stmt in n.children { visit_exp_node(mut plan, source, stmt, jsx, existing, mut inner)? }
+            hoist_vars_into_block(mut plan, source, n, inner.temps)
+            return
+        },
+        .ClassStaticBlockDeclaration if !n.children.is_empty() => {
+            let block = n.children[n.children.len() - 1]
+            if block.kind == .Block {
+                let inner = ExpScope {}
+                for stmt in block.children { visit_exp_node(mut plan, source, stmt, jsx, existing, mut inner)? }
+                hoist_vars_into_block(mut plan, source, block, inner.temps)
+            }
+            return
+        },
+        .BinaryExpression if n.children.len() == 3 && n.children[1].kind == .AsteriskAsteriskToken => {
+            let left = n.children[0]
+            let right = n.children[2]
+            visit_exp_node(mut plan, source, left, jsx, existing, mut scope)?
+            visit_exp_node(mut plan, source, right, jsx, existing, mut scope)?
+            unwrap_paren_assertion(mut plan, left)
+            unwrap_paren_assertion(mut plan, right)
+            let open = if n.start > 0 && is_word_byte(source.byte(n.start - 1)) { " Math.pow(" } else { "Math.pow(" }
+            insert_at(mut plan, n.start, move open, OPEN_POW)
+            plan.edits.push(Edit { start: left.span.end, end: right.start, replacement: ", " })
+            insert_at(mut plan, right.span.end, ")", CLOSE_POW)
+            return
+        },
+        .BinaryExpression if is_exp_assign(n) => {
+            visit_exp_assign(mut plan, source, n, jsx, existing, mut scope)?
+            return
+        },
+        _ => {},
+    }
+
+    for child in n.children {
+        visit_exp_node(mut plan, source, child, jsx, existing, mut scope)?
+    }
+}
+
+priv fn exponentiation_edits(
+    mut plan: Transform,
+    source: str,
+    root: Node,
+    jsx: JsxEmit,
+    in_render_erased: bool,
+) fails { Unsupported } {
+    if !node_contains_exponentiation(root) { return }
+    let existing = plan.edits.clone()
+    let scope = ExpScope {}
+    if root.kind is .Block | .ModuleBlock {
+        for child in root.children {
+            visit_exp_node(mut plan, source, child, jsx, existing, mut scope)?
+        }
+        hoist_vars_into_block(mut plan, source, root, scope.temps)
+    } else {
+        visit_exp_node(mut plan, source, root, jsx, existing, mut scope)?
+        for temp in move scope.temps {
+            if !plan.hoisted_vars.contains(temp) { plan.hoisted_vars.push(move temp) }
+        }
+    }
+    if !in_render_erased {
+        plan.edits.sort_by_key { edit => edit_order(edit) }
+    }
+}
