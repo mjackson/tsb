@@ -88,6 +88,10 @@ endings and keeps a leading byte order mark. With a very small `--print-width`,
 a file with comments in the middle of expressions can need a second run to
 settle.
 
+A `// @ts-ignore` or `// @ts-expect-error` comment covers only the next line. When
+the formatter breaks that line, the error can move out from under the comment, so
+rerun the type checker after formatting code that uses them.
+
 ## Options removed in TypeScript 7.0
 
 `tsb` reports a diagnostic for legacy options removed in TypeScript 7.0:
