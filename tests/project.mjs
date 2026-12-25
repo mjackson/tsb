@@ -621,6 +621,50 @@ test('path directives accept the same files as tsc', t => {
   sameErrors(p, [], /TS6504[^]*TS6054[^]*TS6231[^]*TS6053[^]*TS5116[^]*TS1006[^]*TS2322/)
 })
 
+test('JSX files need no jsx setting to be found, only to be used', t => {
+  const jsx = 'declare namespace JSX { interface Element {} interface IntrinsicElements { a: {} } }'
+  const component = '/// <reference path="./jsx.d.ts" />\nexport const view = <a>text</a>;'
+  const imports = {
+    'app.ts': 'import {view} from "./view"; import {view as mapped} from "#/view"; import {view as packaged} from "pkg"; import {view as virtual} from "./other"; export const n: number = [view, mapped, packaged, virtual];',
+    'view.tsx': component, 'mapped/view.tsx': component, 'root/other.tsx': component,
+    'node_modules/pkg/package.json': {name:'pkg', types:'./index.tsx', main:'./index.js'}, 'node_modules/pkg/index.tsx': component,
+    'node_modules/pkg/jsx.d.ts': '', 'mapped/jsx.d.ts': '', 'root/jsx.d.ts': '', 'jsx.d.ts': jsx,
+  }
+  const options = {lib:['es5'], types:[], outDir:'out', rootDir:'.', paths:{'#/*':['./mapped/*']}, rootDirs:['.','root']}
+  for (const [pattern, compilerOptions, files, roots = []] of [
+    // Such an import alone does not add the file to the program.
+    [/^(app\.ts\(1,\d+\): error TS6142.*\n){4}app\.ts\(1,\d+\): error TS2322.*\n$/, options, imports],
+    [/TS6142[^]*TS17004/, options, imports, ['view.tsx']],
+    [/^app\.ts\(1,\d+\): error TS2322.*\n/, {...options, jsx:'preserve'}, imports],
+    [/^(app\.ts\(1,\d+\): error TS6142.*\n){3}app\.ts\(1,\d+\): error TS2322.*\n$/, {lib:['es5'], types:[], allowJs:true, checkJs:true, outDir:'out'},
+      {'app.ts':'import {view} from "./view"; import {part} from "./part.js"; import {page} from "./dir"; export const n: number = [view, part, page];', 'view.jsx':'export const view = <a/>;', 'part.jsx':'export const part = 1;', 'dir/index.jsx':'export const page = 1;', 'jsx.d.ts':jsx}],
+  ]) {
+    const p = project(t, {'tsconfig.json':{compilerOptions, files:['app.ts','jsx.d.ts', ...roots]}, ...files})
+    sameErrors(p, [], pattern)
+  }
+  const p = project(t, {'tsconfig.json':{compilerOptions:{lib:['es5'], types:[]}, files:['view.tsx','jsx.d.ts']}, 'jsx.d.ts':jsx, 'view.tsx':'export const view: unknown = <a>text</a>;\n'})
+  // A path directive does add it.
+  p.write('app.ts', '/// <reference path="./view.tsx" />\nimport {view} from "./view"; export const n: number = view;')
+  p.write('tsconfig.json', {compilerOptions:{lib:['es5'], types:[]}, files:['app.ts','jsx.d.ts']})
+  sameErrors(p, [], /TS6142[^]*TS2322[^]*TS17004/)
+  p.write('tsconfig.json', {compilerOptions:{lib:['es5'], types:[]}, files:['view.tsx','jsx.d.ts']})
+  sameErrors(p, [], /^view\.tsx\(1,\d+\): error TS17004.*\n$/)
+  assert.match(p.read('view.js'), /<a>text<\/a>/)
+})
+
+test('unknown JSX elements are reported on the opening and the closing tag, as in tsc', t => {
+  for (const [pattern, compilerOptions, prelude] of [
+    [/TS7026[^]*TS17004[^]*TS7026/, {}, ''],
+    [/TS2339[^]*TS2339/, {jsx:'preserve'}, 'declare namespace JSX { interface Element {} interface IntrinsicElements { b: {} } }'],
+  ]) {
+    const p = project(t, {
+      'tsconfig.json': {compilerOptions:{lib:['es5'], types:[], ...compilerOptions}, files:['app.tsx']},
+      'app.tsx': `${prelude}\nconst one = <a>\n  text\n</a>;\nconst two = <Missing></Missing>;\nconst Known = (props: {}) => one;\nconst four = <Known></Known>;\nconst three = <a/>;`
+    })
+    sameErrors(p, [], pattern)
+  }
+})
+
 test('a wildcard in types follows installed packages in incremental and watch builds', {timeout:45000}, async t => {
   const p = project(t, {
     'tsconfig.json': {compilerOptions:{lib:['es5'], types:['*'], incremental:true}, files:['app.ts']},
