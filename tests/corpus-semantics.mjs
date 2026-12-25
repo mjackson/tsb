@@ -28,7 +28,7 @@ const prior = existsSync(manifest) ? JSON.parse(readFileSync(manifest, 'utf8')) 
 const record = process.argv.includes('--record')
 const details = process.argv.includes('--details')
 const filterPrefix = process.argv.find(a => a.startsWith('--suite='))?.slice('--suite='.length)
-const cases = filterPrefix ? allCases.filter(c => c.path.startsWith(filterPrefix)) : allCases
+const cases = filterPrefix === undefined ? allCases : allCases.filter(c => filterPrefix && c.path.startsWith(filterPrefix))
 assert(cases.length, `--suite=${filterPrefix} selects no fixture; it takes the start of a path, such as compiler/genericRestTypes`)
 
 const hash = data => createHash('sha256').update(data).digest('hex')
@@ -289,7 +289,7 @@ try {
     }
   }
 
-  if (!filterPrefix) {
+  if (filterPrefix === undefined) {
     const crashes = [upstream, notUpstream].flatMap(group => group.sampleMismatches.filter(m => m.code === '!'))
     assert.deepEqual(crashes, [], 'Compiler crashes detected in corpus-semantics')
     if (!prior && !record) throw Error('Missing regression manifest ' + manifest + ' (run with --record)')
