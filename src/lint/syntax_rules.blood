@@ -8,9 +8,68 @@ priv fn unwrap_parens_node(n: Node) -> view Node from { n } {
     cur
 }
 
-priv fn debugger_removal_edit(text: str, n: Node, parent_kind: Syntax) -> SourceEdit {
+priv fn prev_code_byte(text: str, comments: [Span], pos: u64) -> Option<u8> {
+    let bytes: [u8] = text
+    let i = std.num.min(pos, bytes.len())
+    loop {
+        while i > 0 && (bytes[i - 1] == ' ' || bytes[i - 1] == '\t' ||
+            bytes[i - 1] == 10 || bytes[i - 1] == 13) {
+            i -= 1
+        }
+        if i == 0 { return .None }
+        let skipped = false
+        for c in comments {
+            if c.start < i && i <= c.end {
+                i = c.start
+                skipped = true
+                break
+            }
+            if c.start >= i { break }
+        }
+        if skipped { continue }
+        return .Some(bytes[i - 1])
+    }
+}
+
+priv fn next_code_byte(text: str, comments: [Span], pos: u64) -> Option<u8> {
+    let bytes: [u8] = text
+    let i = pos
+    loop {
+        while i < bytes.len() && (bytes[i] == ' ' || bytes[i] == '\t' ||
+            bytes[i] == 10 || bytes[i] == 13) {
+            i += 1
+        }
+        if i >= bytes.len() { return .None }
+        let skipped = false
+        for c in comments {
+            if c.start <= i && i < c.end {
+                i = c.end
+                skipped = true
+                break
+            }
+            if c.start > i { break }
+        }
+        if skipped { continue }
+        return .Some(bytes[i])
+    }
+}
+
+priv fn debugger_removal_edit(text: str, comments: [Span], n: Node, parent_kind: Syntax) -> SourceEdit {
     let in_stmt_list = parent_kind is .SourceFile | .Block | .ModuleBlock | .CaseClause | .DefaultClause
     if !in_stmt_list {
+        return SourceEdit { start: n.start, end: n.span.end, replacement: ";" }
+    }
+    let prev = prev_code_byte(text, comments, n.start)
+    let next = next_code_byte(text, comments, n.span.end)
+    let prev_terminates = match prev {
+        .None => true,
+        .Some(b) => b == ';' || b == '{' || b == '}',
+    }
+    let next_continues = match next {
+        .Some(b) => b == '(' || b == '[' || b == '`' || b == '+' || b == '-' || b == '/',
+        .None => false,
+    }
+    if !prev_terminates && next_continues {
         return SourceEdit { start: n.start, end: n.span.end, replacement: ";" }
     }
     let bytes: [u8] = text
@@ -100,11 +159,61 @@ priv fn collect_pattern_ident_spans(n: Node, mut out: Vec<Span>) {
     }
 }
 
+priv fn enclosing_scope_index(b: Bindings, offset: u64) -> u64 {
+    let best: u64 = 0
+    let best_width: u64 = 1u64 << 62
+    for i in 0..b.scopes.len() {
+        let sp = b.scopes[i].owner.span
+        let lo = sp.start.to_u64()
+        let hi = sp.end.to_u64()
+        if lo <= offset && offset <= hi {
+            let width = hi - lo
+            if width <= best_width {
+                best = i
+                best_width = width
+            }
+        }
+    }
+    best
+}
+
+priv fn collect_local_reexport_symbols(text: str, root: Node, b: Bindings, mut exempt: Set<u64>) {
+    walk_ast(root) { n, _ =>
+        if n.kind == .ExportDeclaration && export_specifier(n).is_none() {
+            let scope_idx = enclosing_scope_index(b, n.start)
+            for child in n.children {
+                if child.kind != .NamedExports { continue }
+                for spec in child.children {
+                    if spec.kind != .ExportSpecifier || spec.children.is_empty() { continue }
+                    let local_node = spec.children[0]
+                    if local_node.kind != .Identifier { continue }
+                    let local_name = spelling(text, local_node)
+                    let cur = scope_idx
+                    loop {
+                        let found = find_name(b, b.scopes[cur].locals, local_name)
+                        if found != 0 {
+                            exempt.insert(found)
+                            break
+                        }
+                        if cur == 0 { break }
+                        let parent = b.scopes[cur].parent.to_u64()
+                        if parent == cur || parent >= b.scopes.len() { break }
+                        cur = parent
+                    }
+                }
+            }
+            return .SkipChildren
+        }
+        .Continue
+    }
+}
+
 priv fn check_no_unused_vars(file: SourceFile, mut ctx: LintContext) {
     let b = file.bindings
     if b.scopes.is_empty() || b.scopes[0].ambient || declaration_file(file.path) { return }
     let used = collect_read_symbols(file.tree.root, b)
     let exempt = collect_ambient_and_export_symbols(b)
+    collect_local_reexport_symbols(file.text, file.tree.root, b, mut exempt)
     let ambient_decls: Set<u64> = Set.new()
     collect_ambient_decl_starts(file.tree.root, false, mut ambient_decls)
     let param_props: Set<u64> = Set.new()
@@ -159,6 +268,13 @@ priv fn collect_wrapped_assignment_starts(n: Node, mut out: Vec<u64>) {
         if op_idx < n.children.len() && is_assignment(n.children[op_idx].kind) {
             record_unwrapped_target(n.children[0], mut out)
         }
+    } else if (n.kind == .PostfixUnaryExpression ||
+        (n.kind == .PrefixUnaryExpression && (n.operator is .Increment | .Decrement))) &&
+        !n.children.is_empty() {
+        record_unwrapped_target(n.children[0], mut out)
+    } else if (n.kind is .ForInStatement | .ForOfStatement) && !n.children.is_empty() &&
+        n.children[0].kind != .VariableDeclarationList {
+        record_unwrapped_target(n.children[0], mut out)
     }
     for child in n.children { collect_wrapped_assignment_starts(child, mut out) }
 }
@@ -229,7 +345,10 @@ priv fn check_prefer_const_list(
 ) {
     if n.kind != .VariableDeclarationList || n.operator != .Let || n.children.is_empty() { return }
     if ancestors_have_declare(ancestors) { return }
-    if n.start + 3 > file.text.len() || file.text[n.start..n.start + 3] != "let" { return }
+    if n.start + 3 > file.text.len() ||
+        !std.text.is_char_boundary(file.text, n.start) ||
+        !std.text.is_char_boundary(file.text, n.start + 3) ||
+        file.text[n.start..n.start + 3] != "let" { return }
     let parent_kind = if ancestors.is_empty() { Syntax.SourceFile } else { ancestors[ancestors.len() - 1].kind }
     let is_for_in_of = parent_kind is .ForInStatement | .ForOfStatement
     let bound: Vec<Span> = []
@@ -245,7 +364,10 @@ priv fn check_prefer_const_list(
         if reassigned.contains(sid) { return }
     }
     let span = Span { start: n.start, end: n.start + 3 }
-    let message = if bound.len() == 1 {
+    let message = if bound.len() == 1 &&
+        bound[0].end <= file.text.len() &&
+        std.text.is_char_boundary(file.text, bound[0].start) &&
+        std.text.is_char_boundary(file.text, bound[0].end) {
         let name = file.text[bound[0].start..bound[0].end]
         "'$name' is never reassigned. Use 'const' instead."
     } else {
@@ -275,7 +397,7 @@ priv fn run_syntax_and_binder_rules(file: SourceFile, mut ctx: LintContext) {
         walk_ast(file.tree.root) { n, ancestors =>
             if want_debugger && n.kind == .DebuggerStatement {
                 let parent_kind = if ancestors.is_empty() { Syntax.SourceFile } else { ancestors[ancestors.len() - 1].kind }
-                let fix = debugger_removal_edit(file.text, n, parent_kind)
+                let fix = debugger_removal_edit(file.text, file.tree.comments.view_of(), n, parent_kind)
                 report_lint(
                     mut ctx,
                     .NoDebugger,

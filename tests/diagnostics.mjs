@@ -355,4 +355,14 @@ test('CLI tsb lint --rule overrides, warning-only exit 0, and --fix rewrite', ()
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
+
+  // Boolean --fix=false / --noLib=false / --skipLibCheck=false and standalone .jsx without tsconfig
+  const boolRes = runTsb(
+    { 'widget.jsx': 'export function Widget() { let n = 1; return <div>{n}</div>; }\n' },
+    ['lint', '--fix=false', '--noLib=false', '--skipLibCheck=false', '--format', 'json', 'widget.jsx'],
+    null,
+  )
+  assert.equal(boolRes.status, 2)
+  const jsxItems = JSON.parse(boolRes.stdout)
+  assert.ok(jsxItems.some(d => d.rule === 'prefer-const'))
 })

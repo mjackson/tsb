@@ -121,7 +121,7 @@ Items are ordered by user-facing impact and how cleanly each builds on existing
   external type-checker IPC.
 - **User-facing API & CLI:**
   - Pure Blood API: `LintOptions`, `LintRule`, `LintDiagnostic` (with optional
-    `fixes: Vec<SourceEdit>`), `lint_program(mut program, sem, options)`, and
+    `fixes: Vec<SourceEdit>`), `lint_program(program, sem, options)`, and
     `apply_lint_fixes(source, diagnostics)` built on `apply_source_edits`.
   - Suppression comment support (`// tsb-disable-next-line <rule>`).
   - Starter set of high-signal rules combining syntax, binder, and type-checker

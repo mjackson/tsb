@@ -306,3 +306,121 @@ test "lint diagnostics format cleanly as pretty, compact, JSON, SARIF, and Diagn
     assert(bridge_json.contains("[eqeqeq]"))
     assert(bridge_json.contains("[no-debugger]"))
 }
+
+test "apply_lint_fixes applies adjacent non-overlapping edits and rejects touching insertions" {
+    // Two consecutive debugger lines have adjacent edits [0, 10) and [10, 20)
+    let dbg_src = "debugger;\ndebugger;\nexport const ok = 1;\n"
+    let (_, dbg_diags) = lint_one_source(dbg_src, only_rule(.NoDebugger))
+    assert(dbg_diags.len() == 2)
+    let dbg_fixed = apply_lint_fixes(dbg_src, dbg_diags.view_of())
+    assert(dbg_fixed == "export const ok = 1;\n")
+
+    // Nested `await await 1` and `await await { ok: true };` apply both adjacent edits cleanly
+    let nested_src = "export async function f(): Promise<number> {\n  await await { ok: true };\n  return await await 1;\n}\n"
+    let (_, nested_diags) = lint_one_source(nested_src, only_rule(.AwaitThenable), true)
+    assert(nested_diags.len() == 4)
+    let nested_fixed = apply_lint_fixes(nested_src, nested_diags.view_of())
+    assert(nested_fixed.contains("({ ok: true });"))
+    assert(nested_fixed.contains("return 1;"))
+    let reparsed = parse(nested_fixed)?
+    assert(reparsed.errors.is_empty())
+    let (_, after) = lint_one_source(nested_fixed, only_rule(.AwaitThenable), true)
+    assert(after.is_empty())
+
+    // Zero-length insertion touching another accepted edit is skipped safely
+    let ins_src = "abcdef"
+    let e1 = LintDiagnostic {
+        file: "/a.ts", rule: .NoDebugger, rule_name: "no-debugger", severity: .Error, message: "a",
+        span: Span { start: 0, end: 3 }, fixes: [SourceEdit { start: 0, end: 3, replacement: "X" }],
+    }
+    let e2 = LintDiagnostic {
+        file: "/a.ts", rule: .NoDebugger, rule_name: "no-debugger", severity: .Error, message: "b",
+        span: Span { start: 3, end: 3 }, fixes: [SourceEdit { start: 3, end: 3, replacement: "Y" }],
+    }
+    assert(apply_lint_fixes(ins_src, [move e1, move e2]) == "Xdef")
+}
+
+test "await-thenable autofix preserves valid syntax for arrows, member chains, functions, classes, and unary ops" {
+    let source = "export const mk = async () => await { ok: true };\nexport async function run(a: number): Promise<number> {\n  await { ok: true }.ok;\n  await function() {}();\n  await class { static label = \"x\"; }.label;\n  const x = +await ++a;\n  const y = -await --a;\n  return x + y;\n}\n"
+    let (_, diags) = lint_one_source(source, only_rule(.AwaitThenable), true)
+    assert(diags.len() == 6)
+    let fixed = apply_lint_fixes(source, diags.view_of())
+    assert(fixed.contains("async () => ({ ok: true });"))
+    assert(fixed.contains("({ ok: true }.ok);"))
+    assert(fixed.contains("(function() {}());"))
+    assert(fixed.contains("(class { static label = \"x\"; }.label);"))
+    assert(fixed.contains("+(++a);"))
+    assert(fixed.contains("-(--a);"))
+    let reparsed = parse(fixed)?
+    assert(reparsed.errors.is_empty())
+    let (_, after) = lint_one_source(fixed, only_rule(.AwaitThenable), true)
+    assert(after.is_empty())
+}
+
+test "no-unused-vars exempts local re-exports and type re-exports" {
+    let program = new_program()
+    let _ = add_source(mut program, "/app/dep.ts", "export const Foo = 1;\n") ?? 0
+    let _ = add_source(
+        mut program,
+        "/app/index.ts",
+        "import { Foo } from './dep';\nconst x = 1;\nconst z = 2;\ntype Local = string;\nconst genuinelyUnused = 3;\nexport { x };\nexport { z as y };\nexport type { Local as Public };\nexport { Foo };\n",
+    ) ?? 0
+    let sem = check_program_semantic(mut program)
+    let diags = lint_program(program, sem, only_rule(.NoUnusedVars))
+    assert(diags.len() == 1)
+    assert(diags[0].message.contains("genuinelyUnused"))
+}
+
+test "no-debugger autofix preserves ASI boundaries before continuation tokens" {
+    let source = "export function f(fn: (v: number) => void, a: number): void {\n  const x = fn\n  debugger\n  (a)\n  const y = a\n  debugger // keep boundary\n  ;[1, 2].forEach(fn)\n  const z = x\n  debugger /* comment */\n  [1, 2].forEach(fn)\n  void y\n  void z\n}\n"
+    let (_, diags) = lint_one_source(source, only_rule(.NoDebugger))
+    assert(diags.len() == 3)
+    let fixed = apply_lint_fixes(source, diags.view_of())
+    assert(!fixed.contains("debugger"))
+    // The first and third debugger statements preceded `(` and `[` without a semicolon, so `;` was inserted.
+    assert(fixed.contains("const x = fn\n  ;\n  (a)"))
+    assert(fixed.contains("const z = x\n  ; /* comment */\n  [1, 2].forEach(fn)"))
+    let reparsed = parse(fixed)?
+    assert(reparsed.errors.is_empty())
+    let (_, after) = lint_one_source(fixed, only_rule(.NoDebugger))
+    assert(after.is_empty())
+}
+
+test "no-floating-promises handles logical, nullish, ternary branches, and Promise subclasses" {
+    let source = "interface MyPromise extends Promise<number> {}\ndeclare function work(): Promise<number>;\ndeclare function subWork(): MyPromise;\nexport function run(cond: boolean, maybe: Promise<number> | undefined): void {\n  cond ? work() : 0;\n  cond && work();\n  maybe ?? work();\n  subWork();\n  // Handled negative cases:\n  cond && work().catch(() => 0);\n  cond ? work().catch(() => 0) : void work();\n  work().catch(() => 0) || void work();\n}\n"
+    let (_, diags) = lint_one_source(source, only_rule(.NoFloatingPromises), true)
+    // Positives: `work()` in ternary, `work()` in &&, `maybe` and `work()` in ??, `subWork()` -> 5 diagnostics
+    assert(diags.len() == 5)
+    for d in diags { assert(d.rule == .NoFloatingPromises) }
+}
+
+test "no-unsafe-return isolates setters, static blocks, nested untyped arrows, and flags undefined return" {
+    let source = "export function outer(x: any): number {\n  const inner = () => x;\n  class Local {\n    set prop(v: any) { return; }\n    static { const f = () => x; void f; }\n  }\n  void inner;\n  void Local;\n  return 1;\n}\nexport function badUndef(x: any): undefined { return x; }\n"
+    let (_, diags) = lint_one_source(source, only_rule(.NoUnsafeReturn))
+    assert(diags.len() == 1)
+    assert(diags[0].span.start > (source.find("badUndef") ?? 0))
+}
+
+test "suppression boundary, regex in for header, wrapped prefer-const updates, and .d.ts skipping" {
+    // `// tsb-disable-next-line--not-a-directive` must NOT suppress
+    let sup_src = "// tsb-disable-next-line--not-a-directive\ndebugger;\n"
+    let (_, sup_diags) = lint_one_source(sup_src, only_rule(.NoDebugger))
+    assert(sup_diags.len() == 1)
+
+    // Regex containing `;` in for-loop init must not fool for_header_semicolons
+    let for_src = "export function scan(): void {\n  for (let r = /;/; false; ) { void r; break; }\n}\n"
+    let (_, for_diags) = lint_one_source(for_src, only_rule(.NoUnnecessaryCondition))
+    assert(for_diags.len() == 1)
+
+    // Wrapped update `(x!)++` and `for (y! of items)` count as reassignments for prefer-const
+    let pc_src = "export function mut(items: number[]): number {\n  let x: number | undefined = 1;\n  (x!)++;\n  let y: number | undefined = 0;\n  for (y! of items) {}\n  return (x ?? 0) + (y ?? 0);\n}\n"
+    let (_, pc_diags) = lint_one_source(pc_src, only_rule(.PreferConst))
+    assert(pc_diags.is_empty())
+
+    // .d.ts files are skipped by default unless include_libraries is true
+    let program = new_program()
+    let _ = add_source(mut program, "/app/types.d.ts", "declare const x: number;\n") ?? 0
+    let sem = check_program_semantic(mut program)
+    let default_diags = lint_program(program, sem, default_lint_options())
+    assert(default_diags.is_empty())
+}

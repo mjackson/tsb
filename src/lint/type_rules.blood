@@ -58,7 +58,10 @@ priv fn type_is_promise_or_thenable(sem: SemanticProgram, ty: u64, depth: u64 = 
     }
     if t.form is .Record | .ClassValue | .Namespace {
         if semantic_field_of(sem, id, "then") is .Some(field) {
-            return is_callable_then(sem, field.ty, 0)
+            if is_callable_then(sem, field.ty, 0) { return true }
+        }
+        for base in extra_of(c, id).bases {
+            if type_is_promise_or_thenable(sem, base, depth + 1) { return true }
         }
     }
     false
@@ -124,12 +127,21 @@ priv fn check_floating_expression(
 ) {
     let expr = unwrap_parens_node(raw_expr)
     if expr.kind is .VoidExpression | .AwaitExpression { return }
+    if expr.kind == .ConditionalExpression && expr.children.len() >= 5 {
+        check_floating_expression(file, sem, file_id, expr.children[2], mut ctx)
+        check_floating_expression(file, sem, file_id, expr.children[4], mut ctx)
+        return
+    }
     if expr.kind == .BinaryExpression && expr.children.len() >= 3 {
         let op_idx = binary_op_index(expr)
         if op_idx + 1 < expr.children.len() {
             let op_kind = expr.children[op_idx].kind
             if is_assignment(op_kind) { return }
-            if op_kind == .CommaToken {
+            if op_kind == .AmpersandAmpersandToken {
+                check_floating_expression(file, sem, file_id, expr.children[op_idx + 1], mut ctx)
+                return
+            }
+            if op_kind is .CommaToken | .BarBarToken | .QuestionQuestionToken {
                 check_floating_expression(file, sem, file_id, expr.children[0], mut ctx)
                 check_floating_expression(file, sem, file_id, expr.children[op_idx + 1], mut ctx)
                 return
@@ -149,8 +161,27 @@ priv fn check_floating_expression(
     }
 }
 
+priv fn leftmost_primary_kind(n: Node) -> Syntax {
+    let cur: view Node = n
+    loop {
+        match cur.kind {
+            .PropertyAccessExpression | .ElementAccessExpression | .CallExpression |
+            .TaggedTemplateExpression | .NonNullExpression | .PostfixUnaryExpression |
+            .BinaryExpression | .ConditionalExpression | .AsExpression |
+            .SatisfiesExpression | .AwaitExpression => {
+                if cur.children.is_empty() { return cur.kind }
+                cur = cur.children[0]
+            },
+            _ => return cur.kind,
+        }
+    }
+}
+
 priv fn await_removal_edits(text: str, n: Node, operand: Node, ancestors: [view Node]) -> Vec<SourceEdit> {
     if n.start + 5 > operand.start || operand.start > text.len() || operand.span.end > text.len() {
+        return []
+    }
+    if !std.text.is_char_boundary(text, n.start) || !std.text.is_char_boundary(text, n.start + 5) {
         return []
     }
     if text[n.start..n.start + 5] != "await" { return [] }
@@ -160,15 +191,21 @@ priv fn await_removal_edits(text: str, n: Node, operand: Node, ancestors: [view 
         if bytes[i] != ' ' && bytes[i] != '\t' { return [] }
         i += 1
     }
+    let leftmost = leftmost_primary_kind(operand)
     let need_parens = false
     if !ancestors.is_empty() {
         let parent: view Node = ancestors[ancestors.len() - 1]
         if parent.kind == .ExpressionStatement &&
-            operand.kind is .ObjectLiteralExpression | .FunctionExpression | .ClassExpression {
+            leftmost is .ObjectLiteralExpression | .FunctionExpression | .ClassExpression {
             need_parens = true
-        } else if parent.kind == .PrefixUnaryExpression &&
-            (parent.operator == .Plus || parent.operator == .Minus) &&
-            operand.kind == .PrefixUnaryExpression && operand.operator == parent.operator {
+        } else if parent.kind == .ArrowFunction && leftmost == .ObjectLiteralExpression {
+            if function_body(parent) is .Some(body) &&
+                body.start == n.start && body.span.end == n.span.end {
+                need_parens = true
+            }
+        } else if parent.kind == .PrefixUnaryExpression && operand.kind == .PrefixUnaryExpression &&
+            ((parent.operator == .Plus && (operand.operator is .Plus | .Increment)) ||
+             (parent.operator == .Minus && (operand.operator is .Minus | .Decrement))) {
             need_parens = true
         }
     }
@@ -373,47 +410,52 @@ priv fn check_truthy_condition(
     }
 }
 
-priv fn for_header_semicolons(text: str, start: u64, end: u64) -> Option<(u64, u64)> {
-    let bytes: [u8] = text
-    let limit = std.num.min(end, bytes.len())
-    let i = start
-    while i < limit && bytes[i] != '(' { i += 1 }
-    if i >= limit { return .None }
-    let depth: u64 = 0
+priv fn scan_gap_semicolons(
+    text: str,
+    lo: u64,
+    hi: u64,
+    mut first: Option<u64>,
+    mut second: Option<u64>,
+) {
+    if lo >= hi || hi > text.len() { return }
+    let s = Scanner { pos: lo }
+    while s.pos < hi {
+        let tok = scan(mut s, text)
+        if tok.kind == .EndOfFile || tok.span.start >= hi { break }
+        if tok.kind == .Punct && tok.value == ";" {
+            if first.is_none() { first = .Some(tok.span.start) }
+            else if second.is_none() { second = .Some(tok.span.start); break }
+        }
+    }
+}
+
+priv fn for_header_semicolons(text: str, n: Node) -> Option<(u64, u64)> {
+    if n.children.is_empty() { return .None }
+    let body_idx = n.children.len() - 1
+    let body_start = std.num.min(n.children[body_idx].start, text.len())
+    let s = Scanner { pos: n.start }
+    let cur: u64 = body_start
+    while s.pos < body_start {
+        let tok = scan(mut s, text)
+        if tok.kind == .EndOfFile || tok.span.start >= body_start { return .None }
+        if tok.kind == .Punct && tok.value == "(" {
+            cur = tok.span.end
+            break
+        }
+    }
     let first: Option<u64> = .None
     let second: Option<u64> = .None
-    while i < limit {
-        let b = bytes[i]
-        if b == '/' && i + 1 < limit && bytes[i + 1] == '/' {
-            i += 2
-            while i < limit && bytes[i] != 10 { i += 1 }
-            continue
+    for i in 0..body_idx {
+        let ch = n.children[i]
+        let gap_end = std.num.min(ch.start, body_start)
+        if cur < gap_end {
+            scan_gap_semicolons(text, cur, gap_end, mut first, mut second)
+            if second.is_some() { break }
         }
-        if b == '/' && i + 1 < limit && bytes[i + 1] == '*' {
-            i += 2
-            while i + 1 < limit && !(bytes[i] == '*' && bytes[i + 1] == '/') { i += 1 }
-            i = std.num.min(i + 2, limit)
-            continue
-        }
-        if b == '\'' || b == '"' || b == '`' {
-            let quote = b
-            i += 1
-            while i < limit && bytes[i] != quote {
-                if bytes[i] == '\\' && i + 1 < limit { i += 2 } else { i += 1 }
-            }
-            if i < limit { i += 1 }
-            continue
-        }
-        if b == '(' || b == '[' || b == '{' {
-            depth += 1
-        } else if b == ')' || b == ']' || b == '}' {
-            if depth > 0 { depth -= 1 }
-            if depth == 0 { break }
-        } else if b == ';' && depth == 1 {
-            if first.is_none() { first = .Some(i) }
-            else if second.is_none() { second = .Some(i) }
-        }
-        i += 1
+        cur = std.num.max(cur, std.num.min(ch.span.end, body_start))
+    }
+    if second.is_none() && cur < body_start {
+        scan_gap_semicolons(text, cur, body_start, mut first, mut second)
     }
     let s1 = first?
     let s2 = second?
@@ -445,8 +487,7 @@ priv fn check_unnecessary_condition_node(
         },
         .ForStatement => {
             if n.children.len() >= 2 {
-                let body_start = n.children[n.children.len() - 1].start
-                if for_header_semicolons(file.text, n.start, body_start) is .Some((s1, s2)) {
+                if for_header_semicolons(file.text, n) is .Some((s1, s2)) {
                     for i in 0..(n.children.len() - 1) {
                         let ch = n.children[i]
                         if ch.start > s1 && ch.span.end <= s2 {
@@ -520,14 +561,15 @@ priv struct FunctionReturnInfo {
 
 priv fn is_function_body_owner(kind: Syntax) -> bool {
     kind is .FunctionDeclaration | .FunctionExpression | .ArrowFunction |
-        .MethodDeclaration | .GetAccessor | .Constructor
+        .MethodDeclaration | .GetAccessor | .SetAccessor | .Constructor |
+        .ClassStaticBlockDeclaration
 }
 
 priv fn return_type_allows_any(sem: SemanticProgram, ty: u64) -> bool {
     if ty == TYPE_BAD || sem.checker.is_empty() { return true }
     let c: view Checker = sem.checker[0]
     let id = identity_type(c, ty)
-    if id == TYPE_BAD || id == TYPE_ANY || id == TYPE_UNKNOWN || id == TYPE_VOID || id == TYPE_UNDEFINED ||
+    if id == TYPE_BAD || id == TYPE_ANY || id == TYPE_UNKNOWN || id == TYPE_VOID ||
         id >= c.arena.len() {
         return true
     }
@@ -547,7 +589,9 @@ priv fn resolve_function_return_info(
     n: Node,
     decl_by_start: Map<u64, u64>,
 ) -> FunctionReturnInfo {
-    if n.kind == .Constructor || sem.checker.is_empty() { return FunctionReturnInfo {} }
+    if n.kind is .Constructor | .SetAccessor | .ClassStaticBlockDeclaration || sem.checker.is_empty() {
+        return FunctionReturnInfo {}
+    }
     let c: view Checker = sem.checker[0]
     let async_fn = has_modifier(n, .AsyncKeyword)
     let fn_ty: Option<u64> = semantic_type_of_node(sem, file_id, n)
