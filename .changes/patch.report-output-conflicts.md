@@ -1,0 +1,1 @@
+An output that would overwrite an input file, or that two inputs would write, is now reported as in TypeScript (TS5055, TS5056) with exit code 2. The other files are still written. Before, `tsb` stopped with exit code 3 and wrote nothing.
