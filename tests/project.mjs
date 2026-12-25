@@ -462,6 +462,36 @@ test('noLib omits builtins and reports missing global types', t => {
   assert.match(p.run(tsb, ['-p','.', '--lib','es5'],1).stderr,/both 'lib' and 'noLib'/)
 })
 
+test('a byte order mark is not part of a source file', t => {
+  const mark = '\ufeff'
+  const p = project(t, {
+    'tsconfig.json': {extends:'cf/b', compilerOptions: {incremental:true, lib:['es5'], types:['ty'], sourceMap:true, inlineSources:true, outDir:'dist', rootDir:'.'}, files:['a.ts','b.ts']},
+    'args.txt': mark + '-p . --pretty false',
+    'node_modules/cf/package.json': mark + '{"exports":{"./b":"./base.json"}}',
+    'node_modules/cf/base.json': mark + '{"compilerOptions":{"strict":true}}',
+    'node_modules/ty/package.json': mark + '{"types":"index.d.ts"}',
+    'node_modules/ty/index.d.ts': mark + 'declare const c: Missing;\n',
+    'a.ts': mark + 'export const a: number = 1;\n',
+    'b.ts': mark + 'const b: number = "";\n',
+  })
+  const args = ['@args.txt']
+  const upstream = p.run(tsc, args, 2)
+  const output = () => [p.read('dist/a.js').trimEnd(), JSON.parse(p.read('dist/a.js.map')).sourcesContent]
+  const expected = output()
+  // tsb lists type packages before the files of the project.
+  const lines = text => text.replaceAll(realpathSync(p.cwd) + '/', '').trim().split('\n').sort()
+  assert.deepEqual(lines(p.run(tsb, args, 2).stderr), lines(upstream.stdout))
+  assert.deepEqual(output(), expected)
+  p.write('b.ts', mark + 'const b: number = 2;\n')
+  p.write('node_modules/ty/index.d.ts', mark + 'declare const c: number;\n')
+  p.run(tsb, args)
+  const saved = join(p.cwd, 'dist/tsconfig.tsbbuildinfo')
+  for (const name of ['a.ts','node_modules/ty/index.d.ts']) utimesSync(join(p.cwd, name), 1, 1)
+  utimesSync(saved, 1, 1)
+  p.run(tsb, args)
+  assert.equal(statSync(saved).mtimeMs, 1000, 'an unchanged file with a mark must not be rebuilt')
+})
+
 test('incremental builds validate contents, restore outputs and leave unchanged files alone', t => {
   const p = project(t, {
     'tsconfig.json': {compilerOptions: {
