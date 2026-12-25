@@ -254,6 +254,71 @@ const scenarios = [
     expectedFiles: ['dec.js'],
     expectedDts: ['dec.d.ts'],
   },
+  {
+    // Every line below marked `//!` throws. Lowered code must map back to it.
+    name: 'locations inside expressions that are lowered as a whole',
+    options: { target: 'es2015', module: 'esnext', lib: ['esnext', 'dom'], strict: false },
+    entry: 'lowered.js',
+    files: {
+      'lowered.ts': `const o: any = { a: [1], b: null, f: (cb: any) => cb };
+const cases: (() => any)[] = [
+  () => o?.a.forEach((x: any) => {
+    const y = x;
+
+    throw new Error('callback ' + y); //!
+  }),
+  () => ({
+    ...o,
+    run() {
+      throw new Error('spread'); //!
+    },
+  }).run(),
+  () => o
+    ?.f(1)
+    .toFixed()
+    .missing(), //!
+  () => (o.b ??
+    o.b.c), //!
+  () => 2 **
+    o.b.c, //!
+  () => { let z: any; z ??=
+    o.b.c; }, //!
+  () => { const { a,
+    q = o.b.c, //!
+    ...r } = o; return [a, q, r]; },
+  () => { for (const { a, ...r } of [o]) {
+    throw new Error('loop'); //!
+  } },
+  () => new (class {
+    x = 1;
+    #p = 2;
+    y =
+      o.b.c; //!
+  })(),
+  () => new (class {
+    #m() {
+      return o.b.c; //!
+    }
+    run() { return this
+      .#m(); }
+  })().run(),
+  () => class {
+    static #s = 1;
+    static {
+      const s = this.#s;
+      o.b.c = s; //!
+    }
+  },
+];
+for (const run of cases) {
+  try { run(); } catch (e: any) { console.log(e.stack.split('\\n').find((line: string) => line.includes('.ts:'))); }
+}
+throw new Error('done'); //!
+`,
+    },
+    expectedFiles: ['lowered.js'],
+    expectedDts: ['lowered.d.ts'],
+  },
 ]
 
 for (const spec of scenarios) {
@@ -290,6 +355,9 @@ for (const spec of scenarios) {
     const framesTsgo = extractMappedStackFrames(runTsgo.stderr + '\n' + runTsgo.stdout)
     const framesTsb = extractMappedStackFrames(runTsb.stderr + '\n' + runTsb.stdout)
     assert.ok(framesTsgo.length > 0, 'Expected tsgo mapped stack frames: ' + runTsgo.stderr)
+    const throwing = Object.entries(spec.files).flatMap(([file, text]) =>
+      text.split('\n').flatMap((line, i) => line.endsWith('//!') ? [`${file}:${i + 1}`] : []))
+    if (throwing.length > 0) assert.deepEqual([...new Set(framesTsb)].sort(), throwing.sort(), 'Expected a frame for every throwing line')
     assert.deepEqual(framesTsb, framesTsgo, `Mapped stack trace mismatch:\ntsb : ${framesTsb}\ntsgo: ${framesTsgo}\n\ntsb stderr:\n${runTsb.stderr}`)
   })
 }
