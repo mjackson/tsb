@@ -83,6 +83,13 @@ call stays on one line with it if it fits, as in `it("name", () => {`. The same
 goes for a function followed by one short argument, as in
 `useEffect(() => {...}, [deps])`. Otherwise each argument gets its own line.
 
+JSX is laid out as Prettier does it. An element that needs several lines goes in
+parentheses on lines of its own after `return`, `=>`, `=`, `&&`, `?` and `:`, and
+one that fits on a line has none. Attributes get a line each only when the
+opening tag does not fit, and text is filled to the print width. A space that a
+line break would remove is written as `{" "}`. Text with several spaces in a row,
+or with Unicode spaces beside a possible line break, is kept as written.
+
 A file or directory that cannot be read, a file that cannot be written, and a
 file with another extension are reported on stderr, and the command exits `1`.
 None of these problems stops the remaining files from being processed, and the
