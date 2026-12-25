@@ -1,5 +1,6 @@
 // Differential semantic checking across the entire pinned TypeScript 7.1.2
-// conformance/ (5,948) and compiler/ (7,265) suites against tsgo.
+// conformance/ (5,948) and compiler/ (7,265) suites against tsgo, in every
+// configuration that upstream's own runner uses.
 import assert from 'node:assert/strict'
 import { execFileSync, spawn, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
@@ -27,7 +28,7 @@ const prior = existsSync(manifest) ? JSON.parse(readFileSync(manifest, 'utf8')) 
 const record = process.argv.includes('--record')
 const details = process.argv.includes('--details')
 const filterPrefix = process.argv.find(a => a.startsWith('--suite='))?.slice('--suite='.length)
-const cases = filterPrefix ? allCases.filter(c => c.path.startsWith(filterPrefix)) : allCases
+const cases = filterPrefix === undefined ? allCases : allCases.filter(c => filterPrefix && c.path.startsWith(filterPrefix))
 assert(cases.length, `--suite=${filterPrefix} selects no fixture; it takes the start of a path, such as compiler/genericRestTypes`)
 
 const hash = data => createHash('sha256').update(data).digest('hex')
@@ -157,7 +158,7 @@ try {
   // useful, but are not part of its suite, so count them apart.
   const newGroup = () => ({
     totals: {
-      inputs: 0, checked: 0, matched: 0, diagnosticsMatched: 0, typesMatched: 0,
+      inputs: 0, fixtures: 0, fixturesMatched: 0, checked: 0, matched: 0, diagnosticsMatched: 0, typesMatched: 0,
       incomplete: 0, crashes: 0, skipped: 0, configErrors: 0,
     },
     suites: {}, sampleMismatches: [], incompleteReasons: {}, skippedReasons: {},
@@ -165,6 +166,7 @@ try {
   const upstream = newGroup()
   const notUpstream = newGroup()
   const groupOf = {}
+  const projectsOf = new Map()
   const bump = (path, field) => {
     const s = groupOf[path].suites[suiteOf(path)] ??= { total: 0, checked: 0, matched: 0, diag: 0, types: 0, incomplete: 0, crashes: 0, skipped: 0 }
     s[field]++
@@ -184,20 +186,25 @@ try {
     assert.equal(rows.length, batch.length)
     for (let j = 0; j < rows.length; j++) {
       const path = batch[j].path
-      const project = JSON.parse(rows[j])
-      const group = groupOf[path] = project.skipped ? notUpstream : upstream
-      group.totals.inputs++
-      bump(path, 'total')
-      if (invalid.has(path)) {
-        inventory.update(path + ':invalid\n')
-        skip(path, 'the source is not valid UTF-8')
-      } else if (project.error) {
-        inventory.update(path + ':' + project.error + '\n')
-        skip(path, project.error)
-      } else {
-        inventory.update(rows[j] + '\n')
-        for (const name of project.libFiles ?? []) project.files['/.lib/' + name] = libSource(name)
-        prepared.push(project)
+      // Every configuration that upstream runs is a project, under its name there.
+      for (const project of JSON.parse(rows[j])) {
+        if (project.configuration) project.id += ` (${project.configuration})`
+        const group = groupOf[project.id] = project.skipped ? notUpstream : upstream
+        group.totals.inputs++
+        bump(project.id, 'total')
+        if (!projectsOf.has(path)) projectsOf.set(path, [])
+        projectsOf.get(path).push(project.id)
+        if (invalid.has(path)) {
+          inventory.update(project.id + ':invalid\n')
+          skip(project.id, 'the source is not valid UTF-8')
+        } else if (project.error) {
+          inventory.update(project.id + ':' + project.error + '\n')
+          skip(project.id, project.error)
+        } else {
+          inventory.update(JSON.stringify(project) + '\n')
+          for (const name of project.libFiles ?? []) project.files['/.lib/' + name] = libSource(name)
+          prepared.push(project)
+        }
       }
     }
   }
@@ -252,6 +259,12 @@ try {
   }
   await Promise.all(Array.from({ length: concurrency }, (_, i) => worker(i)))
 
+  for (const names of projectsOf.values()) {
+    const { totals } = groupOf[names[0]]
+    totals.fixtures++
+    if (names.every(name => !pending[name])) totals.fixturesMatched++
+  }
+
   const digest = inventory.digest('hex')
   for (const group of [upstream, notUpstream]) {
     group.suites = Object.fromEntries(Object.entries(group.suites).sort((a, b) => b[1].total - a[1].total))
@@ -276,7 +289,7 @@ try {
     }
   }
 
-  if (!filterPrefix) {
+  if (filterPrefix === undefined) {
     const crashes = [upstream, notUpstream].flatMap(group => group.sampleMismatches.filter(m => m.code === '!'))
     assert.deepEqual(crashes, [], 'Compiler crashes detected in corpus-semantics')
     if (!prior && !record) throw Error('Missing regression manifest ' + manifest + ' (run with --record)')
