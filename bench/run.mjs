@@ -142,12 +142,15 @@ if (prior && prior.protocol !== protocol) throw Error('Baseline uses a different
 function build(dir) {
   cpSync('src', join(dir, 'src'), { recursive: true })
   copyFileSync('package.blood', join(dir, 'package.blood'))
-  const cli = join(dir, 'cli')
+  const providedCli = smoke && process.env.TSB_BIN && existsSync(process.env.TSB_BIN) ? resolve(process.env.TSB_BIN) : null
+  const cli = providedCli ?? join(dir, 'cli')
   const tsb = join(dir, 'timed')
-  run(compiler, ['build', '--release', '--lto', 'thin', '--opt', '3', '-o', cli], dir)
+  const buildFlags = smoke ? ['build', '--release'] : ['build', '--release', '--lto', 'thin', '--opt', '3']
+  if (!providedCli) run(compiler, [...buildFlags, '-o', cli], dir)
   writeFileSync(join(dir, 'src/main.blood'), driver)
-  run(compiler, ['build', '--release', '--lto', 'thin', '--opt', '3', '-o', tsb], dir)
-  const refs = Object.fromEntries(Object.entries(tools).map(([phase, name]) => [phase, buildReference(name)]))
+  run(compiler, [...buildFlags, '-o', tsb], dir)
+  const refTools = smoke ? { scan: tools.scan } : tools
+  const refs = Object.fromEntries(Object.entries(refTools).map(([phase, name]) => [phase, buildReference(name)]))
   return { cli, tsb, refs, tsgo: buildReference('bench') }
 }
 

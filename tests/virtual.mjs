@@ -1,20 +1,55 @@
 import assert from 'node:assert/strict'
 import {isUtf8} from 'node:buffer'
 import {execFileSync} from 'node:child_process'
-import {copyFileSync, cpSync} from 'node:fs'
+import {createHash} from 'node:crypto'
+import {copyFileSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync} from 'node:fs'
 import {join, resolve} from 'node:path'
 import {repo} from './upstream.mjs'
 
 export const bounds = {maxBuffer:128*1024*1024,timeout:30000}
 const blood = process.env.BLOOD || 'blood'
 
-export function buildDriver(work,name) {
-  cpSync('src',join(work,'src'),{recursive:true})
-  copyFileSync('package.blood',join(work,'package.blood'))
-  copyFileSync('tests/'+name+'.blood.in',join(work,'src/main.blood'))
-  const binary = join(work,name)
-  execFileSync(blood.includes('/') ? resolve(blood) : blood,['build','--release','-o',binary],
-    {cwd:work,stdio:'inherit',timeout:180000})
+function collectFiles(dir, out = []) {
+  for (const entry of readdirSync(dir, {withFileTypes: true}).sort((a, b) => a.name.localeCompare(b.name))) {
+    const full = join(dir, entry.name)
+    if (entry.isDirectory()) collectFiles(full, out)
+    else out.push(full)
+  }
+  return out
+}
+
+function driverFingerprint(compiler) {
+  const h = createHash('sha256')
+  h.update(process.platform + ':' + process.arch + '\n')
+  h.update(execFileSync(compiler, ['--version'], {encoding: 'utf8'}))
+  h.update(readFileSync('package.blood'))
+  h.update(readFileSync('tests/driver.blood.in'))
+  for (const file of collectFiles('src')) {
+    if (file === join('src', 'main.blood')) continue
+    h.update(file + '\0')
+    h.update(readFileSync(file))
+  }
+  return h.digest('hex')
+}
+
+export function buildDriver() {
+  const compiler = blood.includes('/') ? resolve(blood) : blood
+  const root = resolve('.cache/drivers')
+  const buildDir = join(root, 'build')
+  const binary = join(root, 'tsb-driver')
+  const stamp = binary + '.sha256'
+  const digest = driverFingerprint(compiler)
+  if (existsSync(binary) && existsSync(stamp) && readFileSync(stamp, 'utf8').trim() === digest) {
+    return binary
+  }
+  mkdirSync(buildDir, {recursive: true})
+  rmSync(join(buildDir, 'src'), {recursive: true, force: true})
+  cpSync('src', join(buildDir, 'src'), {recursive: true})
+  copyFileSync('package.blood', join(buildDir, 'package.blood'))
+  copyFileSync('tests/driver.blood.in', join(buildDir, 'src/main.blood'))
+  execFileSync(compiler, ['build', '--release', '-o', binary],
+    {cwd: buildDir, stdio: 'inherit', timeout: 180000})
+  writeFileSync(stamp, digest + '\n')
   return binary
 }
 

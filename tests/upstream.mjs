@@ -1,7 +1,8 @@
 import { basename, join, resolve } from 'node:path'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { copyFileSync, existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 
 export const version = '7.1.2'
 export const revision = '715a8bf8d11b6ffac48be74167ea8caefa09e7a7'
@@ -71,18 +72,31 @@ export const numericCases = cases('conformance/es6/binaryAndOctalIntegerLiteral'
 assert.equal(scannerCases.length, 35, 'review scanner fixture set when changing TypeScript versions')
 assert.equal(numericCases.length, 16, 'review numeric fixture set when changing TypeScript versions')
 
-export const parserCases = cases('conformance/parser')
-assert.equal(parserCases.length, 819, 'review parser fixture set when changing TypeScript versions')
-
-export const asyncArrowCases = cases(...['es5', 'es6', 'es2017'].map(target =>
-  'conformance/async/' + target + '/asyncArrowFunction'))
-assert.equal(asyncArrowCases.length, 44)
-
 export function buildReference(name) {
   const root = resolve('.cache', 'scanner-' + revision)
   const cwd = join(root, 'tsc')
   const binary = join(root, 'ts-' + name)
-  if (!existsSync(join(cwd, 'go.mod'))) {
+  const adapters = [name + '.go']
+  if (['parser', 'binder', 'corpus'].includes(name)) adapters.push('traces.go')
+  const extra = name === 'corpus' ? ['projects.go'] : []
+  const h = createHash('sha256')
+  h.update(`${process.platform}:${process.arch}:${revision}:${cwd}\n`)
+  for (const source of [...adapters, ...extra]) {
+    h.update(source + '\0')
+    h.update(readFileSync(join('tests', source)))
+  }
+  const digest = h.digest('hex')
+  const stamp = binary + '.sha256'
+  if (existsSync(binary) && existsSync(stamp) && readFileSync(stamp, 'utf8').trim() === digest) {
+    // Upstream's internal/repo/paths.go walks up from its compile-time source
+    // path looking for tsc/go.mod at init time, even when running a cached binary.
+    if (!existsSync(join(cwd, 'go.mod'))) {
+      mkdirSync(cwd, { recursive: true })
+      writeFileSync(join(cwd, 'go.mod'), git('show', revision + ':tsc/go.mod'))
+    }
+    return binary
+  }
+  if (!existsSync(join(cwd, 'internal'))) {
     mkdirSync(root, { recursive: true })
     const archive = join(root, 'reference.tar')
     git('archive', '--output=' + archive, revision, 'tsc/internal', 'tsc/go.mod', 'tsc/go.sum',
@@ -90,11 +104,10 @@ export function buildReference(name) {
     execFileSync('tar', ['-xf', archive, '-C', root])
     rmSync(archive)
   }
-  const adapters = [name + '.go']
-  if (['parser','binder','corpus'].includes(name)) adapters.push('traces.go')
-  for (const source of adapters) copyFileSync(join('tests',source), join(cwd,source))
-  if (name === 'corpus') copyFileSync('tests/projects.go', join(cwd,'internal/testrunner/projects.go'))
+  for (const source of adapters) copyFileSync(join('tests', source), join(cwd, source))
+  if (name === 'corpus') copyFileSync('tests/projects.go', join(cwd, 'internal/testrunner/projects.go'))
   execFileSync('go', ['build', '-o', binary, ...adapters], { cwd, stdio: 'inherit' })
+  writeFileSync(stamp, digest + '\n')
   return binary
 }
 
@@ -119,18 +132,3 @@ export function inputs(path, raw = read('tests/cases/' + path)) {
   }
   return [...units, { name, source }]
 }
-
-// TypeScript has no conformance/binder directory. Include all binding-named
-// inputs, then exercise the same pass on redeclarations and the parser corpus.
-const allCases = cases('compiler', 'conformance')
-export const bindingCases = allCases.filter(path => /bind/i.test(path))
-export const mergingCases = allCases.filter(path =>
-  !/bind|beforeDeclaration/i.test(path) && /duplicateIdentifier|duplicateVariableDeclaration|redeclar|declarationMerg/i.test(path))
-const covered = new Set([...bindingCases, ...mergingCases, ...parserCases, ...asyncArrowCases])
-export const scopeCases = allCases.filter(path =>
-  !covered.has(path) && /beforeDeclaration|shadow|hoist|blockScoped|\/scope/i.test(path))
-
-export const typeCases = git('ls-tree', '-r', '--name-only', revision, 'tsc/testdata/tests/cases/conformance/types')
-  .trim().split('\n').filter(path => /\.tsx?$/.test(path))
-  .map(path => path.slice('tsc/testdata/tests/cases/'.length))
-assert.equal(typeCases.length, 844)

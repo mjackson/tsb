@@ -42,7 +42,7 @@ function candidate(binary, units) {
   if (!units.length) return []
   writeFileSync(input,JSON.stringify(units.map(u => [u.name,u.source])))
   try {
-    return run(binary,[input],undefined,units.length)
+    return run(binary,['--corpus',input],undefined,units.length)
   } catch (error) {
     // Keep the first failure visible even if subdivision changes the result.
     report.failures.push({first:units[0].path,size:units.length,reason:error.message})
@@ -117,7 +117,7 @@ function compare(batch, oracle, binary) {
 }
 
 try {
-  const oracle=buildReference('corpus'), binary=buildDriver(work,'corpus')
+  const oracle=buildReference('corpus'), binary=buildDriver()
   for (let i=0;i<cases.length;i+=128) compare(cases.slice(i,i+128),oracle,binary)
   const digest=inventory.digest('hex')
   const summary={...totals,matchingFixtures:totals.inputs-totals.empty-totals.invalidEncoding-Object.keys(pending).length}
