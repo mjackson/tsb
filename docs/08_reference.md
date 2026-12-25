@@ -9,6 +9,7 @@ codes, and environment variables accepted by `tsb`.
 tsb [options]                              # compile using ./tsconfig.json
 tsb -p, --project <path> [options]         # compile project at <path>
 tsb -b, --build [projects...] [options]    # build composite project references
+tsb lint [options] [files...]              # run the type-aware linter
 tsb --init                                 # create a starter tsconfig.json
 tsb @<file>                                # read CLI arguments from a response file
 tsb -v, --version                          # print version
@@ -55,6 +56,16 @@ Boolean CLI flags accept `--flag`, `--flag=true`, `--flag=false`,
 - `-b` / `--build`: `--force`, `--verbose`, `--dry`, `--clean`, `--stopBuildOnErrors`, `-w` / `--watch`
 - `-w` / `--watch`: native OS file watching (macOS FSEvents, Linux `inotify` + `epoll`)
 
+### Linting (`tsb lint`)
+- `tsb lint [options] [files...]` — run type-aware, binder-aware, and syntax lint rules over a project (`-p tsconfig.json` or auto-discovered `tsconfig.json`) or explicit source files
+- `--fix` — apply non-overlapping autofixes to disk and re-lint to report any remaining diagnostics
+- `--format <pretty|compact|json|sarif>`, `--diagnosticsFormat <pretty|compact|json|sarif>` — choose human-readable output on stderr or structured JSON / SARIF 2.1.0 on stdout
+- `--pretty [true|false]` — toggle ANSI colors in `pretty` mode (honors `NO_COLOR`)
+- `--rule <name>=<off|warn|error>` — override the severity of individual rules (repeatable)
+- `-p` / `--project <path>`, `--lib <name,...>`, `--libDir <dir>`, `--noLib`, `--skipLibCheck`
+- Starter rules: `no-floating-promises`, `await-thenable`, `no-unnecessary-condition`, `no-unsafe-return`, `eqeqeq`, `no-debugger`, `no-unused-vars`, `prefer-const`
+- Inline suppression: `// tsb-disable-next-line [rule1, rule2] [-- reason]` (or `/* tsb-disable-next-line ... */`) suppresses listed rules (or all rules when omitted) on the following line
+
 ## Options removed in TypeScript 7.0
 
 `tsb` reports a diagnostic for legacy options removed in TypeScript 7.0:
@@ -67,9 +78,9 @@ Boolean CLI flags accept `--flag`, `--flag=true`, `--flag=false`,
 
 | Exit code | Meaning |
 | ---: | --- |
-| `0` | Compilation succeeded with no diagnostics |
+| `0` | Compilation or lint succeeded with no errors (warnings only still exit `0`) |
 | `1` | CLI usage error, invalid configuration, or I/O failure |
-| `2` | TypeScript syntax or semantic diagnostics reported |
+| `2` | TypeScript syntax, semantic, or lint errors reported |
 | `3` | Safety nesting limit exceeded or unsupported construct encountered |
 
 ## Environment variables & library path

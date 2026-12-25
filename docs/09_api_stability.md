@@ -290,6 +290,40 @@ pub fn inspect_types() -> (Vec<str>, str, bool) fails { tsb.Unsupported } {
 }
 ```
 
+### 6. Type-aware linting & autofix
+Defined in `src/lint/mod.blood`, built purely in memory on top of `Program`,
+`SemanticProgram`, `walk_ast_events`, and `apply_source_edits` (zero `needs { ... }` effects):
+
+- Types & configuration: `LintSeverity` (`Off`, `Warn`, `Error`), `LintRule`
+  (`NoFloatingPromises`, `AwaitThenable`, `NoUnnecessaryCondition`,
+  `NoUnsafeReturn`, `Eqeqeq`, `NoDebugger`, `NoUnusedVars`, `PreferConst`),
+  `LintOptions`, `LintDiagnostic` (including `fixes: Vec<SourceEdit>`)
+- Rule registry & severity helpers: `lint_rule_name`, `parse_lint_rule`,
+  `lint_severity_name`, `parse_lint_severity`, `all_lint_rules`,
+  `default_lint_options`, `lint_rule_severity`, `set_lint_rule_severity`
+- Linting & safe autofix application: `lint_program(program, sem, options)`
+  and `apply_lint_fixes(source, diagnostics)` (skips overlapping edits safely)
+- Comment suppressions: `// tsb-disable-next-line [rule1, rule2] [-- explanation]`
+  (and matching `/* tsb-disable-next-line ... */` block comments)
+- Formatting & structured output: `format_lint_diagnostics`,
+  `lint_diagnostics_to_json`, `lint_diagnostics_to_sarif`, and
+  `lint_diagnostics_to_diagnostic_files`
+
+```rust
+pub fn lint_and_fix(source: str) -> (Vec<tsb.LintDiagnostic>, str) fails { tsb.Unsupported } {
+    let program = tsb.new_program()
+    let _ = tsb.add_source(mut program, "/app/index.ts", source.clone())?
+    let sem = tsb.check_program_semantic(mut program)
+
+    let opts = tsb.default_lint_options()
+    tsb.set_lint_rule_severity(mut opts, .NoDebugger, .Warn)
+
+    let diagnostics = tsb.lint_program(program, sem, opts)
+    let fixed = tsb.apply_lint_fixes(source, diagnostics.view_of())
+    (diagnostics, fixed)
+}
+```
+
 ## Internal modules
 
 Unexported (`priv`) symbols under `src/checker/`, `src/emit/`, `src/program/`,

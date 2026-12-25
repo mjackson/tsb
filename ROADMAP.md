@@ -116,7 +116,7 @@ Items are ordered by user-facing impact and how cleanly each builds on existing
   expression statements), and pass `make test && make bandage`.
 
 ### 5. Type-aware linter engine (`tsb lint` & Blood API)
-- [ ] **Goal:** Leverage `tsb`'s native TypeScript 7.1.2 type checker to deliver
+- [x] **Goal:** Leverage `tsb`'s native TypeScript 7.1.2 type checker to deliver
   fast **type-aware linting** in a single binary and Blood API without needing
   external type-checker IPC.
 - **User-facing API & CLI:**
