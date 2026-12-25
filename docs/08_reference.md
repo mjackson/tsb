@@ -67,7 +67,7 @@ Boolean CLI flags accept `--flag`, `--flag=true`, `--flag=false`,
 - `eqeqeq` allows `== null` and `!= null`; `no-unused-vars` ignores `_`-prefixed names, parameters before the last used one, and the classic JSX factory import; `no-floating-promises` checks `Promise` and its subtypes, not other thenables
 - `prefer-const` can narrow the type of a variable to its literal (`let n = 1` is a `number`, `const n = 1` is `1`), so check the types again after `--fix`. A direct call of `eval` can assign variables without `tsb` seeing it: `prefer-const` still reports in such files, but does not rewrite them
 - `no-floating-promises` reports a call when it names an `async` function, wherever that is declared, or when every signature of the callee is known to return a promise
-- `no-unnecessary-condition` allows `true`, `false`, `0`, and `1` as loop conditions
+- `no-unnecessary-condition` allows `true` and `1` as loop conditions
 - `-p` lints `.tsx` files even when the project does not set `jsx`
 - `await-thenable`, `no-unnecessary-condition`, and `no-unsafe-return` judge declared types and stay silent where a type depends on control flow or could not be inferred
 - `no-unsafe-return` reports `any` that the source states (an annotation, an assertion, or a declared member or signature such as `JSON.parse`), from functions with and without a return type. It reports `any[]` when the function has no return type or returns an array of another type
