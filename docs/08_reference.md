@@ -82,6 +82,12 @@ hides errors in files until the options are fixed. The most common are:
 - `declarationMap` and `emitDeclarationOnly` need `declaration` or `composite`
   (TS5069).
 
+## Outputs that would replace an input
+
+An output that would replace an input file (TS5055), such as a `.js` file
+compiled with `allowJs` and no `outDir`, or that two inputs would write (TS5056)
+is an error. That output is not written; the others are.
+
 ## Exit codes
 
 | Exit code | Meaning |

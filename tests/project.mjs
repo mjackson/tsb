@@ -363,9 +363,58 @@ test('a declaration path collision cannot overwrite a compiler input', t => {
     'tsconfig.json': {compilerOptions:{declaration:true},files:['source.ts','source.d.ts']},
     'source.ts':'export const n = 1;', 'source.d.ts':'export declare const k: boolean;'
   })
-  assert.match(p.run(tsb, ['-p','.'], 3).stderr, /overwrite/)
+  sameOutputErrors(p, [], /TS5055: Cannot write file '.*source\.d\.ts'/)
   assert.equal(p.read('source.d.ts'), 'export declare const k: boolean;')
-  assert.ok(!existsSync(join(p.cwd,'source.js')))
+})
+
+// The errors and the written files are those of tsc, which exits with 1 when it
+// has skipped a file. The inputs stay as they are.
+function sameOutputErrors(p, args, pattern) {
+  const files = () => Object.fromEntries(readdirSync(p.cwd, {recursive:true}).sort()
+    .filter(name => statSync(join(p.cwd,name)).isFile()).map(name => [name, p.read(name)]))
+  const before = files()
+  const written = () => {
+    const all = files()
+    for (const [name, text] of Object.entries(before)) {
+      assert.equal(all[name], text, name)
+      delete all[name]
+    }
+    for (const name of Object.keys(all)) rmSync(join(p.cwd,name))
+    return Object.keys(all).filter(name => !name.endsWith('.tsbuildinfo'))
+  }
+  const actual = p.run(tsb, ['-p','.', ...args], 2).stderr
+  const actualFiles = written()
+  const r = spawnSync(tsc, ['-p','.', '--pretty','false', ...args], { cwd: p.cwd, timeout: 20000, encoding: 'utf8' })
+  assert.ifError(r.error)
+  assert.equal(actual, r.stdout)
+  assert.match(actual, pattern)
+  assert.deepEqual(actualFiles, written())
+}
+
+test('an output that would replace an input or another output is an error, and the others are written', t => {
+  const check = (compilerOptions, files, pattern, args = [], inputs) => {
+    const p = project(t, {...files, 'tsconfig.json': {compilerOptions:{lib:['es5'], types:[], ...compilerOptions}, ...(inputs && {files:inputs})}})
+    sameOutputErrors(p, args, pattern)
+    p.run(tsb, ['-p','.', '--noEmit', ...args], compilerOptions.baseUrl || files['bad.ts'] ? 2 : 0)
+    return p
+  }
+  const js = {'a.js':'var a = 1;', 'b.ts':'export const b = 2;'}
+  check({allowJs:true}, js, /TS5055: .*a\.js/)
+  check({allowJs:true, declaration:true, sourceMap:true, declarationMap:true}, js, /TS5055/)
+  check({allowJs:true, noEmitOnError:true}, js, /TS5055/)
+  check({allowJs:true, incremental:true}, js, /TS5055/)
+  // Errors in files wait, and those about options come after.
+  check({allowJs:true, baseUrl:'.'}, {...js, 'bad.ts':'export const n: number = "";'}, /^error TS5055.*\n.*TS5102/)
+  check({allowJs:true}, {...js, 'bad.ts':'export const n: number = "";'}, /^error TS5055.*\n$/)
+  const same = Object.fromEntries(['a.ts','a.tsx'].map(name => [name, 'export const n = 1;']))
+  check({jsx:'react', declaration:true, sourceMap:true}, same, /^error TS5056.*a\.d\.ts/, [], ['a.ts','a.tsx'])
+  check({jsx:'react', allowJs:true}, {...same, 'a.js':'export {}', 'a.jsx':'export {}'}, /^error TS5055.*\nerror TS5056.*\n$/, [],
+    ['a.ts','a.tsx','a.js','a.jsx'])
+  check({allowJs:true, resolveJsonModule:true, outDir:'o'}, {...js, 'a.json':'{}', 'o/a.json':'{}', 'o/b.js':'1'}, /TS5055.*\n.*TS5055/, [],
+    ['a.json','o/a.json','o/b.js','b.ts'])
+  // An absolute output directory, while the inputs have relative paths.
+  const p = project(t, {...js, 'tsconfig.json': {compilerOptions:{lib:['es5'], types:[], allowJs:true}, files:['a.js','b.ts']}})
+  sameOutputErrors(p, ['--outDir', realpathSync(p.cwd)], /TS5055: .*a\.js/)
 })
 
 test('package config inheritance, path mappings, virtual roots and explicit ambient types agree with tsgo', t => {
@@ -742,7 +791,7 @@ test('JavaScript checking respects project options and file directives', t => {
   p.write('src/util.js','// @ts-nocheck\n'+source)
   p.run(tsb,['-p','.', '--checkJs'])
   p.write('tsconfig.json',{compilerOptions:{allowJs:true,lib:['es5']},files:['src/util.js']})
-  assert.match(p.run(tsb,['-p','.'],3).stderr,/overwrite an input/)
+  sameOutputErrors(p, [], /TS5055/)
   assert.equal(p.read('src/util.js'),'// @ts-nocheck\n'+source)
 })
 
