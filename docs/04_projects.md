@@ -12,6 +12,7 @@ cache build metadata between runs:
 {
   "compilerOptions": {
     "incremental": true,
+    "rootDir": "src",
     "outDir": "dist"
   }
 }
