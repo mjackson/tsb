@@ -39,6 +39,26 @@ export function emitRegressions(prior, pending, record) {
     .filter(([, old, code]) => code !== old && old !== 'S' && !progress.includes(old + code))
 }
 
+// Why the CLI declined a project, if it did: it exits 3 for syntax it does not
+// support, or 1 with a message for options or inputs it does not accept.
+export function incompleteReason({ code, stderr }) {
+  if (code === 3 || (code === 1 && stderr.startsWith('tsb: '))) return stderr.trim() || 'no message'
+}
+
+// Count a reason under its first line, without the names and positions in it.
+export function countReason(reasons, text, path) {
+  const key = text.trim().split('\n')[0].replace(/'[^']*'/g, name => /[/.]/.test(name) ? "'...'" : name).replace(/\bat \d+/g, 'at N')
+  const reason = reasons[key] ??= { count: 0, example: path }
+  reason.count++
+}
+
+export function printReasons(title, reasons) {
+  const sorted = Object.entries(reasons).sort((a, b) => b[1].count - a[1].count)
+  if (!sorted.length) return
+  console.log('\n' + title + ':')
+  for (const [reason, { count, example }] of sorted) console.log(`  ${String(count).padStart(5)}  ${reason}  (${example})`)
+}
+
 function cases(...dirs) {
   const root = 'tsc/testdata/tests/cases/'
   return git('ls-tree', '-r', '--name-only', revision, ...dirs.map(dir => root + dir))
@@ -73,6 +93,7 @@ export function buildReference(name) {
   const adapters = [name + '.go']
   if (['parser','binder','corpus'].includes(name)) adapters.push('traces.go')
   for (const source of adapters) copyFileSync(join('tests',source), join(cwd,source))
+  if (name === 'corpus') copyFileSync('tests/projects.go', join(cwd,'internal/testrunner/projects.go'))
   execFileSync('go', ['build', '-o', binary, ...adapters], { cwd, stdio: 'inherit' })
   return binary
 }

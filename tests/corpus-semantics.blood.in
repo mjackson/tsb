@@ -2,51 +2,99 @@ namespace tsb
 
 // Check a batch of virtual projects in one process, sharing preloaded standard
 // libraries across the batch so thousands of fixtures run in seconds. Each
-// project gets its own in-memory file system and is loaded from it the way
-// `tsb -p` loads a project from disk.
-priv fn check_batch_entry(entry: Vec<Vec<str>>, lib_dir: str, shared: Map<str,SharedLibEntry>) -> str
-    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
-    if entry.len() < 2 || entry[0].len() != 1 { return "{\"status\":1,\"error\":\"invalid entry\"}" }
-    let config = ProjectConfig { directory: "/", library_dir: lib_dir.clone() }
-    apply_config(mut config, entry[0][0], "/") ?? { return "{\"status\":1,\"error\":\"config parse failed\"}" }
-    if !config.error.is_empty() {
-        return "{\"status\":1,\"error\":${std.json.encode(config.error)}}"
+// project gets its own in-memory file system and is read, validated and loaded
+// from it by the functions `tsb -p` uses.
+@derive(std.Json)
+priv struct Project {
+    config: str
+    files: Map<str,str>
+    links: Map<str,str>
+}
+
+priv fn refusal(message: str) -> str {
+    "{\"status\":3,\"incomplete\":${std.json.encode(message.trim())}}"
+}
+
+// The CLI checks without recording types, which also lets it skip unused
+// declarations in packages. Report those diagnostics, in the trace's format.
+priv fn cli_diagnostics(checked: Checked, traced: Checked) -> str {
+    let syntax: Set<str> = Set.new()
+    for line in traced.trace.split("\n") {
+        if line.starts_with("syntax ") { syntax.insert(line["syntax ".len()..line.len()].clone()) }
+    }
+    let out = ""
+    for d in checked.diagnostics {
+        let line = "${d.code} ${d.span.start} ${d.span.end}"
+        let phase = if syntax.contains(line) { "syntax" } else { "error" }
+        out.push("$phase $line\n")
+    }
+    move out
+}
+
+priv fn traced_types(traced: Checked) -> str {
+    let out = ""
+    for line in traced.trace.split("\n") {
+        if line.is_empty() || line.starts_with("syntax ") || line.starts_with("error ") { continue }
+        out.push("$line\n")
+    }
+    move out
+}
+
+priv fn load_project(project: Project, lib_dir: str, shared: Map<str,SharedLibEntry>, mut config: ProjectConfig, mut program: Program) -> str
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Stdio.CaptureControl, std.tasks.Tasks } fails { std.sys.IoError } {
+    let args: Vec<str> = ["-p", project.config.clone()]
+    config = parse_project_args(args)?
+    let watch = WatchState {}
+    let redirects: Map<str,Vec<(str,str)>> = Map.new()
+    let (roots, early) = prepare_project_roots(mut config, .None, redirects, mut watch)?
+    if early is .Some(code) {
+        return if code == 0 { "nothing to compile" } else { std.sys.Stdio.Capture.stderr_text() ?? "" }
     }
     if !config.no_lib && !config.explicit_libs { config.libs.push(default_lib(config.target)) }
-    if !config.explicit_resolution {
-        if config.module_kind == "nodenext" { config.resolution = "nodenext" }
-        else if is_node_module_kind(config.module_kind) { config.resolution = "node16" }
-    }
-    populate_lookup_options(mut config)
-    let roots: Vec<str> = []
-    for i in 1..entry.len() {
-        let item = entry[i]
-        if item.len() != 3 { return "{\"status\":1,\"error\":\"invalid file item\"}" }
-        std.sys.Fs.make_dir_all(std.path.parent(item[0]) ?? "/")?
-        std.sys.write_text(item[0], item[1])?
-        if item[2] == "1" { roots.push(item[0].clone()) }
-    }
-    let program = new_program(config.lookup.clone())
+    program = new_program(config.lookup.clone())
     let types_error = explicit_type_packages(mut program, config)?
-    if !types_error.is_empty() { return "{\"status\":3,\"incomplete\":${std.json.encode(types_error)}}" }
-    let status = load_program(mut program, roots.view_of(), lib_dir, config.libs, !config.no_lib, config.no_lib, "", shared, false)?
-    if status != 0 { return "{\"status\":3,\"incomplete\":\"load failed with status $status\"}" }
-    let options = config_options(config)
-    let results = check_program(mut program, options, true)
-    let out = "{\"status\":0,\"files\":{"
-    let first = true
-    for path in roots {
-        let id = program.paths.lookup(path) ?? { return "{\"status\":1,\"error\":\"root not loaded\"}" }
-        let r = results[id]
-        if r.unsupported is .Some(at) {
-            return "{\"status\":3,\"incomplete\":\"unsupported at $at\"}"
-        }
-        if !first { out.push(",") }
-        first = false
-        out.push("${std.json.encode(path)}:${std.json.encode(r.trace)}")
+    if !types_error.is_empty() { return "tsb: $types_error" }
+    let anchor = if config.lib_replacement { project_path(config.directory, "tsconfig.json") } else { "" }
+    let status = load_program(mut program, roots.view_of(), lib_dir, config.libs, !config.no_lib, config.no_lib, anchor, shared, false)?
+    if status != 0 { return "load status $status: ${std.sys.Stdio.Capture.stderr_text() ?? ""}" }
+    ""
+}
+
+priv fn check_project(project: Project, lib_dir: str, shared: Map<str,SharedLibEntry>) -> str
+    needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    for path in project.files.keys_view() {
+        std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+        std.sys.write_text(path, project.files.lookup(path) ?? "")?
     }
-    out.push("}}")
-    move out
+    for link in project.links.keys_view() {
+        std.sys.Fs.make_dir_all(std.path.parent(link) ?? "/")?
+        std.sys.Fs.symlink(project.links.lookup(link) ?? "", link)?
+    }
+    let config = ProjectConfig {}
+    let program = new_program(ResolutionOptions {})
+    provide { std.sys.Stdio.Capture } {
+        let refused = load_project(project, lib_dir, shared, mut config, mut program)?
+        if !refused.is_empty() { return refusal(refused) }
+        let options = config_options(config)
+        // As in run_project_checks.
+        if program.libraries > 0 && !config.no_lib { options.no_lib = false }
+        let checked = check_program(mut program, options, false)
+        let traced = check_program(mut program, options, true)
+        let out = "{\"status\":0,\"files\":{"
+        let first = true
+        for i in 0..program.files.len() {
+            let file = program.files[i]
+            if file.library || file.path.starts_with("/.lib/") { continue }
+            if checked[i].unsupported is .Some(at) { return refusal("unsupported syntax at $at in '${file.path}'") }
+            if !first { out.push(",") }
+            first = false
+            let trace = cli_diagnostics(checked[i], traced[i])
+            trace.push(traced_types(traced[i]))
+            out.push("${std.json.encode(file.path)}:${std.json.encode(trace)}")
+        }
+        out.push("}}")
+        return move out
+    }
 }
 
 // Projects cannot read the disk, so every library has to be in the cache.
@@ -64,13 +112,13 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std
     let args = std.os.args()
     if args.len() != 2 { return 1 }
     let data = std.sys.Fs.read_text(args[0]) ?? { return 1 }
-    let batch: Vec<Vec<Vec<str>>> = std.json.decode(data) ?? { return 1 }
+    let batch: Vec<Project> = std.json.decode(data) ?? { return 1 }
     let lib_dir = args[1]
     provide { std.tasks.PoolTasks } {
         let shared = preload_library_cache(lib_dir, library_names(lib_dir)?, true)
-        for entry in batch {
+        for project in batch {
             provide { std.sys.MemFs } {
-                let line = check_batch_entry(entry, lib_dir, shared)?
+                let line = check_project(project, lib_dir, shared)?
                 std.sys.Stdio.write_out("$line\n")?
             }
         }

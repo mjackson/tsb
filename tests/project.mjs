@@ -3087,3 +3087,33 @@ test('a namespace exports the class that its decorators return', t => {
       console.log(made.name, new made().extra, made.s, O.inside, O.Plain.s, P.Q.D.name);`
   }, { experimentalDecorators: true, useDefineForClassFields: false })
 })
+
+// The corpus runners name every file by its absolute path, so only this sees
+// what differs when the CLI is given a relative one.
+const agreesFromBothPaths = (specifier, importer) => t => {
+  const p = project(t, {
+    'tsconfig.json': { compilerOptions: { module: 'esnext', moduleResolution: 'bundler', noEmit: true, types: [] },
+      files: [importer] },
+    [importer]: `import { value } from ${JSON.stringify(specifier)}; export const text: string = value;`,
+    'index.ts': 'export const value = 1;',
+    'nested/index.ts': 'export const value = 1;'
+  })
+  const codes = (binary, path) => {
+    const r = p.run(binary, ['-p', path, '--pretty', 'false'], 2)
+    return (r.stdout + r.stderr).match(/\(\d+,\d+\): error TS\d+/g)
+  }
+  const expected = codes(tsc, '.')
+  assert.deepEqual(codes(tsb, p.cwd), expected)
+  assert.deepEqual(codes(tsb, '.'), expected)
+}
+for (const [specifier, importer, todo] of [
+  ['./index', 'main.ts'],
+  ['./nested', 'main.ts'],
+  ['.', 'nested/main.ts'],
+  ['.', 'main.ts', 'the project directory itself is not found from a relative path'],
+  ['./', 'main.ts', 'as above'],
+  ['..', 'nested/main.ts', 'as above'],
+]) {
+  test(`${importer} importing ${specifier} is checked alike from a relative and an absolute project path`, { todo },
+    agreesFromBothPaths(specifier, importer))
+}
