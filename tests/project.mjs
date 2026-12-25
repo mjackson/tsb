@@ -3403,3 +3403,22 @@ export const Late = class {}; export type Late = string
     assert.equal(outputs[1], outputs[0], target)
   }
 })
+
+test('an unnamed default class keeps what is moved out of its body', t => {
+  const d = 'const d = (n: string): any => (c: any, key?: any) => { console.log(n, typeof c, String(key)); return key ? undefined : class Swapped extends c {} };\n'
+  const cases = {
+    decorated: `${d}@d("x") @d("y") export default class { @d("m") m() {} static s = 1 }`,
+    inside: `${d}export default @d("x") class { constructor(public a = 1) {} }`,
+    members: `${d}export default class { @d("p") p() {} @d("s") static s() {} }`,
+    statics: 'export default class { static a = 1; static { console.log("block", this.a) } }',
+    privates: 'export default abstract class { static #p = 2; static read() { return this.#p } }',
+    follows: 'export default class { static a = 1 }\n(function () { console.log("own") })()',
+    taken: 'const default_1 = "mine";\nexport default class { static a = default_1 }',
+    usingDecorated: `${d}using r = { [Symbol.dispose]() { console.log("disposed") } };\n@d("x") export default class { m() {} }`,
+    usingStatics: 'using r = { [Symbol.dispose]() { console.log("disposed") } };\nexport default class { static a = 1; static { console.log("block", this.a) } }'
+  }
+  cases.check = Object.keys(cases).map(name =>
+    `import * as ${name} from "./${name}.js"; { const C: any = ${name}.default; console.log("${name}", C.a, C.read?.(), Object.keys(C)) }`).join('\n')
+  const p = project(t, {})
+  assertSameRun(p, cases, { experimentalDecorators: true, esModuleInterop: true, lib: ['esnext', 'dom'] })
+})
