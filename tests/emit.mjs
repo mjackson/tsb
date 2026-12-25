@@ -489,6 +489,20 @@ class Fields { static
   get
   second() { return 2 } }
 log.push(Fields.first, Fields.second)
+const noop = () => {}
+[1, 2].forEach(value => log.push(value))
+class Computed { p = () => {}
+  ['q'] = 1 }
+log.push(new Computed().q)
+function redeclared() { try { throw 0 } catch (err) { var a = 1 } function a() {} return typeof a }
+function redeclaredBlock() { { let q = 5; { var a = 7 } } function a() {} return typeof a }
+log.push(redeclared(), redeclaredBlock())
+function compare(left, right, last) { return [left < right > (last), left < right >
+  last] }
+log.push(compare(1, 2, 0))
+function* pattern() { yield
+  /b/g.test('b') }
+log.push([...pattern()].length)
 console.log(JSON.stringify(log))`,
       },
       entry: 'main.js',
