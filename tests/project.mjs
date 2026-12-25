@@ -2276,7 +2276,7 @@ test('Milestone 7: declaration maps, CJS JS declarations, JSDoc @implements/@thi
       },
       files: ['a.ts', 'b.ts']
     },
-    'a.ts': 'export interface Secret { token: string; } export function make(): Secret { return { token: "x" }; }\n',
+    'a.ts': 'interface Secret { token: string; } export function make(): Secret { return { token: "x" }; }\n',
     'b.ts': 'import { make } from "./a"; export class Holder { prop = make(); }\n'
   })
   assert.match(leak.run(tsb, ['-p', '.'], 2).stderr, /TS4029/)
