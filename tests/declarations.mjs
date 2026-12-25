@@ -6,7 +6,7 @@ import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { availableParallelism, tmpdir } from 'node:os'
 import { dirname, join, relative, resolve } from 'node:path'
-import { buildReference, git, revision } from './upstream.mjs'
+import { buildReference, emitRegressions, git, revision, writeLedger } from './upstream.mjs'
 import { bounds, sources } from './virtual.mjs'
 
 const tsbBin = resolve('tsb')
@@ -353,18 +353,13 @@ export { wrong };
   assert.equal(totals.crashes, 0, 'Compiler crashes detected during declaration emit')
 
   if (!prior && !record) throw Error('Missing declarations manifest ' + manifest + ' (run with --record)')
-  if (prior && !record) {
+  if (prior) {
     assert.equal(prior.revision, revision)
     assert.equal(prior.digest, digest)
-    const regressions = []
-    for (const [path, code] of Object.entries(pending)) {
-      const old = prior.pending[path] ?? '.'
-      if (code === old || code === '.' || old === 'S' || (old === 'I' && code === 'D')) continue
-      regressions.push([path, old, code])
-    }
+    const regressions = emitRegressions(prior.pending, pending, record)
     assert.deepEqual(regressions, [], 'Declaration emit regressions: ' + JSON.stringify(regressions.slice(0, 15)))
   }
-  if (record) writeFileSync(manifest, JSON.stringify({ revision, digest, pending }, null, 2) + '\n')
+  if (record) writeLedger(manifest, digest, pending)
 } finally {
   rmSync(work, { recursive: true, force: true })
 }
