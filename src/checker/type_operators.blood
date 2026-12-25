@@ -556,23 +556,92 @@ priv fn conditional_annotation(mut c: Checker, n: Node) -> u64 {
     conditional_result(mut c, move t, move generics, distribute)
 }
 
-priv fn match_conditional(mut c: Checker, test_id: u64, pattern: u64, generics: Vec<u64>, depth: u64) -> Option<Map<u64,u64>> {
+priv enum ConditionalMatch {
+    Yes(Map<u64,u64>)
+    No
+    // The answer depends on a type parameter, so the conditional stays unresolved.
+    Unknown
+}
+
+priv fn match_conditional(mut c: Checker, tested: u64, pattern: u64, generics: Vec<u64>, depth: u64) -> ConditionalMatch {
     let env: Map<u64,u64> = Map.new()
+    let test_id = tested
     if !generics.is_empty() {
+        let shape = identity_type(c, pattern)
+        if type_at(c, shape).form == .Function && extra_of(c, shape).generics.is_empty() {
+            // Overloads infer from the last signature, as in inferFromSignatures.
+            let choices = record_call_sigs(c, test_id, type_at(c, shape).construct)
+            if !choices.is_empty() { test_id = base_signature(mut c, choices[choices.len() - 1]) }
+        }
         infer_template(mut c, pattern, test_id, generics, mut env)
         infer_rest_tuple(mut c, pattern, test_id, generics, mut env)
         infer_arguments_demand(mut c, pattern, test_id, generics.clone(), mut env, false)
         for g in generics {
             let bound = type_at(c, g).base
             if env.lookup(g) is .Some(v) {
-                if bound != BAD && !accepts_demand(mut c, bound, v) { return .None }
+                if bound != BAD && !accepts_demand(mut c, bound, v) {
+                    if conditional_deferred(c, v, []) { return .Unknown }
+                    // The constraint stands in for an inference that breaks it, as in getInferredType.
+                    env.insert(g, bound)
+                }
             } else { env.insert(g, UNKNOWN) }
         }
     }
     let test_type = if generics.is_empty() { pattern } else { substitute(mut c, pattern, env, depth + 1) }
     if c.libraries_ready { request_for_relation(mut c, test_type, test_id) }
     materialize_for_relation(mut c, test_type, test_id)
-    if accepts_demand(mut c, test_type, test_id) { .Some(move env) } else { .None }
+    if accepts_demand(mut c, test_type, test_id) || (test_id != tested && accepts_demand(mut c, test_type, tested)) { .Yes(move env) } else { .No }
+}
+
+// An `infer` type that collects rest parameters or rest elements is a list.
+priv fn bound_rest_infer(mut c: Checker, n: Node, ty: u64) {
+    if n.kind == .ParenthesizedType && !n.children.is_empty() { return bound_rest_infer(mut c, n.children[0], ty) }
+    if n.kind != .InferType || type_at(c, ty).form != .Parameter || type_at(c, ty).base != BAD { return }
+    let list = array_of(mut c, UNKNOWN)
+    with_type_mut(mut c, ty) { mut _t => _t.base = list }
+}
+
+// What `any` gives an `infer` type: `any` where the type stands alone or in a union or
+// intersection, `never` in a template without fixed text, and otherwise nothing.
+priv fn inferred_from_any(c: Checker, pattern: u64, generic: u64) -> u64 {
+    let id = identity_type(c, pattern)
+    if id == generic { return ANY }
+    let t = type_at(c, id)
+    if t.form == .Template {
+        if !t.parts.contains(generic) { return BAD }
+        return for i in 0..t.parts.len() {
+            if i % 2 == 0 && type_at(c, t.parts[i]).name != "\"\"" { break BAD }
+        } else { NEVER }
+    }
+    let found = BAD
+    if t.form is .Union | .Intersection {
+        for part in t.parts {
+            let next = inferred_from_any(c, part, generic)
+            if next == ANY { return ANY }
+            if next != BAD { found = next }
+        }
+    }
+    found
+}
+
+// `any` may or may not match, so both branches apply unless the pattern accepts everything.
+// An `infer` type without an inference is left at its constraint.
+priv fn conditional_for_any(mut c: Checker, tested: u64, matched: u64, other: u64, generics: Vec<u64>,
+    args: Map<u64,u64>, mut memo: Map<u64,u64>, depth: u64) -> u64 {
+    let pattern = identity_type(c, tested)
+    let env = args.clone()
+    let always = pattern == ANY || pattern == UNKNOWN
+    for g in generics {
+        let bound = type_at(c, g).base
+        let inferred = inferred_from_any(c, pattern, g)
+        if inferred == ANY { always = true }
+        env.insert(g, if inferred != BAD { inferred } else if bound != BAD { instantiate(mut c, bound, args, mut memo, depth) } else { UNKNOWN })
+    }
+    let env_memo: Map<u64,u64> = Map.new()
+    let yes = instantiate(mut c, matched, env, mut env_memo, depth)
+    if always { return yes }
+    let no = instantiate(mut c, other, args, mut memo, depth)
+    union_of(mut c, [yes, no])
 }
 
 priv fn conditional_result(mut c: Checker, move t: Type, move generics: Vec<u64>, distribute: u64, depth: u64 = 0) -> u64 {
@@ -583,12 +652,15 @@ priv fn conditional_result(mut c: Checker, move t: Type, move generics: Vec<u64>
         }
         return add_type(mut c, move t)
     }
-    if test_id == ANY { return union_of(mut c, [t.parts[2], t.parts[3]]) }
-    if match_conditional(mut c, test_id, t.parts[1], generics, depth) is .Some(env) {
-        if env.is_empty() { return t.parts[2] }
-        return substitute(mut c, t.parts[2], env, depth + 1)
+    if test_id == ANY {
+        let memo: Map<u64,u64> = Map.new()
+        return conditional_for_any(mut c, t.parts[1], t.parts[2], t.parts[3], generics, Map.new(), mut memo, depth)
     }
-    t.parts[3]
+    match match_conditional(mut c, test_id, t.parts[1], generics, depth) {
+        .Yes(env) => if env.is_empty() { t.parts[2] } else { substitute(mut c, t.parts[2], env, depth + 1) }
+        .No => t.parts[3]
+        .Unknown => add_type_extra(mut c, move t, TypeExtra { generics: move generics, distribute })
+    }
 }
 
 // Check if `branch` is a tail-recursive call to a conditional type alias,
@@ -685,21 +757,28 @@ priv fn eval_conditional_tail(mut c: Checker, first_id: u64, first_origin: u64, 
             res = build_deferred_conditional(mut c, cur_id, p0, p1, p2, p3)
             break
         }
+        let generics = if no_generics { Vec.new<u64>() } else { extra_of(c, cur_id).generics.clone() }
         if test_id == ANY {
-            let p2 = instantiate(mut c, raw2, cur_args, mut cur_memo, 1)
-            let p3 = instantiate(mut c, raw3, cur_args, mut cur_memo, 1)
-            res = union_of(mut c, [p2, p3])
+            res = conditional_for_any(mut c, p1, raw2, raw3, generics, cur_args, mut cur_memo, 1)
             break
         }
-        let generics = if no_generics { Vec.new<u64>() } else { extra_of(c, cur_id).generics.clone() }
         let branch = raw3
-        if match_conditional(mut c, test_id, p1, generics, 0) is .Some(env) {
-            branch = raw2
-            if !env.is_empty() {
-                for k in env.keys_view() {
-                    if env.lookup(k) is .Some(v) { cur_args.insert(k, v) }
+        match match_conditional(mut c, test_id, p1, generics, 0) {
+            .Yes(env) => {
+                branch = raw2
+                if !env.is_empty() {
+                    for k in env.keys_view() {
+                        if env.lookup(k) is .Some(v) { cur_args.insert(k, v) }
+                    }
+                    cur_memo = Map.new()
                 }
-                cur_memo = Map.new()
+            }
+            .No => {}
+            .Unknown => {
+                let p2 = instantiate(mut c, raw2, cur_args, mut cur_memo, 1)
+                let p3 = instantiate(mut c, raw3, cur_args, mut cur_memo, 1)
+                res = build_deferred_conditional(mut c, cur_id, p0, p1, p2, p3)
+                break
             }
         }
         if tail_conditional_step(mut c, branch, cur_args, mut cur_memo, 0) is .Some((next_id, origin, new_args, orig_generics)) {
@@ -752,13 +831,15 @@ priv fn instantiate_conditional_id(mut c: Checker, id: u64, args: Map<u64,u64>, 
         let p3 = instantiate(mut c, raw3, args, mut memo, depth + 1)
         return build_deferred_conditional(mut c, id, p0, p1, p2, p3)
     }
-    if test_id == ANY {
+    let generics = if no_generics { Vec.new<u64>() } else { extra_of(c, id).generics.clone() }
+    if test_id == ANY { return conditional_for_any(mut c, p1, raw2, raw3, generics, args, mut memo, depth + 1) }
+    let outcome = match_conditional(mut c, test_id, p1, generics, depth)
+    if outcome is .Unknown {
         let p2 = instantiate(mut c, raw2, args, mut memo, depth + 1)
         let p3 = instantiate(mut c, raw3, args, mut memo, depth + 1)
-        return union_of(mut c, [p2, p3])
+        return build_deferred_conditional(mut c, id, p0, p1, p2, p3)
     }
-    let generics = if no_generics { Vec.new<u64>() } else { extra_of(c, id).generics.clone() }
-    if match_conditional(mut c, test_id, p1, generics, depth) is .Some(env) {
+    if outcome is .Yes(env) {
         if env.is_empty() {
             if tail_conditional_step(mut c, raw2, args, mut memo, depth) is .Some((next_id, origin, new_args, orig_generics)) {
                 return eval_conditional_tail(mut c, next_id, origin, new_args, orig_generics)
@@ -919,6 +1000,8 @@ priv fn utility_type(mut c: Checker, name: str, source: u64) -> u64 {
     // keyof unknown is never. A homomorphic utility has no properties
     // in that case but still accepts non-nullish values.
     if ty == UNKNOWN { return add_type(mut c,Type { form: .Record, name: move display }) }
+    // A mapped type over a primitive or `object` is that type.
+    if ty > ANY && type_at(c, ty).form is .Intrinsic | .Literal | .Template | .Enum { return ty }
     materialize_shells_in(mut c, ty)
     let result = if type_at(c, ty).form == .Intersection {
         Type { form: .Record, name: move display, fields: record_fields(c, ty) }
