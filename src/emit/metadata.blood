@@ -1,0 +1,220 @@
+namespace tsb
+
+// What decorator metadata needs to know about types, by the start of each type
+// reference: an empty text for a class, or the text that replaces the name.
+priv struct MetadataFacts {
+    names: Map<u64,str> = Map.new()
+    strict_nulls: bool = true
+    native_bigint: bool = false
+}
+
+// The types that `emitDecoratorMetadata` writes for a class member. Types with
+// parts are written as the type that all of their parts share.
+priv fn metadata_annotations(cls: Node) -> Vec<view Node> {
+    let out: Vec<view Node> = []
+    for i in 0..cls.children.len() {
+        let part: view Node = cls.children[i]
+        if !(part.kind is .PropertyDeclaration | .MethodDeclaration | .Constructor) { continue }
+        let decorated = if part.kind == .Constructor { has_child(cls, .Decorator) } else { has_child(part, .Decorator) }
+        if !decorated { continue }
+        if node_type_annotation(part) is .Some(own) { out.push(move own) }
+        for j in 0..part.children.len() {
+            let p: view Node = part.children[j]
+            if p.kind == .Parameter && parameter_metadata_type(p) is .Some(own) { out.push(move own) }
+        }
+    }
+    move out
+}
+
+// A rest parameter is described by the type of its elements.
+priv fn parameter_metadata_type(p: Node) -> Option<view Node> {
+    let t = node_type_annotation(p) ?? { return .None }
+    if !has_child(p, .DotDotDotToken) { return .Some(t) }
+    let index: u64 = if t.kind == .TypeReference { 1 } else { 0 }
+    if !(t.kind is .ArrayType | .TypeReference) || index >= t.children.len() { return .None }
+    let element: view Node = t.children[index]
+    .Some(element)
+}
+
+// Record what each type name in decorator metadata stands for at runtime.
+// Only the checker can tell a class from an interface or a type parameter.
+priv fn collect_metadata_facts(mut out: MetadataFacts, mut c: Checker, root: Node) {
+    out.strict_nulls = c.options.strict_nulls
+    out.native_bigint = c.options.target_year >= 2020
+    let pending: Vec<view Node> = []
+    let types: Vec<view Node> = []
+    let first: view Node = root
+    pending.push(first)
+    while !pending.is_empty() {
+        let n = pending.pop() ?? { break }
+        if n.kind is .ClassDeclaration | .ClassExpression {
+            for t in move metadata_annotations(n) { types.push(move t) }
+        }
+        for i in 0..n.children.len() {
+            let child: view Node = n.children[i]
+            if !annotation_node(child.kind) { pending.push(child) }
+        }
+    }
+    while !types.is_empty() {
+        let t = types.pop() ?? { break }
+        if t.kind == .TypeReference && !t.children.is_empty() {
+            if type_name_metadata(mut c, t.children[0]) is .Some(js) {
+                let imported = js.is_empty() && type_only_name(c, root, t.children[0])
+                out.names.insert(t.start, if imported { "Function" } else { move js })
+            }
+        } else if t.kind is .ParenthesizedType | .UnionType | .IntersectionType | .ConditionalType | .TypeOperator {
+            for i in 0..t.children.len() {
+                let child: view Node = t.children[i]
+                types.push(child)
+            }
+        }
+    }
+}
+
+// The runtime value of a type name: empty for a class, which keeps its name,
+// and none when the name does not resolve.
+priv fn type_name_metadata(mut c: Checker, name: Node) -> Option<str> {
+    let symbol = namespace_symbol(c, name)
+    if symbol == 0 {
+        if name.kind != .QualifiedName { return .None }
+        let owner = lookup_type(c, namespace_symbol(c, name.children[0])) ?? { return .None }
+        let member = field_of(c, owner, spelling(c.text, name.children[1])) ?? { return .None }
+        return if type_at(c, owner).form == .Enum { declared_type_metadata(mut c, member.ty) } else { .None }
+    }
+    ensure_library_type(mut c, symbol)
+    let ty = lookup_type(c, symbol) ?? { return .None }
+    if type_at(c, ty).form != .Enum {
+        let constructors: Vec<u64> = []
+        let value = value_at(c, symbol) ?? BAD
+        collect_construct_signatures(mut c, value, mut constructors)
+        if type_at(c, value).form == .ClassValue || !constructors.is_empty() {
+            return .Some("")
+        }
+    }
+    declared_type_metadata(mut c, ty)
+}
+
+// Whether `import type` brought in the first part of a name.
+priv fn type_only_name(c: Checker, root: Node, name: Node) -> bool {
+    let first: view Node = name
+    while first.kind == .QualifiedName { first = first.children[0] }
+    let type_only = c.imports.lookup(first.start) ?? { return false }
+    let local = spelling(c.text, first)
+    type_only || root.children.any { statement =>
+        statement.kind == .ImportDeclaration && statement.children.any { clause =>
+            clause.kind == .ImportClause && clause.operator == .Type && clause.children.any { binding =>
+                binding.kind == .NamespaceImport && !binding.children.is_empty() && spelling(c.text, binding.children[0]) == local
+            }
+        }
+    }
+}
+
+priv fn declared_type_metadata(mut c: Checker, ty: u64) -> Option<str> {
+    if ty == c.array_interface || ty == c.readonly_array_interface { return .Some("Array") }
+    let id = underlying(c, ty)
+    if id == BAD { return .None }
+    if id == ANY || id == UNKNOWN { return .Some("Object") }
+    if nullable(id) || id == NEVER || accepts_demand(mut c, VOID, id) { return .Some("void 0") }
+    for (target, js) in [(BOOLEAN, "Boolean"), (NUMBER, "Number"), (BIGINT, "BigInt"), (STRING, "String"), (SYMBOL, "Symbol")] {
+        if accepts_demand(mut c, target, id) { return .Some(js.clone()) }
+    }
+    if type_at(c, id).form is .Tuple | .Array { return .Some("Array") }
+    load_all_members(mut c, id)
+    if callable_signature_of(mut c, id) != BAD || !record_call_sigs(c, id, false).is_empty() { return .Some("Function") }
+    .Some("Object")
+}
+
+// The constructor that decorator metadata records for a type. The names it
+// contains are runtime uses, although they come from a type.
+priv fn metadata_type_expr(mut plan: Transform, source: str, t: Node) -> str {
+    let roots: Vec<u64> = []
+    let js = serialize_type(plan, source, t, false, mut roots)
+    if js != "Object" && js != "void 0" {
+        for root in roots { plan.moved_refs.insert(root) }
+    }
+    move js
+}
+
+priv fn serialize_type(plan: Transform, source: str, t: Node, branch: bool, mut roots: Vec<u64>) -> str {
+    match t.kind {
+        .StringKeyword | .TemplateLiteralType => "String",
+        .NumberKeyword => "Number",
+        .BooleanKeyword => "Boolean",
+        .SymbolKeyword => "Symbol",
+        .BigIntKeyword => bigint_metadata(plan),
+        .VoidKeyword | .UndefinedKeyword | .NeverKeyword | .NullKeyword => "void 0",
+        .ArrayType | .TupleType => "Array",
+        .FunctionType | .ConstructorType => "Function",
+        .TypePredicate => if has_child(t, .AssertsKeyword) { "void 0" } else { "Boolean" },
+        .LiteralType if !t.children.is_empty() => literal_metadata(plan, t.children[0]),
+        .TypeReference if !t.children.is_empty() => reference_metadata(plan, source, t, branch, mut roots),
+        .UnionType | .IntersectionType => shared_metadata(plan, source, t.children, t.kind == .IntersectionType, branch, mut roots),
+        .ConditionalType if t.children.len() == 4 => shared_metadata(plan, source, t.children[2..4], false, true, mut roots),
+        .TypeOperator if t.operator == .Readonly && !t.children.is_empty() => serialize_type(plan, source, t.children[0], branch, mut roots),
+        .ParenthesizedType if !t.children.is_empty() => serialize_type(plan, source, t.children[0], branch, mut roots),
+        _ => "Object",
+    }
+}
+
+priv fn bigint_metadata(plan: Transform) -> str {
+    if plan.metadata.native_bigint { "BigInt" } else { "typeof BigInt === \"function\" ? BigInt : Object" }
+}
+
+priv fn literal_metadata(plan: Transform, literal: Node) -> str {
+    match literal.kind {
+        .StringLiteral | .NoSubstitutionTemplateLiteral => "String",
+        .NumericLiteral => "Number",
+        .BigIntLiteral => bigint_metadata(plan),
+        .TrueKeyword | .FalseKeyword => "Boolean",
+        .NullKeyword => "void 0",
+        .PrefixUnaryExpression if !literal.children.is_empty() => literal_metadata(plan, literal.children[literal.children.len() - 1]),
+        _ => "Object",
+    }
+}
+
+// A union or intersection is written as the constructor that all of its parts share.
+priv fn shared_metadata(plan: Transform, source: str, parts: [Node], intersection: bool, branch: bool, mut roots: Vec<u64>) -> str {
+    let shared = ""
+    for part in parts {
+        let t: view Node = part
+        while t.kind == .ParenthesizedType && !t.children.is_empty() { t = t.children[0] }
+        if t.kind == .NeverKeyword {
+            if intersection { return "void 0" }
+            continue
+        }
+        if t.kind == .UnknownKeyword && intersection { continue }
+        let null = t.kind is .NullKeyword | .UndefinedKeyword ||
+            (t.kind == .LiteralType && !t.children.is_empty() && t.children[0].kind == .NullKeyword)
+        if null && !plan.metadata.strict_nulls { continue }
+        let js = serialize_type(plan, source, t, branch, mut roots)
+        if js == "Object" || (!shared.is_empty() && js != shared) { return "Object" }
+        shared = move js
+    }
+    if shared.is_empty() { "void 0" } else { move shared }
+}
+
+// A class is written as its name. A name that does not resolve may still exist
+// at runtime, so it is tested first.
+priv fn reference_metadata(plan: Transform, source: str, t: Node, branch: bool, mut roots: Vec<u64>) -> str {
+    let known = plan.metadata.names.lookup(t.start)
+    if known is .Some(js) && !js.is_empty() { return if js == "BigInt" { bigint_metadata(plan) } else { js.clone() } }
+    if known.is_none() && branch { return "Object" }
+    let names: Vec<view Node> = []
+    let root: view Node = t.children[0]
+    while root.kind == .QualifiedName {
+        let name: view Node = root.children[root.children.len() - 1]
+        names.push(name)
+        root = root.children[0]
+    }
+    roots.push(root.start)
+    let js = plan.replacements.lookup((root.start, root.span.end)) ?? spelling(source, root)
+    let tests = if names.is_empty() { "" } else { "typeof $js !== \"undefined\" && " }
+    let left = names.len()
+    while left > 0 {
+        left -= 1
+        js.push(".${spelling(source, names[left])}")
+        if left > 0 { tests.push("$js && ") }
+    }
+    if known.is_some() { return move js }
+    "${tests}typeof $js === \"function\" ? $js : Object"
+}
