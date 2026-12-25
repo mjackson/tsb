@@ -9,6 +9,7 @@ priv struct LowerCtx {
     jsx: JsxEmit = JsxEmit {}
     downlevel: DownlevelOptions = DownlevelOptions {}
     facts: EmitFacts = EmitFacts {}
+    define: DefineCtx = DefineCtx {}
     used_names: Set<str> = Set.new()
     temp_seq: u64 = 0
     scopes: Vec<TempScope> = []
@@ -37,9 +38,11 @@ priv fn collect_all_identifiers(source: str, root: Node, mut out: Set<str>) {
     }
 }
 
-priv fn new_lower_ctx(source: str, root: Node, jsx: JsxEmit, facts: EmitFacts, downlevel: DownlevelOptions) -> LowerCtx {
+priv fn new_lower_ctx(source: str, root: Node, bindings: Bindings, jsx: JsxEmit, facts: EmitFacts,
+    downlevel: DownlevelOptions, define: Map<str, str> = Map.new()) -> LowerCtx {
     let enabled = has_expr_lowering(downlevel)
-    let ctx = LowerCtx { jsx: jsx.clone(), downlevel, facts: facts.clone(), enabled }
+    let def_ctx = new_define_ctx(root, bindings, define)
+    let ctx = LowerCtx { jsx: jsx.clone(), downlevel, facts: facts.clone(), define: move def_ctx, enabled }
     ctx.scopes.push(TempScope { insert_at: 0 })
     if enabled {
         collect_all_identifiers(source, root, mut ctx.used_names)
@@ -105,8 +108,11 @@ priv fn unwrap_ts_expr(n: Node) -> view Node from { n } {
     }
 }
 
-priv fn is_simple_expr(n: Node) -> bool {
+priv fn is_simple_expr(ctx: LowerCtx, source: str, n: Node) -> bool {
     let u = unwrap_ts_expr(n)
+    if ctx.define.enabled && match_define_node(ctx.define, source, u) is .Some(raw) {
+        return is_define_simple_value(raw)
+    }
     u.kind is .Identifier | .ThisKeyword | .SuperKeyword | .NullKeyword | .TrueKeyword |
         .FalseKeyword | .StringLiteral | .BigIntLiteral | .NoSubstitutionTemplateLiteral
 }
@@ -172,8 +178,8 @@ priv fn lower_target_parts(mut plan: Transform, mut ctx: LowerCtx, source: str, 
     if u.kind == .PropertyAccessExpression && u.children.len() == 2 {
         let obj_node = u.children[0]
         let prop = spelling(source, u.children[1])
-        let obj_js = render_lowered(mut plan, mut ctx, source, obj_node, scope_id, .PropertyAccessExpression, .EndOfFile, true)?
-        if is_simple_expr(obj_node) {
+        let obj_js = render_lowered(mut plan, mut ctx, source, obj_node, scope_id, .PropertyAccessExpression, .EndOfFile, true, true)?
+        if is_simple_expr(ctx, source, obj_node) {
             let acc = "$obj_js.$prop"
             return (acc.clone(), move acc, false)
         }
@@ -183,9 +189,9 @@ priv fn lower_target_parts(mut plan: Transform, mut ctx: LowerCtx, source: str, 
     if u.kind == .ElementAccessExpression && u.children.len() == 2 {
         let obj_node = u.children[0]
         let key_node = u.children[1]
-        let obj_js = render_lowered(mut plan, mut ctx, source, obj_node, scope_id, .ElementAccessExpression, .EndOfFile, true)?
-        let key_js = render_lowered(mut plan, mut ctx, source, key_node, scope_id, .ElementAccessExpression, .EndOfFile, false)?
-        let (obj_first, obj_ref) = if is_simple_expr(obj_node) {
+        let obj_js = render_lowered(mut plan, mut ctx, source, obj_node, scope_id, .ElementAccessExpression, .EndOfFile, true, true)?
+        let key_js = render_lowered(mut plan, mut ctx, source, key_node, scope_id, .ElementAccessExpression, .EndOfFile, false, false)?
+        let (obj_first, obj_ref) = if is_simple_expr(ctx, source, obj_node) {
             (obj_js.clone(), move obj_js)
         } else {
             let tmp = alloc_temp(mut ctx, scope_id)
@@ -199,7 +205,7 @@ priv fn lower_target_parts(mut plan: Transform, mut ctx: LowerCtx, source: str, 
         }
         return ("$obj_first[$key_first]", "$obj_ref[$key_ref]", false)
     }
-    let rendered = render_lowered(mut plan, mut ctx, source, target, scope_id, .BinaryExpression, .EqualsToken, true)?
+    let rendered = render_lowered(mut plan, mut ctx, source, target, scope_id, .BinaryExpression, .EqualsToken, true, true)?
     (rendered.clone(), move rendered, false)
 }
 
@@ -218,7 +224,7 @@ priv fn lower_nullish_coalescing(mut plan: Transform, mut ctx: LowerCtx, source:
     let rhs_node = n.children[op_idx + 1]
     let lhs_js = render_lowered(mut plan, mut ctx, source, lhs_node, scope_id, .BinaryExpression, .ExclamationEqualsEqualsToken, true)?
     let rhs_js = render_lowered(mut plan, mut ctx, source, rhs_node, scope_id, .ConditionalExpression, .ColonToken, false)?
-    let expr = if is_simple_expr(lhs_node) {
+    let expr = if is_simple_expr(ctx, source, lhs_node) {
         "$lhs_js !== null && $lhs_js !== void 0 ? $lhs_js : $rhs_js"
     } else {
         let tmp = alloc_temp(mut ctx, scope_id)
@@ -352,18 +358,24 @@ priv fn merge_sub_jsx(mut plan: Transform, sub: Transform) {
 
 priv fn render_lowered_into(mut plan: Transform, mut ctx: LowerCtx, source: str, root: Node,
     scope_id: u64, root_parent_kind: Syntax, root_parent_op: Syntax, root_is_lhs: bool,
-    mut sub: Transform) fails { Unsupported } {
+    mut sub: Transform, root_in_target: bool = false) fails { Unsupported } {
     let lower_jsx = lowers_jsx(ctx.jsx.mode)
-    let pending: Vec<(view Node, Syntax, Syntax, bool)> = []
+    let pending: Vec<(view Node, Syntax, Syntax, bool, bool)> = []
     let first: view Node = root
-    pending.push((first, root_parent_kind, root_parent_op, root_is_lhs))
+    pending.push((first, root_parent_kind, root_parent_op, root_is_lhs, root_in_target))
     while !pending.is_empty() {
-        let (n, pkind, pop, is_lhs) = pending.pop() ?? { break }
+        let (n, pkind, pop, is_lhs, in_target) = pending.pop() ?? { break }
         if sub.erased_nodes.contains(n.start) { continue }
         if !ctx.facts.values.is_empty() && n.kind is .PropertyAccessExpression | .ElementAccessExpression &&
             ctx.facts.values.lookup((n.start, n.span.end)) is .Some(literal) {
             sub.edits.push(Edit { start: n.start, end: n.span.end, replacement: move literal })
             continue
+        }
+        if ctx.define.enabled {
+            if try_define_node(ctx.define, source, n, in_target, pkind, is_lhs) is .Some(repl) {
+                sub.edits.push(Edit { start: n.start, end: n.span.end, replacement: move repl })
+                continue
+            }
         }
         if ctx.enabled {
             if try_lower_expr_node(mut plan, mut ctx, source, n, scope_id, pkind, pop, is_lhs)? is .Some(repl) {
@@ -382,7 +394,7 @@ priv fn render_lowered_into(mut plan: Transform, mut ctx: LowerCtx, source: str,
             .Skip => continue,
             .PushChild(idx) => {
                 let inner: view Node = n.children[idx]
-                pending.push((inner, pkind, pop, is_lhs))
+                pending.push((inner, pkind, pop, is_lhs, in_target))
                 continue
             },
             .Continue => {},
@@ -424,7 +436,8 @@ priv fn render_lowered_into(mut plan: Transform, mut ctx: LowerCtx, source: str,
                 i += 1
                 continue
             }
-            pending.push((child, n.kind, child_op, i == 0))
+            let child_target = if ctx.define.enabled { define_child_in_target(n, i, child, in_target) } else { false }
+            pending.push((child, n.kind, child_op, i == 0, child_target))
             i += 1
         }
     }
@@ -433,14 +446,19 @@ priv fn render_lowered_into(mut plan: Transform, mut ctx: LowerCtx, source: str,
 
 priv fn render_lowered(mut plan: Transform, mut ctx: LowerCtx, source: str, root: Node,
     scope_id: u64, parent_kind: Syntax = .ParenthesizedExpression, parent_op: Syntax = .EndOfFile,
-    is_lhs: bool = false) -> str fails { Unsupported } {
+    is_lhs: bool = false, in_target: bool = false) -> str fails { Unsupported } {
+    if ctx.define.enabled {
+        if try_define_node(ctx.define, source, root, in_target, parent_kind, is_lhs) is .Some(repl) {
+            return move repl
+        }
+    }
     if ctx.enabled {
         if try_lower_expr_node(mut plan, mut ctx, source, root, scope_id, parent_kind, parent_op, is_lhs)? is .Some(repl) {
             return move repl
         }
     }
     let sub = Transform {}
-    render_lowered_into(mut plan, mut ctx, source, root, scope_id, parent_kind, parent_op, is_lhs, mut sub)?
+    render_lowered_into(mut plan, mut ctx, source, root, scope_id, parent_kind, parent_op, is_lhs, mut sub, in_target)?
     apply_edits_slice(source, root.start, root.span.end, mut sub.edits)
 }
 
