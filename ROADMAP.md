@@ -171,7 +171,7 @@ Items are ordered by user-facing impact and how cleanly each builds on existing
   symlinks, `paths`, and multi-level `extends`, and pure APIs remain unaffected.
 
 ### 8. Source map decoding & remapping
-- [ ] **Goal:** Allow Blood build tools and bundlers to consume, inspect, and
+- [x] **Goal:** Allow Blood build tools and bundlers to consume, inspect, and
   compose Source Map v3 files across multi-stage pipelines (e.g. transpile →
   minify → bundle).
 - **User-facing API:**

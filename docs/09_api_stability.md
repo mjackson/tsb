@@ -62,7 +62,8 @@ pub fn diagnostic_location(source: str, span: tsb.Span) -> tsb.SourcePosition {
 
 ### 2. Single-file compilation, transpilation, `.d.ts` emit & source patching
 Defined in `src/compiler.blood`, `src/emit/modern.blood`,
-`src/emit/source_map.blood`, and `src/emit/declarations.blood`:
+`src/emit/source_map.blood`, `src/emit/source_map_decode.blood`, and
+`src/emit/declarations.blood`:
 
 - `compile(source: str) -> Output fails { Unsupported }`
 - `transpile(source: str, options: EmitOptions = EmitOptions {}) -> JavaScript fails { Unsupported }`
@@ -70,6 +71,13 @@ Defined in `src/compiler.blood`, `src/emit/modern.blood`,
 - `emit_checked(source: str, file: Parsed, bindings: Bindings, checked: Checked, options: EmitOptions = EmitOptions {}, preserve_const_enums: bool = false) -> JavaScript fails { Unsupported }`
 - Source Map v3 JSON & custom source patching: `SourceMapOptions`,
   `source_map_json`, `SourceEdit`, `apply_source_edits`
+- Source Map v3 decoding, binary-search lookup, re-encoding & remapping
+  (zero-based line and UTF-16 code-unit column coordinates; `remap_source_maps`
+  matches `inner.file` against `outer.sources` and preserves non-target
+  sources in multi-source outer maps):
+  `SourceMapSegment`, `DecodedSourceMap`, `OriginalLocation`,
+  `decode_vlq_mappings`, `decode_source_map`, `encode_decoded_source_map`,
+  `lookup_original_position`, `remap_source_maps`
 - Declaration & isolated-declarations emit: `DeclarationOptions`,
   `DeclarationResult`, `emit_declarations`, `validate_isolated_declarations`
 
@@ -88,6 +96,15 @@ pub fn transpile_tsx(source: str) -> (str, str) fails { tsb.Unsupported } {
         inline_sources: true,
     })
     (out.js, map)
+}
+
+// Compose two chained Source Map v3 documents and look up a zero-based position.
+pub fn compose_and_lookup(outer_json: str, inner_json: str, line: u64, col: u64) -> Option<(str, tsb.OriginalLocation)> {
+    let outer = tsb.decode_source_map(outer_json)?
+    let inner = tsb.decode_source_map(inner_json)?
+    let combined = tsb.remap_source_maps(outer, inner)
+    let loc = tsb.lookup_original_position(combined, line, col)?
+    .Some((tsb.encode_decoded_source_map(combined), move loc))
 }
 
 // Emit `.d.ts` declarations and validate `isolatedDeclarations` in memory.
