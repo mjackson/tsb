@@ -2511,3 +2511,37 @@ test('statements in moved text end before a replaced name', t => {
   })
   assertSameRun(p, cases, { useDefineForClassFields: false, experimentalDecorators: true, preserveConstEnums: true, jsx: 'react', jsxFactory: 'h' })
 })
+
+test('CommonJS output of a JavaScript file ends statements before a replaced name', t => {
+  const p = project(t, {
+    'src/ns.js': 'export class C { static f() { console.log("f"); return 1 } }\n',
+    'src/a.js': `import { C } from "./ns.js"
+const cb = () => { throw new Error("joined") }
+let g = cb
+C.f()
+g = cb
+C.f()
+const h = n => {
+  if (n) return cb
+  C.f()
+  do n = cb; while (!n)
+  C.f()
+}
+class P { static x = cb
+  static y = C.f()
+  m() { const k = cb
+    C.f()
+    return k }
+}
+h()
+new P().m()
+export { g }\n`
+  })
+  const outputs = [tsc, tsb].map((binary, i) => {
+    p.write(`${i}.json`, { compilerOptions: { allowJs: true, target: 'es2022', module: 'commonjs', moduleResolution: 'bundler',
+      types: [], skipLibCheck: true, rootDir: 'src', outDir: `out${i}` }, include: ['src'] })
+    p.run(binary, ['-p', `${i}.json`])
+    return p.run(process.execPath, [`out${i}/a.js`]).stdout
+  })
+  assert.equal(outputs[1], outputs[0])
+})
