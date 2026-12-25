@@ -82,6 +82,14 @@ hides errors in files until the options are fixed. The most common are:
 - `declarationMap` and `emitDeclarationOnly` need `declaration` or `composite`
   (TS5069).
 
+## `outDir` without `rootDir`
+
+Output paths follow the inputs' paths below the directory of `tsconfig.json`.
+Set `rootDir` when all inputs are in a subdirectory: with `outDir: "dist"`,
+`src/main.ts` becomes `dist/main.js` with `rootDir: "src"` and
+`dist/src/main.js` with `rootDir: "."`. Without it `tsb` reports TS5011, as
+`tsc` does. Projects with `composite` do not need it.
+
 ## Outputs that would replace an input
 
 An output that would replace an input file (TS5055), such as a `.js` file
