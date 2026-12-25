@@ -92,6 +92,27 @@ priv fn module_table_parts(ambient_modules: Map<str,u64>, ambient_module_files: 
         if b.symbols[local].first[0].kind == .ExportAssignment { state.export_value = id }
         table.exports.insert(name.clone(), id)
     }
+    // `export = ns` exposes members of a merged namespace as named imports.
+    if table.exports.contains("export=") {
+        for n in file.tree.root.children {
+            if n.kind != .ExportAssignment || n.operator != .ExportEquals || n.children.is_empty() { continue }
+            let target = n.children[n.children.len() - 1]
+            if target.kind != .Identifier { continue }
+            let eq_name = spelling(file.text, target)
+            let raw_local = find_name(b, b.scopes[0].locals, eq_name)
+            if raw_local == 0 { continue }
+            let eq_sym = if b.symbols[raw_local].exported != 0 { b.symbols[raw_local].exported.to_u64() } else { raw_local }
+            for scope in b.scopes {
+                if scope.owner.kind != .ModuleDeclaration || scope.owner_symbol.to_u64() != eq_sym { continue }
+                for member_id in symbol_ids(b, scope_exports(b, b.scopes[scope.tables.to_u64()])) {
+                    let member = member_id.to_u64()
+                    let mname = b.symbols[member].name
+                    if mname == "export=" || mname == "default" || mname == "@export" || table.exports.contains(mname) { continue }
+                    table.exports.insert(mname.clone(), state.ids[member].to_u64())
+                }
+            }
+        }
+    }
     // Only the root object's own members become named exports. Nested keys
     // remain fields of the value, and the whole document owns default.
     if file.path.ends_with(".json") && !file.tree.root.children.is_empty() {
@@ -374,7 +395,8 @@ priv fn check_star_conflicts(file: SourceFile, tables: Vec<ModuleTable>, index: 
     }
 }
 
-priv fn merge_augmentation_scope(mut c: Checker, b: Bindings, scope: Scope, mut dest_table: ModuleTable, mut state: FileState) {
+priv fn merge_augmentation_scope(mut c: Checker, b: Bindings, scope: Scope, mut dest_table: ModuleTable, mut state: FileState,
+    merge_existing: bool, aliases: Map<u64,AliasTarget>) {
     let merged_locals: Set<u64> = Set.new()
     let aug_tables = [scope_exports(b, b.scopes[scope.tables.to_u64()]), scope.locals]
     for ti in 0..aug_tables.len() {
@@ -382,8 +404,27 @@ priv fn merge_augmentation_scope(mut c: Checker, b: Bindings, scope: Scope, mut 
             let local = local_id.to_u64()
             if !merged_locals.insert(local) { continue }
             let sym = b.symbols[local]
-            if dest_table.exports.lookup(sym.name) is .Some(target_sym) {
-                if state.ids[local].to_u64() == target_sym { continue }
+            if dest_table.exports.lookup(sym.name) is .Some(raw_target) {
+                if !merge_existing { continue }
+                let target_sym = if aliases.lookup(raw_target) is .Some(resolved) { resolved.symbol } else { raw_target }
+                let old_sym = state.ids[local].to_u64()
+                if target_sym == 0 || old_sym == target_sym { continue }
+                if lookup_namespace_type(c, old_sym) is .Some(old_ns) {
+                    if lookup_namespace_type(c, target_sym) is .Some(target_ns) {
+                        if old_ns != target_ns {
+                            let old_members = c.module_members.remove(old_ns) ?? Map.new()
+                            let dest_members = c.module_members.remove(target_ns) ?? Map.new()
+                            for mk in old_members.keys_view() {
+                                if !dest_members.contains(mk) {
+                                    if old_members.lookup(mk) is .Some(mv) { dest_members.insert(mk.clone(), mv) }
+                                }
+                            }
+                            c.module_members.insert(target_ns, move dest_members)
+                        }
+                    } else {
+                        c.namespace_types.insert(target_sym, old_ns)
+                    }
+                }
                 state.ids[local] = target_sym.to_u32()
                 c.declarations[target_sym].flags |= sym.flags.to_u64()
                 c.declarations[target_sym].merged = true
@@ -397,14 +438,15 @@ priv fn merge_augmentation_scope(mut c: Checker, b: Bindings, scope: Scope, mut 
                         index_position(mut state.symbols, r.span.start.to_u64(), target_sym)
                     }
                 }
-            } else if ti == 0 {
+            } else if ti == 0 && !merge_existing {
                 dest_table.exports.insert(sym.name.clone(), state.ids[local].to_u64())
             }
         }
     }
 }
 
-priv fn link_module_augmentations(mut c: Checker, program: Program, mut tables: Vec<ModuleTable>, mut states: Vec<FileState>) {
+priv fn link_module_augmentations(mut c: Checker, program: Program, mut tables: Vec<ModuleTable>, mut states: Vec<FileState>,
+    merge_existing: bool, aliases: Map<u64,AliasTarget>) {
     for i in 0..program.files.len() {
         let file = program.files[i]
         let b = file.bindings
@@ -424,7 +466,7 @@ priv fn link_module_augmentations(mut c: Checker, program: Program, mut tables: 
             } else { .None }
             let .Some(dest) = target else { continue }
             if dest == i { continue }
-            merge_augmentation_scope(mut c, b, scope, mut tables[dest], mut states[i])
+            merge_augmentation_scope(mut c, b, scope, mut tables[dest], mut states[i], merge_existing, aliases)
         }
     }
 }
@@ -687,11 +729,25 @@ priv fn resolve_module_links(
     }
     let order = dependency_order(states)
     expand_stars(mut tables, order)
-    link_module_augmentations(mut c, program, mut tables, mut states)
+    let empty_aliases: Map<u64,AliasTarget> = Map.new()
+    link_module_augmentations(mut c, program, mut tables, mut states, false, empty_aliases)
     let links = ModuleLinks { aliases: Map.with_capacity(n * 2) }
     for i in order { connect_file(c, program, tables, i, mut states[i], mut links, c.options.allow_synthetic_default_imports) }
     let cycles: Set<u64> = Set.new()
     let aliases = resolve_aliases(links, mut cycles)
+    link_module_augmentations(mut c, program, mut tables, mut states, true, aliases)
+    if c.options.declaration_errors {
+        let seen_exports: Set<u64> = Set.new()
+        for i in 0..tables.len() {
+            for name in tables[i].exports.keys_view() {
+                let id = tables[i].exports.lookup(name) ?? 0
+                let target = aliases.lookup(id) ?? AliasTarget { symbol: id }
+                if target.symbol != 0 && seen_exports.insert(target.symbol) {
+                    c.exported_symbols.push(target.symbol)
+                }
+            }
+        }
+    }
     // Re-exports have their own alias symbols. Follow the same chains as
     // imported values before deciding which specifiers have no runtime value.
     if c.has_const_enums {
