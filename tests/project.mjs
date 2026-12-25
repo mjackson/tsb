@@ -2773,3 +2773,65 @@ export { g }\n`
   })
   assert.equal(outputs[1], outputs[0])
 })
+
+test('enums in nested blocks and members set from other files match tsc', t => {
+  const source = (x, s) => `export enum A { X = ${x}, S = "${s}", Y = X << 3 }\nexport const enum C { X = 3, S = "c" }\nexport const typed: number = 4;\n`
+  const p = project(t, {
+    'src/a.ts': source(1, 's'),
+    // No const enum here: only the member's value depends on the other file.
+    'src/plain.ts': 'import { A } from "./a.js"; export enum D { P = A.X, Q }\n',
+    'src/effect.ts': 'console.log("loaded"); export enum Loud { X = 5 }\n',
+    'src/direct.ts': 'import { Loud } from "./effect.js"; export enum F { P = Loud.X, Q }\n',
+    'src/z.ts': `import { A, C, typed } from "./a.js"; import * as a from "./a.js"; import { D } from "./plain.js"; import { F } from "./direct.js";
+      const seven = () => 7;
+      export enum Plain { P = A.X, Q }
+      export enum Mixed { P = A.X | 4, Q, R = ~A.X, G = seven(), H = G + A.X, Y = A.Y, Z }
+      export enum Text { S = A.S, T = \`\${A.S}x\`, U = "a" + A.S }
+      export enum Indexed { P = A["X"], Q, R = A["S"], T = a.A.X, U }
+      export enum Inlined { P = C.X, Q, S = C.S }
+      export const enum Chained { A = Plain.Q, B, S = Text.S }
+      export const chained = [Chained.A, Chained.B, Chained.S];
+      export namespace O { export enum E { A = Plain.Q, B } export enum E { C = A } if (true) { enum E { Z = 9 } console.log(E, E.Z) } }
+      export function clauses(k: number) { switch (k) { case 1: enum L { A = 1 } return L.A as number; case 2: { enum L { Z = 4 } return L.Z } default: enum M { B = 3 } return M.B } }
+      export const arrow = () => { if (true) { enum L { A, B } { enum L { Z = 9 } console.log(L) } return Object.keys(L) } };
+      export function branches(k: number): unknown {
+        if (!k) {} else if (k > 100) { const enum B { A = 1 } return B.A } else { const enum B { A = 2, S = "s" } console.log(B.A, B.S) }
+        for (let i = 0; i < 1; i++) { const enum B { A = 3 } console.log(B.A) }
+        for (const x of [1]) { const enum B { A = 4 } console.log(B.A) }
+        loop: while (true) { const enum B { A = 5 } console.log(B.A); break loop }
+        try { const enum B { A = 6 } throw B.A } catch (e) { const enum B { A = 7 } console.log(e, B.A) }
+        switch (k) {
+          case 1: enum R { A = A2.S } return R;
+          case 2: enum T { A = A2.X, B } return T;
+          case 3: const enum U { A = 8, B } return U.B;
+          case 4: class C { m() { enum V { A = A2.X, B } return V } } return new C().m();
+          default: return T.B + U.A;
+        }
+      }
+      export class K {
+        method() { enum L { A = 1 } enum L { B = L.A } const enum N { Q = Plain.Q } return [...Object.keys(L), N.Q] }
+        static moved = (() => { enum L { A = A2.X, B = seven(), C = B } const enum N { Q = 6 } return [...Object.keys(L), N.Q] })()
+      }
+      import { A as A2 } from "./a.js";
+      console.log(Plain, Mixed, Text, Indexed, Inlined, chained, O, clauses(1), clauses(2), clauses(3), arrow(), new K().method(), K.moved, typed, D, F);
+      for (const k of [1, 2, 3, 4, 101]) console.log(branches(k)); try { branches(5) } catch (e) { console.log((e as Error).name) }`
+  })
+  const compare = () => {
+    for (const module of ['esnext', 'commonjs']) {
+      for (const [name, options] of [['plain', {}], ['preserved', { preserveConstEnums: true }], ['moved', { target: 'es2015', useDefineForClassFields: false }]]) {
+        const outputs = [tsc, tsb].map((binary, i) => {
+          const out = `${module}-${name}${i}`
+          p.write(`${out}/package.json`, { type: module === 'esnext' ? 'module' : 'commonjs' })
+          p.write(`${out}.json`, { compilerOptions: { target: 'es2022', module, moduleResolution: 'bundler', strict: true, incremental: true,
+            types: [], skipLibCheck: true, rootDir: 'src', outDir: out, ...options }, include: ['src'] })
+          p.run(binary, ['-p', `${out}.json`])
+          return p.run(process.execPath, [`${out}/z.js`]).stdout
+        })
+        assert.equal(outputs[1], outputs[0], `${module} ${name}`)
+      }
+    }
+  }
+  compare()
+  p.write('src/a.ts', source(16, 'other'))
+  compare()
+})
