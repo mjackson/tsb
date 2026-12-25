@@ -1,0 +1,1 @@
+Report TS2559 when a string, number or other primitive is assigned to a type whose properties are all optional and that shares none of them. Overloads such as `readFileSync(path, "utf8")` now skip an options object that cannot match and pick the signature that takes the encoding.
