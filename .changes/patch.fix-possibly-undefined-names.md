@@ -1,0 +1,1 @@
+Fix "possibly null" and "possibly undefined" errors to match TypeScript for expressions without a simple dotted name. `this.x.y` and `items[0].id` now report TS2531, TS2532, or TS2533 with "Object is possibly 'undefined'", and `a?.b.c` is named as `a.b` instead of repeating the source text.
