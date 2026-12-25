@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -43,9 +44,8 @@ type fileTrace struct {
 type batchResult struct {
 	ID    string `json:"id"`
 	Error string `json:"error,omitempty"`
-	// ConfigErrors do not stop the check, but are not compared yet.
-	ConfigErrors []int32              `json:"configErrors,omitempty"`
-	Files        map[string]fileTrace `json:"files,omitempty"`
+	// Files has the codes of configuration, program and global errors under "".
+	Files map[string]fileTrace `json:"files,omitempty"`
 }
 
 func checkOne(input batchProject) (res batchResult) {
@@ -77,9 +77,6 @@ func checkOne(input batchProject) (res batchResult) {
 		res.Error = fmt.Sprintf("no configuration: %v", errs)
 		return res
 	}
-	for _, d := range config.GetConfigFileParsingDiagnostics() {
-		res.ConfigErrors = append(res.ConfigErrors, d.Code())
-	}
 	// Upstream compiles a fixture without a tsconfig as if its files and options
 	// were given on the command line, which changes how some paths are resolved.
 	if input.NoConfig {
@@ -105,13 +102,13 @@ func checkOne(input batchProject) (res batchResult) {
 	}
 	program.BindSourceFiles()
 	res.Files = make(map[string]fileTrace)
-	c, done := program.GetTypeChecker(ctx)
-	defer done()
+	var files []*ast.SourceFile
 	for _, file := range program.GetSourceFiles() {
 		name := file.FileName().AsString()
 		if _, ok := input.Files[name]; !ok || strings.HasPrefix(name, "/.lib/") {
 			continue
 		}
+		files = append(files, file)
 		var diags []string
 		for _, d := range program.GetSyntacticDiagnostics(ctx, file) {
 			diags = append(diags, fmt.Sprintf("syntax %d %d %d", d.Code(), d.Pos(), d.End()))
@@ -127,6 +124,24 @@ func checkOne(input batchProject) (res batchResult) {
 			}
 		}
 		sort.Strings(diags)
+		res.Files[name] = fileTrace{Diagnostics: diags}
+	}
+	// These have no position without a tsconfig.json, where upstream takes the
+	// options from the fixture itself, so compare their codes only.
+	var global []string
+	for _, d := range compiler.SortAndDeduplicateDiagnostics(slices.Concat(
+		program.GetConfigFileParsingDiagnostics(), program.GetProgramDiagnostics(), program.GetGlobalDiagnostics(ctx),
+	)) {
+		global = append(global, fmt.Sprintf("error %d", d.Code()))
+	}
+	if len(global) > 0 {
+		sort.Strings(global)
+		res.Files[""] = fileTrace{Diagnostics: global}
+	}
+	// Asking for a type can add errors that have no file, so do it last.
+	c, done := program.GetTypeChecker(ctx)
+	defer done()
+	for _, file := range files {
 		var types []string
 		var walk func(*ast.Node) bool
 		walk = func(n *ast.Node) bool {
@@ -142,7 +157,8 @@ func checkOne(input batchProject) (res batchResult) {
 		}
 		walk(file.AsNode())
 		sort.Strings(types)
-		res.Files[name] = fileTrace{Diagnostics: diags, Types: types}
+		name := file.FileName().AsString()
+		res.Files[name] = fileTrace{Diagnostics: res.Files[name].Diagnostics, Types: types}
 	}
 	return res
 }
