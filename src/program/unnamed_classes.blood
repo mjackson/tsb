@@ -1,0 +1,198 @@
+namespace tsb
+
+// `export default class {}` has no name that a declaration file could use for
+// its type. Declarations print the name under which their file imports the
+// class, or else a reference to its module.
+
+// The binder declares such a class at its `export` keyword.
+priv fn unnamed_default_symbol(text: str, b: Bindings, names: Names) -> u64 {
+    let local = find_name(b, names, "default")
+    if local == 0 { return 0 }
+    for decl in declarations(b, b.symbols[local]) {
+        if decl.kind == .ClassDeclaration && text[decl.name.start.to_u64()..decl.name.end.to_u64()] == "export" { return local }
+    }
+    0
+}
+
+// The position of the unnamed class that an imported or exported symbol leads to.
+priv fn unnamed_target(c: Checker, classes: Map<u64,u64>, aliases: Map<u64,AliasTarget>, symbol: u64) -> Option<u64> {
+    classes.lookup(alias_symbol(c.declarations, aliases, symbol, TYPES))
+}
+
+priv fn add_unnamed_classes(mut c: Checker, program: Program, states: Vec<FileState>) {
+    for i in 0..program.files.len() {
+        let file = program.files[i]
+        if file.library { continue }
+        let b = file.bindings
+        for k in 0..b.scopes.len() {
+            let scope = b.scopes[k]
+            if k > 0 && scope.owner.kind != .ModuleDeclaration { continue }
+            let local = unnamed_default_symbol(file.text, b, scope_exports(b, b.scopes[scope.tables.to_u64()]))
+            if local == 0 { continue }
+            let symbol = states[i].ids[local].to_u64()
+            let reference = ""
+            if k > 0 {
+                for name in c.ambient_modules.keys_view() {
+                    let ns = c.ambient_modules.lookup(name) ?? 0
+                    if module_members_view(c, ns) is .Some(members) && members.lookup("default") == .Some(symbol) {
+                        reference = "import(${std.json.encode(name)}).default"
+                    }
+                }
+            }
+            c.unnamed_classes.push(UnnamedClass { symbol, path: file.path.clone(), reference: move reference })
+        }
+    }
+}
+
+// Declarations in `@types/dep` or `@types/scope__dep` are imported as `dep` or `@scope/dep`.
+priv fn package_specifier(path: str) -> str {
+    if !path.starts_with("@types/") { return path.clone() }
+    let spec = path[7..path.len()].clone()
+    let end = spec.find("/") ?? spec.len()
+    let split = spec.find("__") ?? end
+    if split < end { "@${spec[0..split]}/${spec[split + 2..spec.len()]}" } else { move spec }
+}
+
+// Files outside a package refer to its classes through the module that
+// something in the program imports.
+priv fn package_references(mut c: Checker, program: Program, tables: Vec<ModuleTable>,
+    classes: Map<u64,u64>, aliases: Map<u64,AliasTarget>) {
+    let packaged = false
+    for class in c.unnamed_classes {
+        if class.path.contains("node_modules/") { packaged = true }
+    }
+    if !packaged { return }
+    for i in 0..program.files.len() {
+        for request in program.files[i].requests {
+            if request.path_reference || relative_specifier(request.name) || request.name.starts_with("#") { continue }
+            let dest = tables[i].targets.lookup(request.span.start) ?? { continue }
+            let names = [name.clone() for name in tables[dest].exports.keys_view()]
+            names.sort()
+            for name in names {
+                let index = unnamed_target(c, classes, aliases, tables[dest].exports.lookup(name) ?? 0) ?? { continue }
+                if !c.unnamed_classes[index].path.contains("node_modules/") || !c.unnamed_classes[index].reference.is_empty() { continue }
+                c.unnamed_classes[index].reference = "import(${std.json.encode(request.name)}).$name"
+            }
+        }
+    }
+    for i in 0..c.unnamed_classes.len() {
+        if !c.unnamed_classes[i].reference.is_empty() { continue }
+        let path = c.unnamed_classes[i].path.clone()
+        let .Ok(at) = try path.rfind("node_modules/") else { continue }
+        let spec = package_specifier(module_path(path[at + 13..path.len()].clone(), ""))
+        c.unnamed_classes[i].reference = "import(${std.json.encode(spec)}).default"
+    }
+}
+
+// How a file reaches unnamed classes through a namespace import: `N.default`,
+// or `N.U.default` when the namespace exports another one.
+priv fn name_namespace_classes(c: Checker, tables: Vec<ModuleTable>, classes: Map<u64,u64>, aliases: Map<u64,AliasTarget>, links: ModuleLinks,
+    alias: u64, prefix: str, depth: u64, mut names: Map<u64,str>) {
+    let exports: Map<str,u64> = if links.namespaces.lookup(alias) is .Some(dest) { tables[dest].exports.clone() }
+        else if links.ambient_namespaces.lookup(alias) is .Some(ns) { ambient_exports(c, tables, links, ns) }
+        else { return }
+    let keys = [name.clone() for name in exports.keys_view()]
+    keys.sort()
+    for name in keys {
+        let symbol = exports.lookup(name) ?? 0
+        if unnamed_target(c, classes, aliases, symbol) is .Some(index) {
+            let class = c.unnamed_classes[index].symbol
+            if !names.contains(class) { names.insert(class, "$prefix.$name") }
+        } else if depth < 3 { name_namespace_classes(c, tables, classes, aliases, links, symbol, "$prefix.$name", depth + 1, mut names) }
+    }
+}
+
+// A type parameter or a namespace member with the same name hides an import in
+// some part of the file.
+priv fn hidden_import(b: Bindings, name: str) -> bool {
+    for sym in b.symbols { if sym.name == name && (sym.flags.to_u64() & TYPE_PARAM) != 0 { return true } }
+    for scope in b.scopes {
+        if scope.owner.kind == .ModuleDeclaration && (find_name(b, scope.locals, name) != 0 ||
+            find_name(b, scope_exports(b, b.scopes[scope.tables.to_u64()]), name) != 0) { return true }
+    }
+    false
+}
+
+// A parameter with the same name hides an import from `typeof` in its signature.
+priv fn hidden_value(b: Bindings, name: str) -> bool {
+    for sym in b.symbols {
+        if sym.name == name && (sym.flags.to_u64() & VAR) != 0 {
+            for decl in declarations(b, sym) { if decl.kind is .Parameter | .BindingElement { return true } }
+        }
+    }
+    false
+}
+
+// The extension that a relative import of this file needs, or an empty string.
+priv fn import_extension(file: SourceFile, program: Program) -> str {
+    if esm_needs_extension(file.path, "./a", program) { return ".js" }
+    for request in file.requests {
+        if !relative_specifier(request.name) || !has_explicit_extension(request.name) || request.name.ends_with(".json") { continue }
+        return if ts_source(request.name) || request.name.ends_with(".tsx") { ".ts" } else { ".js" }
+    }
+    ""
+}
+
+priv fn name_unnamed_classes(mut c: Checker, program: Program, tables: Vec<ModuleTable>,
+    aliases: Map<u64,AliasTarget>, links: ModuleLinks, mut states: Vec<FileState>) {
+    add_unnamed_classes(mut c, program, states)
+    if c.unnamed_classes.is_empty() { return }
+    let classes: Map<u64,u64> = Map.new()
+    for i in 0..c.unnamed_classes.len() { classes.insert(c.unnamed_classes[i].symbol, i) }
+    package_references(mut c, program, tables, classes, aliases)
+    for i in 0..program.files.len() {
+        let file = program.files[i]
+        if file.library || declaration_file(file.path) { continue }
+        let b = file.bindings
+        let names: Map<u64,str> = Map.new()
+        let namespaces: Vec<(str,u64)> = []
+        for local in symbol_ids(b, b.scopes[0].locals) {
+            let sym = b.symbols[local.to_u64()]
+            if (sym.flags.to_u64() & ALIAS) == 0 { continue }
+            let id = states[i].ids[local.to_u64()].to_u64()
+            if unnamed_target(c, classes, aliases, id) is .Some(index) {
+                let class = c.unnamed_classes[index].symbol
+                if !names.contains(class) && !hidden_import(b, sym.name) { names.insert(class, sym.name.clone()) }
+            } else if (links.namespaces.contains(id) || links.ambient_namespaces.contains(id)) && !hidden_import(b, sym.name) {
+                namespaces.push((sym.name.clone(), id))
+            }
+        }
+        for entry in namespaces { name_namespace_classes(c, tables, classes, aliases, links, entry.1, entry.0, 0, mut names) }
+        let hidden: Set<u64> = Set.new()
+        for class in names.keys_view() {
+            let name = names.lookup(class) ?? ""
+            if hidden_value(b, name[0..name.find(".") ?? name.len()]) { hidden.insert(class) }
+        }
+        states[i].class_names = ClassNames { imported: move names, hidden: move hidden, path: file.path.clone(), extension: import_extension(file, program) }
+    }
+}
+
+// A module path without its extension, or with the given one.
+priv fn module_path(path: str, extension: str) -> str {
+    let suffix = for ending in [".d.ts", ".d.mts", ".d.cts", ".tsx", ".jsx", ".mts", ".cts", ".mjs", ".cjs", ".ts", ".js"] {
+        if path.ends_with(ending) { break ending }
+    } else { "" }
+    let stem = path[0..path.len() - suffix.len()]
+    if extension == ".ts" && !declaration_file(path) { return path.clone() }
+    let written = js_extension(path)
+    if !extension.is_empty() || written != ".js" { return "$stem$written" }
+    if stem.ends_with("/index") { stem[0..stem.len() - 6].clone() } else { stem.clone() }
+}
+
+priv fn unnamed_class_name(c: Checker, class: UnnamedClass, value: bool) -> str {
+    if c.class_names.imported.lookup(class.symbol) is .Some(name) && !(value && c.class_names.hidden.contains(class.symbol)) { return move name }
+    if !class.reference.is_empty() { return class.reference.clone() }
+    let path = std.path.relative(std.path.parent(c.class_names.path) ?? "", class.path)
+    let spec = module_path(if path.starts_with("../") { path } else { "./$path" }, c.class_names.extension)
+    "import(${std.json.encode(spec)}).default"
+}
+
+// Declarations of one file are written with its names for unnamed classes.
+priv fn enter_class_names(mut c: Checker, mut state: FileState) {
+    std.mem.swap(mut c.class_names, mut state.class_names)
+    if c.class_names.path.is_empty() || !c.unnamed_types.is_empty() { return }
+    let count = unnamed_classes(c).len()
+    for i in 0..count {
+        if lookup_type(c, unnamed_classes(c)[i].symbol) is .Some(ty) { c.unnamed_types.insert(ty, i) }
+    }
+}
