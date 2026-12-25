@@ -1,0 +1,664 @@
+namespace tsb
+
+@derive(Copy, Eq)
+priv enum LintTruthiness {
+    AlwaysTruthy,
+    AlwaysFalsy,
+    Unknown,
+}
+
+@derive(Copy, Eq)
+priv enum LintNullishness {
+    NeverNullish,
+    AlwaysNullish,
+    MaybeNullish,
+}
+
+priv fn strict_nulls_enabled(sem: SemanticProgram) -> bool {
+    if sem.checker.is_empty() { return true }
+    sem.checker[0].options.strict_nulls
+}
+
+priv fn is_callable_then(sem: SemanticProgram, ty: u64, depth: u64 = 0) -> bool {
+    if depth > 8 || ty == TYPE_BAD || sem.checker.is_empty() { return false }
+    let c: view Checker = sem.checker[0]
+    let id = underlying(c, ty)
+    if id >= c.arena.len() { return false }
+    let t = type_at(c, id)
+    if t.form == .Function {
+        return !t.parameters.is_empty() && fulfillment(c, t.parameters[0].ty).is_some()
+    }
+    if t.form == .Union {
+        for part in t.parts {
+            if !nullable(part) && is_callable_then(sem, part, depth + 1) { return true }
+        }
+    }
+    false
+}
+
+priv fn type_is_promise_or_thenable(sem: SemanticProgram, ty: u64, depth: u64 = 0) -> bool {
+    if depth > 12 || ty == TYPE_BAD || sem.checker.is_empty() { return false }
+    let c: view Checker = sem.checker[0]
+    let id = identity_type(c, ty)
+    if id <= TYPE_OBJECT || id >= c.arena.len() { return false }
+    if promise_payload(c, id, true).is_some() { return true }
+    let t = type_at(c, id)
+    if t.name == "Promise" || t.name.starts_with("Promise<") ||
+        t.name == "PromiseLike" || t.name.starts_with("PromiseLike<") {
+        return true
+    }
+    if t.form == .Union || t.form == .Intersection {
+        for part in t.parts {
+            if type_is_promise_or_thenable(sem, part, depth + 1) { return true }
+        }
+        return false
+    }
+    if t.form == .Parameter {
+        return t.base != TYPE_BAD && type_is_promise_or_thenable(sem, t.base, depth + 1)
+    }
+    if t.form is .Record | .ClassValue | .Namespace {
+        if semantic_field_of(sem, id, "then") is .Some(field) {
+            return is_callable_then(sem, field.ty, 0)
+        }
+    }
+    false
+}
+
+priv fn type_is_awaitable(sem: SemanticProgram, ty: u64, depth: u64 = 0) -> bool {
+    if depth > 12 || ty == TYPE_BAD || sem.checker.is_empty() { return true }
+    let c: view Checker = sem.checker[0]
+    let id = identity_type(c, ty)
+    if id == TYPE_BAD || id == TYPE_ANY || id == TYPE_UNKNOWN || id == TYPE_NEVER || id >= c.arena.len() {
+        return true
+    }
+    if id >= TYPE_VOID && id <= TYPE_OBJECT { return false }
+    if type_is_promise_or_thenable(sem, id, depth) { return true }
+    let t = type_at(c, id)
+    if t.form == .Union || t.form == .Intersection {
+        for part in t.parts {
+            if type_is_awaitable(sem, part, depth + 1) { return true }
+        }
+        return false
+    }
+    if t.form == .Parameter {
+        if t.base == TYPE_BAD || t.base == TYPE_ANY || t.base == TYPE_UNKNOWN { return true }
+        return type_is_awaitable(sem, t.base, depth + 1)
+    }
+    if t.form is .Indexed | .Conditional | .Mapped | .Awaited | .SelfType { return true }
+    false
+}
+
+priv fn is_nullish_literal_expr(text: str, n: Node) -> bool {
+    let inner = unwrap_parens_node(n)
+    if inner.kind == .NullKeyword { return true }
+    inner.kind == .Identifier && spelling(text, inner) == "undefined"
+}
+
+priv fn is_handled_promise_call(text: str, n: Node) -> bool {
+    let inner = unwrap_parens_node(n)
+    if inner.kind != .CallExpression { return false }
+    let .Some(callee) = call_callee(inner) else { return false }
+    if callee.kind != .PropertyAccessExpression || callee.children.len() < 2 { return false }
+    let prop = callee.children[callee.children.len() - 1]
+    if prop.kind != .Identifier { return false }
+    let method = spelling(text, prop)
+    let args = call_arguments(inner)
+    if method == "catch" {
+        return !args.is_empty() && !is_nullish_literal_expr(text, args[0])
+    }
+    if method == "then" {
+        return args.len() >= 2 && !is_nullish_literal_expr(text, args[1])
+    }
+    if method == "finally" {
+        return is_handled_promise_call(text, callee.children[0])
+    }
+    false
+}
+
+priv fn check_floating_expression(
+    file: SourceFile,
+    sem: SemanticProgram,
+    file_id: u64,
+    raw_expr: Node,
+    mut ctx: LintContext,
+) {
+    let expr = unwrap_parens_node(raw_expr)
+    if expr.kind is .VoidExpression | .AwaitExpression { return }
+    if expr.kind == .BinaryExpression && expr.children.len() >= 3 {
+        let op_idx = binary_op_index(expr)
+        if op_idx + 1 < expr.children.len() {
+            let op_kind = expr.children[op_idx].kind
+            if is_assignment(op_kind) { return }
+            if op_kind == .CommaToken {
+                check_floating_expression(file, sem, file_id, expr.children[0], mut ctx)
+                check_floating_expression(file, sem, file_id, expr.children[op_idx + 1], mut ctx)
+                return
+            }
+        }
+    }
+    if is_handled_promise_call(file.text, expr) { return }
+    let ty = if semantic_type_of_node(sem, file_id, expr) is .Some(t) { t }
+        else { semantic_type_of_node(sem, file_id, raw_expr) ?? TYPE_BAD }
+    if type_is_promise_or_thenable(sem, ty, 0) {
+        report_lint(
+            mut ctx,
+            .NoFloatingPromises,
+            Span { start: expr.start, end: expr.span.end },
+            "Promises must be awaited, end with a call to .catch, end with a call to .then with a rejection handler, or be explicitly marked as ignored with the 'void' operator.",
+        )
+    }
+}
+
+priv fn await_removal_edits(text: str, n: Node, operand: Node, ancestors: [view Node]) -> Vec<SourceEdit> {
+    if n.start + 5 > operand.start || operand.start > text.len() || operand.span.end > text.len() {
+        return []
+    }
+    if text[n.start..n.start + 5] != "await" { return [] }
+    let bytes: [u8] = text
+    let i = n.start + 5
+    while i < operand.start {
+        if bytes[i] != ' ' && bytes[i] != '\t' { return [] }
+        i += 1
+    }
+    let need_parens = false
+    if !ancestors.is_empty() {
+        let parent: view Node = ancestors[ancestors.len() - 1]
+        if parent.kind == .ExpressionStatement &&
+            operand.kind is .ObjectLiteralExpression | .FunctionExpression | .ClassExpression {
+            need_parens = true
+        } else if parent.kind == .PrefixUnaryExpression &&
+            (parent.operator == .Plus || parent.operator == .Minus) &&
+            operand.kind == .PrefixUnaryExpression && operand.operator == parent.operator {
+            need_parens = true
+        }
+    }
+    if need_parens {
+        return [
+            SourceEdit { start: n.start, end: operand.start, replacement: "(" },
+            SourceEdit { start: operand.span.end, end: operand.span.end, replacement: ")" },
+        ]
+    }
+    [SourceEdit { start: n.start, end: operand.start, replacement: "" }]
+}
+
+priv fn check_await_thenable_node(
+    file: SourceFile,
+    sem: SemanticProgram,
+    file_id: u64,
+    n: Node,
+    ancestors: [view Node],
+    mut ctx: LintContext,
+) {
+    if n.kind != .AwaitExpression || n.children.is_empty() { return }
+    let operand = n.children[0]
+    let .Some(ty) = semantic_type_of_node(sem, file_id, operand) else { return }
+    if !type_is_awaitable(sem, ty, 0) {
+        let fixes = await_removal_edits(file.text, n, operand, ancestors)
+        report_lint(
+            mut ctx,
+            .AwaitThenable,
+            Span { start: n.start, end: n.span.end },
+            "Unexpected 'await' of a non-Promise (non-\"Thenable\") value.",
+            move fixes,
+        )
+    }
+}
+
+priv fn is_boxed_or_empty_record(t: Type) -> bool {
+    if t.name == "Object" || t.name == "String" || t.name == "Number" ||
+        t.name == "Boolean" || t.name == "BigInt" {
+        return true
+    }
+    t.fields.is_empty() && !type_flag(t, TF_IS_SHELL)
+}
+
+priv fn classify_literal_truthiness(t: Type) -> LintTruthiness {
+    if t.base == TYPE_BOOLEAN {
+        return if t.name == "true" { .AlwaysTruthy }
+            else if t.name == "false" { .AlwaysFalsy }
+            else { .Unknown }
+    }
+    if t.base == TYPE_NUMBER {
+        return if t.name == "0" || t.name == "-0" || t.name == "NaN" { .AlwaysFalsy } else { .AlwaysTruthy }
+    }
+    if t.base == TYPE_BIGINT {
+        return if t.name == "0n" || t.name == "-0n" { .AlwaysFalsy } else { .AlwaysTruthy }
+    }
+    if t.base == TYPE_STRING {
+        return if t.name == "\"\"" { .AlwaysFalsy } else { .AlwaysTruthy }
+    }
+    if t.base == TYPE_SYMBOL { return .AlwaysTruthy }
+    .Unknown
+}
+
+priv fn classify_truthiness(sem: SemanticProgram, ty: u64, depth: u64 = 0) -> LintTruthiness {
+    if depth > 12 || ty == TYPE_BAD || sem.checker.is_empty() { return .Unknown }
+    let c: view Checker = sem.checker[0]
+    let id = identity_type(c, ty)
+    if id >= c.arena.len() { return .Unknown }
+    if id == TYPE_BAD || id == TYPE_ANY || id == TYPE_UNKNOWN ||
+        id == TYPE_BOOLEAN || id == TYPE_NUMBER || id == TYPE_STRING || id == TYPE_BIGINT {
+        return .Unknown
+    }
+    if id == TYPE_NEVER || id == TYPE_VOID || id == TYPE_UNDEFINED || id == TYPE_NULL {
+        return .AlwaysFalsy
+    }
+    if id == TYPE_SYMBOL || id == TYPE_OBJECT { return .AlwaysTruthy }
+    let t = type_at(c, id)
+    match t.form {
+        .Literal => classify_literal_truthiness(t),
+        .Function | .ClassValue | .Array | .Tuple | .Namespace => .AlwaysTruthy,
+        .Record => if is_boxed_or_empty_record(t) { .Unknown } else { .AlwaysTruthy },
+        .Union => {
+            if t.parts.is_empty() { return .Unknown }
+            let all_truthy = true
+            let all_falsy = true
+            for part in t.parts {
+                match classify_truthiness(sem, part, depth + 1) {
+                    .AlwaysTruthy => { all_falsy = false },
+                    .AlwaysFalsy => { all_truthy = false },
+                    .Unknown => return .Unknown,
+                }
+            }
+            if all_truthy { .AlwaysTruthy } else if all_falsy { .AlwaysFalsy } else { .Unknown }
+        },
+        .Intersection => {
+            // Branded primitives (e.g. `string & { __brand: true }`) can still be falsy.
+            let has_truthy = false
+            for part in t.parts {
+                let p = identity_type(c, part)
+                if p == TYPE_STRING || p == TYPE_NUMBER || p == TYPE_BIGINT || p == TYPE_BOOLEAN ||
+                    p == TYPE_ANY || p == TYPE_UNKNOWN || (p < c.arena.len() && type_at(c, p).form == .Parameter) {
+                    return .Unknown
+                }
+                match classify_truthiness(sem, part, depth + 1) {
+                    .AlwaysFalsy => return .AlwaysFalsy,
+                    .AlwaysTruthy => { has_truthy = true },
+                    .Unknown => (),
+                }
+            }
+            if has_truthy { .AlwaysTruthy } else { .Unknown }
+        },
+        _ => .Unknown,
+    }
+}
+
+priv fn classify_nullishness(sem: SemanticProgram, ty: u64, depth: u64 = 0) -> LintNullishness {
+    if depth > 12 || ty == TYPE_BAD || sem.checker.is_empty() { return .MaybeNullish }
+    let c: view Checker = sem.checker[0]
+    let id = identity_type(c, ty)
+    if id >= c.arena.len() || id == TYPE_BAD || id == TYPE_ANY || id == TYPE_UNKNOWN {
+        return .MaybeNullish
+    }
+    if id == TYPE_NULL || id == TYPE_UNDEFINED || id == TYPE_VOID {
+        return .AlwaysNullish
+    }
+    if id == TYPE_NEVER || (id >= TYPE_BOOLEAN && id <= TYPE_OBJECT) {
+        return .NeverNullish
+    }
+    let t = type_at(c, id)
+    match t.form {
+        .Literal | .Function | .ClassValue | .Array | .Tuple | .Namespace | .Record | .Enum | .Template =>
+            .NeverNullish,
+        .Union => {
+            if t.parts.is_empty() { return .MaybeNullish }
+            let all_nullish = true
+            let all_non_nullish = true
+            for part in t.parts {
+                match classify_nullishness(sem, part, depth + 1) {
+                    .AlwaysNullish => { all_non_nullish = false },
+                    .NeverNullish => { all_nullish = false },
+                    .MaybeNullish => return .MaybeNullish,
+                }
+            }
+            if all_nullish { .AlwaysNullish } else if all_non_nullish { .NeverNullish } else { .MaybeNullish }
+        },
+        .Intersection => {
+            let all_nullish = true
+            for part in t.parts {
+                match classify_nullishness(sem, part, depth + 1) {
+                    .NeverNullish => return .NeverNullish,
+                    .AlwaysNullish => (),
+                    .MaybeNullish => { all_nullish = false },
+                }
+            }
+            if all_nullish { .AlwaysNullish } else { .MaybeNullish }
+        },
+        .Parameter => {
+            if t.base == TYPE_BAD { .MaybeNullish } else { classify_nullishness(sem, t.base, depth + 1) }
+        },
+        _ => .MaybeNullish,
+    }
+}
+
+priv fn is_index_access_expr(n: Node) -> bool {
+    unwrap_parens_node(n).kind == .ElementAccessExpression
+}
+
+priv fn check_truthy_condition(
+    sem: SemanticProgram,
+    file_id: u64,
+    cond: Node,
+    allow_true_literal: bool,
+    mut ctx: LintContext,
+) {
+    let inner = unwrap_parens_node(cond)
+    if allow_true_literal && inner.kind == .TrueKeyword { return }
+    if is_index_access_expr(inner) { return }
+    let .Some(ty) = semantic_type_of_node(sem, file_id, cond) else { return }
+    let span = Span { start: cond.start, end: cond.span.end }
+    match classify_truthiness(sem, ty, 0) {
+        .AlwaysTruthy => report_lint(
+            mut ctx,
+            .NoUnnecessaryCondition,
+            span,
+            "Unnecessary conditional, value is always truthy.",
+        ),
+        .AlwaysFalsy => report_lint(
+            mut ctx,
+            .NoUnnecessaryCondition,
+            span,
+            "Unnecessary conditional, value is always falsy.",
+        ),
+        .Unknown => (),
+    }
+}
+
+priv fn for_header_semicolons(text: str, start: u64, end: u64) -> Option<(u64, u64)> {
+    let bytes: [u8] = text
+    let limit = std.num.min(end, bytes.len())
+    let i = start
+    while i < limit && bytes[i] != '(' { i += 1 }
+    if i >= limit { return .None }
+    let depth: u64 = 0
+    let first: Option<u64> = .None
+    let second: Option<u64> = .None
+    while i < limit {
+        let b = bytes[i]
+        if b == '/' && i + 1 < limit && bytes[i + 1] == '/' {
+            i += 2
+            while i < limit && bytes[i] != 10 { i += 1 }
+            continue
+        }
+        if b == '/' && i + 1 < limit && bytes[i + 1] == '*' {
+            i += 2
+            while i + 1 < limit && !(bytes[i] == '*' && bytes[i + 1] == '/') { i += 1 }
+            i = std.num.min(i + 2, limit)
+            continue
+        }
+        if b == '\'' || b == '"' || b == '`' {
+            let quote = b
+            i += 1
+            while i < limit && bytes[i] != quote {
+                if bytes[i] == '\\' && i + 1 < limit { i += 2 } else { i += 1 }
+            }
+            if i < limit { i += 1 }
+            continue
+        }
+        if b == '(' || b == '[' || b == '{' {
+            depth += 1
+        } else if b == ')' || b == ']' || b == '}' {
+            if depth > 0 { depth -= 1 }
+            if depth == 0 { break }
+        } else if b == ';' && depth == 1 {
+            if first.is_none() { first = .Some(i) }
+            else if second.is_none() { second = .Some(i) }
+        }
+        i += 1
+    }
+    let s1 = first?
+    let s2 = second?
+    .Some((s1, s2))
+}
+
+priv fn check_unnecessary_condition_node(
+    file: SourceFile,
+    sem: SemanticProgram,
+    file_id: u64,
+    n: Node,
+    mut ctx: LintContext,
+) {
+    match n.kind {
+        .IfStatement => {
+            if !n.children.is_empty() {
+                check_truthy_condition(sem, file_id, n.children[0], false, mut ctx)
+            }
+        },
+        .WhileStatement => {
+            if !n.children.is_empty() {
+                check_truthy_condition(sem, file_id, n.children[0], true, mut ctx)
+            }
+        },
+        .DoStatement => {
+            if n.children.len() >= 2 {
+                check_truthy_condition(sem, file_id, n.children[1], true, mut ctx)
+            }
+        },
+        .ForStatement => {
+            if n.children.len() >= 2 {
+                let body_start = n.children[n.children.len() - 1].start
+                if for_header_semicolons(file.text, n.start, body_start) is .Some((s1, s2)) {
+                    for i in 0..(n.children.len() - 1) {
+                        let ch = n.children[i]
+                        if ch.start > s1 && ch.span.end <= s2 {
+                            check_truthy_condition(sem, file_id, ch, true, mut ctx)
+                            break
+                        }
+                    }
+                }
+            }
+        },
+        .ConditionalExpression => {
+            if !n.children.is_empty() {
+                check_truthy_condition(sem, file_id, n.children[0], false, mut ctx)
+            }
+        },
+        .BinaryExpression => {
+            if n.children.len() >= 3 {
+                let op_idx = binary_op_index(n)
+                if op_idx < n.children.len() && n.children[op_idx].kind == .QuestionQuestionToken {
+                    let lhs = n.children[0]
+                    if !is_index_access_expr(lhs) {
+                        if semantic_type_of_node(sem, file_id, lhs) is .Some(ty) {
+                            let span = Span { start: lhs.start, end: lhs.span.end }
+                            match classify_nullishness(sem, ty, 0) {
+                                .NeverNullish => report_lint(
+                                    mut ctx,
+                                    .NoUnnecessaryCondition,
+                                    span,
+                                    "Unnecessary nullish coalescing, left-hand side is never nullish.",
+                                ),
+                                .AlwaysNullish => report_lint(
+                                    mut ctx,
+                                    .NoUnnecessaryCondition,
+                                    span,
+                                    "Unnecessary nullish coalescing, left-hand side is always nullish.",
+                                ),
+                                .MaybeNullish => (),
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        .PropertyAccessExpression | .ElementAccessExpression | .CallExpression => {
+            if n.children.len() >= 2 && n.children[1].kind == .QuestionDotToken {
+                let base = n.children[0]
+                if !is_index_access_expr(base) {
+                    if semantic_type_of_node(sem, file_id, base) is .Some(ty) {
+                        if classify_nullishness(sem, ty, 0) == .NeverNullish {
+                            let qdot = n.children[1]
+                            report_lint(
+                                mut ctx,
+                                .NoUnnecessaryCondition,
+                                Span { start: qdot.start, end: qdot.span.end },
+                                "Unnecessary optional chain on a non-nullish value.",
+                            )
+                        }
+                    }
+                }
+            }
+        },
+        _ => (),
+    }
+}
+
+@derive(Copy)
+priv struct FunctionReturnInfo {
+    check: bool = false
+    async_fn: bool = false
+}
+
+priv fn is_function_body_owner(kind: Syntax) -> bool {
+    kind is .FunctionDeclaration | .FunctionExpression | .ArrowFunction |
+        .MethodDeclaration | .GetAccessor | .Constructor
+}
+
+priv fn return_type_allows_any(sem: SemanticProgram, ty: u64) -> bool {
+    if ty == TYPE_BAD || sem.checker.is_empty() { return true }
+    let c: view Checker = sem.checker[0]
+    let id = identity_type(c, ty)
+    if id == TYPE_BAD || id == TYPE_ANY || id == TYPE_UNKNOWN || id == TYPE_VOID || id == TYPE_UNDEFINED ||
+        id >= c.arena.len() {
+        return true
+    }
+    let t = type_at(c, id)
+    if t.form == .Union {
+        for part in t.parts {
+            let p = identity_type(c, part)
+            if p == TYPE_ANY || p == TYPE_UNKNOWN { return true }
+        }
+    }
+    false
+}
+
+priv fn resolve_function_return_info(
+    sem: SemanticProgram,
+    file_id: u64,
+    n: Node,
+    decl_by_start: Map<u64, u64>,
+) -> FunctionReturnInfo {
+    if n.kind == .Constructor || sem.checker.is_empty() { return FunctionReturnInfo {} }
+    let c: view Checker = sem.checker[0]
+    let async_fn = has_modifier(n, .AsyncKeyword)
+    let fn_ty: Option<u64> = semantic_type_of_node(sem, file_id, n)
+    if fn_ty.is_none() {
+        if node_name(n) is .Some(name_node) {
+            if decl_by_start.lookup(name_node.start) is .Some(sid) {
+                fn_ty = semantic_symbol_type(sem, file_id, sid)
+            }
+        }
+    }
+    let .Some(raw_ty) = fn_ty else { return FunctionReturnInfo {} }
+    let id = identity_type(c, raw_ty)
+    if id == TYPE_BAD || id >= c.arena.len() { return FunctionReturnInfo {} }
+    let t = type_at(c, id)
+    let annotated = annotated_member(n)
+    let expected_ret = TYPE_BAD
+    if t.form == .Function {
+        let te = extra_of(c, id)
+        let has_expected = annotated || type_flag(t, TF_ANNOTATED_RETURN) || te.contextual_return != TYPE_BAD
+        if !has_expected { return FunctionReturnInfo {} }
+        expected_ret = if !annotated && te.contextual_return != TYPE_BAD { te.contextual_return } else { t.base }
+    } else if n.kind == .GetAccessor && annotated {
+        expected_ret = id
+    } else {
+        return FunctionReturnInfo {}
+    }
+    if async_fn {
+        if promise_payload(c, expected_ret, true) is .Some(inner) {
+            expected_ret = inner
+        }
+    }
+    if return_type_allows_any(sem, expected_ret) {
+        return FunctionReturnInfo {}
+    }
+    FunctionReturnInfo { check: true, async_fn }
+}
+
+priv fn expr_is_unsafe_any_return(sem: SemanticProgram, file_id: u64, expr: Node, async_fn: bool) -> bool {
+    if sem.checker.is_empty() { return false }
+    let .Some(ty) = semantic_type_of_node(sem, file_id, expr) else { return false }
+    let c: view Checker = sem.checker[0]
+    let id = identity_type(c, ty)
+    if id == TYPE_ANY { return true }
+    if async_fn {
+        if promise_payload(c, id, true) is .Some(inner) {
+            return identity_type(c, inner) == TYPE_ANY
+        }
+    }
+    false
+}
+
+priv fn build_decl_symbol_map(b: Bindings) -> Map<u64, u64> {
+    let out: Map<u64, u64> = Map.with_capacity(b.symbols.len())
+    for sid in 1..b.symbols.len() {
+        for s in declarations(b, b.symbols[sid]) {
+            out.insert(s.name.start.to_u64(), sid)
+        }
+    }
+    move out
+}
+
+priv fn any_type_rule_enabled(options: LintOptions) -> bool {
+    lint_rule_severity(options, .NoFloatingPromises) != .Off ||
+    lint_rule_severity(options, .AwaitThenable) != .Off ||
+    lint_rule_severity(options, .NoUnnecessaryCondition) != .Off ||
+    lint_rule_severity(options, .NoUnsafeReturn) != .Off
+}
+
+priv fn run_type_aware_rules(file: SourceFile, sem: SemanticProgram, file_id: u64, mut ctx: LintContext) {
+    if file_id >= sem.files.len() || sem.checker.is_empty() { return }
+    let want_floating = lint_rule_severity(ctx.options, .NoFloatingPromises) != .Off
+    let want_await = lint_rule_severity(ctx.options, .AwaitThenable) != .Off
+    let want_unnecessary = lint_rule_severity(ctx.options, .NoUnnecessaryCondition) != .Off && strict_nulls_enabled(sem)
+    let want_unsafe_return = lint_rule_severity(ctx.options, .NoUnsafeReturn) != .Off
+    if !want_floating && !want_await && !want_unnecessary && !want_unsafe_return { return }
+    let decl_by_start = if want_unsafe_return { build_decl_symbol_map(file.bindings) } else { Map.new<u64, u64>() }
+    let fn_stack: Vec<FunctionReturnInfo> = []
+    walk_ast_events(file.tree.root) { phase, n, ancestors =>
+        if phase == .Leave {
+            if want_unsafe_return && is_function_body_owner(n.kind) && !fn_stack.is_empty() {
+                let _ = fn_stack.pop() ?? FunctionReturnInfo {}
+            }
+            return .Continue
+        }
+        if want_unsafe_return && is_function_body_owner(n.kind) {
+            let info = resolve_function_return_info(sem, file_id, n, decl_by_start)
+            fn_stack.push(info)
+            if info.check && n.kind == .ArrowFunction {
+                if function_body(n) is .Some(body) && body.kind != .Block {
+                    if expr_is_unsafe_any_return(sem, file_id, body, info.async_fn) {
+                        report_lint(
+                            mut ctx,
+                            .NoUnsafeReturn,
+                            Span { start: body.start, end: body.span.end },
+                            "Unsafe return of a value of type 'any'.",
+                        )
+                    }
+                }
+            }
+        }
+        if want_unsafe_return && n.kind == .ReturnStatement && !n.children.is_empty() && !fn_stack.is_empty() {
+            let top = fn_stack[fn_stack.len() - 1]
+            if top.check && expr_is_unsafe_any_return(sem, file_id, n.children[0], top.async_fn) {
+                report_lint(
+                    mut ctx,
+                    .NoUnsafeReturn,
+                    Span { start: n.start, end: n.span.end },
+                    "Unsafe return of a value of type 'any'.",
+                )
+            }
+        }
+        if want_floating && n.kind == .ExpressionStatement && !n.children.is_empty() {
+            check_floating_expression(file, sem, file_id, n.children[0], mut ctx)
+        }
+        if want_await && n.kind == .AwaitExpression {
+            check_await_thenable_node(file, sem, file_id, n, ancestors, mut ctx)
+        }
+        if want_unnecessary {
+            check_unnecessary_condition_node(file, sem, file_id, n, mut ctx)
+        }
+        .Continue
+    }
+}
