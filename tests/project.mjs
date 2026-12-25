@@ -1909,7 +1909,7 @@ export const out: [number, 'esm', boolean, number] = [v, kind, flag, dep];`,
   p.run(tsc, ['-p', '.', '--outDir', 'ref'])
   assert.ok(p.read('dist/a.js').includes('export const out'))
   assert.ok(p.read('dist/b.cjs').includes('Object.defineProperty(exports, "__esModule"'))
-  assert.ok(p.read('dist/b.cjs').includes('"cjsKind"'))
+  assert.ok(p.read('dist/b.cjs').includes('exports.cjsKind = '))
 
   // Extensionless relative import in nodenext ESM reports TS2835 matching tsgo.
   p.write('a.ts', "import {dep} from './dep'; export const x = dep;")
@@ -1922,7 +1922,7 @@ export const out: [number, 'esm', boolean, number] = [v, kind, flag, dep];`,
   p.run(tsb, ['-p', '.'])
   p.run(tsc, ['-p', '.', '--outDir', 'ref2'])
   assert.ok(p.read('dist/a.js').includes('Object.defineProperty(exports, "__esModule"'))
-  assert.ok(p.read('dist/a.js').includes('"k"'))
+  assert.ok(p.read('dist/a.js').includes('exports.k = '))
 })
 
 test('allowImportingTsExtensions and module augmentation with new exports match tsgo', t => {
@@ -2978,7 +2978,7 @@ export {}
     'src/run.ts': 'import value from "./expression.js"; import Made from "./anonymous.js"; import { f } from "./main.js";\nconsole.log(value, new Made().v, f(2))\n'
   })
   for (const module of ['esnext', 'commonjs']) {
-    for (const target of ['es2021', 'es2022']) {
+    for (const target of ['es2015', 'es2022']) {
       const outputs = [tsc, tsb].map(binary => {
         const out = `${module}-${target}-${binary === tsc ? 'tsc' : 'tsb'}`
         p.write(`${out}/package.json`, { type: module === 'esnext' ? 'module' : 'commonjs' })
@@ -3016,7 +3016,7 @@ try { fail("asked") } catch (e) { console.log((e as Error).stack!.split("\\n").s
 `
   const p = project(t, { 'src/dep.ts': 'export const join = (...parts: string[]) => parts.join("/")\n', 'src/main.ts': main })
   for (const module of ['esnext', 'commonjs']) {
-    for (const target of ['es2021', 'es2022']) {
+    for (const target of ['es2015', 'es2022']) {
       const outputs = [false, true].map(minify => {
         const out = `${module}-${target}-${minify ? 'min' : 'plain'}`
         p.write(`${out}/package.json`, { type: module === 'esnext' ? 'module' : 'commonjs' })
@@ -3198,8 +3198,6 @@ test('an alias without the needed meaning does not hide an outer name', t => {
     chain:star+'export import K = P.K; export import C = K.C;'
   }
   for (const module of ['esnext','commonjs']) for (const minify of [false,true]) {
-    // An exported alias of a value next to import declarations has no CommonJS output yet.
-    if (module === 'commonjs') { delete files.type; delete files.chain }
     const p = project(t,{'package.json':{type:module === 'esnext' ? 'module' : 'commonjs'},
       'tsconfig.json':{compilerOptions:{module,moduleResolution:'bundler',target:'es2022',lib:['es2022','dom'],types:[],strict:true,rootDir:'src',outDir:'dist'},include:['src']},
       'src/p.ts':`export namespace K { export interface Event { a: 1 } export interface Only { a: 1 } export class C {} }
@@ -3218,5 +3216,220 @@ test('an alias without the needed meaning does not hide an outer name', t => {
     assert.equal(want.status,0,want.stderr)
     assert.equal(got.status,0,`${module} ${minify} ${got.stderr}`)
     if (!minify) assert.equal(got.stdout,want.stdout,module)
+  }
+})
+
+test('statements after an unnamed default export run on their own in CommonJS', t => {
+  const cases = {
+    call: 'export default function () { return "anon" }\n(function () { console.log("own") })()',
+    index: 'export default class {}\n[1].forEach(x => console.log(x))',
+    classCall: 'export default class { static a = 1 }\n(function () { console.log("own") })()',
+    abstractCall: 'export default abstract class {}\n(function () { console.log("own") })()',
+    pattern: 'export default function () {}\n/a/.test("a"); console.log("own")',
+    template: 'export default async function* () {}\n`x`; console.log("own")',
+    sameLine: 'export default function () {} console.log("own")',
+    sameLineClass: 'export default class {} console.log("own")',
+    importedAfterClass: 'import { a } from "./m"\nexport default class {}\na()',
+    importedAfterFunction: 'import { a } from "./m"\nexport default function () { return "anon" }\na()',
+    importedAfterArrow: 'import { a } from "./m"\nexport default () => "anon"\na()',
+    touching: 'export let x = 1, y = 2\nclass A { static s = 1 }x = 5;class B { #q = 1 }x++;class C {}({ x } = { x: 9 });function f() {}y += 2;' +
+      'class D { static t = 3 }y = x = 7;export class E1 {}export class E2 { #z = 1 }export class E3 { static v = x }x = 4;' +
+      'export default class {}class G { #l = 1 }y--;console.log(x, y, A.s, D.t, E3.v, typeof G, exports.x, exports.y)\ndeclare const exports: any',
+    taken: 'const default_1 = "mine"\nexport default class {}\n(function () { console.log(default_1) })()'
+  }
+  const p = project(t, {
+    ...Object.fromEntries(Object.entries(cases).map(([name, text]) => [`src/${name}.ts`, text + '\n'])),
+    'src/m.ts': 'export const a = () => console.log("imported")\n',
+    'src/run.ts': Object.keys(cases).map(name => `import ${name} from "./${name}"; console.log("${name}", typeof ${name});`).join('\n') + '\n'
+  })
+  for (const target of ['es2015', 'es2022']) {
+    const outputs = [tsc, tsb].map(binary => {
+      const out = `${target}-${binary === tsc ? 'tsc' : 'tsb'}`
+      p.write(`${out}.json`, { compilerOptions: { target, module: 'commonjs', moduleResolution: 'bundler', strict: true, lib: ['esnext', 'dom'], types: [],
+        skipLibCheck: true, rootDir: 'src', outDir: out }, include: ['src'] })
+      p.run(binary, ['-p', `${out}.json`])
+      return p.run(process.execPath, [`${out}/run.js`]).stdout
+    })
+    assert.equal(outputs[1], outputs[0], target)
+  }
+})
+
+test('CommonJS modules in a cycle read exports like the output of tsc', t => {
+  const p = project(t, {
+    'src/package.json': { type: 'commonjs' },
+    'src/a.ts': `import { B, inc, useA, late } from "./b.js"
+import * as ns from "./b.js"
+import dflt from "./d.js"
+export class A { static s = 1; static make() { return new B() } }
+export const x = 1, y = () => x, { p, q: [r], ...others } = { p: 3, q: [4], z: 1 }
+export let live = 0
+export function bump() { live++; return live }
+export function f() { return x }
+export namespace f { export const extra = 5 }
+export import alias = f.extra
+let l1 = 1, l2: number | undefined
+var nested: number
+export { l1, l1 as l1b, l2, nested, f as g, x as xx, B, B as BB, ns, dflt }
+if (l1) var nested = 7
+for (var it of [1, 2]) inc()
+export { it }
+for (var k = 0; k < 3; k++) ;
+export { k }
+export function writes() {
+  l1 = 5; ++l1; const old = l1++; l1--
+  l2 = old;
+  [l1, l2] = [l2, l1];
+  ({ l1, z: l2 = 9 } = { l1: 11, z: undefined as number | undefined })
+  const { m = (l1 += 2) }: { m?: number } = {}
+  return [old, m, l1++]
+}
+export enum E { P, Q = P + 1 }
+export namespace N { export const v = E.Q }
+enum E2 { Z }
+export { E2 }
+export default class { static hi = "hi" }
+export * from "./c.js"
+export { c1 as cc, default as cd } from "./c.js"
+export * as cns from "./c.js"
+export const call = y(), sh = { x, y, l1 }, early = useA()
+console.log(late())
+`,
+    'src/b.ts': `import { A, x, f, live, E } from "./a.js"
+import * as a from "./a.js"
+export class B { }
+let n = 0
+export function inc() { n++ }
+console.log(typeof A, typeof x, typeof f, typeof E, Object.keys(a).join())
+export const useA = () => [A.name, x, f(), live, n]
+export function late() { return [typeof A, x, E.Q] }
+`,
+    'src/c.ts': 'export const c1 = 1; export default "cdef"; export const x = "hidden"\n',
+    'src/d.ts': 'export default function () { return "d" }\n',
+    'src/j.js': `import { K } from "./k.js"
+export const x = 1
+export let cnt = 0
+export function inc() { cnt++; l = l + 1 }
+let l = 0
+export { l, K as KK }
+export class JC { static s = JC.name }
+export default class { m() { return K } }
+const cb = inc
+cnt = 7
+inc()
+var { p, q } = { p: 1, q: cb }
+export { p, q }
+`,
+    'src/k.ts': 'import * as j from "./j.js"\nexport class K { static j = Object.keys(j).join() }\n',
+    'src/v.tsx': `import { W, NS } from "./w.js"
+import * as React from "./react.js"
+export const Tag = () => "tag"
+export const view = () => <W><Tag/><NS.Q/><></></W>
+`,
+    'src/w.tsx': `import { view, Tag } from "./v.js"
+import * as React from "./react.js"
+export function W(props: { children?: any }) { return "w" }
+export const NS = { Q: () => "q" }
+export const make = () => [<Tag/>, view()]
+`,
+    'src/react.ts': `export const createElement = (type: any, props: any, ...children: any[]) => [typeof type === "function" ? type.name : type, props, ...children]
+export const Fragment = "fragment"
+declare global { namespace JSX { interface IntrinsicElements { [name: string]: any } interface ElementChildrenAttribute { children: {} } } }
+`,
+    'src/main.ts': `import * as a from "./a.js"
+import * as j from "./j.js"
+import { make } from "./w.js"
+const show = (module: any) => console.log(Object.keys(module).sort().map(key => {
+  const value = module[key]
+  return key + "=" + (typeof value === "function" ? "function " + value.name : JSON.stringify(value))
+}).join("\\n"))
+show(a); a.bump(); console.log(a.writes()); show(a); show(j)
+console.log(JSON.stringify(make()))
+`
+  })
+  for (const options of [{ target: 'es2022' }, { target: 'es2021', useDefineForClassFields: false }]) {
+    const outputs = [tsc, tsb].map((binary, i) => {
+      const out = `${options.target}-${i}`
+      p.write(`${out}.json`, { compilerOptions: { module: 'commonjs', moduleResolution: 'bundler', ignoreDeprecations: '6.0', strict: true,
+        allowJs: true, jsx: 'react', lib: ['es2022', 'dom'], types: [], skipLibCheck: true, rootDir: 'src', outDir: out, ...options },
+        include: ['src'] })
+      p.run(binary, ['-p', `${out}.json`])
+      return p.run(process.execPath, [`${out}/main.js`]).stdout
+    })
+    assert.equal(outputs[1], outputs[0], options.target)
+  }
+})
+
+test('CommonJS exports made by import aliases and patterns with skipped values run', t => {
+  const many = Array.from({ length: 60 }, (_, i) => `many as m${i}`).join(', ')
+  const p = project(t, {
+    'src/package.json': { type: 'commonjs' },
+    'src/o.ts': 'export const a = 4; export class Base { base = 1 }\n',
+    'src/a.ts': `export namespace N { export class K { k = 2 } export const v = 3; export function tag(this: unknown, ..._: any[]) { return this === undefined } }
+export import K = N.K
+export import v = N.v
+export import tag = N.tag
+export import o = require("./o")
+export import Base = o.Base
+export const mk = () => new K()
+export class S extends Base { own = 1 }
+export const sh = { v, K, o }, called = [o.a, tag(), tag\`x\`, typeof K, mk().k]
+export { v as again }
+export const [first, , third] = "a-b-c".split("-"), [, second = "none", ...rest] = ["x", undefined, "y", "z"]
+export const { q: [, inner] } = { q: [1, 2] }
+export namespace P { export const [, two, , four] = [1, 2, 3, 4]; export const sum = two + four }
+let many = 1
+export { ${many} }
+export const add = () => { many++; return many }
+`,
+    'src/main.ts': `import * as a from "./a.js"
+console.log(a, new a.S(), a.mk(), a.add(), a.m0, a.m49, a.m50, a.m59)
+`
+  })
+  for (const target of ['es2015', 'es2022', 'esnext']) {
+    const outputs = [tsc, tsb].map((binary, i) => {
+      const out = `${target}-${i}`
+      p.write(`${out}.json`, { compilerOptions: { module: 'commonjs', moduleResolution: 'bundler', strict: true, target, types: [],
+        lib: ['es2022', 'dom'], rootDir: 'src', outDir: out }, include: ['src'] })
+      p.run(binary, ['-p', `${out}.json`])
+      // Node finds the names that an ES module can import in the text of the output.
+      p.write(`${out}/named.mjs`, `import * as a from "./a.js"
+import { K, v, o, S, sh, again, first, third, second, rest, inner, P, m0, m59, add } from "./a.js"
+console.log(Object.keys(a), K, v, o, new S(), sh, again, first, third, second, rest, inner, P, m0, m59, add())
+`)
+      return p.run(process.execPath, [`${out}/main.js`]).stdout + p.run(process.execPath, [`${out}/named.mjs`]).stdout
+    })
+    assert.equal(outputs[1], outputs[0], target)
+  }
+})
+
+test('decorator metadata reads exported import aliases from CommonJS exports', t => {
+  const p = project(t, {
+    'src/package.json': { type: 'commonjs' },
+    'src/o.ts': 'export class K { k = 1 }\n',
+    'src/a.ts': `(Reflect as any).metadata = (key: string, value: any) => () => console.log(key, value)
+const D = (..._: any[]): any => {}
+namespace N { export class L {} export interface I { i: 1 } }
+export import L = N.L
+export import I = N.I
+export import o = require("./o")
+export class Own {}
+export enum E { P }
+export const Late = class {}; export type Late = string
+@D export class A {
+  constructor(a: o.K, b: L, c: I, d: Own, e: Late) {}
+  @D own(x: o.K) {}
+  @D static m(x: L, y: E, z: Own | undefined): L { return x }
+}
+`
+  })
+  for (const target of ['es2015', 'es2022', 'esnext']) {
+    const outputs = [tsc, tsb].map((binary, i) => {
+      const out = `${target}-${i}`
+      p.write(`${out}.json`, { compilerOptions: { module: 'commonjs', moduleResolution: 'bundler', strict: true, target, types: [],
+        experimentalDecorators: true, emitDecoratorMetadata: true, lib: ['es2022', 'dom'], rootDir: 'src', outDir: out }, include: ['src'] })
+      p.run(binary, ['-p', `${out}.json`])
+      return p.run(process.execPath, [`${out}/a.js`]).stdout
+    })
+    assert.equal(outputs[1], outputs[0], target)
   }
 })

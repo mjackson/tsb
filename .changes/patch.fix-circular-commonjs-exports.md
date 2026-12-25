@@ -1,0 +1,1 @@
+Publish CommonJS exports where each value is defined, like tsc, so that modules in an import cycle read `undefined` for a value that is not ready instead of throwing `Cannot access 'A' before initialization`
