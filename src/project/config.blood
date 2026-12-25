@@ -211,12 +211,28 @@ priv fn config_paths(config_dir: str, dir: str, field: std.json.Cursor) -> Vec<s
     [config_path(config_dir, dir, path) for path in raw]
 }
 
-priv fn config_settings(mut config: ProjectConfig, dir: str, options: std.json.Cursor) fails { std.json.Bad } {
+// The last value of a repeated pattern counts, at the place of the first.
+priv fn put_mapping(mut mappings: Vec<PathMapping>, move mapping: PathMapping) {
+    for i in 0..mappings.len() {
+        if mappings[i].pattern == mapping.pattern {
+            mappings[i] = move mapping
+            return
+        }
+    }
+    mappings.push(move mapping)
+}
+
+// `unset` has the options that a deriving configuration sets to null.
+priv fn config_settings(mut config: ProjectConfig, dir: str, options: std.json.Cursor, unset: Set<str>) fails { std.json.Bad } {
     let fields = options
     while fields.next_field()? is .Some(field) {
         let key = field.key_str()?
         let value = field.value
         let setting = value
+        if setting.kind()? == .Null || unset.contains(key) {
+            value.skip_value()?
+            continue
+        }
         config.given.insert(key.clone(), setting.kind()? != .Bool || setting.as_bool()?)
         match key {
             "resolveJsonModule" => config.resolve_json = .Some(value.as_bool()?),
@@ -262,10 +278,10 @@ priv fn config_settings(mut config: ProjectConfig, dir: str, options: std.json.C
                 while paths.next_field()? is .Some(mapping) {
                     let pattern = mapping.key_str()?
                     let written = mapping.value
-                    config.path_settings.push(PathMapping { pattern: pattern.clone(), targets: written.decode()? })
+                    put_mapping(mut config.path_settings, PathMapping { pattern: pattern.clone(), targets: written.decode()? })
                     let targets = config_paths(config.directory, dir, mapping.value)?
                     if many_stars(pattern) { continue }
-                    config.lookup.paths.push(PathMapping { pattern: move pattern, targets: move targets })
+                    put_mapping(mut config.lookup.paths, PathMapping { pattern: move pattern, targets: move targets })
                 }
             },
             "rootDir" => config.root_dir = config_path(config.directory, dir, value.as_str()?),
@@ -314,7 +330,7 @@ priv fn config_settings(mut config: ProjectConfig, dir: str, options: std.json.C
             "ignoreDeprecations" => config.ignore_deprecations = value.as_str()?,
             "newLine" => config.new_line = case_text(.Lowercase, value.as_str()?),
             // Reported by check_removed_options.
-            "baseUrl" => config.base_url = project_path(dir, value.as_str()?),
+            "baseUrl" => config.base_url = config_path(config.directory, dir, value.as_str()?),
             "outFile" => value.skip_value()?,
             "out" | "charset" | "keyofStringsOnly" | "noImplicitUseStrict" |
             "suppressExcessPropertyErrors" | "suppressImplicitAnyIndexErrors" |
@@ -349,12 +365,12 @@ priv fn config_settings(mut config: ProjectConfig, dir: str, options: std.json.C
     }
 }
 
-priv fn apply_config(mut config: ProjectConfig, json: str, dir: str) fails { std.json.Bad } {
+priv fn apply_config(mut config: ProjectConfig, json: str, dir: str, unset: Set<str> = Set.new()) fails { std.json.Bad } {
     let obj = std.json.Cursor.new(json)
     while obj.next_field()? is .Some(field) {
         let key = field.key_str()?
         match key {
-            "compilerOptions" => config_settings(mut config, dir, field.value)?,
+            "compilerOptions" => config_settings(mut config, dir, field.value, unset)?,
             "files" => config.files = .Some(config_paths(config.directory, dir, field.value)?),
             "include" => config.include = .Some(config_paths(config.directory, dir, field.value)?),
             "exclude" => config.exclude = .Some(config_paths(config.directory, dir, field.value)?),
@@ -378,7 +394,17 @@ priv fn config_bases(json: str) -> Vec<str> fails { std.json.Bad } {
     value.decode()?
 }
 
-priv fn read_config_with_extends(mut config: ProjectConfig, path: str, mut stack: Set<str>, depth: u64, mut extends: Vec<str>)
+// Add the options that a configuration sets to null, which unsets inherited ones.
+priv fn add_null_options(json: str, mut names: Set<str>) fails { std.json.Bad } {
+    let root = std.json.Cursor.new(json)
+    let .Some(fields) = root.get_field("compilerOptions")? else { return }
+    while fields.next_field()? is .Some(field) {
+        let value = field.value
+        if value.kind()? == .Null { let _ = names.insert(field.key_str()?) }
+    }
+}
+
+priv fn read_config_with_extends(mut config: ProjectConfig, path: str, mut stack: Set<str>, depth: u64, mut extends: Vec<str>, unset: Set<str>)
     needs { std.sys.Fs } fails { std.sys.IoError } {
     if depth >= 64 || !stack.insert(path.clone()) {
         config.error = "Circular or excessively deep configuration inheritance at '$path'."
@@ -398,15 +424,22 @@ priv fn read_config_with_extends(mut config: ProjectConfig, path: str, mut stack
         return
     }
     let dir = std.path.parent(path) ?? "."
-    for base in bases {
-        let resolved = config_extends(path, base)
-        read_config_with_extends(mut config, resolved, mut stack, depth + 1, mut extends)?
+    for i in 0..bases.len() {
+        let resolved = config_extends(path, bases[i])
+        let base_unset = unset.clone()
+        // Errors in these files are reported when they are applied.
+        add_null_options(json, mut base_unset) ?? {}
+        for later in bases[i + 1..bases.len()] {
+            let text = std.sys.Fs.read_text(config_extends(path, later)) ?? { continue }
+            add_null_options(strip_json_comments(text) ?? { continue }, mut base_unset) ?? {}
+        }
+        read_config_with_extends(mut config, resolved, mut stack, depth + 1, mut extends, base_unset)?
         if !config.error.is_empty() { return }
         if !extends.contains(resolved) { extends.push(move resolved) }
     }
     // Project references do not propagate through extends.
     config.references = []
-    try { apply_config(mut config, json, dir)? } catch {
+    try { apply_config(mut config, json, dir, unset)? } catch {
         std.json.Bad { .. } => config.error = "Invalid JSON or compiler option value in '$path'.",
     }
     let _ = stack.remove(path)
@@ -415,7 +448,7 @@ priv fn read_config_with_extends(mut config: ProjectConfig, path: str, mut stack
 priv fn read_config(mut config: ProjectConfig, path: str, mut stack: Set<str>, depth: u64)
     needs { std.sys.Fs } fails { std.sys.IoError } {
     let ignored: Vec<str> = []
-    read_config_with_extends(mut config, path, mut stack, depth, mut ignored)?
+    read_config_with_extends(mut config, path, mut stack, depth, mut ignored, Set.new())?
 }
 
 priv fn native_class_target(target: str) -> bool {
@@ -716,6 +749,6 @@ pub fn load_tsconfig(path: str) -> ParsedTsConfig needs { std.sys.Fs } fails { s
     let config = ProjectConfig { directory: move dir, file: target.clone() }
     let stack: Set<str> = Set.new()
     let extends: Vec<str> = []
-    read_config_with_extends(mut config, target, mut stack, 0, mut extends)?
+    read_config_with_extends(mut config, target, mut stack, 0, mut extends, Set.new())?
     finalize_parsed_tsconfig(move config, move extends)
 }

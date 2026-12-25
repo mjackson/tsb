@@ -521,6 +521,70 @@ test('option errors point at the setting in the project configuration, or nowher
   sameErrors(p, ['--sourceMap', '--inlineSourceMap'], /^error TS5053/)
 })
 
+test('the message about baseUrl suggests the path that tsc does', t => {
+  const p = project(t, { 'app/src/a.ts': 'export {}', 'app/base/b.json': {compilerOptions:{baseUrl:'..'}} })
+  // An absolute path is shown relative to the configuration.
+  const cwd = realpathSync(p.cwd)
+  const paths = ['..', '../', '../..', '../x', '.', './', '', 'src', './src', '..x', '/abs/x', cwd, join(cwd,'app'), join(cwd,'app/src'),
+    '${configDir}', '${configDir}/src', '${configDir}/..', '${configDir}/../x']
+  const check = args => {
+    const actual = p.run(tsb, args, 2).stderr
+    assert.equal(actual, p.run(tsc, [...args, '--pretty','false'], 2).stdout)
+    assert.match(actual, /TS5102: Option 'baseUrl'.*\n  Use '"paths"/)
+  }
+  for (const baseUrl of paths) {
+    p.write('app/tsconfig.json', {compilerOptions:{lib:['es5'], noEmit:true, baseUrl}, files:['src/a.ts']})
+    check(['-p','app'])
+  }
+  // With an absolute project path only the file name is shown differently.
+  const message = text => text.slice(text.indexOf('error TS'))
+  const absolute = ['-p',join(cwd,'app')]
+  assert.equal(message(p.run(tsb, absolute, 2).stderr), message(p.run(tsc, [...absolute, '--pretty','false'], 2).stdout))
+  p.write('app/tsconfig.json', {extends:'./base/b.json', compilerOptions:{lib:['es5'], noEmit:true}, files:['src/a.ts']})
+  check(['-p','app'])
+})
+
+test('the last value of a repeated path pattern counts', t => {
+  const p = project(t, { 'src/b.ts': 'export const b = 1;', 'app.ts': 'import { b } from "q"; export const n: number = b;' })
+  const write = paths => writeFileSync(join(p.cwd,'tsconfig.json'),
+    `{"compilerOptions":{"lib":["es5"],"noEmit":true,"paths":${paths}},"files":["app.ts"]}`)
+  for (const paths of ['{"q":["a"],"q":["./src/b"]}', '{"q":[],"q":["./src/b"]}', '{"q":["./no"],"z":["./z"],"q":["./src/b"]}']) {
+    write(paths)
+    p.run(tsc, ['-p','.'])
+    p.run(tsb, ['-p','.'])
+  }
+  write('{"q":["./src/b"],"z":["c"],"q":["a"]}')
+  sameErrors(p, [], /TS5090/)
+  write('{"q":["./src/b"],"q":[]}')
+  sameErrors(p, [], /TS5066/)
+})
+
+test('an option set to null is not set, and unsets an inherited one', t => {
+  const p = project(t, {
+    'app.ts': 'export const f = (x) => x;',
+    'bad.json': {compilerOptions:{outFile:'x', baseUrl:'.', downlevelIteration:true, declarationMap:true, strict:false}},
+    'none.json': {compilerOptions:{outFile:null, baseUrl:null, downlevelIteration:null, declarationMap:null, strict:null}},
+    'middle.json': {extends:'./bad.json', compilerOptions:{outFile:null, baseUrl:null, downlevelIteration:null, declarationMap:null, strict:null}},
+  })
+  const options = {lib:['es5'], noEmit:true}
+  const nulls = Object.fromEntries(['outFile','baseUrl','downlevelIteration','declarationMap','strict','customConditions','paths','types',
+    'target','module','moduleResolution','jsx','rootDir','outDir','noSuchOption'].map(name => [name, null]))
+  // The implicit any shows that `strict` is back at its default.
+  for (const config of [
+    {compilerOptions:{...options, ...nulls}},
+    {extends:'./bad.json', compilerOptions:{...options, ...nulls}},
+    {extends:'./middle.json', compilerOptions:options},
+    {extends:['./bad.json','./none.json'], compilerOptions:options},
+  ]) {
+    p.write('tsconfig.json', {...config, files:['app.ts']})
+    sameErrors(p, [], /^app\.ts\(1,19\): error TS7006.*\n$/)
+  }
+  p.write('tsconfig.json', {extends:['./none.json','./bad.json'], compilerOptions:options, files:['app.ts']})
+  sameErrors(p, [], /TS5102: Option 'outFile'/)
+  writeFileSync(join(p.cwd,'tsconfig.json'), '{"compilerOptions":{"lib":["es5"],"noEmit":true,"outFile":"x","outFile":null},"files":["app.ts"]}')
+  sameErrors(p, [], /TS5102: Option 'outFile'/)
+})
+
 test('noLib omits builtins and reports missing global types', t => {
   const p = project(t, {
     'tsconfig.json':{compilerOptions:{noEmit:true, noLib:true, strict:true}, files:['app.ts']},
