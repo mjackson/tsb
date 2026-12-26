@@ -146,10 +146,10 @@ if (withProgram) {
   }
 }
 
-function run(cmd, args, cwd, statuses = [0]) {
+function run(cmd, args, cwd, statuses = [0], timeout = 120_000) {
   const r = spawnSync(cmd, args, {
     cwd, encoding: 'utf8', env: { ...process.env, GOMAXPROCS: '1' },
-    timeout: 120_000, maxBuffer: 64 * 1024 * 1024,
+    timeout, maxBuffer: 64 * 1024 * 1024,
   })
   if (r.error) throw r.error
   if (!statuses.includes(r.status)) {
@@ -179,9 +179,9 @@ function build(dir) {
   const cli = providedCli ?? join(dir, 'cli')
   const tsb = join(dir, 'timed')
   const buildFlags = smoke ? ['build', '--release'] : ['build', '--release', '--lto', 'thin', '--opt', '3']
-  if (!providedCli) run(compiler, [...buildFlags, '-o', cli], dir)
+  if (!providedCli) run(compiler, [...buildFlags, '-o', cli], dir, [0], 600_000)
   writeFileSync(join(dir, 'src/main.blood'), driver)
-  run(compiler, [...buildFlags, '-o', tsb], dir)
+  run(compiler, [...buildFlags, '-o', tsb], dir, [0], 600_000)
   const refTools = smoke ? { scan: tools.scan } : tools
   const refs = Object.fromEntries(Object.entries(refTools).map(([phase, name]) => [phase, buildReference(name)]))
   return { cli, tsb, refs, tsgo: buildReference('bench') }

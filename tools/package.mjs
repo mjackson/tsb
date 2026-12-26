@@ -23,7 +23,12 @@ const temp = mkdtempSync(join(dist,'.build-'))
 const test = mkdtempSync(join(tmpdir(),'tsb-install-'))
 const root = join(temp,name)
 const bin = join(root,'bin','tsb')
-const options = {timeout:120000,maxBuffer:64*1024*1024}
+const stageIdx = process.argv.indexOf('--stage')
+const stagePath = stageIdx !== -1 ? resolve(process.argv[stageIdx + 1]) : null
+if (stageIdx !== -1) assert.ok(process.argv[stageIdx + 1], 'Missing path argument for --stage')
+const smokeOptions = {timeout:60000,maxBuffer:64*1024*1024}
+const buildOptions = {timeout:600000,maxBuffer:64*1024*1024}
+const pgoOptions = {timeout:1800000,maxBuffer:64*1024*1024}
 const files = ['bin/tsb']
 function put(file, bytes) {
   const path = join(root,file)
@@ -44,7 +49,7 @@ function smoke() {
   }
   function run(args, expected = 0, viaPath = false) {
     const env = { PATH:viaPath ? dirname(executable) : '', HOME:test, TMPDIR:test }
-    const r = spawnSync(viaPath ? 'tsb' : executable, args, {...options,cwd,env,encoding:'utf8'})
+    const r = spawnSync(viaPath ? 'tsb' : executable, args, {...smokeOptions,cwd,env,encoding:'utf8'})
     assert.ifError(r.error)
     assert.equal(r.status,expected,r.stderr || r.stdout)
     return r
@@ -57,7 +62,7 @@ function smoke() {
   write('src/main.ts', "import {read} from './read.js'; console.log(read(41));")
   const result = run(['-p','.', '--listFiles'])
   assert.ok(result.stdout.includes('lib/tsb/lib.es2026.full.d.ts'),result.stdout)
-  assert.equal(execFileSync(process.execPath,['out/main.js'],{...options,cwd,encoding:'utf8'}),'42\n')
+  assert.equal(execFileSync(process.execPath,['out/main.js'],{...smokeOptions,cwd,encoding:'utf8'}),'42\n')
   assert.equal(readFileSync(join(cwd,'out/read.d.ts'),'utf8'),'export declare function read(n: number): number;\n')
   assert.deepEqual(JSON.parse(readFileSync(join(cwd,'out/read.js.map'))).sources,['../src/read.ts'])
   assert.ok(existsSync(join(checkout,'lib/tsb/lib.dom.d.ts.tsb-index')))
@@ -93,16 +98,16 @@ try {
   cpSync('src',join(build,'src'),{recursive:true})
   if (process.env.TSB_PGO_PROFILE) {
     execFileSync(realpathSync(tool),['build','--release','--lto','thin','--opt','3','--pgo','use='+resolve(process.env.TSB_PGO_PROFILE),'-o',bin],
-      {...options,cwd:build,stdio:'inherit'})
+      {...buildOptions,cwd:build,stdio:'inherit'})
   } else if (process.env.TSB_PGO === '1') {
     execFileSync(process.execPath,[resolve('tools/pgo.mjs'),'--source-dir',build,'--lib-dir',join(root,'lib','tsb'),'--out',bin],
-      {...options,env:{...process.env,BLOOD:realpathSync(tool)},stdio:'inherit'})
+      {...pgoOptions,env:{...process.env,BLOOD:realpathSync(tool)},stdio:'inherit'})
   } else {
     execFileSync(realpathSync(tool),['build','--release','--lto','thin','--opt','3','-o',bin],
-      {...options,cwd:build,stdio:'inherit'})
+      {...buildOptions,cwd:build,stdio:'inherit'})
   }
   for (const file of indexTargets) {
-    put(file + '.tsb-index',execFileSync(bin,['--index-lib',join(root,file)],options))
+    put(file + '.tsb-index',execFileSync(bin,['--index-lib',join(root,file)],smokeOptions))
   }
   for (const file of ['LICENSE.txt','NOTICE.txt']) put('lib/tsb/' + file,git('show',revision + ':' + file))
   for (const file of ['LICENSE','THIRD-PARTY-NOTICES.md']) put('share/doc/tsb/blood/' + file,readFileSync(join(home,file)))
@@ -120,13 +125,18 @@ try {
   const owners = bsd ? ['--uid','0','--gid','0','--uname','root','--gname','root'] :
     ['--owner=0','--group=0','--numeric-owner']
   const tar = execFileSync('tar',['--format','ustar',...owners,'-cf','-',...files.sort().map(f => name+'/'+f)],
-    {...options,cwd:temp,env:{...process.env,COPYFILE_DISABLE:'1'}})
+    {...smokeOptions,cwd:temp,env:{...process.env,COPYFILE_DISABLE:'1'}})
   const archive = name + '.tar.gz'
   const bytes = gzipSync(tar,{level:9})
   writeFileSync(join(temp,archive),bytes)
-  execFileSync('tar',['-xzf',join(temp,archive),'-C',test],options)
+  execFileSync('tar',['-xzf',join(temp,archive),'-C',test],smokeOptions)
   assert.deepEqual(readdirSync(test),[name])
   smoke()
+  if (stagePath) {
+    mkdirSync(dirname(stagePath),{recursive:true})
+    copyFileSync(join(test,name,'bin','tsb'),stagePath)
+    chmodSync(stagePath,0o755)
+  }
   const digest = createHash('sha256').update(bytes).digest('hex')
   writeFileSync(join(temp,archive+'.sha256'),digest + '  ' + archive + '\n')
   for (const file of [archive,archive+'.sha256']) renameSync(join(temp,file),join(dist,file))

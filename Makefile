@@ -10,7 +10,7 @@ test:
 	$(BLOOD) test
 
 build:
-	$(BLOOD) build
+	@if [ -n "$(TSB_PREBUILT)" ]; then test -x ./tsb || { echo "TSB_PREBUILT=1 but ./tsb is missing" >&2; exit 1; }; else $(BLOOD) build; fi
 
 build-pgo:
 	BLOOD="$(BLOOD)" node tools/pgo.mjs --out tsb

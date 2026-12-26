@@ -56,8 +56,8 @@ if (prior) {
   assert.equal(prior.tsrsHash, hash(tsrs))
 }
 
-function run(command, args, cwd, status = 0, env = baseEnv) {
-  const p = spawnSync(command, args, { cwd, env, encoding: 'utf8', timeout: 120000 })
+function run(command, args, cwd, status = 0, env = baseEnv, timeout = 120000) {
+  const p = spawnSync(command, args, { cwd, env, encoding: 'utf8', timeout })
   assert.ifError(p.error)
   if (Array.isArray(status)) {
     assert.ok(status.includes(p.status), [command, ...args, 'status=' + p.status, p.signal, p.stdout, p.stderr].join(' '))
@@ -922,11 +922,11 @@ try {
   if (providedTsb) {
     // Reuse prebuilt binary for --smoke verification.
   } else if (process.env.TSB_PGO_PROFILE) {
-    run(compiler, ['build', '--release', '--lto', 'thin', '--opt', '3', '--pgo', 'use=' + resolve(process.env.TSB_PGO_PROFILE), '-o', tsb])
+    run(compiler, ['build', '--release', '--lto', 'thin', '--opt', '3', '--pgo', 'use=' + resolve(process.env.TSB_PGO_PROFILE), '-o', tsb], undefined, 0, baseEnv, 600000)
   } else if (process.env.TSB_PGO === '1') {
-    run(process.execPath, [resolve('tools/pgo.mjs'), '--out', tsb], process.cwd(), 0, { ...baseEnv, BLOOD: compiler })
+    run(process.execPath, [resolve('tools/pgo.mjs'), '--out', tsb], process.cwd(), 0, { ...baseEnv, BLOOD: compiler }, 1800000)
   } else {
-    run(compiler, ['build', '--release', '--lto', 'thin', '--opt', '3', '-o', tsb])
+    run(compiler, ['build', '--release', '--lto', 'thin', '--opt', '3', '-o', tsb], undefined, 0, baseEnv, 600000)
   }
 
   const engines = makeEngines(tsb)
