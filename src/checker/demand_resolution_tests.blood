@@ -155,11 +155,13 @@ test "omitted library declare const, declare function, and declare namespace res
         const c: number = info.code;
         const bad: string = info.code;")?
     let options = CheckOptions { skip_lib_check: true }
-    let eager = check_pass(mut p, options, true, false)
-    let lazy = check_pass(mut p, options, true, true)
-    assert !lazy.retry && lazy.results[app].unsupported.is_none()
-    assert lazy.results[app].trace == eager.results[app].trace
-    assert lazy.results[app].diagnostics.len() == 1 && lazy.results[app].diagnostics[0].code == 2322
+    let c_eager = run_program_passes(mut p, options, true, false, false)
+    let eager = finalize_check_results(mut c_eager, mut p, options, true, true, false)
+    detach_program_texts(mut c_eager.prog, mut p)
+    let lazy = check_program(mut p, options, true)
+    assert lazy[app].unsupported.is_none()
+    assert lazy[app].trace == eager[app].trace
+    assert lazy[app].diagnostics.len() == 1 && lazy[app].diagnostics[0].code == 2322
 }
 
 test "pulling unannotated const or hoisted function produces no duplicate diagnostics and matches parallel runs" {
@@ -312,4 +314,338 @@ test "declaration emit leaves resolved cross-file optional parameter as written"
     let .Some(output) = res[c_idx].declaration else { assert false; return }
     assert output.text.contains("(p?: Foo) => void")
     assert !output.text.contains("Foo | undefined")
+}
+
+test "TDZ diagnostics TS2448, TS2449, and TS2454 preserve exact spans under single-pass demand resolution" {
+    // TS2448: block-scoped variable used before declaration (with related span)
+    let r2448 = checked_example("const a = b;
+        const b: number = 1;
+        function scoped() {
+            const inner = later;
+            let later = 2;
+            return inner;
+        }")?
+    assert r2448.unsupported.is_none()
+    let errs2448 = [d.clone() for d in r2448.diagnostics if d.code == 2448]
+    assert errs2448.len() == 2
+    assert !errs2448[0].related.is_empty() && errs2448[0].related[0].message.contains("is declared here")
+
+    // TS2449: class used before declaration
+    let r2449 = checked_example("const inst = new Later();
+        class Later { x = 1; }")?
+    assert r2449.unsupported.is_none()
+    assert [d.code for d in r2449.diagnostics].contains(2449)
+
+    // TS2454: variable used before being assigned
+    let r2454 = checked_example("let unassigned: number;
+        const readVal: number = unassigned;", CheckOptions { strict_nulls: true })?
+    assert r2454.unsupported.is_none()
+    assert [d.code for d in r2454.diagnostics].contains(2454)
+
+    // Non-TDZ cases: typeof before let/const, closure reading later const, ambient var
+    let ok = checked_example("type T = typeof laterConst;
+        function readLater(): number { return laterConst; }
+        const laterConst: number = 42;
+        const checkType: T = 10;
+        const fromClosure: number = readLater();
+        declare const ambientLater: string;
+        export { checkType, fromClosure };", CheckOptions { strict_nulls: true })?
+    assert ok.unsupported.is_none() && ok.diagnostics.is_empty()
+}
+
+test "single-pass out-of-order cross-file circular alias, typeof, and overloads resolve cleanly" {
+    let a_src = "import { makeItem, config, Item } from './b';
+export type ConfigKeys = keyof typeof config;
+export type WrappedItem = { item: Item; key: ConfigKeys };
+export function wrap(x: number): WrappedItem {
+    return { item: makeItem(x), key: 'mode' };
+}"
+    let b_src = "import type { WrappedItem } from './a';
+export const config = { mode: 'fast', retries: 3 } as const;
+export interface Item { id: number; parent?: WrappedItem; }
+export function makeItem(id: number): Item;
+export function makeItem(id: string): Item;
+export function makeItem(id: number | string): Item {
+    return { id: typeof id === 'number' ? id : id.length };
+}"
+    let c_src = "import { wrap } from './a';
+import { makeItem } from './b';
+const w = wrap(1);
+const okKey: 'mode' | 'retries' = w.key;
+const okId: number = makeItem('abc').id;
+const badKey: 'other' = w.key;
+export { okKey, okId, badKey };"
+
+    let p = new_program()
+    let ia = add_source(mut p, "a.ts", a_src)?
+    let ib = add_source(mut p, "b.ts", b_src)?
+    let ic = add_source(mut p, "c.ts", c_src)?
+    let res = check_program(mut p, CheckOptions { strict_nulls: true }, false)
+    assert res[ia].unsupported.is_none() && res[ia].diagnostics.is_empty()
+    assert res[ib].unsupported.is_none() && res[ib].diagnostics.is_empty()
+    assert res[ic].unsupported.is_none()
+    assert res[ic].diagnostics.len() == 1 && res[ic].diagnostics[0].code == 2322
+}
+
+test "parallel leaf checking resolves imported settled leaf exports under single-pass pull" {
+    let p_seq = new_program()
+    let p_par = new_program()
+    let settled_src = "export interface Payload { count: number; label: string; }
+export const defaultLabel: string = 'init';
+export function formatPayload(p: Payload): string {
+    const n: number = p.count;
+    return p.label + String(n);
+}
+// padding so file size contributes cleanly to parallel batching threshold
+// padding so file size contributes cleanly to parallel batching threshold
+// padding so file size contributes cleanly to parallel batching threshold
+// padding so file size contributes cleanly to parallel batching threshold\n"
+    add_source(mut p_seq, "settled_a.ts", settled_src.clone())?
+    add_source(mut p_par, "settled_a.ts", settled_src)?
+    for i in 0..18 {
+        let padding = "// padding line to exceed parallel leaf byte threshold deterministically\n"
+        let src = "import { Payload, defaultLabel, formatPayload } from './settled_a';
+export const p_$i: Payload = { count: $i, label: defaultLabel };
+export const text_$i: string = formatPayload(p_$i);
+export const bad_$i: number = formatPayload(p_$i);\n"
+        for _ in 0..10 { src.push(padding) }
+        add_source(mut p_seq, "consumer_$i.ts", src.clone())?
+        add_source(mut p_par, "consumer_$i.ts", src)?
+    }
+    let res_seq = check_program_with_facts(mut p_seq, CheckOptions { strict_nulls: true }, false, false)
+    let res_par = provide { std.tasks.PoolTasks } {
+        check_program_parallel(mut p_par, CheckOptions { strict_nulls: true }, false, false)
+    }
+    assert res_seq.len() == res_par.len()
+    for i in 0..res_seq.len() {
+        assert res_seq[i].diagnostics.len() == res_par[i].diagnostics.len()
+        for j in 0..res_seq[i].diagnostics.len() {
+            assert res_seq[i].diagnostics[j].code == res_par[i].diagnostics[j].code
+            assert res_seq[i].diagnostics[j].span.start == res_par[i].diagnostics[j].span.start
+            assert res_seq[i].diagnostics[j].message == res_par[i].diagnostics[j].message
+        }
+    }
+}
+
+test "merged namespace and type alias referencing its own namespace member resolves cleanly" {
+    let p = new_program()
+    let def = add_source(mut p, "pkg.ts", "export namespace PackageJson {
+    export interface Person { name: string; email?: string; }
+    export type PackageJsonStandard = { name?: string; author?: Person; };
+}
+export type PackageJson = PackageJson.PackageJsonStandard & { private?: boolean };")?
+    let use_file = add_source(mut p, "use.ts", "import type { PackageJson } from './pkg';
+const ok: PackageJson = { name: 'tsb', author: { name: 'a' }, private: true };
+const bad: PackageJson = { author: { name: 123 } };
+export { ok, bad };")?
+    let res = check_program(mut p, CheckOptions { strict_nulls: true }, false)
+    assert res[def].unsupported.is_none() && res[def].diagnostics.is_empty()
+    assert res[use_file].unsupported.is_none()
+    assert res[use_file].diagnostics.len() == 1 && res[use_file].diagnostics[0].code == 2322
+}
+
+test "generic interface extending base interface with typeof fn returning that generic interface resolves cleanly" {
+    let p = new_program()
+    let schema = add_source(mut p, "schema.ts", "export interface BaseSchema<TInput, TOutput> {
+    readonly kind: 'schema';
+    readonly input?: TInput;
+    readonly output?: TOutput;
+}
+export interface VariantSchema<TKey extends string, TVal> extends BaseSchema<TVal, TVal> {
+    readonly key: TKey;
+    readonly reference: typeof variant;
+}
+export function variant<const TKey extends string, TVal>(key: TKey, val: TVal): VariantSchema<TKey, TVal>;
+export function variant<const TKey extends string, TVal>(key: TKey, val: TVal): VariantSchema<TKey, TVal> {
+    return { kind: 'schema', key, reference: variant, input: val, output: val };
+}")?
+    let app = add_source(mut p, "app.ts", "import { variant } from './schema';
+const s = variant('kind', 42);
+const okKind: 'schema' = s.kind;
+const okKey: 'kind' = s.key;
+const okOut: number | undefined = s.output;
+const badOut: string | undefined = s.output;
+export { okKind, okKey, okOut, badOut };")?
+    let res = check_program(mut p, CheckOptions { strict_nulls: true }, false)
+    assert res[schema].unsupported.is_none() && res[schema].diagnostics.is_empty()
+    assert res[app].unsupported.is_none()
+    assert res[app].diagnostics.len() == 1 && res[app].diagnostics[0].code == 2322
+}
+
+test "circular generic type parameter defaults do not overflow stack across single or multiple files" {
+    let single = checked_example("interface SelfRef<T = SelfRef> { x: T; }
+declare const s: SelfRef;")?
+    assert single.unsupported.is_none()
+
+    let p = new_program()
+    let a = add_source(mut p, "a.ts", "import type { B } from './b';
+export interface A<T = B> { a: T; }
+export declare const a: A;")?
+    let b = add_source(mut p, "b.ts", "import type { A } from './a';
+export interface B<U = A> { b: U; }
+export declare const b: B;")?
+    let res = check_program(mut p, CheckOptions { strict_nulls: true, declaration: true }, false)
+    assert res[a].unsupported.is_none() && res[b].unsupported.is_none()
+}
+
+test "mutually recursive generic type aliases with identity self-arguments preserve variance in both orders" {
+    let opts = CheckOptions { strict_nulls: true, strict_function_types: true }
+    let p1 = new_program()
+    let f1 = add_source(mut p1, "maFirst.ts", "export {};
+type MA<T> = { x: { [K in keyof T]-?: T[K] }; b: MB<MA<T>> };
+type MB<U> = { f: (u: U) => void; a: MA<MB<U>> };
+declare let as: MA<{ p: string }>, al: MA<{ p: 'lit' }>;
+declare let bs: MB<{ p: string }>, bl: MB<{ p: 'lit' }>;
+al = as;
+as = al;
+bl = bs;
+bs = bl;")?
+    let res1 = check_program(mut p1, opts, false)
+    assert res1[f1].unsupported.is_none()
+    assert res1[f1].diagnostics.len() == 3
+    for d in res1[f1].diagnostics { assert d.code == 2322 }
+
+    let p2 = new_program()
+    let f2 = add_source(mut p2, "mbFirst.ts", "export {};
+type MA<T> = { x: { [K in keyof T]-?: T[K] }; b: MB<MA<T>> };
+type MB<U> = { f: (u: U) => void; a: MA<MB<U>> };
+declare let as: MA<{ p: string }>, al: MA<{ p: 'lit' }>;
+declare let bs: MB<{ p: string }>, bl: MB<{ p: 'lit' }>;
+bl = bs;
+bs = bl;
+al = as;
+as = al;")?
+    let res2 = check_program(mut p2, opts, false)
+    assert res2[f2].unsupported.is_none()
+    assert res2[f2].diagnostics.len() == 3
+    for d in res2[f2].diagnostics { assert d.code == 2322 }
+}
+
+test "transitive cyclic interface inheritance refreshes inherited members once root interface settles" {
+    let result = checked_example("interface Root<T> {
+    readonly tag: 'root';
+    readonly value: T;
+    wrap(): Leaf;
+}
+interface Mid extends Root<string> {
+    readonly mid: number;
+}
+interface Leaf extends Mid {
+    readonly leaf: boolean;
+}
+declare const leaf: Leaf;
+const okTag: 'root' = leaf.tag;
+const okVal: string = leaf.value;
+const okMid: number = leaf.mid;
+const badVal: number = leaf.value;")?
+    assert result.unsupported.is_none()
+    assert result.diagnostics.len() == 1 && result.diagnostics[0].code == 2322
+}
+
+test "polymorphic this conditional stays deferred when base class does not satisfy check type" {
+    let result = checked_example("class Base {
+    method(): this extends Derived ? string : number {
+        return null as any;
+    }
+}
+class Derived extends Base {
+    extra = 1;
+}
+declare const d: Derived;
+const okStr: string = d.method();
+const badNum: number = d.method();")?
+    assert result.unsupported.is_none()
+    assert result.diagnostics.len() == 1 && result.diagnostics[0].code == 2322
+}
+
+test "enter_file_context resets in_attempt_initializer and in_structural_annotation so circularity diagnostics are not dropped" {
+    let opts = CheckOptions { implicit_any: true }
+
+    // Repro A: class field attempt pulling a circular top-level const must still report TS7022
+    let src_a = "class C {
+    field = circularVar;
+}
+const circularVar = circularVar + 1;"
+    let repro_a = checked_example(src_a, opts)?
+    assert repro_a.unsupported.is_none()
+    let codes_a = [d.code for d in repro_a.diagnostics]
+    assert codes_a.contains(7022)
+
+    // Repro B: structural type literal annotation pulling a circular const must still report TS7022
+    let src_b = "const trigger = a;
+const a: { x: typeof b } = { x: 1 };
+const b = (0 as unknown as typeof b);"
+    let repro_b = checked_example(src_b, opts)?
+    assert repro_b.unsupported.is_none()
+    let codes_b = [d.code for d in repro_b.diagnostics]
+    assert codes_b.contains(7022)
+}
+
+test "escaped globalThis over dense mutually referencing library interfaces resolves without retaining LinkedFile" {
+    let lib_src = "interface Storage { length: number; getItem(key: string): string | null; }
+interface Location { origin: string; href: string; }
+interface EventTarget { addEventListener(type: string, cb: (ev: Event) => void): void; }
+interface Event { readonly target: EventTarget | null; readonly currentTarget: EventTarget | null; }
+interface Node extends EventTarget { readonly ownerDocument: Document | null; readonly parentNode: Node | null; }
+interface Element extends Node { readonly tagName: string; readonly nextElementSibling: Element | null; }
+interface HTMLElement extends Element { readonly title: string; }
+interface Document extends Node { readonly defaultView: Window | null; readonly body: HTMLElement | null; }
+interface Window extends EventTarget {
+    readonly window: Window & typeof globalThis;
+    readonly document: Document;
+    readonly location: Location;
+    readonly localStorage: Storage;
+}\n"
+    for i in 0..80 {
+        let next = (i + 1) % 80
+        lib_src.push("interface DomNode$i extends Element { readonly peer: DomNode$next; readonly win: Window; readonly doc: Document; }\n")
+    }
+    lib_src.push("declare var window: Window & typeof globalThis;\n")
+    lib_src.push("declare var document: Document;\n")
+    lib_src.push("declare var localStorage: Storage;\n")
+    lib_src.push("declare var location: Location;\n")
+
+    let app_src = "var declared = 1;
+const hidden = 2;
+function twice(x: number) { return 2 * x; }
+const env = globalThis;
+const loc: string = globalThis.location.origin;
+const n: number = globalThis.declared;
+const w: Window & typeof globalThis = globalThis.window;
+const storage: Storage = window.localStorage;
+const wrong = globalThis.twice('no');
+const missing = env.notARealGlobal;
+const local = globalThis.hidden;"
+
+    let p = new_program()
+    let lib_idx = add_library(mut p, "lib.dom.d.ts", move lib_src)?
+    let app_idx = add_source(mut p, "app.ts", app_src)?
+    let opts = CheckOptions { strict_nulls: true, implicit_any: true, skip_lib_check: true }
+
+    // Verify DeclIndex carries exact Syntax kinds and DS_LIBRARY flags after full selection.
+    let c = run_program_passes(mut p, opts, false, false, true)
+    let saw_lib_iface = false
+    let saw_user_fn = false
+    for site in c.prog.decl_index.sites {
+        if site.file.to_u64() == lib_idx && site.kind == .InterfaceDeclaration {
+            assert (site.flags & DS_LIBRARY) != 0
+            saw_lib_iface = true
+        }
+        if site.file.to_u64() == app_idx && site.kind == .FunctionDeclaration {
+            assert (site.flags & DS_LIBRARY) == 0
+            saw_user_fn = true
+        }
+    }
+    restore_interfaces(mut c, mut p)
+    detach_program_texts(mut c.prog, mut p)
+    assert saw_lib_iface && saw_user_fn
+
+    let res = check_program(mut p, opts, false)
+    assert res[lib_idx].unsupported.is_none() && res[lib_idx].diagnostics.is_empty()
+    assert res[app_idx].unsupported.is_none()
+    let codes = [d.code for d in res[app_idx].diagnostics]
+    assert codes.contains(2345)
+    assert codes.contains(7017)
+    assert codes.contains(2339)
+    assert codes.len() == 3
 }

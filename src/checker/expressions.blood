@@ -33,6 +33,35 @@ priv fn constructor_conflict(mut c: Checker, n: NodeId) -> bool {
     true
 }
 
+priv fn check_var_tdz(mut c: Checker, n: NodeId, symbol: u64, ty: u32, read: bool) {
+    if symbol == 0 || is_ambient(c) { return }
+    let flags = decl_flags(c, symbol)
+    if (flags & (VAR | BLOCK_VAR)) == 0 { return }
+    let n_start = c_start(c, n)
+    let .Some(site) = find_same_file_var_site(c, symbol) else { return }
+    if (site.flags & DS_AMBIENT) != 0 { return }
+    if decl_depth_of(decl_at(c, symbol)) != c.body.eval.function_depth { return }
+    if n_start >= site.name_start.to_u64() { return }
+    if runs_later(c, n, symbol) { return }
+    let name = c_spelling(c, n)
+    if (flags & BLOCK_VAR) != 0 {
+        let related: Vec<RelatedInformation> = [RelatedInformation {
+            span: Span { start: site.name_start.to_u64(), end: site.name_start.to_u64() + name.len() },
+            message: "'$name' is declared here.",
+        }]
+        c.body.out.errors.push(Diagnostic {
+            code: 2448,
+            span: Span { start: n_start, end: c_end(c, n) },
+            message: "Block-scoped variable '$name' used before its declaration.",
+            related: move related,
+        })
+    }
+    if read && c.prog.options.strict_nulls && !c.body.flow.initialized.contains(symbol) &&
+        (ty == BAD || !accepts(c, ty, UNDEFINED)) {
+        problem(mut c, n, 2454, "Variable '$name' is used before being assigned.")
+    }
+}
+
 priv fn value_of(mut c: Checker, n: NodeId, read: bool) -> u32 {
     let n_start = c_start(c, n)
     let n_end = c_end(c, n)
@@ -47,9 +76,23 @@ priv fn value_of(mut c: Checker, n: NodeId, read: bool) -> u32 {
     }
     if !read {
         let declared = declared_type_of(c, symbol)
-        if declared != BAD { return declared }
+        if declared != BAD {
+            check_var_tdz(mut c, n, symbol, declared, false)
+            return declared
+        }
     }
-    if value_at(c, symbol) is .Some(ty) {
+    if value_at(c, symbol) is .Some(found_ty) {
+        let ty = found_ty
+        if linked_prog(c).libraries_ready && symbol != 0 &&
+            (decl_flags(c, symbol) & FUNCTION) != 0 && value_type_state_of(c, symbol) == RES_UNRESOLVED &&
+            !resolution_active(c, symbol, .ValueType) && !resolution_active(c, symbol, .FunctionReturn) {
+            if c.overlay.leaf_worker {
+                set_demand_miss(c, true)
+                return BAD
+            }
+            let pulled = get_type_of_symbol(mut c, symbol)
+            if pulled != BAD { ty = pulled }
+        }
         if read && c.body.eval.in_return_expr && !c.overlay.leaf_worker && symbol != 0 &&
             (decl_flags(c, symbol) & FUNCTION) != 0 && type_at(c, ty).form == .Function &&
             !type_flag(type_at(c, ty), TF_ANNOTATED_RETURN) {
@@ -89,10 +132,22 @@ priv fn value_of(mut c: Checker, n: NodeId, read: bool) -> u32 {
         if read && c.body.flow.unassigned.contains(symbol) {
             let name = c_spelling(c, n)
             problem(mut c, n, 2454, "Variable '$name' is used before being assigned.")
+        } else {
+            check_var_tdz(mut c, n, symbol, ty, read)
+        }
+        if read && c.body.eval.initializing_field.owner != BAD && !c.body.eval.initializing_field.annotated &&
+            symbol != 0 && !decl_at(c, symbol).inferred &&
+            decl_depth_of(decl_at(c, symbol)) <= c.body.eval.initializing_field.depth {
+            let declared = declared_type_of(c, symbol)
+            if declared != BAD { return declared }
         }
         return ty
     }
     if decl_at(c, symbol).initializing {
+        if c.body.eval.in_attempt_initializer {
+            c.body.flow.pending_reads += 1
+            return ANY
+        }
         set_decl_circular(mut c, symbol, true)
         return ANY
     }
@@ -101,29 +156,26 @@ priv fn value_of(mut c: Checker, n: NodeId, read: bool) -> u32 {
         if pulled != BAD { return pulled }
         if demand_missed(c) { return BAD }
     }
-    if symbol != 0 && (!same_file_symbol(c, symbol) || can_pull_same_file_value(c, symbol, n_start)) &&
-        !checker_type_only(c).contains(n_start) && (decl_flags(c, symbol) & (VALUES | MODULE | ALIAS)) != 0 {
+    if !c.body.eval.param_init_name.is_empty() && !c.prog.options.native_fields &&
+        symbol != 0 && (decl_flags(c, symbol) & VAR) != 0 &&
+        decl_depth_of(decl_at(c, symbol)) == c.body.eval.function_depth {
+        let name = c_spelling(c, n)
+        problem(mut c, n, 2373, "Parameter '${c.body.eval.param_init_name}' cannot reference identifier '$name' declared after it.")
+        return ANY
+    }
+    if symbol != 0 && !checker_type_only(c).contains(n_start) && (decl_flags(c, symbol) & (VALUES | MODULE | ALIAS)) != 0 {
         let pulled = get_type_of_symbol(mut c, symbol)
-        if pulled != BAD { return pulled }
+        if pulled != BAD {
+            if read && c.body.eval.function_depth == 0 && type_at(c, pulled).form == .ClassValue &&
+                lookup_runtime_owner(c, symbol) is .Some(decl) && decl.file == c.body.out.file_index && n_start < decl.start {
+                problem(mut c, n, 2449, "Class '${c_spelling(c, n)}' used before its declaration.")
+            }
+            check_var_tdz(mut c, n, symbol, pulled, read)
+            return pulled
+        }
+        if demand_missed(c) { return BAD }
     }
     let name = c_spelling(c, n)
-    if lookup_forward(c, symbol) is .Some(future) {
-        if !future.ambient && future.file == c.body.out.file_index && future.depth == c.body.eval.function_depth && n_start < future.declaration &&
-            !runs_later(c, n, symbol) {
-            if (decl_flags(c, symbol) & BLOCK_VAR) != 0 {
-                let related: Vec<RelatedInformation> = [RelatedInformation {
-                    span: Span { start: future.declaration, end: future.declaration + name.len() },
-                    message: "'$name' is declared here.",
-                }]
-                c.body.out.errors.push(Diagnostic { code: 2448, span: Span { start: n_start, end: n_end },
-                    message: "Block-scoped variable '$name' used before its declaration.", related: move related })
-            }
-            if read && c.prog.options.strict_nulls && (future.ty == BAD || !accepts(c, future.ty, UNDEFINED)) {
-                problem(mut c, n, 2454, "Variable '$name' is used before being assigned.")
-            }
-        }
-        return if future.ty != BAD { future.ty } else { ANY }
-    }
     let builtin = builtin_value(mut c, name)
     if builtin != BAD { return builtin }
     if has_type(c, symbol) || checker_type_only(c).contains(n_start) {
@@ -742,8 +794,40 @@ priv fn check_object_member_duplicate(mut c: Checker, n: NodeId, p: NodeId, key:
     false
 }
 
+priv fn extract_this_type_marker(mut c: Checker, id: u32, depth: u64 = 0) -> u32 {
+    if id == BAD || depth > 8 { return BAD }
+    let form = type_at(c, id).form
+    match form {
+        .Alias => {
+            let base = type_at(c, id).base
+            if base != BAD { extract_this_type_marker(mut c, base, depth + 1) } else { BAD }
+        },
+        .Record => {
+            let origin = extra_of(c, id).generic_origin
+            if origin != BAD && type_at(c, origin).name == "ThisType" && extra_arguments(c, id).len() == 1 {
+                extra_arguments(c, id)[0]
+            } else { BAD }
+        },
+        .Intersection | .Union => {
+            let markers: Vec<u32> = []
+            for i in 0..type_parts(c, id).len() {
+                let m = extract_this_type_marker(mut c, type_parts(c, id)[i], depth + 1)
+                if m != BAD { markers.push(m) }
+            }
+            if markers.is_empty() { BAD }
+            else if markers.len() == 1 { markers[0] }
+            else if form == .Intersection { intersection_of(mut c, markers) }
+            else { union_of(mut c, markers) }
+        },
+        _ => BAD,
+    }
+}
+
 priv fn object_type(mut c: Checker, n: NodeId, expected: u32, init_sym: u64 = 0) -> u32 {
     request_members(mut c,expected)
+    let old_marker = c.body.eval.this_type_marker
+    let this_marker = extract_this_type_marker(mut c, expected)
+    if this_marker != BAD { c.body.eval.this_type_marker = this_marker }
     let objects: Vec<Type> = [Type { form: .Record, flags: TF_OBJECT_LITERAL }]
     let invalid = false
     let seen: Map<str,u64> = Map.new()
@@ -756,7 +840,10 @@ priv fn object_type(mut c: Checker, n: NodeId, expected: u32, init_sym: u64 = 0)
         let p = c_child(c, n, position)
         let pk = c_kind(c, p)
         if pk == .SpreadAssignment {
-            if !apply_object_spread(mut c, n, p, mut objects, mut seen, mut invalid, mut deferred_spreads, mut displays) { return BAD }
+            if !apply_object_spread(mut c, n, p, mut objects, mut seen, mut invalid, mut deferred_spreads, mut displays) {
+                c.body.eval.this_type_marker = old_marker
+                return BAD
+            }
             continue
         }
         let i = c_name_index(c, p)
@@ -820,7 +907,10 @@ priv fn object_type(mut c: Checker, n: NodeId, expected: u32, init_sym: u64 = 0)
                 readonly: c.body.eval.const_context || (pk == .GetAccessor && !accessor_pair), setter_only: pk == .SetAccessor, getter: pk == .GetAccessor, index_signature: dynamic, symbol_key })
         }
     }
-    if invalid { return ANY }
+    if invalid {
+        c.body.eval.this_type_marker = old_marker
+        return ANY
+    }
     let alternatives: Vec<u32> = []
     for obj in move objects {
         let next = add_type(mut c, move obj)
@@ -845,9 +935,12 @@ priv fn object_type(mut c: Checker, n: NodeId, expected: u32, init_sym: u64 = 0)
             set_value(mut c, init_sym, alternatives[0])
         }
         if !bodies.is_empty() { object_bodies(mut c, n, bodies, alternatives[0], expected, init_sym) }
+        c.body.eval.this_type_marker = old_marker
         return alternatives[0]
     }
-    union_of(mut c, alternatives)
+    let result = union_of(mut c, alternatives)
+    c.body.eval.this_type_marker = old_marker
+    result
 }
 
 priv fn class_expression_type(mut c: Checker, n: NodeId, expected: u32, binding_sym: u64 = 0, binding_name: str = "") -> u32 {

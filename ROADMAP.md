@@ -273,7 +273,7 @@ simpler.
   pass with zero regressions.
 
 ### 1.3 Demand-driven symbol resolution (`get_type_of_symbol`)
-- [ ] **Goal:** Replace the 5 eager global passes (`Declare` → `Prepare` →
+- [x] **Goal:** Replace the 5 eager global passes (`Declare` → `Prepare` →
   `AmbientGlobals` → `Publish` → `Check`) and ad-hoc fixup queues with lazy,
   pull-based symbol resolution matching TypeScript's evaluation model.
 - **Scope:**

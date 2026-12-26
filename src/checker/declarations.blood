@@ -41,7 +41,7 @@ priv fn run_deferred_member_passes(mut c: Checker, n: NodeId, id: u32, static_id
         let defer_body = later && c_has_child(c, part, .Block)
         let sig = signature_type(mut c, part, BAD, defer_body, ambient)
         if defer_body { c.body.out.deferred_members.insert(part_start, sig) }
-        if c.prog.options.declaration && !is_ambient(c) { c.body.out.signatures.insert(part_start, sig) }
+        if c.prog.options.declaration && !current_linked_file(c).ambient { c.body.out.signatures.insert(part_start, sig) }
         let sparams = type_params(c, sig)
         let write_ty = if !sparams.is_empty() { sparams[0].ty } else { ANY }
         let setter_name = entry.2.clone()
@@ -77,8 +77,13 @@ priv fn finalize_member_inheritance(mut c: Checker, n: NodeId, id: u32, static_i
     } else { false })
     for parent in parents {
         if !parent.1 && (!has_ns_base || !has_namespace_base(c, parent.0)) {
-            if !is_standard(c) && has_uncompleted_base(c, parent.0) {
-                c.store.queues.pending_inherits.push((id, parent.0))
+            let p_origin = extra_of(c, parent.0).generic_origin
+            let p_target = if p_origin != BAD { p_origin } else { parent.0 }
+            let target_in_cycle = p_target != id && type_at(c, p_target).form == .Record &&
+                (!completed_record(c, p_target) ||
+                    (for cb in c.store.cycle_bases { if cb.0 == p_target { break true } } else { false }))
+            if target_in_cycle {
+                c.store.cycle_bases.push((id, parent.0))
             }
             inherit_members(mut c, id, parent.0)
         }
@@ -162,7 +167,6 @@ priv fn fill_members(mut c: Checker, n: NodeId, id: u32, static_id: u32, static_
     let parents: Vec<(u32,bool)> = []
     let static_parents: Vec<u32> = []
     let deferred_inits: Vec<(u64,u32,u64)> = []
-    let has_deferred_field = false
     let local_bodies: Vec<(u64,u32,u32,str)> = []
     let deferred_setters: Vec<(u64,u32,str)> = []
     let constructors: Vec<(u64,u32)> = []
@@ -236,10 +240,10 @@ priv fn fill_members(mut c: Checker, n: NodeId, id: u32, static_id: u32, static_
         if owner != id { c.body.eval.this_type = static_id }
         let ty = if function_like(pd.kind) {
             fill_function_member_type(mut c, n, part, pos, id, owner, name, class_member, ambient, later,
-                has_deferred_field, seen, mut deferred_setters, mut local_bodies) ?? { continue }
+                seen, mut deferred_setters, mut local_bodies) ?? { continue }
         } else {
             fill_property_member_type(mut c, n, part, pos, key, id, owner, name, class_member, ambient, later,
-                optional, readonly, static_context, mut seen, mut deferred_inits, mut has_deferred_field) ?? { continue }
+                optional, readonly, static_context, mut seen, mut deferred_inits) ?? { continue }
         }
         if ty == SYMBOL && readonly && (unique_annotation(checker_tree(c), part) || (c_has_child(c, part, .StaticKeyword) && !annotated_member(checker_tree(c), part) && creates_symbol(c, part))) {
             ty = unique_member_symbol(mut c, owner, key, name)
@@ -487,9 +491,12 @@ priv fn declare_type(mut c: Checker, n: NodeId) {
         .ModuleDeclaration => .Namespace, _ => .Record,
     }
     let id = lookup_type(c, symbol) ?? BAD
-    let is_global_interface = nd.kind == .InterfaceDeclaration && (is_standard(c) ||
-        (if c.prog.linked { lookup_global(c, name) is .Some(gb) && gb.id == symbol }
-         else { !is_module_file(c) && c.body.eval.function_depth == 0 }))
+    let is_global_interface = nd.kind == .InterfaceDeclaration &&
+        (if c.prog.linked {
+            (is_standard(c) && !is_module_file(c)) || (lookup_global(c, name) is .Some(gb) && gb.id == symbol)
+        } else {
+            !is_module_file(c) && c.body.eval.function_depth == 0
+        })
     if is_global_interface { id = c.store.intrinsic.lookup(name) ?? id }
     if tag == .Namespace && id == BAD { id = lookup_namespace_type(c, symbol) ?? BAD }
     if !is_standard(c) && id != BAD {
@@ -571,25 +578,7 @@ priv fn complete_type_alias(mut c: Checker, n: NodeId, index: u64, id: u32) {
         }
     }
     let target = read_type(mut c, rhs)
-    let pending_keyof = false
-    if target == NEVER && rd.kind == .TypeOperator && rd.operator == .KeyOf &&
-        rd.child_len > 0 && c_kind(c, c_first_child(c, rhs)) == .TypeReference && c_has_children(c, c_first_child(c, rhs)) {
-        let owner = symbol_at(c, c_first_child(c, c_first_child(c, rhs)))
-        if lookup_type(c, owner) is .Some(record) {
-            c.store.queues.pending_keys.push((id, record))
-            target = add_type(mut c, Type { form: .KeySet, base: record })
-            pending_keyof = true
-        }
-    }
     with_type_mut(mut c, id) { mut _t => _t.base = target }
-    // A later library file can add members to the interface, as in
-    // `ArrayBufferTypes[keyof ArrayBufferTypes]`.
-    if is_standard(c) && !c.prog.libraries_ready && rd.kind == .IndexedAccessType && all_values_of(c, rhs) {
-        if lookup_type(c, symbol_at(c, c_first_child(c, c_first_child(c, rhs)))) is .Some(record) && type_at(c, record).form == .Record {
-            let name = type_at(c, id).name.clone()
-            c.store.queues.pending_member_unions.push((id, record, move name))
-        }
-    }
     // A method selected through an indexed access has its own callable
     // signature. Preserve that signature when the alias is instantiated.
     if rd.kind == .IndexedAccessType && type_at(c, target).form == .Function {
@@ -601,9 +590,9 @@ priv fn complete_type_alias(mut c: Checker, n: NodeId, index: u64, id: u32) {
     let definition = type_at(c, def_id)
     let remapped = definition.form == .Mapped && type_parts(c, def_id).len() == 3
     let no_generics = extra_generics(c, id).is_empty()
-    if !pending_keyof && ((target <= OBJECT && !boolean_union) || type_at(c, target).form is .Literal | .Template ||
+    if (target <= OBJECT && !boolean_union) || type_at(c, target).form is .Literal | .Template ||
         (remapped && no_generics) ||
-        (type_at(c, target).form == .Record && !type_at(c, target).name.is_empty() && no_generics)) {
+        (type_at(c, target).form == .Record && !type_at(c, target).name.is_empty() && no_generics) {
         set_type_name(mut c, id, type_name(c, target))
     }
     if target == id || (rd.kind != .UnionType && alias_circular_target(c, id, target)) {
@@ -690,6 +679,10 @@ priv fn complete_module(mut c: Checker, n: NodeId, index: u64, symbol: u64) {
     let old_unassigned = std.mem.take(mut c.body.flow.unassigned)
     let prior = c.body.eval.ambient_override
     c.body.eval.ambient_override = prior || c_has_child(c, n, .DeclareKeyword)
+    if !is_ambient(c) && symbol != 0 && module_value(checker_tree(c), n) && (decl_flags(c, symbol) & CLASS) != 0 &&
+        (value_at(c, symbol) is .None || type_at(c, value_at(c, symbol) ?? BAD).form != .ClassValue) {
+        let _ = get_declared_type_of_symbol(mut c, symbol)
+    }
     if !is_ambient(c) && lookup_runtime_owner(c, symbol) is .Some(decl) && module_value(checker_tree(c), n) {
         if decl.file != c.body.out.file_index {
             problem(mut c, c_child(c, n, index), 2433, "A namespace declaration cannot be in a different file from a class or function with which it is merged.")
@@ -701,7 +694,12 @@ priv fn complete_module(mut c: Checker, n: NodeId, index: u64, symbol: u64) {
         let block_node = c_child(c, n, ci)
         let bk = c_kind(c, block_node)
         if bk == .ModuleBlock { check_block(mut c, block_node) }
-        if bk == .ModuleDeclaration { complete_type(mut c, block_node) }
+        if bk == .ModuleDeclaration {
+            let inner_sym = symbol_at(c, declared_name(checker_tree(c), block_node))
+            if inner_sym != 0 && lookup_type(c, inner_sym).is_none() { declare_type(mut c, block_node) }
+            complete_type(mut c, block_node)
+            mark_decl_checked(mut c, current_file_index(c).to_u32(), block_node)
+        }
     }
     c.body.eval.ambient_override = prior
     c.body.eval.await_context = old_await
@@ -746,8 +744,6 @@ priv fn complete_type(mut c: Checker, n: NodeId) {
     let id = lookup_type(c, symbol) ?? BAD
     if id == BAD { return }
     let value = value_at(c, symbol) ?? BAD
-    let waiting = c.store.queues.waiting_reads
-    let unsettled = c.store.queues.unsettled_reads
     let params = type_parameters_of(mut c, n)
     if !params.is_empty() {
         let ex = ensure_extra(mut c, id)
@@ -755,24 +751,23 @@ priv fn complete_type(mut c: Checker, n: NodeId) {
     }
     if type_flag(type_at(c, id), TF_DEFERRED_SHAPE) { return }
     let prev_state = decl_type_state_of(c, symbol)
-    let set_in_progress = !c.overlay.leaf_worker && prev_state == RES_UNRESOLVED && nd.kind != .ModuleDeclaration
+    let set_in_progress = prev_state == RES_UNRESOLVED && nd.kind != .ModuleDeclaration
     if set_in_progress { set_decl_type_state(mut c, symbol, RES_IN_PROGRESS) }
     if nd.kind is .TypeAliasDeclaration | .JSTypeAliasDeclaration {
         complete_type_alias(mut c, n, index, id)
     } else if nd.kind == .EnumDeclaration {
         complete_enum(mut c, n, index, symbol, id, value)
-        if !c.overlay.leaf_worker && c.body.eval.function_depth == 0 { mark_decl_checked(mut c, cur_file, n) }
+        if c.body.eval.function_depth == 0 { mark_decl_checked(mut c, cur_file, n) }
     } else if nd.kind == .ModuleDeclaration {
         complete_module(mut c, n, index, symbol)
     } else {
         complete_record(mut c, n, symbol, id, value)
-        if !c.overlay.leaf_worker && c.body.eval.function_depth == 0 && !is_javascript(c) &&
+        if c.body.eval.function_depth == 0 && !is_javascript(c) &&
             (nd.kind == .InterfaceDeclaration || !expression_base(checker_tree(c), n, .Some(c))) {
             mark_decl_checked(mut c, cur_file, n)
         }
     }
     if set_in_progress { set_decl_type_state(mut c, symbol, RES_UNRESOLVED) }
-    mark_unsettled(mut c, id, waiting, unsettled)
 }
 
 priv fn reorder_merged_methods(mut c: Checker, id: u32, prior_fields: u64) {
