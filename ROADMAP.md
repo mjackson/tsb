@@ -229,9 +229,11 @@ differential suites against `tsgo` 7.1.2):
   Burn down remaining pending fixtures in `compiler/`, `conformance/es6`,
   `expressions`, `jsdoc`, `salsa`, and `jsx`, plus remaining `make checker`,
   `make semantics`, and `make corpus` gaps.
+  *(Progress: `corpus-semantics` 9,056/13,997 matched, 5,202 pending; `corpus` 549 pending.)*
 - [ ] **Close remaining JS & `.d.ts` emit edge cases (`make emit`, `make declarations`):**
   Eliminate remaining incomplete emit fixtures and drive `tsgo` `.d.ts`
   consumer acceptance to 100%.
+  *(Progress: `emit` 642 pending; `declarations` 625 pending.)*
 - [ ] **Reduce peak RSS on heavy generic-builder repos:**
   Lower peak memory on `zod` and `valibot` via deeper structural-identity
   interning in [src/checker/model.blood](src/checker/model.blood).
