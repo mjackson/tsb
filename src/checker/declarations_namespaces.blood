@@ -1,0 +1,719 @@
+namespace tsb
+
+priv fn module_has_global_block(n: Node) -> bool {
+    if n.operator == .Global { return true }
+    for child in n.children {
+        if child.kind == .ModuleBlock {
+            for stmt in child.children {
+                if stmt.kind == .ModuleDeclaration && stmt.operator == .Global { return true }
+            }
+        }
+    }
+    false
+}
+
+priv fn skip_ambient_module(c: Checker, n: Node, idx: u64) -> bool {
+    if !c.skip_declaration_checks || !c.prune_ambient_files.contains(c.file_index) || idx >= n.children.len() { return false }
+    if n.children[idx].kind != .StringLiteral { return false }
+    let mod_spec = spelling(c.text, n.children[idx])
+    lookup_ambient_module(c, mod_spec).is_some() && !c.used_ambient_modules.contains(mod_spec) && !module_has_global_block(n)
+}
+
+priv fn annotated_member(n: Node) -> bool {
+    for child in n.children {
+        if annotation_node(child.kind) { return true }
+    }
+    false
+}
+
+priv fn expected_literal_return(c: Checker, fn_id: u64) -> bool {
+    let id = extra_of(c, fn_id).contextual_return
+    if type_at(c, id).form is .Literal | .Union || (type_at(c, id).form == .Parameter && can_be_primitive(c, id)) { return true }
+    // What an async function returns meets the payload of its promise.
+    c.async_body && promise_payload(c, id, true) is .Some(payload) && expects_literal(c, payload)
+}
+
+// Whether a literal keeps its type where this type is expected.
+priv fn expects_literal(c: Checker, expected: u64, depth: u64 = 0) -> bool {
+    if depth > 8 { return false }
+    let id = identity_type(c, expected)
+    match type_at(c, id).form {
+        .Literal | .KeySet | .Template | .Uppercase | .Lowercase | .Capitalize | .Uncapitalize | .Enum => true
+        .Union | .Intersection => type_at(c, id).parts.any(|part| expects_literal(c, part, depth + 1))
+        .Parameter => can_be_primitive(c, id)
+        _ => false
+    }
+}
+
+priv fn check_interface_cycles(mut c: Checker, block_node: Node) {
+    if c.standard || c.skip_declaration_checks { return }
+    for n in block_node.children {
+        if n.kind != .InterfaceDeclaration { continue }
+        let idx = name_index(n)
+        if idx >= n.children.len() { continue }
+        let key = n.children[idx]
+        let id = lookup_type(c, symbol_at(c, key)) ?? BAD
+        if id == BAD || extra_of(c, id).bases.is_empty() { continue }
+        let seen_bases: Set<u64> = Set.new()
+        let stack: Vec<u64> = extra_of(c, id).bases.clone()
+        let cyclic = false
+        while !stack.is_empty() {
+            let raw = stack.pop() ?? { break }
+            let base = underlying(c, raw)
+            if base == BAD { continue }
+            let bo = extra_of(c, base).generic_origin
+            let target = if bo != BAD { bo } else { base }
+            if target == id { cyclic = true; break }
+            if !seen_bases.insert(target) { continue }
+            for next in extra_of(c, target).bases { stack.push(next) }
+        }
+        if cyclic {
+            problem(mut c, key, 2310, "Type '${type_at(c, id).name}' recursively references itself as a base type.")
+        }
+    }
+}
+
+// Reopened declarations share one symbol. Check the group before resolving
+// its bodies, so errors point at all conflicting declarations.
+priv fn check_merged_declarations(mut c: Checker, block_node: Node) {
+    let first: Map<str,u64> = Map.new()
+    let reported: Set<u64> = Set.new()
+    for i in 0..block_node.children.len() {
+        let item = block_node.children[i]
+        if !(item.kind is .InterfaceDeclaration | .TypeAliasDeclaration) { continue }
+        let idx = name_index(item)
+        if idx >= item.children.len() { continue }
+        let key = item.children[idx]
+        let name = spelling(c.text, key)
+        let slot = "${std.text.show(item.kind)}:$name"
+        let .Some(j) = first.lookup(slot) else {
+            first.insert(slot.clone(), i)
+            continue
+        }
+        let prior = block_node.children[j]
+        let code: u64 = 0
+        let message = ""
+        if has_child(prior, .ExportKeyword) != has_child(item, .ExportKeyword) {
+            code = 2395
+            message = "Individual declarations in merged declaration '$name' must be all exported or all local."
+        } else if item.kind == .InterfaceDeclaration {
+            if !same_type_parameters(mut c, prior, item) {
+                code = 2428
+                message = "All declarations of '$name' must have identical type parameters."
+            }
+        }
+        if code == 0 { continue }
+        if reported.insert(j) { problem(mut c, prior.children[name_index(prior)], code, message.clone()) }
+        problem(mut c, key, code, move message)
+    }
+}
+
+priv fn same_constraint(c: Checker, a: u64, b: u64, depth: u64) -> bool {
+    let lhs = underlying(c, a)
+    let rhs = underlying(c, b)
+    if lhs == rhs { return true }
+    if (lhs == ANY) != (rhs == ANY) { return false }
+    let le = extra_of(c, lhs)
+    let re = extra_of(c, rhs)
+    if depth < 8 && le.generic_origin != BAD &&
+        le.generic_origin == re.generic_origin &&
+        le.arguments.len() == re.arguments.len() {
+        for k in 0..le.arguments.len() {
+            if !same_constraint(c, le.arguments[k], re.arguments[k], depth + 1) { return false }
+        }
+        return true
+    }
+    equivalent_types(c, a, b)
+}
+
+priv fn same_type_parameters(mut c: Checker, prior: Node, item: Node) -> bool {
+    let left: Vec<Node> = [p.clone() for p in prior.children if p.kind == .TypeParameter]
+    let right: Vec<Node> = [p.clone() for p in item.children if p.kind == .TypeParameter]
+    if left.len() != right.len() { return false }
+    for i in 0..left.len() {
+        let li = name_index(left[i])
+        let ri = name_index(right[i])
+        if li >= left[i].children.len() || ri >= right[i].children.len() { return false }
+        if spelling(c.text, left[i].children[li]) != spelling(c.text, right[i].children[ri]) { return false }
+        let has_left = li + 1 < left[i].children.len() && !(left[i].operator == .Equals && li + 2 == left[i].children.len())
+        let has_right = ri + 1 < right[i].children.len() && !(right[i].operator == .Equals && ri + 2 == right[i].children.len())
+        if has_left && has_right {
+            let lb = read_type(mut c, left[i].children[li + 1])
+            let rb = read_type(mut c, right[i].children[ri + 1])
+            if !same_constraint(c, lb, rb, 0) { return false }
+        } else if !has_left && has_right {
+            let lsym = symbol_at(c, left[i].children[li])
+            let lid = lookup_type(c, lsym) ?? BAD
+            if lid != BAD && type_at(c, lid).base == BAD {
+                { let _v = read_type(mut c, right[i].children[ri + 1]); with_type_mut(mut c, lid) { mut _t => _t.base = _v } }
+            }
+        }
+    }
+    true
+}
+
+priv fn all_deps_missing(c: Checker, deps: [u64]) -> bool {
+    !deps.is_empty() && for d in deps {
+        if !(d != BAD && type_at(c, d).form == .Alias && (type_at(c, d).base == BAD || c.deferred_fn_aliases.contains(d))) {
+            break false
+        }
+    } else { true }
+}
+
+priv fn any_dep_unsettled(c: Checker, deps: [u64]) -> bool {
+    for d in deps {
+        if is_unsettled_alias(c, d) || (d != BAD && type_at(c, d).form == .Record && !completed_record(c, d)) { break true }
+    } else { false }
+}
+
+priv fn any_dep_deferred(c: Checker, deps: [u64]) -> bool {
+    for d in deps { if c.deferred_fn_aliases.contains(d) { break true } } else { false }
+}
+
+priv fn release_pure_retry_cycles(mut c: Checker, block_node: Node, mut retry: Vec<(u64,Vec<u64>,bool)>) -> bool {
+    let entry_ids: Vec<u64> = []
+    let entry_set: Set<u64> = Set.new()
+    for entry in retry {
+        let n = block_node.children[entry.0]
+        let ni = name_index(n)
+        let alias_id = if ni < n.children.len() { lookup_type(c, symbol_at(c, n.children[ni])) ?? BAD } else { BAD }
+        entry_ids.push(alias_id)
+        if alias_id != BAD { entry_set.insert(alias_id) }
+    }
+    let blocked: Set<u64> = Set.new()
+    for i in 0..retry.len() {
+        for d in retry[i].1 {
+            if d != BAD && (type_at(c, d).base == BAD || c.deferred_fn_aliases.contains(d) ||
+                (c.unsettled_retry_aliases.contains(d) && !entry_set.contains(d)) ||
+                (type_at(c, d).form == .Record && !completed_record(c, d))) {
+                if entry_ids[i] != BAD { blocked.insert(entry_ids[i]) }
+                break
+            }
+        }
+    }
+    let changed = true
+    while changed {
+        changed = false
+        for i in 0..retry.len() {
+            let aid = entry_ids[i]
+            if aid == BAD || blocked.contains(aid) { continue }
+            for d in retry[i].1 {
+                if blocked.contains(d) {
+                    blocked.insert(aid)
+                    changed = true
+                    break
+                }
+            }
+        }
+    }
+    let active: Set<u64> = Set.new()
+    for aid in entry_ids {
+        if aid != BAD && !blocked.contains(aid) && c.unsettled_retry_aliases.contains(aid) {
+            active.insert(aid)
+        }
+    }
+    let peeled = true
+    while peeled && !active.is_empty() {
+        peeled = false
+        let referenced: Set<u64> = Set.new()
+        for i in 0..retry.len() {
+            let aid = entry_ids[i]
+            if aid == BAD || !active.contains(aid) { continue }
+            for d in retry[i].1 {
+                if active.contains(d) { referenced.insert(d) }
+            }
+        }
+        for aid in entry_ids {
+            if aid != BAD && active.contains(aid) && !referenced.contains(aid) {
+                let _ = active.remove(aid)
+                peeled = true
+            }
+        }
+    }
+    let all_generic_structural = true
+    let best_i: u64 = retry.len()
+    let best_aid = BAD
+    let best_child: u64 = 0
+    for i in 0..entry_ids.len() {
+        let aid = entry_ids[i]
+        if aid == BAD || !active.contains(aid) { continue }
+        let n = block_node.children[retry[i].0]
+        let rhs_ok = !n.children.is_empty() && n.children[n.children.len() - 1].kind is .TypeLiteral | .FunctionType
+        if extra_of(c, aid).generics.is_empty() || !rhs_ok {
+            all_generic_structural = false
+        }
+        if best_aid == BAD || retry[i].0 > best_child {
+            best_i = i
+            best_aid = aid
+            best_child = retry[i].0
+        }
+    }
+    if best_aid != BAD && c.unsettled_retry_aliases.remove(best_aid) {
+        if all_generic_structural && best_i < retry.len() && !retry[best_i].2 {
+            let kept: Vec<(u64,Vec<u64>,bool)> = []
+            let idx: u64 = 0
+            for entry in move std.mem.take(mut retry) {
+                if idx != best_i { kept.push(move entry) }
+                idx += 1
+            }
+            retry = move kept
+        }
+        return true
+    }
+    false
+}
+
+priv fn flush_retry_aliases(mut c: Checker, block_node: Node, mut retry: Vec<(u64,Vec<u64>,bool)>, final_pass: bool) {
+    let completed: Vec<u64> = []
+    let force_keep = false
+    for pass in 0..8 {
+        if retry.is_empty() { break }
+        let remaining: Vec<(u64,Vec<u64>,bool)> = []
+        let keep_errors = force_keep || (final_pass && pass == 7)
+        let any_had_errors = false
+        for idx_pos in 0..retry.len() {
+            let entry = if (pass & 1) == 0 { retry[retry.len() - 1 - idx_pos] } else { retry[idx_pos] }
+            let child_idx = entry.0
+            let deps = entry.1
+            let prev_rolled = entry.2
+            if !keep_errors && all_deps_missing(c, deps) {
+                if prev_rolled { any_had_errors = true }
+                remaining.push((child_idx, deps.clone(), prev_rolled))
+                continue
+            }
+            let n = block_node.children[child_idx]
+            let ni = name_index(n)
+            let alias_id = if ni < n.children.len() { lookup_type(c, symbol_at(c, n.children[ni])) ?? BAD } else { BAD }
+            if keep_errors && !prev_rolled && all_deps_missing(c, deps) {
+                if final_pass && alias_id != BAD { let _ = c.unsettled_retry_aliases.remove(alias_id) }
+                continue
+            }
+            let dep_is_cond = !deps.is_empty() && for d in deps {
+                if !(d != BAD && !is_unsettled_alias(c, d) && type_at(c, d).form == .Alias &&
+                    type_at(c, d).base != BAD && type_at(c, type_at(c, d).base).form == .Conditional) {
+                    break false
+                }
+            } else { true }
+            if !prev_rolled && dep_is_cond && alias_id != BAD && type_at(c, alias_id).form == .Alias &&
+                type_at(c, alias_id).base != BAD && type_at(c, type_at(c, alias_id).base).form == .Conditional {
+                let _ = c.unsettled_retry_aliases.remove(alias_id)
+                continue
+            }
+            if alias_id != BAD && type_at(c, alias_id).form == .Alias {
+                let prev_base = type_at(c, alias_id).base
+                if prev_base != BAD && type_at(c, prev_base).form == .Conditional {
+                    with_type_mut(mut c, alias_id) { mut _t => _t.base = BAD }
+                    invalidate_origin(mut c, alias_id)
+                }
+            }
+            let marks = capture_alias_marks(c, alias_id)
+            c.current_alias = alias_id
+            c.saw_uncompleted_alias = false
+            c.uncompleted_alias_ids = []
+            complete_type(mut c, n)
+            c.current_alias = BAD
+            if c.saw_uncompleted_alias {
+                let next_deps = std.mem.take(mut c.uncompleted_alias_ids)
+                c.saw_uncompleted_alias = false
+                if !keep_errors {
+                    let rolled = alias_marks_changed(c, marks)
+                    if rolled { any_had_errors = true }
+                    rollback_alias_side_effects(mut c, marks)
+                    remaining.push((child_idx, move next_deps, rolled))
+                } else if alias_id != BAD {
+                    let _ = c.unsettled_retry_aliases.remove(alias_id)
+                }
+            } else if alias_id != BAD {
+                let _ = c.unsettled_retry_aliases.remove(alias_id)
+                invalidate_origin(mut c, alias_id)
+                completed.push(alias_id)
+            }
+        }
+        let made_progress = remaining.len() < retry.len()
+        retry = move remaining
+        if !made_progress {
+            if !keep_errors && release_pure_retry_cycles(mut c, block_node, mut retry) { continue }
+            if !final_pass || !any_had_errors || keep_errors { break }
+            force_keep = true
+        }
+    }
+    if final_pass {
+        for entry in retry {
+            let n = block_node.children[entry.0]
+            let ni = name_index(n)
+            let alias_id = if ni < n.children.len() { lookup_type(c, symbol_at(c, n.children[ni])) ?? BAD } else { BAD }
+            if alias_id != BAD { let _ = c.unsettled_retry_aliases.remove(alias_id) }
+        }
+    }
+    for alias_id in completed { invalidate_origin(mut c, alias_id) }
+}
+
+priv fn collect_local_block_vars(c: Checker, n: Node, mut locals: Set<u64>) {
+    if n.kind is .VariableDeclaration | .BindingElement | .Parameter {
+        let idx = name_index(n)
+        if idx < n.children.len() {
+            let sym = symbol_at(c, n.children[idx])
+            if sym != 0 { locals.insert(sym) }
+        }
+    }
+    if annotation_node(n.kind) { return }
+    for child in n.children { collect_local_block_vars(c, child, mut locals) }
+}
+
+priv fn has_outer_unpublished_var(c: Checker, n: Node, locals: Set<u64>, include_var: bool = false) -> bool {
+    if n.kind == .Identifier {
+        let sym = symbol_at(c, n)
+        if sym != 0 && !locals.contains(sym) {
+            let flags = decl_at(c, sym).flags
+            let mask = if include_var { BLOCK_VAR | VAR } else { BLOCK_VAR }
+            if (flags & mask) != 0 && value_at(c, sym).is_none() && !has_forward(c, sym) {
+                return true
+            }
+        }
+        return false
+    }
+    if annotation_node(n.kind) { return false }
+    for child in n.children {
+        if has_outer_unpublished_var(c, child, locals, include_var) { return true }
+    }
+    false
+}
+
+priv fn references_unpublished_or_outer_var(c: Checker, body: Node, include_var: bool = false) -> bool {
+    let locals: Set<u64> = Set.new()
+    collect_local_block_vars(c, body, mut locals)
+    has_outer_unpublished_var(c, body, locals, include_var)
+}
+
+priv fn unpublished_function(c: Checker, sym: u64) -> bool {
+    sym != 0 && (decl_at(c, sym).flags & FUNCTION) != 0 && decl_at(c, sym).signature == BAD &&
+        (value_at(c, sym) ?? ANY) == ANY
+}
+
+priv fn references_unpublished_function(c: Checker, n: Node) -> bool {
+    if n.kind == .Identifier {
+        let sym = symbol_at(c, n)
+        return unpublished_function(c, sym)
+    }
+    if annotation_node(n.kind) { return false }
+    for child in n.children {
+        if references_unpublished_function(c, child) { return true }
+    }
+    false
+}
+
+priv fn is_omitted_decl(c: Checker, n: Node) -> bool {
+    c.skip_declaration_checks && !c.omitted.is_empty() && c.omitted.contains(n.start)
+}
+
+priv fn complete_interface_once(mut c: Checker, stmt: Node) {
+    if completed_node(c, (c.file_index, stmt.start)) { return }
+    complete_type(mut c, stmt)
+    let _ = c.completed_nodes.insert((c.file_index, stmt.start))
+}
+
+priv fn references_any_symbol(c: Checker, n: Node, syms: [u64]) -> bool {
+    if n.kind == .Identifier {
+        let s = symbol_at(c, n)
+        if s != 0 {
+            for g in syms { if g == s { return true } }
+        }
+    }
+    for ch in n.children {
+        if references_any_symbol(c, ch, syms) { return true }
+    }
+    false
+}
+
+priv fn has_type_query_node(n: Node) -> bool {
+    if n.kind == .TypeQuery { return true }
+    for ch in n.children {
+        if has_type_query_node(ch) { return true }
+    }
+    false
+}
+
+priv fn complete_plain_namespace_interfaces(mut c: Checker, block_node: Node) {
+    if c.standard { return }
+    for n in block_node.children {
+        if n.kind != .ModuleDeclaration || is_omitted_decl(c, n) { continue }
+        let idx = name_index(n)
+        if idx >= n.children.len() || n.operator == .Global || n.children[idx].kind != .Identifier { continue }
+        let sym = symbol_at(c, n.children[idx])
+        if sym != 0 && decl_at(c, sym).merged { continue }
+        let ok = true
+        let has_iface = false
+        let skipped_syms: Vec<u64> = []
+        for child in n.children {
+            if child.kind == .ModuleDeclaration { ok = false; break }
+            if child.kind != .ModuleBlock { continue }
+            for stmt in child.children {
+                if stmt.kind is .ClassDeclaration | .ModuleDeclaration | .TypeAliasDeclaration | .ImportEqualsDeclaration { ok = false; break }
+                if stmt.kind == .InterfaceDeclaration {
+                    if has_type_query_node(stmt) || references_uncompleted_alias(c, stmt) {
+                        let sidx = name_index(stmt)
+                        if sidx < stmt.children.len() {
+                            let s = symbol_at(c, stmt.children[sidx])
+                            if s != 0 { skipped_syms.push(s) }
+                        }
+                        continue
+                    }
+                    has_iface = true
+                }
+            }
+            if !ok { break }
+        }
+        if !ok || !has_iface { continue }
+        let prior_ambient = c.ambient
+        c.ambient = prior_ambient || has_child(n, .DeclareKeyword)
+        for child in n.children {
+            if child.kind != .ModuleBlock { continue }
+            for stmt in child.children {
+                if is_omitted_decl(c, stmt) || stmt.kind != .InterfaceDeclaration { continue }
+                read_merged_interface_bounds(mut c, stmt)
+            }
+        }
+        for child in n.children {
+            if child.kind != .ModuleBlock { continue }
+            for stmt in child.children {
+                if is_omitted_decl(c, stmt) || stmt.kind != .InterfaceDeclaration { continue }
+                if has_type_query_node(stmt) || references_uncompleted_alias(c, stmt) { continue }
+                if !skipped_syms.is_empty() && references_any_symbol(c, stmt, skipped_syms) { continue }
+                complete_interface_once(mut c, stmt)
+            }
+        }
+        c.ambient = prior_ambient
+    }
+}
+
+priv fn resolve_qualified_symbol(c: Checker, n: Node) -> u64 {
+    if n.kind == .Identifier { return symbol_at(c, n) }
+    if n.kind != .QualifiedName || n.children.len() < 2 { return 0 }
+    let left = resolve_qualified_symbol(c, n.children[0])
+    if left == 0 {
+        if n.children[0].kind == .Identifier && spelling(c.text, n.children[0]) == "globalThis" {
+            if lookup_global(c, spelling(c.text, n.children[1])) is .Some(b) { return b.id }
+        }
+        return 0
+    }
+    let ns = lookup_namespace_type(c, left) ?? value_at(c, left) ?? BAD
+    if ns == BAD { return 0 }
+    if module_members_view(c, ns) is .Some(exports) {
+        let name = spelling(c.text, n.children[1])
+        if exports.lookup(name) is .Some(member) {
+            return member_type_symbol(c, ns, name, member)
+        }
+    }
+    0
+}
+
+priv fn references_uncompleted_alias(c: Checker, n: Node) -> bool {
+    if n.kind is .Identifier | .QualifiedName {
+        let s = if n.kind == .QualifiedName { resolve_qualified_symbol(c, n) } else { symbol_at(c, n) }
+        if s != 0 && lookup_type(c, s) is .Some(tid) && type_at(c, tid).form == .Alias && type_at(c, tid).base == BAD {
+            return true
+        }
+        if n.kind == .QualifiedName { return false }
+    }
+    for ch in n.children {
+        if references_uncompleted_alias(c, ch) { return true }
+    }
+    false
+}
+
+priv fn precomplete_module_body(mut c: Checker, n: Node, is_ambient: bool, recurse_namespaces: bool, prepopulate_vars: bool = false, defer_uncompleted_aliases: bool = false) {
+    for child in n.children {
+        if recurse_namespaces && child.kind == .ModuleDeclaration && child.operator != .Global {
+            precomplete_module_body(mut c, child, is_ambient || has_child(child, .DeclareKeyword), true, prepopulate_vars, defer_uncompleted_aliases)
+            continue
+        }
+        if child.kind != .ModuleBlock { continue }
+        for stmt in child.children {
+            if is_omitted_decl(c, stmt) { continue }
+            if stmt.kind == .InterfaceDeclaration {
+                if defer_uncompleted_aliases && references_uncompleted_alias(c, stmt) { continue }
+                c.ambient = is_ambient
+                complete_interface_once(mut c, stmt)
+            } else if prepopulate_vars && is_ambient && stmt.kind == .VariableStatement {
+                c.ambient = is_ambient
+                for list in stmt.children {
+                    if list.kind != .VariableDeclarationList { continue }
+                    for decl in list.children {
+                        if decl.children.len() < 2 || decl.children[0].kind != .Identifier { continue }
+                        let sym = symbol_at(c, decl.children[0])
+                        if sym == 0 || value_at(c, sym).is_some() { continue }
+                        let idx: u64 = if has_child(decl, .ExclamationToken) { 2 } else { 1 }
+                        if decl.children.len() > idx && annotation_node(decl.children[idx].kind) {
+                            if defer_uncompleted_aliases && references_uncompleted_alias(c, decl.children[idx]) { continue }
+                            let (ty, _) = speculative_read_type(mut c, decl.children[idx], true)
+                            if ty == SYMBOL && list.operator == .Const && unique_annotation(decl) {
+                                ty = unique_symbol(mut c, sym, spelling(c.text, decl.children[0]))
+                            }
+                            if ty != BAD {
+                                set_value(mut c, sym, ty)
+                                resolve_pending_var_queries(mut c, sym, ty, false)
+                            }
+                        }
+                    }
+                }
+            } else if recurse_namespaces && stmt.kind == .ModuleDeclaration && stmt.operator != .Global {
+                precomplete_module_body(mut c, stmt, is_ambient || has_child(stmt, .DeclareKeyword), true, prepopulate_vars, defer_uncompleted_aliases)
+            }
+        }
+    }
+}
+
+priv fn precomplete_ambient_globals(mut c: Checker, block_node: Node) {
+    if c.standard { return }
+    for n in block_node.children {
+        if n.kind != .ModuleDeclaration || n.operator == .Global || is_omitted_decl(c, n) { continue }
+        let idx = name_index(n)
+        if idx >= n.children.len() || n.children[idx].kind != .StringLiteral { continue }
+        if skip_ambient_module(c, n, idx) { continue }
+        let prior_ambient = c.ambient
+        let is_ambient = prior_ambient || has_child(n, .DeclareKeyword)
+        for child in n.children {
+            if child.kind != .ModuleBlock { continue }
+            for stmt in child.children {
+                if stmt.kind == .ModuleDeclaration && stmt.operator == .Global && !is_omitted_decl(c, stmt) {
+                    precomplete_module_body(mut c, stmt, is_ambient || has_child(stmt, .DeclareKeyword), true, true, true)
+                }
+            }
+        }
+        c.ambient = prior_ambient
+    }
+}
+
+priv fn precomplete_namespace_interfaces(mut c: Checker, block_node: Node, module_augmentations: bool = false) {
+    if c.standard { return }
+    let mod_indices: Vec<u64> = []
+    for i in 0..block_node.children.len() {
+        let n = block_node.children[i]
+        if n.kind == .ModuleDeclaration {
+            if is_omitted_decl(c, n) { continue }
+            let idx = name_index(n)
+            if skip_ambient_module(c, n, idx) { continue }
+            let is_str_aug = idx < n.children.len() && n.children[idx].kind == .StringLiteral
+            if is_str_aug != module_augmentations { continue }
+            mod_indices.push(i)
+        }
+    }
+    if mod_indices.len() > 1 { precomplete_module_group_slice(mut c, block_node.children.view_of(), mod_indices) }
+    for mi in mod_indices {
+        let n = block_node.children[mi]
+        let idx = name_index(n)
+        if idx >= n.children.len() { continue }
+        let sym = symbol_at(c, n.children[idx])
+        let is_aug = module_augmentations || n.operator == .Global ||
+            (sym != 0 && decl_at(c, sym).merged && has_child(n, .DeclareKeyword))
+        if !is_aug { continue }
+        let prior_ambient = c.ambient
+        let is_ambient = prior_ambient || has_child(n, .DeclareKeyword)
+        precomplete_module_body(mut c, n, is_ambient, n.operator == .Global || module_augmentations, module_augmentations, n.operator == .Global)
+        c.ambient = prior_ambient
+    }
+}
+
+priv fn precomplete_module_group_slice(mut c: Checker, nodes: [Node], indices: Vec<u64>) {
+    let counts: Map<u64,u64> = Map.new()
+    for mi in indices {
+        let n = nodes[mi]
+        let idx = name_index(n)
+        if idx >= n.children.len() { continue }
+        let sym = symbol_at(c, n.children[idx])
+        if sym == 0 { continue }
+        counts.insert(sym, (counts.lookup(sym) ?? 0) + 1)
+    }
+    for sym in counts.keys_view() {
+        if (counts.lookup(sym) ?? 0) <= 1 { continue }
+        let ifaces: Vec<(Node, bool)> = []
+        let nested_modules: Vec<Node> = []
+        for mi in indices {
+            let n = nodes[mi]
+            let idx = name_index(n)
+            if idx >= n.children.len() || symbol_at(c, n.children[idx]) != sym { continue }
+            let is_ambient = c.ambient || has_child(n, .DeclareKeyword)
+            for child in n.children {
+                if child.kind != .ModuleBlock { continue }
+                for stmt in child.children {
+                    if is_omitted_decl(c, stmt) { continue }
+                    if stmt.kind == .InterfaceDeclaration { ifaces.push((stmt.clone(), is_ambient)) }
+                    else if stmt.kind == .ModuleDeclaration { nested_modules.push(stmt.clone()) }
+                }
+            }
+        }
+        let by_sym: Map<u64,Vec<u64>> = Map.new()
+        for i in 0..ifaces.len() {
+            let iface = ifaces[i].0
+            let idx = name_index(iface)
+            if idx >= iface.children.len() { continue }
+            let isym = symbol_at(c, iface.children[idx])
+            if isym == 0 { continue }
+            let list = by_sym.lookup(isym) ?? []
+            list.push(i)
+            by_sym.insert(isym, move list)
+        }
+        let reported: Set<u64> = Set.new()
+        for isym in by_sym.keys_view() {
+            let .Some(group) = by_sym.lookup(isym) else { continue }
+            if group.len() <= 1 { continue }
+            let first_iface = ifaces[group[0]].0
+            let first_key = first_iface.children[name_index(first_iface)]
+            let name = spelling(c.text, first_key)
+            for k in 1..group.len() {
+                let cur_iface = ifaces[group[k]].0
+                let cur_key = cur_iface.children[name_index(cur_iface)]
+                if !c.skip_declaration_checks && !same_type_parameters(mut c, first_iface, cur_iface) {
+                    let message = "All declarations of '$name' must have identical type parameters."
+                    if reported.insert(group[0]) { problem(mut c, first_key, 2428, message.clone()) }
+                    problem(mut c, cur_key, 2428, move message)
+                }
+            }
+            let prior_ambient = c.ambient
+            for gi in group {
+                let entry = ifaces[gi]
+                c.ambient = entry.1
+                complete_interface_once(mut c, entry.0)
+            }
+            c.ambient = prior_ambient
+        }
+        if nested_modules.len() > 1 {
+            let nested_indices: Vec<u64> = [k for k in 0..nested_modules.len()]
+            precomplete_module_group_slice(mut c, nested_modules.view_of(), nested_indices)
+        }
+    }
+}
+
+priv fn unique_annotation(n: Node) -> bool {
+    for child in n.children {
+        if child.kind == .TypeOperator && child.operator == .Unique { return true }
+    }
+    false
+}
+
+// Each domain in a union contributes its own index signature. Keep an
+// invalid domain out of the record so it cannot authorize unrelated reads.
+priv fn add_index_signature(mut c: Checker, id: u64, part: Node, arg: str, key: u64, result: u64) {
+    let ty = underlying(c,key)
+    if ty == BAD { return }
+    let form = type_at(c, ty).form
+    if ty != STRING && ty != NUMBER && ty != SYMBOL && form != .Template {
+        for param in part.children {
+            if param.kind != .Parameter || param.children.is_empty() { continue }
+            if form is .Literal | .Parameter | .Enum {
+                grammar_error(mut c,param.children[0],1337,"An index signature parameter type cannot be a literal type or generic type. Consider using a mapped object type instead.")
+            } else {
+                grammar_error(mut c,param.children[0],1268,"An index signature parameter type must be 'string', 'number', 'symbol', or a template literal type.")
+            }
+            break
+        }
+        return
+    }
+    let key_type = type_name(c,ty)
+    let label = "[$key_type]"
+    if !own_field(c,id,label) {
+        let display = "[$arg: $key_type]"
+        set_field_display(mut c, id, label, move display)
+        push_type_field(mut c, id, Field { name: move label, ty: result, readonly: has_child(part,.ReadonlyKeyword), index_signature: true, symbol_key: ty == SYMBOL })
+    }
+}
