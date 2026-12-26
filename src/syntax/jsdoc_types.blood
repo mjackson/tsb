@@ -1,0 +1,677 @@
+namespace tsb
+
+// Parse braced types with the normal TypeScript grammar. The inner scanner
+// borrows the comment's coordinate system until relocation to the source file.
+priv fn doc_parser(raw: str, at: u64) -> Parser from { raw } {
+    let s = Scanner { pos: at }
+    let token = scan(mut s, raw)
+    Parser { jsdoc: true, text: raw, s: move s, token: move token, pos: at }
+}
+
+priv fn doc_type(mut p: Parser) -> Node {
+    expect(mut p, "{")
+    let t = return_type(mut p)
+    expect(mut p, "}")
+    t
+}
+
+priv fn doc_properties(raw: str, first: u64, end: u64) -> Node {
+    let obj = Node { kind: .TypeLiteral, span: Span { start: first, end }, start: first }
+    let at = first
+    loop {
+        let tag_end = if raw[at..end].starts_with("@property") { at+9 } else { at+5 }
+        let p = doc_parser(raw, tag_end)
+        let t = doc_type(mut p)
+        let optional = eat(mut p, "[")
+        let key = name_node(mut p)
+        key.span.start = std.num.min(key.start,key.span.end)
+        let next = std.num.min(raw.find_from("@prop", tag_end) ?? end, end)
+        let finish = next
+        if optional && next == end && eat(mut p, "]") && p.pos <= end && raw[p.pos..end].trim().is_empty() { finish = p.pos }
+        let span = Span { start: at, end: finish }
+        obj.span.end = finish
+        let field = Node { kind: .PropertySignature, span, start: at }
+        field.children.push(move key)
+        if optional { field.children.push(Node { kind: .QuestionToken, span, start: at }) }
+        field.children.push(move t)
+        obj.children.push(move field)
+        if next >= end { break }
+        at = next
+    }
+    obj
+}
+
+priv fn doc_alias(raw: str, tag: u64, limit: u64, offset: u64) -> Option<Node> {
+    let p = doc_parser(raw, tag + 8)
+    let alias = Node { kind: .JSTypeAliasDeclaration, span: Span { start: tag, end: tag }, start: tag }
+    let annotated = at(p, "{")
+    let ty = if annotated { doc_type(mut p) } else { begin(p,.TypeLiteral) }
+    let parts: Vec<Node> = []
+    let first = name_node(mut p)
+    first.span.start = std.num.min(first.start, first.span.end)
+    parts.push(move first)
+    while eat(mut p, ".") && word_token(p.token) {
+        let seg = name_node(mut p)
+        seg.span.start = std.num.min(seg.start, seg.span.end)
+        parts.push(move seg)
+    }
+    let name_end = p.pos
+    let qualified = parts.len() > 1
+    let leaf = parts.pop() ?? { return .None }
+    if qualified {
+        alias.children.push(Node { kind: .ExportKeyword, span: Span { start: tag, end: name_end }, start: tag })
+    }
+    alias.children.push(move leaf)
+    alias.span.end = name_end
+    let object = !annotated || ty.kind == .ObjectKeyword ||
+        (ty.kind == .TypeReference && ty.children.len() == 1 && spelling(raw, ty.children[0]) == "Object")
+    let properties = if object && p.pos < limit { raw[p.pos..limit].find("@prop") ?? limit } else { limit }
+    if properties < limit {
+        let fields = doc_properties(raw, p.pos+properties, limit)
+        alias.span.end = fields.span.end
+        alias.children.push(move fields)
+    } else if annotated { alias.children.push(move ty) }
+    else { return .None }
+    if qualified {
+        alias.children[0].span.end = alias.span.end
+    }
+    relocate(mut alias, offset)
+    doc_templates(raw, offset, mut alias)
+    if !qualified { return .Some(move alias) }
+    let wrapped = move alias
+    let i = parts.len()
+    while i > 0 {
+        i -= 1
+        let part = parts[i].clone()
+        let span = Span { start: part.start + offset, end: name_end + offset }
+        relocate(mut part, offset)
+        let body = Node { kind: .ModuleBlock, span, start: span.start, children: [move wrapped] }
+        wrapped = Node { kind: .ModuleDeclaration, span, start: span.start, children: [move part, move body] }
+    }
+    .Some(move wrapped)
+}
+
+
+priv fn parse_overload_param(text: str, body: str, offset: u64, tag_pos: u64, tag_len: u64, tag_end: u64) -> Option<Node> {
+    let tag = parse_param_tag_bounded(text, body, offset, tag_pos, tag_len, .Some(tag_end))
+    if tag.qualified { return .None }
+    let span = Span { start: offset + tag.start, end: offset + tag.end }
+    let param = Node { kind: .Parameter, start: span.start, span }
+    if tag.variadic { param.children.push(Node { kind: .DotDotDotToken, start: span.start, span }) }
+    let ident_span = if tag.has_name {
+        Span { start: offset + tag.name_start, end: offset + tag.name_end }
+    } else {
+        Span { start: offset + tag.name_start, end: offset + tag.name_start }
+    }
+    param.children.push(Node { kind: .Identifier, start: ident_span.start, span: ident_span })
+    if tag.optional { param.children.push(Node { kind: .QuestionToken, start: span.start, span }) }
+    if tag.ty is .Some(t) { param.children.push(move t) }
+    .Some(move param)
+}
+
+
+priv fn skip_jsdoc_space(body: str, from: u64) -> u64 {
+    let i = from
+    while i < body.len() {
+        let b = body.byte(i)
+        if b < 128 {
+            if b != ' ' && b != '\t' && b != '\n' && b != '\r' && b != 11 && b != 12 { return i }
+            i += 1
+        } else {
+            let d = std.text.decode_char(body, i)
+            if !space(d.c) && !is_line_break(d.c) { return i }
+            i += d.len
+        }
+    }
+    from
+}
+
+priv fn jsdoc_ident_name(mut p: Parser) -> (Node, bool) {
+    if !word_token(p.token) {
+        return (Node { kind: .Identifier, span: Span { start: p.pos, end: p.pos }, start: p.pos }, false)
+    }
+    let start = p.token.span.start
+    let end = p.token.span.end
+    bump(mut p)
+    (Node { kind: .Identifier, span: Span { start, end }, start }, true)
+}
+
+priv fn parse_jsdoc_heritage_type_ref(body: str, after_tag: u64) -> (Node, u64) {
+    let start = skip_jsdoc_space(body, after_tag)
+    let p = doc_parser(body, start)
+    let used_brace = eat(mut p, "{")
+    let pos = p.pos
+    let first = jsdoc_ident_name(mut p)
+    let type_name = move first.0
+    let had_ident = first.1
+    let count: u64 = 0
+    while (!had_ident || p.token.span.start == p.pos) && eat(mut p, ".") {
+        if count >= MAX_CHAIN {
+            stop_parsing(mut p)
+            break
+        }
+        count += 1
+        let next = jsdoc_ident_name(mut p)
+        let right = move next.0
+        had_ident = next.1
+        let name_start = type_name.start
+        type_name = Node { kind: .QualifiedName, span: Span { start: pos, end: p.pos }, start: name_start, children: [move type_name, move right] }
+    }
+    let ref_start = type_name.start
+    let node = Node { kind: .TypeReference, span: Span { start: pos, end: p.pos }, start: ref_start, children: [move type_name] }
+    if !had_ident || p.token.span.start == p.pos { type_arguments(mut p, mut node) }
+    node.span.end = p.pos
+    if used_brace { expect(mut p, "}") }
+    (move node, p.pos)
+}
+
+priv fn jsdoc_entity_name_expr(n: Node) -> bool {
+    if n.kind == .Identifier { return true }
+    n.kind == .PropertyAccessExpression && n.children.len() == 2 &&
+        n.children[1].kind == .Identifier && jsdoc_entity_name_expr(n.children[0])
+}
+
+priv fn same_entity_name(text: str, expr: Node, body: str, name: Node) -> bool {
+    if expr.kind == .Identifier && name.kind == .Identifier {
+        return spelling(text, expr) == spelling(body, name)
+    }
+    if expr.kind == .PropertyAccessExpression && name.kind == .QualifiedName &&
+        expr.children.len() == 2 && name.children.len() == 2 &&
+        expr.children[1].kind == .Identifier && name.children[1].kind == .Identifier {
+        return spelling(text, expr.children[1]) == spelling(body, name.children[1]) &&
+            same_entity_name(text, expr.children[0], body, name.children[0])
+    }
+    false
+}
+
+priv fn next_extends_tag(body: str, from: u64) -> Option<(u64, u64)> {
+    let ext = find_placed_tag(body, "@extends", from)
+    let aug = find_placed_tag(body, "@augments", from)
+    match (ext, aug) {
+        (.Some(a), .Some(b)) => if a < b { .Some((a, 8)) } else { .Some((b, 9)) },
+        (.Some(a), .None) => .Some((a, 8)),
+        (.None, .Some(b)) => .Some((b, 9)),
+        (.None, .None) => .None,
+    }
+}
+
+priv fn attach_extends_jsdoc(text: str, body: str, offset: u64, mut item: Node) {
+    let clause_idx: Option<u64> = .None
+    for i in 0..item.children.len() {
+        if item.children[i].kind == .HeritageClause && item.children[i].operator == .Extends {
+            clause_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(ci) = clause_idx else { return }
+    if item.children[ci].children.len() != 1 || item.children[ci].children[0].children.len() != 1 { return }
+    if item.children[ci].children[0].children[0].kind == .NullKeyword { return }
+    let ext_pos: u64 = 0
+    while next_extends_tag(body, ext_pos) is .Some(found) {
+        let tag_pos = found.0
+        let tag_len = found.1
+        let parsed = parse_jsdoc_heritage_type_ref(body, tag_pos + tag_len)
+        let source = move parsed.0
+        let end_pos = parsed.1
+        if source.children.len() > 1 {
+            let expr: view Node = item.children[ci].children[0].children[0]
+            let matches = !jsdoc_entity_name_expr(expr) || same_entity_name(text, expr, body, source.children[0])
+            if matches {
+                relocate(mut source, offset)
+                for i in 1..source.children.len() { item.children[ci].children[0].children.push(source.children[i].clone()) }
+                return
+            }
+        }
+        ext_pos = std.num.max(tag_pos + tag_len, end_pos)
+    }
+}
+
+priv fn attach_implements_jsdoc(body: str, offset: u64, mut item: Node) {
+    let impl_pos: u64 = 0
+    while find_placed_tag(body, "@implements", impl_pos) is .Some(at_impl) {
+        let parsed = parse_jsdoc_heritage_type_ref(body, at_impl + 11)
+        let t = move parsed.0
+        let end_pos = parsed.1
+        relocate(mut t, offset)
+        let existing: Option<u64> = .None
+        for i in 0..item.children.len() {
+            if item.children[i].kind == .HeritageClause && item.children[i].operator == .Implements {
+                existing = .Some(i)
+                break
+            }
+        }
+        if existing is .Some(i) {
+            item.children[i].children.push(move t)
+        } else {
+            let span = t.span
+            let start = t.start
+            let clause = Node { kind: .HeritageClause, operator: .Implements, span, start, children: [move t] }
+            let insert_at = modifier_insert_index(item)
+            if insert_at < item.children.len() && item.children[insert_at].kind == .Identifier { insert_at += 1 }
+            while insert_at < item.children.len() && item.children[insert_at].kind is .TypeParameter | .HeritageClause { insert_at += 1 }
+            item.children.insert(insert_at, move clause) ?? { break }
+        }
+        impl_pos = std.num.max(at_impl + 11, end_pos)
+    }
+}
+
+priv fn attach_heritage_jsdoc(text: str, body: str, offset: u64, mut item: Node) {
+    if !(item.kind is .ClassDeclaration | .ClassExpression) { return }
+    attach_extends_jsdoc(text, body, offset, mut item)
+    attach_implements_jsdoc(body, offset, mut item)
+}
+
+
+// A callback tag defines a named function type. Parameters span their
+// entire tag, while the name and type keep their own source locations.
+priv fn doc_callback(raw: str, tag: u64, end: u64) -> Option<Node> {
+    let p = doc_parser(raw,tag+9)
+    if !word_token(p.token) { return .None }
+    let key = name_node(mut p)
+    key.span.start = key.start
+    let alias = Node { kind: .JSTypeAliasDeclaration, start: tag, span: Span { start: tag, end } }
+    alias.children.push(move key)
+    let pos = std.num.min(raw.find_from("@",p.pos) ?? end,end)
+    let signature = Node { kind: .FunctionType, start: pos, span: Span { start: pos, end } }
+    let result = Node { kind: .AnyKeyword, start: end, span: Span { start: end, end } }
+    while pos < end {
+        let next = std.num.min(raw.find_from("@",pos+1) ?? end,end)
+        let part = raw[pos..next]
+        if part.starts_with("@this") && tagged_type(raw,pos,0) is .Some(ty) {
+            let span = Span { start: pos, end: next }
+            let receiver = Node { kind: .Identifier, span, start: pos }
+            signature.children.push(Node { kind: .Parameter, start: pos, span, children: [move receiver,ty.clone()] })
+        } else if part.starts_with("@param") {
+            let parser = doc_parser(raw,pos+6)
+            let variadic = false
+            let ty = if eat(mut parser,"{") {
+                variadic = eat(mut parser,"...")
+                let value = return_type(mut parser)
+                expect(mut parser,"}")
+                move value
+            } else { Node { kind: .AnyKeyword, start: pos, span: Span { start: pos, end: pos } } }
+            let optional = eat(mut parser,"[")
+            if word_token(parser.token) {
+                let name = name_node(mut parser)
+                name.span.start = name.start
+                let span = Span { start: pos, end: next }
+                let param = Node { kind: .Parameter, start: pos, span }
+                if variadic { param.children.push(Node { kind: .DotDotDotToken, start: pos, span }) }
+                param.children.push(move name)
+                if optional { param.children.push(Node { kind: .QuestionToken, start: pos, span }) }
+                param.children.push(move ty)
+                signature.children.push(move param)
+            }
+        } else if part.starts_with("@return") && tagged_type(raw,pos,0) is .Some(ty) {
+            result = ty.clone()
+        }
+        pos = next
+    }
+    signature.children.push(move result)
+    alias.children.push(move signature)
+    .Some(move alias)
+}
+
+priv fn attach_this_doc(text: str, body: str, offset: u64, mut item: Node, consumed: [Span]) {
+    let .Some(this_at) = find_placed_tag_outside(body, "@this", consumed) else { return }
+    let this_ty = match tagged_type(body, this_at, offset) {
+        .Some(ty) => move ty,
+        .None => {
+            let at = offset + this_at + 5
+            let miss = Span { start: at, end: at }
+            Node { kind: .TypeReference, start: at, span: miss, children: [Node { kind: .Identifier, start: at, span: miss }] }
+        },
+    }
+    let has_this = for ch in item.children {
+        if ch.kind == .Parameter {
+            let i = name_index(ch)
+            if i < ch.children.len() && ch.children[i].kind == .Identifier && spelling(text, ch.children[i]) == "this" { break true }
+        }
+    } else { false }
+    if has_this { return }
+    let span = Span { start: offset + this_at + 1, end: offset + this_at + 5 }
+    let receiver = Node { kind: .Identifier, operator: .Type, span, start: span.start }
+    let param = Node { kind: .Parameter, span, start: span.start, children: [move receiver, move this_ty] }
+    let insert_at: u64 = 0
+    while insert_at < item.children.len() {
+        let kind = item.children[insert_at].kind
+        if kind is .Parameter | .FullSignature | .EqualsGreaterThanToken | .Block || annotation_node(kind) { break }
+        insert_at += 1
+    }
+    item.children.insert(insert_at, move param) ?? {}
+}
+
+priv struct ParamTag {
+    start: u64,
+    end: u64,
+    next_pos: u64,
+    name: str,
+    name_start: u64,
+    name_end: u64,
+    has_name: bool,
+    variadic: bool,
+    qualified: bool,
+    optional: bool,
+    ty: Option<Node>,
+}
+
+priv fn next_param_tag(body: str, from: u64) -> Option<(u64, u64)> {
+    let p = find_placed_tag(body, "@param", from)
+    let a = find_placed_tag(body, "@arg", from)
+    let arg = find_placed_tag(body, "@argument", from)
+    let best: Option<(u64, u64)> = match p { .Some(pos) => .Some((pos, 6)), .None => .None }
+    if a is .Some(pos) {
+        best = match best {
+            .Some(cur) if cur.0 <= pos => .Some(cur),
+            _ => .Some((pos, 4)),
+        }
+    }
+    if arg is .Some(pos) {
+        best = match best {
+            .Some(cur) if cur.0 <= pos => .Some(cur),
+            _ => .Some((pos, 9)),
+        }
+    }
+    best
+}
+
+priv fn parse_param_brace_type(body: str, start: u64, offset: u64) -> (Option<Node>, bool, bool, u64) {
+    let p = doc_parser(body, start)
+    if eof(p) || !at(p, "{") || look(p).value == "@" { return (.None, false, false, start) }
+    expect(mut p, "{")
+    let variadic = eat(mut p, "...")
+    let t = return_type(mut p)
+    let optional_type = eat(mut p, "=")
+    expect(mut p, "}")
+    let end = p.pos
+    if p.limited || t.start >= t.span.end { return (.None, variadic, optional_type, end) }
+    relocate(mut t, offset)
+    (.Some(move t), variadic, optional_type, end)
+}
+
+priv fn skip_entity_brackets(body: str, pos: u64) -> u64 {
+    if pos < body.len() && body.byte(pos) == '[' {
+        let bp = doc_parser(body, pos)
+        bump(mut bp)
+        let _ = eat(mut bp, "]")
+        return bp.pos
+    }
+    pos
+}
+
+priv fn parse_param_tag(text: str, body: str, offset: u64, tag_pos: u64, tag_len: u64) -> ParamTag {
+    parse_param_tag_bounded(text, body, offset, tag_pos, tag_len, .None)
+}
+
+priv fn parse_param_tag_bounded(text: str, body: str, offset: u64, tag_pos: u64, tag_len: u64, limit: Option<u64>) -> ParamTag {
+    let bound = limit ?? body.len()
+    let after_tag = tag_pos + tag_len
+    let first_type = parse_param_brace_type(body, after_tag, offset)
+    let ty = move first_type.0
+    let variadic = first_type.1
+    let optional_type = first_type.2
+    let is_name_first = first_type.3 == after_tag
+    let cur_pos = first_type.3
+    let name = ""
+    let name_start: u64 = cur_pos
+    let name_end: u64 = cur_pos
+    let has_name = false
+    let qualified = false
+    let bracketed = false
+    let closed_bracket = false
+    let closed_backtick = false
+    let after_name = cur_pos
+    let scan_start = skip_jsdoc_space(body, cur_pos)
+    if scan_start < bound && !(body.byte(scan_start) == '@' && starts_doc_tag(body, scan_start)) {
+        bracketed = body.byte(scan_start) == '['
+        let pos = if bracketed { skip_jsdoc_space(body, scan_start + 1) } else { scan_start }
+        let backquoted = pos < bound && body.byte(pos) == '`'
+        if backquoted { pos += 1 }
+        let np = doc_parser(body, pos)
+        if word_token(np.token) && np.token.span.start == pos {
+            name_start = np.token.span.start
+            name_end = np.token.span.end
+            has_name = true
+            name = spelling(body, Node { kind: .Identifier, start: name_start, span: np.token.span })
+            after_name = skip_entity_brackets(body, name_end)
+            while after_name < bound && body.byte(after_name) == '.' {
+                qualified = true
+                let seg_pos = after_name + 1
+                let sp = doc_parser(body, seg_pos)
+                if word_token(sp.token) && sp.token.span.start == seg_pos {
+                    after_name = skip_entity_brackets(body, sp.token.span.end)
+                } else {
+                    after_name = seg_pos
+                    break
+                }
+            }
+        } else {
+            name_start = pos
+            name_end = pos
+            after_name = pos
+        }
+        if backquoted && after_name < bound && body.byte(after_name) == '`' {
+            after_name += 1
+            closed_backtick = true
+        }
+        if bracketed {
+            let bp = doc_parser(body, after_name)
+            if eat(mut bp, "=") { let _ = expression(mut bp, 1) }
+            closed_bracket = eat(mut bp, "]")
+            after_name = bp.pos
+        }
+    }
+    if is_name_first {
+        let second_type = parse_param_brace_type(body, after_name, offset)
+        if second_type.3 > after_name {
+            ty = move second_type.0
+            variadic = second_type.1
+            optional_type = second_type.2
+            after_name = second_type.3
+            closed_bracket = false
+            closed_backtick = false
+        }
+    }
+    let trim_end = (closed_bracket || (closed_backtick && !bracketed)) &&
+        only_leading_space(text, offset + after_name, offset + body.len())
+    let end: u64 = bound
+    let next_pos: u64 = bound
+    match limit {
+        .Some(tag_end) => {
+            end = if tag_end == body.len() && trim_end { after_name } else { tag_end }
+            next_pos = std.num.max(tag_end, after_tag)
+        }
+        .None => {
+            let next_tag = find_next_placed_at(body, after_name)
+            end = match next_tag {
+                .Some(next) => next,
+                .None => if trim_end { after_name } else { body.len() },
+            }
+            next_pos = std.num.max(next_tag ?? body.len(), after_tag)
+        }
+    }
+    ParamTag {
+        start: tag_pos,
+        end,
+        next_pos,
+        name,
+        name_start,
+        name_end,
+        has_name,
+        variadic,
+        qualified,
+        optional: bracketed || optional_type,
+        ty: move ty,
+    }
+}
+
+priv fn has_param_type(param: Node) -> bool {
+    let limit = if param.operator == .Equals && !param.children.is_empty() { param.children.len() - 1 } else { param.children.len() }
+    for i in 0..limit {
+        if annotation_node(param.children[i].kind) { return true }
+    }
+    false
+}
+
+priv fn has_return_type(item: Node) -> bool {
+    let limit = if item.kind == .ArrowFunction && item.children.len() >= 2 { item.children.len() - 2 }
+        else if has_child(item, .Block) { item.children.len() - 1 }
+        else { item.children.len() }
+    for i in 0..limit {
+        if annotation_node(item.children[i].kind) || item.children[i].kind == .FullSignature { return true }
+    }
+    false
+}
+
+priv fn find_matching_param(text: str, item: Node, tag: ParamTag, tag_index: u64) -> Option<u64> {
+    let param_index: u64 = 0
+    for i in 0..item.children.len() {
+        let child: view Node = item.children[i]
+        if child.kind != .Parameter { continue }
+        let ni = name_index(child)
+        let matched = if ni < child.children.len() && child.children[ni].kind == .Identifier {
+            !tag.qualified && (spelling(text, child.children[ni]) == tag.name || (param_index == tag_index && tag.name.is_empty()))
+        } else {
+            param_index == tag_index
+        }
+        if matched { return .Some(i) }
+        param_index += 1
+    }
+    .None
+}
+
+priv fn attach_param_docs(text: str, body: str, offset: u64, mut item: Node, consumed: [Span]) {
+    let pos: u64 = 0
+    let tag_index: u64 = 0
+    while next_param_tag(body, pos) is .Some(found) {
+        let tag = parse_param_tag(text, body, offset, found.0, found.1)
+        pos = tag.next_pos
+        if in_spans(found.0, consumed) { continue }
+        if find_matching_param(text, item, tag, tag_index) is .Some(idx) {
+            if tag.optional && !has_child(item.children[idx], .QuestionToken) {
+                let q_idx = name_index(item.children[idx]) + 1
+                let q = Node { kind: .QuestionToken, start: offset + tag.start, span: Span { start: offset + tag.start, end: offset + tag.end } }
+                item.children[idx].children.insert(q_idx, move q) ?? {}
+            }
+            if !has_param_type(item.children[idx]) {
+                if tag.ty is .Some(t) {
+                    let t_idx = if item.children[idx].operator == .Equals { item.children[idx].children.len() - 1 } else { item.children[idx].children.len() }
+                    item.children[idx].children.insert(t_idx, move t) ?? {}
+                }
+            }
+        }
+        tag_index += 1
+    }
+}
+
+priv fn next_return_tag(body: str, from: u64 = 0) -> Option<(u64, u64)> {
+    let r1 = find_placed_tag(body, "@return", from)
+    let r2 = find_placed_tag(body, "@returns", from)
+    match (r1, r2) {
+        (.Some(a), .Some(b)) => if a < b { .Some((a, 7)) } else { .Some((b, 8)) },
+        (.Some(a), .None) => .Some((a, 7)),
+        (.None, .Some(b)) => .Some((b, 8)),
+        (.None, .None) => .None,
+    }
+}
+
+priv fn attach_return_doc(body: str, offset: u64, mut item: Node, consumed: [Span]) {
+    if has_return_type(item) { return }
+    let pos: u64 = 0
+    while next_return_tag(body, pos) is .Some(found) {
+        let after = found.0 + found.1
+        if in_spans(found.0, consumed) {
+            pos = after
+            continue
+        }
+        let parsed = parse_param_brace_type(body, after, offset)
+        if parsed.0 is .Some(ty) {
+            let index = if item.kind == .ArrowFunction && item.children.len() >= 2 { item.children.len() - 2 }
+                else if has_child(item, .Block) { item.children.len() - 1 } else { item.children.len() }
+            item.children.insert(index, move ty) ?? { return }
+            return
+        }
+        pos = std.num.max(parsed.3, after)
+    }
+}
+
+priv fn attach_signature_doc(text: str, body: str, offset: u64, mut item: Node, consumed: [Span]) {
+    let this_pos = find_placed_tag_outside(body, "@this", consumed)
+    let first_param: Option<(u64, u64)> = .None
+    let scan_p: u64 = 0
+    while next_param_tag(body, scan_p) is .Some(found) {
+        if !in_spans(found.0, consumed) {
+            first_param = .Some(found)
+            break
+        }
+        scan_p = found.0 + found.1
+    }
+    let this_before_param = match (this_pos, first_param) {
+        (.Some(t), .Some(p)) => t < p.0,
+        _ => true,
+    }
+    if this_before_param { attach_this_doc(text, body, offset, mut item, consumed) }
+    attach_return_doc(body, offset, mut item, consumed)
+    attach_param_docs(text, body, offset, mut item, consumed)
+    if !this_before_param { attach_this_doc(text, body, offset, mut item, consumed) }
+}
+
+priv fn tagged_type(raw: str, tag: u64, offset: u64) -> Option<Node> {
+    let start = tag
+    while start < raw.len() && raw.byte(start) != ' ' && raw.byte(start) != '\t' && raw.byte(start) != '{' && raw.byte(start) != '\n' && raw.byte(start) != '\r' {
+        start += 1
+    }
+    let p = doc_parser(raw, start)
+    let ty = if at(p, "{") {
+        doc_type(mut p)
+    } else if !eof(p) && !at(p, "@") {
+        p.pos = p.token.span.start
+        return_type(mut p)
+    } else {
+        return .None
+    }
+    if p.limited || ty.start == ty.span.end { return .None }
+    relocate(mut ty, offset)
+    .Some(move ty)
+}
+
+priv fn doc_templates_for_host(raw: str, offset: u64, mut item: Node, consumed: [Span]) {
+    if find_placed_tag(raw, "@typedef").is_some() || find_placed_tag(raw, "@callback").is_some() {
+        return
+    }
+    doc_templates_outside(raw, offset, mut item, consumed)
+}
+
+priv fn doc_templates(raw: str, offset: u64, mut item: Node) {
+    let empty: Vec<Span> = []
+    doc_templates_outside(raw, offset, mut item, empty)
+}
+
+priv fn doc_templates_outside(raw: str, offset: u64, mut item: Node, consumed: [Span]) {
+    if has_child(item, .TypeParameter) || has_child(item, .FullSignature) { return }
+    let from: u64 = 0
+    while find_placed_tag_outside(raw, "@template", consumed, from) is .Some(template) {
+        let p = doc_parser(raw, template + 9)
+        let constraint: Option<Node> = if at(p, "{") { .Some(doc_type(mut p)) } else { .None }
+        let first = true
+        while word_token(p.token) {
+            let param = begin(p, .TypeParameter, 1)
+            param.span.start = p.token.span.start
+            let key = name_node(mut p)
+            key.span.start = key.start
+            param.children.push(move key)
+            if first {
+                if constraint is .Some(c) {
+                    param.children.push(c.clone())
+                }
+                first = false
+            }
+            param.span.end = p.pos
+            relocate(mut param, offset)
+            let index = type_param_insert_index(item)
+            item.children.insert(index, move param) ?? { return }
+            if !eat(mut p, ",") { break }
+        }
+        from = std.num.max(template + 9, p.pos)
+    }
+}
