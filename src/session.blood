@@ -1,0 +1,800 @@
+namespace tsb
+
+/// Update an existing source file in `program` in place (preserving its
+/// `library` and `trusted_lib` flags) or insert it if absent.
+// bandage-ignore-next-line test-only-definition -- public Blood API
+pub fn update_source(mut program: Program, path: str, move text: str) -> u64 fails { Unsupported } {
+    let name = std.path.normalize(path)
+    if program.paths.lookup(name) is .Some(existing) {
+        let file = parse_and_bind_source(name, move text, program.resolution)?
+        file.library = program.files[existing].library
+        file.trusted_lib = program.files[existing].trusted_lib
+        program.files[existing] = move file
+        let _ = program.absent.remove(name)
+        let _ = program.skipped.remove(name)
+        return existing
+    }
+    let id = add_source(mut program, path, move text)?
+    let _ = program.absent.remove(name)
+    let _ = program.skipped.remove(name)
+    id
+}
+
+/// Remove a source file from `program`, densely compacting `program.files`
+/// while preserving insertion order, updating `program.libraries`, rebuilding
+/// `program.paths`, and clearing per-path metadata entries.
+// bandage-ignore-next-line test-only-definition -- public Blood API
+pub fn remove_source(mut program: Program, path: str) -> bool {
+    let name = std.path.normalize(path)
+    let .Some(idx) = program.paths.lookup(name) else { return false }
+    if program.files[idx].library && program.libraries > 0 {
+        program.libraries -= 1
+    }
+    let old = std.mem.take(mut program.files)
+    let compacted: Vec<SourceFile> = Vec.with_capacity(old.len() - 1)
+    let cur: u64 = 0
+    for f in move old {
+        if cur != idx { compacted.push(move f) }
+        cur += 1
+    }
+    program.files = move compacted
+    let paths: Map<str, u64> = Map.with_capacity(program.files.len())
+    for i in 0..program.files.len() {
+        paths.insert(program.files[i].path.clone(), i)
+    }
+    program.paths = move paths
+    let _ = program.reasons.remove(name)
+    let _ = program.absent.remove(name)
+    let _ = program.skipped.remove(name)
+    let _ = program.virtual_files.remove(name)
+    true
+}
+
+priv fn selective_file_matches_summary(
+    file: SourceFile,
+    small: Program,
+    checked: Checked,
+    prev_deps: [str],
+    prev_api_hash: str,
+) -> bool {
+    if checked.unsupported.is_some() { return false }
+    if !file.tree.errors.is_empty() || !file.tree.javascript_errors.is_empty() { return false }
+    if !module_reusable(file, checked.facts, checked.declaration) { return false }
+    let deps = file_resolved_deps(file, small)
+    if deps.len() != prev_deps.len() { return false }
+    for i in 0..deps.len() {
+        if deps[i] != prev_deps[i] { return false }
+    }
+    let .Some(decl) = checked.declaration else { return false }
+    fingerprint(decl.text) == prev_api_hash
+}
+
+// bandage-ignore-next-line test-only-definition -- helper for public Session API
+priv struct SessionModuleSummary {
+    reusable: bool = false
+    api_hash: str = ""
+    deps: Vec<str> = []
+    stub: Option<SourceFile> = .None
+}
+
+// bandage-ignore-next-line test-only-definition -- helper for public Session API
+priv struct SemanticSnapshot {
+    gen_id: u64 = 0
+    checker: Vec<Checker> = []
+}
+
+// bandage-ignore-next-line test-only-definition -- helper for public Session API
+priv struct SessionSemanticFile {
+    gen_id: u64
+    file: SemanticFile
+}
+
+/// Persistent, pure in-memory compiler session keyed by normalized file paths.
+/// Supports incremental edits with pre-parsed `.d.ts` dependency stubs and two
+/// explicit retention modes: diagnostics/emit (`session_check`) and
+/// generation-indexed semantic queries (`session_check_semantic`).
+// bandage-ignore-next-line test-only-definition -- public Blood API
+pub struct Session {
+    pub program: Program
+    options: CheckOptions = CheckOptions {}
+    dirty: Set<str> = Set.new()
+    needs_full_check: bool = true
+    summaries: Map<str, SessionModuleSummary> = Map.new()
+    results: Map<str, Checked> = Map.new()
+    next_gen: u64 = 1
+    snapshots: Vec<SemanticSnapshot> = []
+    snapshot_slots: Map<u64, u64> = Map.new()
+    semantic_files: Map<str, SessionSemanticFile> = Map.new()
+    last_check_selective: bool = false
+}
+
+// bandage-ignore-next-line test-only-definition -- public Blood API
+pub fn new_session(
+    move resolution: ResolutionOptions = ResolutionOptions {},
+    options: CheckOptions = CheckOptions {},
+) -> Session {
+    Session {
+        program: new_program(move resolution),
+        options,
+    }
+}
+
+// bandage-ignore-next-line test-only-definition -- public Blood API
+pub fn session_add_library(mut session: Session, path: str, move text: str) -> u64 fails { Unsupported } {
+    let name = std.path.normalize(path)
+    let id = if session.program.paths.contains(name) {
+        let existing = update_source(mut session.program, path, move text)?
+        if !session.program.files[existing].library {
+            session.program.files[existing].library = true
+            session.program.libraries += 1
+        }
+        existing
+    } else {
+        add_library(mut session.program, path, move text)?
+    }
+    session.needs_full_check = true
+    id
+}
+
+// bandage-ignore-next-line test-only-definition -- public Blood API
+pub fn session_add_package_json(mut session: Session, path: str, move json: str) fails { std.json.Bad } {
+    add_package_json(mut session.program, path, move json)?
+    session.needs_full_check = true
+}
+
+// bandage-ignore-next-line test-only-definition -- public Blood API
+pub fn session_update_file(mut session: Session, path: str, move text: str) -> u64 fails { Unsupported } {
+    let name = std.path.normalize(path)
+    if session.program.paths.lookup(name) is .Some(existing) {
+        if session.program.files[existing].text == text {
+            return existing
+        }
+        let was_library = session.program.files[existing].library
+        let id = update_source(mut session.program, path, move text)?
+        if was_library {
+            session.needs_full_check = true
+        } else {
+            session.dirty.insert(move name)
+        }
+        return id
+    }
+    let id = update_source(mut session.program, path, move text)?
+    session.needs_full_check = true
+    id
+}
+
+// bandage-ignore-next-line test-only-definition -- public Blood API
+pub fn session_remove_file(mut session: Session, path: str) -> bool {
+    let name = std.path.normalize(path)
+    if !remove_source(mut session.program, name) { return false }
+    let _ = session.dirty.remove(name)
+    let _ = session.summaries.remove(name)
+    let _ = session.results.remove(name)
+    let _ = session.semantic_files.remove(name)
+    evict_unused_snapshots(mut session)
+    session.needs_full_check = true
+    true
+}
+
+// bandage-ignore-next-line test-only-definition -- helper for public Session API
+priv fn empty_source_file() -> SourceFile {
+    SourceFile {
+        path: "",
+        text: "",
+        tree: Parsed {
+            root: Node { kind: .SourceFile, span: Span { start: 0, end: 0 }, start: 0 },
+            comments: [],
+            errors: [],
+        },
+        bindings: Bindings {},
+        requests: [],
+    }
+}
+
+// bandage-ignore-next-line test-only-definition -- helper for public Session API
+priv fn has_ambient_module_or_augmentation(file: SourceFile) -> bool {
+    for stmt in file.tree.root.children {
+        if stmt.kind == .NamespaceExportDeclaration { return true }
+        if stmt.kind == .ModuleDeclaration && has_child(stmt, .StringLiteral) { return true }
+    }
+    let b = file.bindings
+    for scope in b.scopes {
+        if scope.owner.kind != .ModuleDeclaration || scope.owner_symbol == 0 { continue }
+        let raw_name = b.symbols[scope.owner_symbol.to_u64()].name
+        if raw_name.len() >= 2 && (raw_name.starts_with("\"") || raw_name.starts_with("'")) {
+            return true
+        }
+    }
+    false
+}
+
+// bandage-ignore-next-line test-only-definition -- helper for public Session API
+priv fn is_global_contributing_file(file: SourceFile) -> bool {
+    if file.library || file.path.ends_with(".json") { return false }
+    if !file.bindings.module_file { return true }
+    if has_global_scope(file.bindings) || has_ambient_module_or_augmentation(file) { return true }
+    false
+}
+
+// bandage-ignore-next-line test-only-definition -- helper for public Session API
+priv fn build_session_summary(file: SourceFile, program: Program, checked: Checked) -> SessionModuleSummary {
+    let clean = checked.diagnostics.is_empty() && checked.unsupported.is_none()
+    if !clean || !module_reusable(file, checked.facts, checked.declaration) {
+        return SessionModuleSummary {}
+    }
+    let .Some(decl) = checked.declaration else { return SessionModuleSummary {} }
+    if decl.text.is_empty() { return SessionModuleSummary {} }
+    let api_hash = fingerprint(decl.text)
+    let deps = file_resolved_deps(file, program)
+    let stub: Option<SourceFile> = try {
+        let parsed = parse_and_bind_source(file.path, decl.text.clone(), program.resolution)?
+        parsed.bindings.module_file = true
+        .Some(move parsed)
+    } catch {
+        Unsupported { .. } => .None,
+    }
+    if stub.is_none() { return SessionModuleSummary {} }
+    SessionModuleSummary {
+        reusable: true,
+        api_hash: move api_hash,
+        deps: move deps,
+        stub: move stub,
+    }
+}
+
+// bandage-ignore-next-line test-only-definition -- helper for public Session API
+priv fn session_check_options(options: CheckOptions) -> CheckOptions {
+    let check_opts = options
+    check_opts.declaration = true
+    if !options.declaration {
+        check_opts.strip_internal = false
+        check_opts.declaration_map = false
+    }
+    check_opts
+}
+
+// bandage-ignore-next-line test-only-definition -- helper for public Session API
+priv fn can_try_selective(session: Session) -> bool {
+    if session.needs_full_check { return false }
+    if session.options.declaration_errors { return false }
+    if session.options.declaration && session.options.strip_internal { return false }
+    if session.dirty.is_empty() || session.dirty.len() > 16 { return false }
+    if session.summaries.is_empty() { return false }
+    if session.options.syntax_errors_first && has_syntax_errors(session.program) { return false }
+    for path in session.dirty.items_view() {
+        let .Some(idx) = session.program.paths.lookup(path) else { return false }
+        let file = session.program.files[idx]
+        if file.library || !file.tree.errors.is_empty() || !file.tree.javascript_errors.is_empty() {
+            return false
+        }
+        let .Some(summary) = session.summaries.get_view(path) else { return false }
+        if !summary.reusable { return false }
+    }
+    true
+}
+
+// bandage-ignore-next-line test-only-definition -- helper for public Session API
+priv struct BorrowedSelective {
+    program: Program
+    borrowed_files: Vec<(u64, u64)> = []
+    borrowed_stubs: Vec<(u64, str)> = []
+}
+
+// bandage-ignore-next-line test-only-definition -- helper for public Session API
+priv fn collect_selective_deps(file: SourceFile, session: Session) -> Vec<str> {
+    let deps = file_resolved_deps(file, session.program)
+    if jsx_source(file.path) && !session.program.resolution.jsx_runtime.is_empty() {
+        let rt_candidates = package_candidates(
+            file.path,
+            session.program.resolution.jsx_runtime,
+            session.program.manifests,
+            .None,
+            session.program.resolution,
+        ) ?? []
+        for rt_path in rt_candidates {
+            if session.program.paths.contains(rt_path) {
+                deps.push(rt_path.clone())
+                break
+            }
+        }
+    }
+    if session.options.import_helpers {
+        if resolve_specifier_id(session.program, file.path, "tslib") is .Some(tid) {
+            deps.push(session.program.files[tid].path.clone())
+        }
+    }
+    move deps
+}
+
+// bandage-ignore-next-line test-only-definition -- helper for public Session API
+priv fn discover_selective_selection(session: Session) -> (Vec<bool>, Vec<bool>) {
+    let total = session.program.files.len()
+    let selected: Vec<bool> = Vec.filled(total, false)
+    let use_stub: Vec<bool> = Vec.filled(total, false)
+    let queue: Vec<u64> = []
+
+    for i in 0..total {
+        let file = session.program.files[i]
+        if file.library {
+            selected[i] = true
+        } else if session.dirty.contains(file.path) || is_global_contributing_file(file) {
+            selected[i] = true
+            queue.push(i)
+        }
+    }
+
+    let q_pos: u64 = 0
+    while q_pos < queue.len() {
+        let orig_idx = queue[q_pos]
+        q_pos += 1
+        let cur_path = session.program.files[orig_idx].path
+        let deps = if use_stub[orig_idx] &&
+            session.summaries.get_view(cur_path) is .Some(sum) &&
+            sum.stub is .Some(stub) {
+            collect_selective_deps(stub, session)
+        } else {
+            collect_selective_deps(session.program.files[orig_idx], session)
+        }
+        for dep_path in deps {
+            let .Some(dep_idx) = session.program.paths.lookup(dep_path) else { continue }
+            let dep_file = session.program.files[dep_idx]
+            if dep_file.library { continue }
+            let can_stub = !session.dirty.contains(dep_path) &&
+                !is_global_contributing_file(dep_file) &&
+                session.summaries.get_view(dep_path) is .Some(s) && s.reusable && s.stub.is_some()
+            if !selected[dep_idx] {
+                selected[dep_idx] = true
+                use_stub[dep_idx] = can_stub
+                queue.push(dep_idx)
+            } else if use_stub[dep_idx] && !can_stub {
+                use_stub[dep_idx] = false
+                queue.push(dep_idx)
+            }
+        }
+    }
+    (move selected, move use_stub)
+}
+
+// bandage-ignore-next-line test-only-definition -- helper for public Session API
+priv fn borrow_selective_program(mut session: Session) -> BorrowedSelective {
+    let (selected, use_stub) = discover_selective_selection(session)
+    let small = new_program(session.program.resolution.clone())
+    small.directory = session.program.directory.clone()
+    small.manifests = session.program.manifests.clone()
+    small.skipped = session.program.skipped.clone()
+    let borrowed_files: Vec<(u64, u64)> = []
+    let borrowed_stubs: Vec<(u64, str)> = []
+
+    for orig_idx in 0..selected.len() {
+        if !selected[orig_idx] { continue }
+        if use_stub[orig_idx] {
+            let dep_path = session.program.files[orig_idx].path.clone()
+            if session.summaries.remove(dep_path) is .Some(summary) {
+                if std.mem.replace(mut summary.stub, .None) is .Some(stub) {
+                    let small_id = small.files.len()
+                    small.paths.insert(dep_path.clone(), small_id)
+                    small.files.push(move stub)
+                    borrowed_stubs.push((small_id, dep_path.clone()))
+                }
+                session.summaries.insert(dep_path.clone(), move summary)
+            }
+            continue
+        }
+        let file = std.mem.replace(mut session.program.files[orig_idx], empty_source_file())
+        let small_id = small.files.len()
+        small.paths.insert(file.path.clone(), small_id)
+        if file.library { small.libraries += 1 }
+        small.files.push(move file)
+        borrowed_files.push((small_id, orig_idx))
+    }
+    BorrowedSelective {
+        program: move small,
+        borrowed_files: move borrowed_files,
+        borrowed_stubs: move borrowed_stubs,
+    }
+}
+
+// bandage-ignore-next-line test-only-definition -- helper for public Session API
+priv fn restore_selective_program(mut session: Session, mut borrowed: BorrowedSelective) {
+    for pair in borrowed.borrowed_files {
+        session.program.files[pair.1] = std.mem.replace(mut borrowed.program.files[pair.0], empty_source_file())
+    }
+    for pair in borrowed.borrowed_stubs {
+        let stub = std.mem.replace(mut borrowed.program.files[pair.0], empty_source_file())
+        if session.summaries.remove(pair.1) is .Some(summary) {
+            summary.stub = .Some(move stub)
+            session.summaries.insert(pair.1.clone(), move summary)
+        }
+    }
+}
+
+// bandage-ignore-next-line test-only-definition -- helper for public Session API
+priv fn verify_session_selective(session: Session, small: Program, results: Vec<Checked>) -> bool {
+    for i in 0..small.files.len() {
+        let file = small.files[i]
+        if !session.dirty.contains(file.path) { continue }
+        let .Some(prev) = session.summaries.get_view(file.path) else { return false }
+        if !selective_file_matches_summary(file, small, results[i], prev.deps.view_of(), prev.api_hash) {
+            return false
+        }
+    }
+    true
+}
+
+// bandage-ignore-next-line test-only-definition -- helper for public Session API
+priv fn collect_dirty_slots(session: Session, small: Program) -> Vec<(str, u64)> {
+    let slots: Vec<(str, u64)> = []
+    for i in 0..small.files.len() {
+        let path = small.files[i].path
+        if session.dirty.contains(path) { slots.push((path.clone(), i)) }
+    }
+    move slots
+}
+
+// bandage-ignore-next-line test-only-definition -- helper for public Session API
+priv fn find_free_snapshot_slot(session: Session) -> Option<u64> {
+    for i in 0..session.snapshots.len() {
+        if session.snapshots[i].gen_id == 0 { return .Some(i) }
+    }
+    .None
+}
+
+// bandage-ignore-next-line test-only-definition -- helper for public Session API
+priv fn evict_unused_snapshots(mut session: Session) {
+    if session.snapshot_slots.is_empty() { return }
+    let referenced: Set<u64> = Set.new()
+    for path in session.semantic_files.keys_view() {
+        if session.semantic_files.get_view(path) is .Some(sf) {
+            referenced.insert(sf.gen_id)
+        }
+    }
+    let stale: Vec<u64> = []
+    for gen_id in session.snapshot_slots.keys_view() {
+        if !referenced.contains(gen_id) { stale.push(gen_id) }
+    }
+    for gen_id in stale {
+        if session.snapshot_slots.remove(gen_id) is .Some(slot) && slot < session.snapshots.len() {
+            session.snapshots[slot].gen_id = 0
+            session.snapshots[slot].checker = []
+        }
+    }
+}
+
+// bandage-ignore-next-line test-only-definition -- helper for public Session API
+priv fn session_has_all_semantic_files(session: Session) -> bool {
+    for file in session.program.files {
+        if file.library { continue }
+        if !session.semantic_files.contains(file.path) { return false }
+    }
+    true
+}
+
+// bandage-ignore-next-line test-only-definition -- helper for public Session API
+priv fn take_checked_for_session(mut slot: Checked, keep_declaration: bool) -> Checked {
+    let placeholder = Checked { diagnostics: [], trace: "", unsupported: .None }
+    let res = std.mem.replace(mut slot, move placeholder)
+    if !keep_declaration { res.declaration = .None }
+    move res
+}
+
+// bandage-ignore-next-line test-only-definition -- helper for public Session API
+priv fn take_semantic_file(mut slot: SemanticFile) -> SemanticFile {
+    let placeholder = SemanticFile {
+        diagnostics: [],
+        unsupported: .None,
+        expression_types: Map.new(),
+        symbol_types: Map.new(),
+        observations: [],
+    }
+    std.mem.replace(mut slot, move placeholder)
+}
+
+// bandage-ignore-next-line test-only-definition -- helper for public Session API
+priv struct SessionCheckRun {
+    checker: Checker
+    checked: Vec<Checked>
+    semantic_files: Vec<SemanticFile>
+}
+
+// bandage-ignore-next-line test-only-definition -- helper for public Session API
+priv fn run_session_semantic_pass(
+    mut program: Program,
+    options: CheckOptions,
+    lazy: bool,
+) -> Option<SessionCheckRun> {
+    let run = match run_program_passes(mut program, options, true, true, lazy) {
+        .Some(r) => move r,
+        .None => return .None,
+    }
+    let c = move run.checker
+    let states = move run.states
+    c.record_observations = false
+    c.record_expression_types = false
+    check_casing_collisions(program, mut states, options)
+    check_import_helpers(program, mut states, options)
+    let checked_list: Vec<Checked> = Vec.with_capacity(program.files.len())
+    let sem_files: Vec<SemanticFile> = Vec.with_capacity(program.files.len())
+    for i in 0..program.files.len() {
+        let file_text = std.mem.take(mut program.files[i].text)
+        let res = finalize_one_file(mut c, program.files[i], mut file_text, mut states[i], options, false, true)
+        program.files[i].text = move file_text
+        let observations: Vec<SemanticObservation> = Vec.with_capacity(states[i].observations.len())
+        for obs in states[i].observations {
+            observations.push(SemanticObservation {
+                start: obs.start, end: obs.end, ty: obs.ty, inferred: obs.inferred,
+            })
+        }
+        let symbol_types = collect_symbol_types(c, states[i].ids.view_of())
+        let sem_file = SemanticFile {
+            diagnostics: res.diagnostics.clone(),
+            unsupported: res.unsupported,
+            expression_types: std.mem.take(mut states[i].expression_types),
+            symbol_types: move symbol_types,
+            observations: move observations,
+            dependencies: std.mem.take(mut states[i].depends),
+        }
+        checked_list.push(move res)
+        sem_files.push(move sem_file)
+    }
+    if lazy && demand_missed(c) { return .None }
+    if options.syntax_errors_first && has_syntax_errors(program) {
+        keep_syntax_errors(program, mut checked_list)
+        for i in 0..sem_files.len() {
+            sem_files[i].diagnostics = checked_list[i].diagnostics.clone()
+            sem_files[i].unsupported = .None
+        }
+    }
+    .Some(SessionCheckRun {
+        checker: move c,
+        checked: move checked_list,
+        semantic_files: move sem_files,
+    })
+}
+
+// bandage-ignore-next-line test-only-definition -- helper for public Session API
+priv fn run_session_semantic(mut program: Program, options: CheckOptions) -> SessionCheckRun {
+    if has_prunable_libraries(program, options) {
+        if run_session_semantic_pass(mut program, options, true) is .Some(run) {
+            return move run
+        }
+    }
+    run_session_semantic_pass(mut program, options, false) ?? SessionCheckRun {
+        checker: new_checker("", 1, options, 0, 64),
+        checked: [],
+        semantic_files: [],
+    }
+}
+
+/// Check the session in diagnostics/emit retention mode: drops the `Checker`
+/// immediately after extracting `Checked` results, module summaries, and
+/// pre-parsed `.d.ts` stubs, keeping watch/CLI memory flat.
+// bandage-ignore-next-line test-only-definition -- public Blood API
+pub fn session_check(mut session: Session) {
+    session.snapshots = []
+    session.snapshot_slots = Map.new()
+    session.semantic_files = Map.new()
+    if !session.needs_full_check && session.dirty.is_empty() {
+        session.last_check_selective = false
+        return
+    }
+    let check_opts = session_check_options(session.options)
+    if can_try_selective(session) {
+        let borrowed = borrow_selective_program(mut session)
+        let results = check_program(mut borrowed.program, check_opts, false)
+        let ok = verify_session_selective(session, borrowed.program, results)
+        let dirty_slots = if ok { collect_dirty_slots(session, borrowed.program) } else { Vec.new() }
+        restore_selective_program(mut session, mut borrowed)
+        if ok {
+            for slot in dirty_slots {
+                session.results.insert(slot.0.clone(), take_checked_for_session(mut results[slot.1], session.options.declaration))
+            }
+            session.dirty = Set.new()
+            session.needs_full_check = false
+            session.last_check_selective = true
+            return
+        }
+    }
+    let results = check_program(mut session.program, check_opts, false)
+    let new_summaries: Map<str, SessionModuleSummary> = Map.with_capacity(session.program.files.len())
+    let new_results: Map<str, Checked> = Map.with_capacity(session.program.files.len())
+    for i in 0..session.program.files.len() {
+        let path = session.program.files[i].path
+        let summary = build_session_summary(session.program.files[i], session.program, results[i])
+        new_summaries.insert(path.clone(), move summary)
+        new_results.insert(path.clone(), take_checked_for_session(mut results[i], session.options.declaration))
+    }
+    session.summaries = move new_summaries
+    session.results = move new_results
+    session.dirty = Set.new()
+    session.needs_full_check = false
+    session.last_check_selective = false
+}
+
+/// Check the session in semantic retention mode: retains each check's `Checker`
+/// directly inside a generation-indexed `SemanticSnapshot` (with zero arena
+/// cloning) and evicts unreferenced generations after every check.
+/// `session_diagnostics` and `session_checked` cover all files (including
+/// libraries), while semantic type/symbol queries index non-library source
+/// files so library files do not pin stale snapshots across incremental edits.
+// bandage-ignore-next-line test-only-definition -- public Blood API
+pub fn session_check_semantic(mut session: Session) {
+    let has_all_sem = session_has_all_semantic_files(session)
+    if !session.needs_full_check && session.dirty.is_empty() && has_all_sem {
+        session.last_check_selective = false
+        return
+    }
+    let check_opts = session_check_options(session.options)
+    if has_all_sem && can_try_selective(session) {
+        let borrowed = borrow_selective_program(mut session)
+        let run = run_session_semantic(mut borrowed.program, check_opts)
+        let ok = verify_session_selective(session, borrowed.program, run.checked)
+        let dirty_slots = if ok { collect_dirty_slots(session, borrowed.program) } else { Vec.new() }
+        restore_selective_program(mut session, mut borrowed)
+        if ok {
+            let gen_id = session.next_gen
+            session.next_gen += 1
+            for slot in dirty_slots {
+                session.results.insert(slot.0.clone(), take_checked_for_session(mut run.checked[slot.1], session.options.declaration))
+                let sem_file = take_semantic_file(mut run.semantic_files[slot.1])
+                session.semantic_files.insert(slot.0.clone(), SessionSemanticFile { gen_id, file: move sem_file })
+            }
+            evict_unused_snapshots(mut session)
+            if find_free_snapshot_slot(session) is .Some(slot) {
+                session.snapshots[slot].gen_id = gen_id
+                session.snapshots[slot].checker = [move run.checker]
+                session.snapshot_slots.insert(gen_id, slot)
+            }
+            session.dirty = Set.new()
+            session.needs_full_check = false
+            session.last_check_selective = true
+            return
+        }
+    }
+    let run = run_session_semantic(mut session.program, check_opts)
+    let gen_id = session.next_gen
+    session.next_gen += 1
+    let new_summaries: Map<str, SessionModuleSummary> = Map.with_capacity(session.program.files.len())
+    let new_results: Map<str, Checked> = Map.with_capacity(session.program.files.len())
+    let new_sem_files: Map<str, SessionSemanticFile> = Map.with_capacity(session.program.files.len())
+    for i in 0..session.program.files.len() {
+        let path = session.program.files[i].path
+        let summary = build_session_summary(session.program.files[i], session.program, run.checked[i])
+        new_summaries.insert(path.clone(), move summary)
+        new_results.insert(path.clone(), take_checked_for_session(mut run.checked[i], session.options.declaration))
+        if !session.program.files[i].library {
+            let sem_file = take_semantic_file(mut run.semantic_files[i])
+            new_sem_files.insert(path.clone(), SessionSemanticFile { gen_id, file: move sem_file })
+        }
+    }
+    let new_slots: Map<u64, u64> = Map.new()
+    if new_sem_files.is_empty() {
+        session.snapshots = []
+    } else {
+        let snaps: Vec<SemanticSnapshot> = Vec.filled(new_sem_files.len(), SemanticSnapshot {})
+        snaps[0].gen_id = gen_id
+        snaps[0].checker = [move run.checker]
+        session.snapshots = move snaps
+        new_slots.insert(gen_id, 0)
+    }
+    session.snapshot_slots = move new_slots
+    session.summaries = move new_summaries
+    session.results = move new_results
+    session.semantic_files = move new_sem_files
+    session.dirty = Set.new()
+    session.needs_full_check = false
+    session.last_check_selective = false
+}
+
+// bandage-ignore-next-line test-only-definition -- public Blood API
+pub fn session_file_id(session: Session, path: str) -> Option<u64> {
+    let name = std.path.normalize(path)
+    session.program.paths.lookup(name)
+}
+
+// bandage-ignore-next-line test-only-definition -- public Blood API
+pub fn session_used_selective(session: Session) -> bool {
+    session.last_check_selective
+}
+
+// bandage-ignore-next-line test-only-definition -- public Blood API
+pub fn session_snapshot_count(session: Session) -> u64 {
+    session.snapshot_slots.len()
+}
+
+// bandage-ignore-next-line test-only-definition -- public Blood API
+pub fn session_diagnostics(session: Session, path: str) -> Vec<Diagnostic> {
+    let name = std.path.normalize(path)
+    if session.results.get_view(name) is .Some(res) {
+        return res.diagnostics.clone()
+    }
+    []
+}
+
+// bandage-ignore-next-line test-only-definition -- public Blood API
+pub fn session_checked(session: Session, path: str) -> Option<Checked> {
+    let name = std.path.normalize(path)
+    if session.results.get_view(name) is .Some(res) {
+        return .Some(res.to_owned())
+    }
+    .None
+}
+
+// bandage-ignore-next-line test-only-definition -- public Blood API
+pub fn session_type_at(session: Session, path: str, start: u64, end: u64) -> Option<u64> {
+    let name = std.path.normalize(path)
+    let .Some(sf) = session.semantic_files.get_view(name) else { return .None }
+    sf.file.expression_types.lookup((start, end))
+}
+
+// bandage-ignore-next-line test-only-definition -- public Blood API
+pub fn session_type_of_node(session: Session, path: str, n: Node) -> Option<u64> {
+    session_type_at(session, path, n.start, n.span.end)
+}
+
+// bandage-ignore-next-line test-only-definition -- public Blood API
+pub fn session_symbol_type(session: Session, path: str, symbol_id: u64) -> Option<u64> {
+    let name = std.path.normalize(path)
+    let .Some(sf) = session.semantic_files.get_view(name) else { return .None }
+    sf.file.symbol_types.lookup(symbol_id)
+}
+
+// bandage-ignore-next-line test-only-definition -- public Blood API
+pub fn session_type_name(session: Session, path: str, id: u64) -> str {
+    let name = std.path.normalize(path)
+    let .Some(sf) = session.semantic_files.get_view(name) else { return "any" }
+    let .Some(slot) = session.snapshot_slots.lookup(sf.gen_id) else { return "any" }
+    if slot >= session.snapshots.len() || session.snapshots[slot].checker.is_empty() { return "any" }
+    checker_type_name(session.snapshots[slot].checker[0], id)
+}
+
+// bandage-ignore-next-line test-only-definition -- public Blood API
+pub fn session_widen_type(session: Session, path: str, id: u64) -> u64 {
+    let name = std.path.normalize(path)
+    let .Some(sf) = session.semantic_files.get_view(name) else { return id }
+    let .Some(slot) = session.snapshot_slots.lookup(sf.gen_id) else { return id }
+    if slot >= session.snapshots.len() || session.snapshots[slot].checker.is_empty() { return id }
+    checker_widen_type(session.snapshots[slot].checker[0], id)
+}
+
+// bandage-ignore-next-line test-only-definition -- public Blood API
+pub fn session_is_assignable(session: Session, path: str, target: u64, source: u64) -> bool {
+    let name = std.path.normalize(path)
+    let .Some(sf) = session.semantic_files.get_view(name) else { return target == source }
+    let .Some(slot) = session.snapshot_slots.lookup(sf.gen_id) else { return target == source }
+    if slot >= session.snapshots.len() || session.snapshots[slot].checker.is_empty() { return target == source }
+    if target < session.snapshots[slot].checker[0].arena.len() && source < session.snapshots[slot].checker[0].arena.len() {
+        return accepts(session.snapshots[slot].checker[0], target, source)
+    }
+    target == source
+}
+
+// bandage-ignore-next-line test-only-definition -- public Blood API
+pub fn session_same_type(session: Session, path: str, left: u64, right: u64) -> bool {
+    let name = std.path.normalize(path)
+    let .Some(sf) = session.semantic_files.get_view(name) else { return left == right }
+    let .Some(slot) = session.snapshot_slots.lookup(sf.gen_id) else { return left == right }
+    if slot >= session.snapshots.len() || session.snapshots[slot].checker.is_empty() { return left == right }
+    if left < session.snapshots[slot].checker[0].arena.len() && right < session.snapshots[slot].checker[0].arena.len() {
+        return same_type(session.snapshots[slot].checker[0], left, right)
+    }
+    left == right
+}
+
+// bandage-ignore-next-line test-only-definition -- public Blood API
+pub fn session_field_of(session: Session, path: str, owner: u64, name: str) -> Option<Field> {
+    let norm = std.path.normalize(path)
+    let .Some(sf) = session.semantic_files.get_view(norm) else { return .None }
+    let .Some(slot) = session.snapshot_slots.lookup(sf.gen_id) else { return .None }
+    if slot >= session.snapshots.len() || session.snapshots[slot].checker.is_empty() { return .None }
+    if owner < session.snapshots[slot].checker[0].arena.len() {
+        return field_of(session.snapshots[slot].checker[0], owner, name)
+    }
+    .None
+}
+
+// bandage-ignore-next-line test-only-definition -- public Blood API
+pub fn session_file_dependencies(session: Session, path: str) -> Vec<str> {
+    let name = std.path.normalize(path)
+    let .Some(idx) = session.program.paths.lookup(name) else { return [] }
+    file_resolved_deps(session.program.files[idx], session.program)
+}

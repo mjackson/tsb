@@ -445,7 +445,7 @@ checker data-structure shifts once Track 2 churn settles.
   `make bandage`, and `make verify` pass cleanly.
 
 #### 2. Mutable `Program`, zero-clone `SemanticProgram` & unified `Session` API
-- [ ] **Goal:** Replace one-shot append-only `Program` usage with a single,
+- [x] **Goal:** Replace one-shot append-only `Program` usage with a single,
   clean, pure Blood `Session` abstraction that supports incremental edits,
   cached parsed `.d.ts` stubs, and bounded-memory semantic queries — with zero
   edits to `src/program.blood` or `src/checker/*`.

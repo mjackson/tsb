@@ -227,11 +227,13 @@ pub fn inspect_project(project_dir: str) -> (Vec<str>, Option<str>)
 ```
 
 ### 4. Multi-file program checking
-Defined in `src/program.blood` and `src/program/packages.blood`:
+Defined in `src/program.blood`, `src/program/packages.blood`, and `src/session.blood`:
 
 - `new_program(move resolution: ResolutionOptions = ResolutionOptions {}) -> Program`
 - `parse_and_bind_source(name: str, move text: str, resolution: ResolutionOptions) -> SourceFile fails { Unsupported }`
 - `add_source(mut program: Program, path: str, move text: str) -> u64 fails { Unsupported }`
+- `update_source(mut program: Program, path: str, move text: str) -> u64 fails { Unsupported }`
+- `remove_source(mut program: Program, path: str) -> bool`
 - `add_library(mut program: Program, path: str, move text: str) -> u64 fails { Unsupported }`
 - `add_package_json(mut program: Program, path: str, move json: str) fails { std.json.Bad }`
 - `check_program(mut program: Program, options: CheckOptions, trace_types: bool) -> Vec<Checked>`
@@ -270,10 +272,12 @@ servers, type-aware linters, codemods, and documentation generators:
   `semantic_symbol_is_merged`, `semantic_scope_locals`,
   `semantic_scope_members`, `semantic_scope_exports`, `semantic_find_in_scope`,
   `semantic_reference_at`, `semantic_resolve_reference`
-- Type & relation queries: `semantic_type_at`, `semantic_type_of_node`,
-  `semantic_symbol_type`, `semantic_widen_type`, `semantic_type_name`,
-  `semantic_is_assignable`, `semantic_same_type`, `semantic_field_of`,
-  `semantic_type_generics`, `semantic_type_arguments`, `semantic_type_bases`
+- Type & relation queries (reading directly from the owned checker arena without cloning):
+  `semantic_type`, `semantic_type_count`, `semantic_type_at`,
+  `semantic_type_of_node`, `semantic_symbol_type`, `semantic_widen_type`,
+  `semantic_type_name`, `semantic_is_assignable`, `semantic_same_type`,
+  `semantic_field_of`, `semantic_type_generics`, `semantic_type_arguments`,
+  `semantic_type_bases`
 - Cross-file dependencies: `SemanticFile.dependencies` (resolved file IDs)
 - Intrinsic type constants: `TYPE_BAD` through `TYPE_OBJECT`
 
@@ -298,6 +302,52 @@ pub fn inspect_types() -> (Vec<str>, str, bool) fails { tsb.Unsupported } {
     let assignable = tsb.semantic_is_assignable(sem, tsb.TYPE_STRING, tsb.TYPE_NUMBER) // false
 
     (exports, sig, assignable)
+}
+```
+
+### 6. Persistent incremental `Session` API
+Defined in `src/session.blood`, providing a pure in-memory, path-keyed
+incremental compiler session with pre-parsed `.d.ts` dependency stubs,
+selective body-only re-checking, and two explicit memory-retention modes:
+
+- Lifecycle & mutation: `Session`, `new_session`, `session_add_library`,
+  `session_add_package_json`, `session_update_file`, `session_remove_file`
+- Retention modes:
+  - `session_check(mut session: Session)` — diagnostics/emit mode; drops the
+    `Checker` immediately after extracting `Checked` results and pre-parsed
+    `.d.ts` stubs so watch and CLI loops keep memory flat.
+  - `session_check_semantic(mut session: Session)` — semantic mode; retains
+    each check's `Checker` directly in a generation-indexed snapshot with zero
+    arena cloning and automatically evicts unreferenced generations.
+    `session_diagnostics` and `session_checked` cover all files (including
+    libraries), while semantic type and symbol queries (`session_type_at`,
+    `session_type_of_node`, `session_symbol_type`, etc.) index non-library
+    source files so library files do not pin stale snapshots across incremental
+    edits.
+- Status, diagnostics, dependencies & semantic queries (all keyed by
+  normalized `path: str`): `session_file_id`, `session_used_selective`,
+  `session_snapshot_count`, `session_diagnostics`, `session_checked`,
+  `session_file_dependencies`, `session_type_at`, `session_type_of_node`,
+  `session_symbol_type`, `session_type_name`, `session_widen_type`,
+  `session_is_assignable`, `session_same_type`, `session_field_of`
+
+```rust
+pub fn incremental_edit_loop() -> (bool, Vec<tsb.Diagnostic>, str) fails { tsb.Unsupported } {
+    let s = tsb.new_session()
+    let _ = tsb.session_update_file(mut s, "/app/math.ts", "export function add(a: number, b: number): number { return a + b; }\n")?
+    let _ = tsb.session_update_file(mut s, "/app/index.ts", "import { add } from './math';\nexport const sum = add(1, 2);\n")?
+    tsb.session_check_semantic(mut s)
+
+    // Body-only edit re-checks only /app/math.ts against cached stubs.
+    let _ = tsb.session_update_file(mut s, "/app/math.ts", "export function add(a: number, b: number): number { return a + b + 0; }\n")?
+    tsb.session_check_semantic(mut s)
+
+    let selective = tsb.session_used_selective(s) // true
+    let diags = tsb.session_diagnostics(s, "/app/index.ts")
+    let idx = tsb.session_file_id(s, "/app/index.ts") ?? 0
+    let sym = tsb.semantic_find_in_scope(s.program.files[idx].bindings, 0, "sum") ?? 0
+    let ty = tsb.session_symbol_type(s, "/app/index.ts", sym) ?? tsb.TYPE_BAD
+    (selective, move diags, tsb.session_type_name(s, "/app/index.ts", ty))
 }
 ```
 
