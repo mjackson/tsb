@@ -9,6 +9,7 @@ import { basename, join } from 'node:path'
 import { buildReference, git, revision } from './upstream.mjs'
 
 const prepareOnly = process.argv.includes('--prepare')
+const tsbBin = process.env.TSB_BIN || './tsb'
 const root = 'tsc/internal/bundled/libs'
 const paths = git('ls-tree', '-r', '--name-only', revision, root).trim().split('\n')
   .filter(path => basename(path).startsWith('lib') && path.endsWith('.d.ts'))
@@ -27,7 +28,7 @@ if (!existsSync(revStamp) || readFileSync(revStamp, 'utf8').trim() !== revision 
 }
 
 function buildIndexes(force = false) {
-  const tsbHash = createHash('sha256').update(revision + '\n').update(readFileSync('./tsb')).digest('hex')
+  const tsbHash = createHash('sha256').update(revision + '\n').update(readFileSync(tsbBin)).digest('hex')
   const indexStamp = join(dir, '.index.sha256')
   const large = paths.map(p => join(dir, basename(p))).filter(file => statSync(file).size >= 65536)
   assert.equal(large.length, 3)
@@ -36,7 +37,7 @@ function buildIndexes(force = false) {
     return large.length
   }
   for (const file of large) {
-    const data = execFileSync('./tsb', ['--index-lib', file], { ...options, encoding: 'buffer' })
+    const data = execFileSync(tsbBin, ['--index-lib', file], { ...options, encoding: 'buffer' })
     assert.ok(data.length > 24)
     writeFileSync(file + '.tsb-index', data)
   }

@@ -4,6 +4,7 @@ import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 
 const blood = process.env.BLOOD || 'blood'
+const nativeOnly = process.argv.includes('--native-only')
 const seeds = Number(process.env.VERIFY_SEEDS || 1024)
 assert.ok(Number.isSafeInteger(seeds) && seeds > 0)
 function run(flags) {
@@ -43,5 +44,5 @@ function verify(label, selection, args, count) {
   }
   console.log('Passed', result.passed, label, 'with', count, 'case(s) each')
 }
-verify('Tape properties',properties,['--seeds',String(seeds)],seeds)
+if (!nativeOnly) verify('Tape properties',properties,['--seeds',String(seeds)],seeds)
 verify('native release tests',native,['--release','--guard'],1)
