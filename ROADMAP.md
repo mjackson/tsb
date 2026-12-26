@@ -97,7 +97,7 @@ prevents merge conflicts once parallel waves resume.
 and can be executed in parallel; run Item 0.4 afterward before starting Phase 1.)*
 
 ### 0.1 Decompose `src/checker/` monoliths into focused modules
-- [ ] **Goal:** Break the seven largest checker files into cohesive,
+- [x] **Goal:** Break the seven largest checker files into cohesive,
   single-responsibility modules (~300–900 lines each) with zero behavioral
   changes.
 - **Scope:**
@@ -124,7 +124,7 @@ and can be executed in parallel; run Item 0.4 afterward before starting Phase 1.
   `src/checker/` file is <1,200 lines and `make test && make bandage` pass.
 
 ### 0.2 Decompose `src/emit/` monoliths
-- [ ] **Goal:** Split the three 2,300–2,850 line emitter files into focused
+- [x] **Goal:** Split the three 2,300–2,850 line emitter files into focused
   passes so two-path emit and bundler work have clean boundaries.
 - **Scope:**
   - [src/emit/declarations.blood](src/emit/declarations.blood) (2,852 lines) →
@@ -140,7 +140,7 @@ and can be executed in parallel; run Item 0.4 afterward before starting Phase 1.
   lines and `make test && make bandage && make emit && make declarations` pass.
 
 ### 0.3 Decompose `src/program/` & `src/syntax/` monoliths
-- [ ] **Goal:** Break apart large program, test, and JSDoc files before Phase 1
+- [x] **Goal:** Break apart large program, test, and JSDoc files before Phase 1
   rewires AST storage and program pass scheduling.
 - **Scope:**
   - [src/program/program_tests.blood](src/program/program_tests.blood) (3,971
@@ -156,7 +156,7 @@ and can be executed in parallel; run Item 0.4 afterward before starting Phase 1.
   pass cleanly.
 
 ### 0.4 Pre-arena AST & `Type` accessor seam hygiene
-- [ ] **Goal:** Encapsulate raw `Node.children` and `Type` slice-vector accesses
+- [x] **Goal:** Encapsulate raw `Node.children` and `Type` slice-vector accesses
   behind thin `@inline(always)` helpers so Phase 1.2 (`NodeId(u32)` + pooled
   `Type` slices) becomes a small, localized arena change rather than a
   5,500-call-site mega-diff.
