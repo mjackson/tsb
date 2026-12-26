@@ -1,0 +1,1 @@
+Match TypeScript 7.1.2 expando property binding for function, class, and empty object literal initializers, element-access and late-bound `@assignment` keys, chained JavaScript property assignments, container-scoped lookups, and `Object.defineProperty` calls
