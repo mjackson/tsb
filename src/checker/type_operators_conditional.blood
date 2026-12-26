@@ -1,0 +1,414 @@
+namespace tsb
+
+@derive(Copy)
+priv struct InferredParameter {
+    id: u64
+    bound: u64
+    span: Span
+}
+
+// Multiple infer sites contribute to one type parameter. An omitted bound
+// can share a constraint, but distinct explicit bounds conflict at every site.
+priv fn inferred_parameters(mut c: Checker, sites: Vec<InferredParameter>) -> Vec<u64> {
+    if sites.len() < 2 { return [p.id for p in sites] }
+    let ids: Vec<u64> = []
+    let bounds: Map<u64,u64> = Map.new()
+    let conflicts: Set<u64> = Set.new()
+    for p in sites {
+        if !bounds.contains(p.id) { ids.push(p.id) }
+        let bound = bounds.lookup(p.id) ?? BAD
+        if bound == BAD { bounds.insert(p.id,p.bound) }
+        else if p.bound != BAD && !equivalent_types(c,bound,p.bound) { conflicts.insert(p.id) }
+    }
+    if !conflicts.is_empty() {
+        for p in sites {
+            if conflicts.contains(p.id) {
+                let name = type_at(c, p.id).name
+                c.errors.push(Diagnostic { code: 2838, span: p.span, message: "All declarations of '$name' must have identical constraints." })
+            }
+        }
+    }
+    move ids
+}
+
+priv fn conditional_annotation(mut c: Checker, n: Node) -> u64 {
+    let parts: Vec<u64> = []
+    let old_params = std.mem.take(mut c.inferred_params)
+    for child in n.children {
+        // Only the true branch can rely on the tested constraint.
+        if parts.len() == 2 && type_at(c, parts[0]).form == .Parameter &&
+            parts[1] != BAD && parts[1] != parts[0] {
+            let variable = parts[0]
+            if parts[1] >= BOOLEAN && parts[1] <= SYMBOL {
+                let previous = type_at(c, variable).base
+                if previous == BAD || accepts_demand(mut c, previous, parts[1]) { with_type_mut(mut c, variable) { mut _t => _t.base = parts[1] } }
+                c.refined_params.push((variable, parts[1]))
+                parts.push(read_type(mut c, child))
+                c.refined_params.pop() ?? { return BAD }
+                with_type_mut(mut c, variable) { mut _t => _t.base = previous }
+            } else {
+                c.refined_params.push((variable, parts[1]))
+                parts.push(read_type(mut c, child))
+                c.refined_params.pop() ?? { return BAD }
+            }
+        } else if parts.len() == 2 && type_at(c, parts[0]).form == .Indexed {
+            c.refined_indexes.push((parts[0],parts[1]))
+            parts.push(read_type(mut c, child))
+            c.refined_indexes.pop() ?? { return BAD }
+        } else { parts.push(read_type(mut c, child)) }
+    }
+    let sites = std.mem.replace(mut c.inferred_params, move old_params)
+    let generics = inferred_parameters(mut c,sites)
+    let pattern = identity_type(c, parts[1])
+    if generics.contains(pattern) { parts[1] = pattern }
+    let t = Type { form: .Conditional, parts: move parts }
+    let distribute = if type_at(c, t.parts[0]).form == .Parameter { t.parts[0] } else { BAD }
+    conditional_result(mut c, move t, move generics, distribute)
+}
+
+priv enum ConditionalMatch {
+    Yes(Map<u64,u64>)
+    No
+    // The answer depends on a type parameter, so the conditional stays unresolved.
+    Unknown
+}
+
+priv fn match_conditional(mut c: Checker, tested: u64, pattern: u64, generics: Vec<u64>, depth: u64) -> ConditionalMatch {
+    let env: Map<u64,u64> = Map.new()
+    let test_id = tested
+    if !generics.is_empty() {
+        let shape = identity_type(c, pattern)
+        if type_at(c, shape).form == .Function && extra_of(c, shape).generics.is_empty() {
+            // Overloads infer from the last signature, as in inferFromSignatures.
+            let choices = record_call_sigs(c, test_id, type_at(c, shape).construct)
+            if !choices.is_empty() { test_id = base_signature(mut c, choices[choices.len() - 1]) }
+        }
+        infer_template(mut c, pattern, test_id, generics, mut env)
+        infer_rest_tuple(mut c, pattern, test_id, generics, mut env)
+        infer_arguments_demand(mut c, pattern, test_id, generics.clone(), mut env, false, true)
+        for g in generics {
+            let bound = type_at(c, g).base
+            if env.lookup(g) is .Some(v) {
+                if bound != BAD && !accepts_demand(mut c, bound, v) {
+                    if conditional_deferred(c, v, []) { return .Unknown }
+                    // The constraint stands in for an inference that breaks it, as in getInferredType.
+                    env.insert(g, bound)
+                }
+            } else { env.insert(g, UNKNOWN) }
+        }
+    }
+    let test_type = if generics.is_empty() { pattern } else { substitute(mut c, pattern, env, depth + 1) }
+    if c.libraries_ready { request_for_relation(mut c, test_type, test_id) }
+    materialize_for_relation(mut c, test_type, test_id)
+    // Mirror tsgo's `getConditionalType` (`checker.go:25383-25437`): when non-deferred
+    // operands still mention free type parameters (e.g. `{ x: T } extends { x: string }`
+    // or `(() => T) extends () => unknown`), test permissive instantiation for definitely
+    // false and restrictive instantiation (`PATH_RESTRICTIVE`) for definitely true,
+    // leaving indeterminate checks deferred.
+    let free_params: Vec<u64> = []
+    if test_id > OBJECT || test_type > OBJECT {
+        let bound_stack: Vec<u64> = []
+        let visited: Vec<u64> = []
+        let budget: u64 = 64
+        collect_free_param_ids(c, test_id, 0, mut budget, mut bound_stack, mut visited, mut free_params)
+        collect_free_param_ids(c, test_type, 0, mut budget, mut bound_stack, mut visited, mut free_params)
+    }
+    if !free_params.is_empty() {
+        let tt = identity_type(c, test_type)
+        if tt != ANY && tt != UNKNOWN && tt != BAD {
+            let perm_path: Vec<(u64,u64)> = Vec.with_capacity(free_params.len() * 2)
+            for p in free_params {
+                perm_path.push((PATH_BIND_SOURCE | p, BAD))
+                perm_path.push((PATH_BIND_TARGET | p, BAD))
+            }
+            let perm_ok = compatible(c, mut perm_path, test_type, test_id, 0) ||
+                (test_id != tested && compatible(c, mut perm_path, test_type, tested, 0))
+            if !perm_ok && demand_missed(c) && try_load_missed(mut c) {
+                perm_ok = compatible(c, mut perm_path, test_type, test_id, 0) ||
+                    (test_id != tested && compatible(c, mut perm_path, test_type, tested, 0))
+            }
+            if !perm_ok { return .No }
+        }
+        if tt == ANY || tt == UNKNOWN { return .Yes(move env) }
+        let rest_path: Vec<(u64,u64)> = [(PATH_RESTRICTIVE, 0u64)]
+        let rest_ok = compatible(c, mut rest_path, test_type, test_id, 0) ||
+            (test_id != tested && compatible(c, mut rest_path, test_type, tested, 0))
+        if !rest_ok && demand_missed(c) && try_load_missed(mut c) {
+            rest_ok = compatible(c, mut rest_path, test_type, test_id, 0) ||
+                (test_id != tested && compatible(c, mut rest_path, test_type, tested, 0))
+        }
+        if rest_ok { return .Yes(move env) }
+        return .Unknown
+    }
+    if accepts_demand(mut c, test_type, test_id) || (test_id != tested && accepts_demand(mut c, test_type, tested)) { .Yes(move env) } else { .No }
+}
+
+// An `infer` type that collects rest parameters or rest elements is a list.
+priv fn bound_rest_infer(mut c: Checker, n: Node, ty: u64) {
+    if n.kind == .ParenthesizedType && !n.children.is_empty() { return bound_rest_infer(mut c, n.children[0], ty) }
+    if n.kind != .InferType || type_at(c, ty).form != .Parameter || type_at(c, ty).base != BAD { return }
+    let list = array_of(mut c, UNKNOWN)
+    with_type_mut(mut c, ty) { mut _t => _t.base = list }
+}
+
+// What `any` gives an `infer` type: `any` where the type stands alone or in a union or
+// intersection, `never` in a template without fixed text, and otherwise nothing.
+priv fn inferred_from_any(c: Checker, pattern: u64, generic: u64) -> u64 {
+    let id = identity_type(c, pattern)
+    if id == generic { return ANY }
+    let t = type_at(c, id)
+    if t.form == .Template {
+        if !t.parts.contains(generic) { return BAD }
+        return for i in 0..t.parts.len() {
+            if i % 2 == 0 && type_at(c, t.parts[i]).name != "\"\"" { break BAD }
+        } else { NEVER }
+    }
+    let found = BAD
+    if t.form is .Union | .Intersection {
+        for part in t.parts {
+            let next = inferred_from_any(c, part, generic)
+            if next == ANY { return ANY }
+            if next != BAD { found = next }
+        }
+    }
+    found
+}
+
+// `any` may or may not match, so both branches apply unless the pattern accepts everything.
+// An `infer` type without an inference is left at its constraint.
+priv fn conditional_for_any(mut c: Checker, tested: u64, matched: u64, other: u64, generics: Vec<u64>,
+    args: Map<u64,u64>, mut memo: Map<u64,u64>, depth: u64) -> u64 {
+    let pattern = identity_type(c, tested)
+    let env = args.clone()
+    let always = pattern == ANY || pattern == UNKNOWN
+    for g in generics {
+        let bound = type_at(c, g).base
+        let inferred = inferred_from_any(c, pattern, g)
+        if inferred == ANY { always = true }
+        env.insert(g, if inferred != BAD { inferred } else if bound != BAD { instantiate(mut c, bound, args, mut memo, depth) } else { UNKNOWN })
+    }
+    let env_memo: Map<u64,u64> = Map.new()
+    let yes = instantiate(mut c, matched, env, mut env_memo, depth)
+    if always { return yes }
+    let no = instantiate(mut c, other, args, mut memo, depth)
+    union_of(mut c, [yes, no])
+}
+
+priv fn conditional_result(mut c: Checker, move t: Type, move generics: Vec<u64>, distribute: u64, depth: u64 = 0) -> u64 {
+    let test_id = identity_type(c, t.parts[0])
+    if conditional_deferred(c, test_id, []) || conditional_deferred(c, t.parts[1], generics.view_of()) {
+        if !generics.is_empty() || distribute != BAD {
+            return add_type_extra(mut c, move t, TypeExtra { generics: move generics, distribute })
+        }
+        return add_type(mut c, move t)
+    }
+    if test_id == ANY {
+        let memo: Map<u64,u64> = Map.new()
+        return conditional_for_any(mut c, t.parts[1], t.parts[2], t.parts[3], generics, Map.new(), mut memo, depth)
+    }
+    match match_conditional(mut c, test_id, t.parts[1], generics, depth) {
+        .Yes(env) => if env.is_empty() { t.parts[2] } else { substitute(mut c, t.parts[2], env, depth + 1) }
+        .No => t.parts[3]
+        .Unknown => add_type_extra(mut c, move t, TypeExtra { generics: move generics, distribute })
+    }
+}
+
+// Check if `branch` is a tail-recursive call to a conditional type alias,
+// returning `(orig_base, origin, new_args, orig_generics)` when it should
+// step iteratively.
+priv fn tail_conditional_step(mut c: Checker, branch: u64, args: Map<u64,u64>, mut memo: Map<u64,u64>, depth: u64) -> Option<(u64, u64, Vec<u64>, Vec<u64>)> {
+    if type_at(c, branch).form != .Alias || type_at(c, branch).base != BAD || extra_of(c, branch).generic_origin == BAD {
+        return .None
+    }
+    let origin = extra_of(c, branch).generic_origin
+    let orig_base = type_at(c, origin).base
+    let orig_generics = extra_of(c, origin).generics.clone()
+    let raw_args = extra_of(c, branch).arguments.clone()
+    if orig_base == BAD || type_at(c, orig_base).form != .Conditional ||
+        type_at(c, orig_base).parts.len() != 4 || raw_args.len() != orig_generics.len() {
+        return .None
+    }
+    let new_args: Vec<u64> = Vec.with_capacity(raw_args.len())
+    for a in raw_args {
+        new_args.push(instantiate(mut c, a, args, mut memo, depth + 1))
+    }
+    let same_as_current = for i in 0..orig_generics.len() {
+        if (args.lookup(orig_generics[i]) ?? orig_generics[i]) != new_args[i] { break false }
+    } else { true }
+    if same_as_current { return .None }
+    .Some((orig_base, origin, move new_args, move orig_generics))
+}
+
+priv fn instantiate_extends_type(mut c: Checker, id: u64, raw1: u64, args: Map<u64,u64>, mut memo: Map<u64,u64>, depth: u64) -> u64 {
+    let has_shadow = for g in extra_of(c, id).generics {
+        if args.contains(g) { break true }
+    } else { false }
+    if !has_shadow { return instantiate(mut c, raw1, args, mut memo, depth) }
+    let stripped = args.clone()
+    for g in extra_of(c, id).generics { let _ = stripped.remove(g) }
+    let fresh_memo: Map<u64,u64> = Map.new()
+    instantiate(mut c, raw1, stripped, mut fresh_memo, depth)
+}
+
+priv fn build_deferred_conditional(mut c: Checker, id: u64, p0: u64, p1: u64, p2: u64, p3: u64) -> u64 {
+    let orig = type_at(c, id)
+    let orig_te = type_extra(c, orig)
+    let dist = if orig_te.distribute != BAD && type_at(c, p0).form == .Parameter { p0 } else { BAD }
+    if orig.parts[0] == p0 && orig.parts[1] == p1 && orig.parts[2] == p2 && orig.parts[3] == p3 &&
+        orig_te.distribute == dist {
+        return id
+    }
+    let generics = orig_te.generics.clone()
+    let t = Type { form: .Conditional, flags: orig.flags, name: orig.name.clone(), parts: [p0, p1, p2, p3] }
+    if !generics.is_empty() || dist != BAD {
+        return add_type_extra(mut c, move t, TypeExtra { generics: move generics, distribute: dist })
+    }
+    add_type(mut c, move t)
+}
+
+priv fn eval_conditional_tail(mut c: Checker, first_id: u64, first_origin: u64, first_args: Vec<u64>, first_generics: Vec<u64>) -> u64 {
+    if lookup_cached_instance(c, first_origin, first_args) is .Some(prior) { return prior }
+    let cur_id = first_id
+    let cur_args = generic_env(first_generics, first_args)
+    let tail_count: u64 = 1
+    let res: u64 = BAD
+    loop {
+        let distribute = extra_of(c, cur_id).distribute
+        if distribute != BAD {
+            if cur_args.lookup(distribute) is .Some(argument) {
+                let actual = identity_type(c, argument)
+                if actual == NEVER { res = NEVER; break }
+                if type_at(c, actual).form == .Union {
+                    let parts = type_at(c, actual).parts.clone()
+                    let results: Vec<u64> = Vec.with_capacity(parts.len())
+                    for item in parts {
+                        let env = cur_args.clone()
+                        env.insert(distribute, item)
+                        results.push(substitute(mut c, cur_id, env, 0))
+                    }
+                    res = union_of(mut c, results)
+                    break
+                }
+            }
+        }
+        let cur_memo: Map<u64,u64> = Map.new()
+        let raw0 = type_at(c, cur_id).parts[0]
+        let raw1 = type_at(c, cur_id).parts[1]
+        let raw2 = type_at(c, cur_id).parts[2]
+        let raw3 = type_at(c, cur_id).parts[3]
+        let p0 = instantiate(mut c, raw0, cur_args, mut cur_memo, 1)
+        let p1 = instantiate_extends_type(mut c, cur_id, raw1, cur_args, mut cur_memo, 1)
+        let test_id = identity_type(c, p0)
+        let no_generics = extra_of(c, cur_id).generics.is_empty()
+        let p1_deferred = if no_generics { conditional_deferred(c, p1, []) }
+            else { conditional_deferred(c, p1, extra_of(c, cur_id).generics.view_of()) }
+        if conditional_deferred(c, test_id, []) || p1_deferred {
+            let p2 = instantiate(mut c, raw2, cur_args, mut cur_memo, 1)
+            let p3 = instantiate(mut c, raw3, cur_args, mut cur_memo, 1)
+            res = build_deferred_conditional(mut c, cur_id, p0, p1, p2, p3)
+            break
+        }
+        let generics = if no_generics { Vec.new<u64>() } else { extra_of(c, cur_id).generics.clone() }
+        if test_id == ANY {
+            res = conditional_for_any(mut c, p1, raw2, raw3, generics, cur_args, mut cur_memo, 1)
+            break
+        }
+        let branch = raw3
+        match match_conditional(mut c, test_id, p1, generics, 0) {
+            .Yes(env) => {
+                branch = raw2
+                if !env.is_empty() {
+                    for k in env.keys_view() {
+                        if env.lookup(k) is .Some(v) { cur_args.insert(k, v) }
+                    }
+                    cur_memo = Map.new()
+                }
+            }
+            .No => {}
+            .Unknown => {
+                let p2 = instantiate(mut c, raw2, cur_args, mut cur_memo, 1)
+                let p3 = instantiate(mut c, raw3, cur_args, mut cur_memo, 1)
+                res = build_deferred_conditional(mut c, cur_id, p0, p1, p2, p3)
+                break
+            }
+        }
+        if tail_conditional_step(mut c, branch, cur_args, mut cur_memo, 0) is .Some((next_id, origin, new_args, orig_generics)) {
+            if c.instantiation_overflow { return ANY }
+            if lookup_cached_instance(c, origin, new_args) is .Some(prior) { res = prior; break }
+            tail_count += 1
+            c.instantiation_steps += 1
+            if tail_count >= 1000 || c.instantiation_steps >= 5000 {
+                c.instantiation_overflow = true
+                return ANY
+            }
+            cur_id = next_id
+            cur_args = generic_env(orig_generics, new_args)
+            continue
+        }
+        if type_at(c, branch).form == .Conditional && type_at(c, branch).parts.len() == 4 {
+            c.instantiation_steps += 1
+            if c.instantiation_steps >= 5000 {
+                c.instantiation_overflow = true
+                return ANY
+            }
+            cur_id = branch
+            continue
+        }
+        res = instantiate(mut c, branch, cur_args, mut cur_memo, 1)
+        break
+    }
+    if !c.instantiation_overflow && !c.saw_uncompleted_alias && res != BAD {
+        store_cached_instance(mut c, first_origin, first_args, res)
+    }
+    res
+}
+
+// Instantiate only the selected conditional branch and evaluate tail-recursive
+// conditional aliases iteratively (up to TypeScript's 1000-iteration tail
+// limit) without eagerly expanding non-tail recursive containers.
+priv fn instantiate_conditional_id(mut c: Checker, id: u64, args: Map<u64,u64>, mut memo: Map<u64,u64>, depth: u64) -> u64 {
+    let raw0 = type_at(c, id).parts[0]
+    let raw1 = type_at(c, id).parts[1]
+    let raw2 = type_at(c, id).parts[2]
+    let raw3 = type_at(c, id).parts[3]
+    let p0 = instantiate(mut c, raw0, args, mut memo, depth + 1)
+    let p1 = instantiate_extends_type(mut c, id, raw1, args, mut memo, depth + 1)
+    let test_id = identity_type(c, p0)
+    let no_generics = extra_of(c, id).generics.is_empty()
+    let p1_deferred = if no_generics { conditional_deferred(c, p1, []) }
+        else { conditional_deferred(c, p1, extra_of(c, id).generics.view_of()) }
+    if conditional_deferred(c, test_id, []) || p1_deferred {
+        let p2 = instantiate(mut c, raw2, args, mut memo, depth + 1)
+        let p3 = instantiate(mut c, raw3, args, mut memo, depth + 1)
+        return build_deferred_conditional(mut c, id, p0, p1, p2, p3)
+    }
+    let generics = if no_generics { Vec.new<u64>() } else { extra_of(c, id).generics.clone() }
+    if test_id == ANY { return conditional_for_any(mut c, p1, raw2, raw3, generics, args, mut memo, depth + 1) }
+    let outcome = match_conditional(mut c, test_id, p1, generics, depth)
+    if outcome is .Unknown {
+        let p2 = instantiate(mut c, raw2, args, mut memo, depth + 1)
+        let p3 = instantiate(mut c, raw3, args, mut memo, depth + 1)
+        return build_deferred_conditional(mut c, id, p0, p1, p2, p3)
+    }
+    if outcome is .Yes(env) {
+        if env.is_empty() {
+            if tail_conditional_step(mut c, raw2, args, mut memo, depth) is .Some((next_id, origin, new_args, orig_generics)) {
+                return eval_conditional_tail(mut c, next_id, origin, new_args, orig_generics)
+            }
+            return instantiate(mut c, raw2, args, mut memo, depth + 1)
+        }
+        let merged = args.clone()
+        for k in env.keys_view() {
+            if env.lookup(k) is .Some(v) { merged.insert(k, v) }
+        }
+        let fresh_memo: Map<u64,u64> = Map.new()
+        if tail_conditional_step(mut c, raw2, merged, mut fresh_memo, depth) is .Some((next_id, origin, new_args, orig_generics)) {
+            return eval_conditional_tail(mut c, next_id, origin, new_args, orig_generics)
+        }
+        return instantiate(mut c, raw2, merged, mut fresh_memo, depth + 1)
+    }
+    if tail_conditional_step(mut c, raw3, args, mut memo, depth) is .Some((next_id, origin, new_args, orig_generics)) {
+        return eval_conditional_tail(mut c, next_id, origin, new_args, orig_generics)
+    }
+    instantiate(mut c, raw3, args, mut memo, depth + 1)
+}
