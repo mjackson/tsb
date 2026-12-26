@@ -498,7 +498,7 @@ checker data-structure shifts once Track 2 churn settles.
   equivalence on every timed edit.
 
 #### 4. Persistent single-project watch mode (`tsb -w`)
-- [ ] **Goal:** Keep libraries, parsed/bound `SourceFile`s, and in-memory
+- [x] **Goal:** Keep libraries, parsed/bound `SourceFile`s, and in-memory
   `ModuleSummary` stubs resident across `tsb -w` ticks — including under
   `--noEmit` — instead of rebuilding from disk on every save.
 - **Scope:**

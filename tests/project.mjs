@@ -1578,6 +1578,210 @@ test('watch mode recovers after edits, missing dependencies, new roots and confi
   })
 })
 
+test('persistent watch mode matches cold emit for body edits, API edits, declarations, maps, and pruning', {timeout:45000}, async t => {
+  const p = project(t, {
+    'tsconfig.json': {
+      compilerOptions: {
+        lib: ['es5'], strict: true, rootDir: 'src', outDir: 'dist',
+        declaration: true, sourceMap: true, incremental: true, noEmitOnError: true,
+      },
+      include: ['src/**/*.ts'],
+    },
+    'src/math.ts': 'export function add(a: number, b: number): number { return a + b; }\n',
+    'src/app.ts': "import { add } from './math.js';\nexport const total: number = add(20, 22);\n",
+    'src/extra.ts': 'export const label: string = "initial";\n',
+  })
+  await withWatcher(p, ['-p', '.', '-w'], async next => {
+    async function checkEmit(status, files) {
+      const diag = await next(status)
+      const cold = p.run(tsb, ['-p', '.', '--outDir', 'cold', '--incremental=false'], status)
+      assert.equal(diag, cold.stderr.trim())
+      if (status === 0) {
+        for (const f of files) {
+          assert.equal(p.read('dist/' + f), p.read('cold/' + f), f)
+        }
+      }
+      return diag
+    }
+    const allOutputs = ['math.js', 'math.js.map', 'math.d.ts', 'app.js', 'app.js.map', 'app.d.ts', 'extra.js', 'extra.d.ts']
+    await checkEmit(0, allOutputs)
+
+    // Body-only edit updates math.js and math.js.map identically to a cold build.
+    p.write('src/math.ts', 'export function add(a: number, b: number): number { const res = a + b + 1; return res; }\n')
+    await checkEmit(0, allOutputs)
+
+    // Exported API edit propagates error to app.ts and preserves prior outputs under noEmitOnError.
+    const priorAppJs = p.read('dist/app.js')
+    p.write('src/math.ts', 'export function add(a: string, b: string): string { return a + b; }\n')
+    assert.match(await checkEmit(2, []), /src\/app\.ts.*TS2345/)
+    assert.equal(p.read('dist/app.js'), priorAppJs)
+
+    // Updating app.ts to match the new API recovers cleanly and emits updated .d.ts and .js.
+    p.write('src/app.ts', "import { add } from './math.js';\nexport const total: string = add('a', 'b');\n")
+    await checkEmit(0, allOutputs)
+    assert.match(p.read('dist/math.d.ts'), /a: string, b: string/)
+
+    // Deleting a root file removes its stale emitted outputs.
+    rmSync(join(p.cwd, 'src/extra.ts'))
+    await checkEmit(0, ['math.js', 'math.d.ts', 'app.js', 'app.d.ts'])
+    assert.ok(!existsSync(join(p.cwd, 'dist/extra.js')))
+    assert.ok(!existsSync(join(p.cwd, 'dist/extra.d.ts')))
+  })
+})
+
+test('persistent watch mode under --noEmit handles body edits, new stdlib globals, API edits, and deletions', {timeout:45000}, async t => {
+  const p = project(t, {
+    'tsconfig.json': {
+      compilerOptions: { lib: ['es2022'], strict: true, noEmit: true },
+      include: ['src/**/*.ts'],
+    },
+    'src/math.ts': 'export function calc(n: number): number { return n * 2; }\n',
+    'src/app.ts': "import { calc } from './math.js';\nexport const result: number = calc(21);\n",
+  })
+  await withWatcher(p, ['-p', '.', '--noEmit', '-w'], async next => {
+    async function check(status) {
+      const diag = await next(status)
+      const cold = p.run(tsb, ['-p', '.', '--noEmit'], status)
+      assert.equal(diag, cold.stderr.trim())
+      return diag
+    }
+    await check(0)
+
+    // Body-only edit introducing a type error.
+    p.write('src/math.ts', 'export function calc(n: number): number { return "wrong"; }\n')
+    assert.match(await check(2), /src\/math\.ts.*TS2322/)
+
+    // Body-only edit fixing the error and referencing stdlib globals unused on startup (Map, Date, Math).
+    p.write('src/math.ts', 'export function calc(n: number): number { const m = new Map<string, number>(); m.set("k", Date.now()); return Math.abs(n) + (m.get("k") ?? 0); }\n')
+    await check(0)
+
+    // Exported API edit propagating an error to downstream consumer.
+    p.write('src/math.ts', 'export function calc(n: string): string { return n.toUpperCase(); }\n')
+    assert.match(await check(2), /src\/app\.ts.*TS2345/)
+
+    // Restore API and verify clean recovery.
+    p.write('src/math.ts', 'export function calc(n: number): number { return n + 1; }\n')
+    await check(0)
+
+    // Non-root imported file creation, deletion, and recreation under --noEmit.
+    p.write('src/app.ts', "import { calc } from './math.js';\nimport { offset } from '../shared/offset.js';\nexport const result: number = calc(offset);\n")
+    assert.match(await check(2), /TS2307/)
+    p.write('shared/offset.ts', 'export const offset: number = 10;\n')
+    await check(0)
+    rmSync(join(p.cwd, 'shared/offset.ts'))
+    assert.match(await check(2), /TS2307/)
+    p.write('shared/offset.ts', 'export const offset: number = 20;\n')
+    await check(0)
+  })
+})
+
+test('persistent watch mode reloads on package.json and node_modules changes', {timeout:45000}, async t => {
+  const p = project(t, {
+    'package.json': { type: 'commonjs' },
+    'tsconfig.json': {
+      compilerOptions: {
+        lib: ['es5'], strict: true, module: 'nodenext', moduleResolution: 'nodenext',
+        rootDir: 'src', outDir: 'dist',
+      },
+      include: ['src/**/*.ts'],
+    },
+    'node_modules/my-lib/package.json': { name: 'my-lib', exports: { '.': { types: './a.d.ts' } } },
+    'node_modules/my-lib/a.d.ts': 'export declare const value: number;\n',
+    'node_modules/my-lib/b.d.ts': 'export declare const value: string;\n',
+    'src/app.ts': "import { value } from 'my-lib';\nexport const x: number = value;\n",
+  })
+  await withWatcher(p, ['-p', '.', '-w'], async next => {
+    async function check(status) {
+      const diag = await next(status)
+      const cold = p.run(tsb, ['-p', '.', '--noEmit'], status)
+      assert.equal(diag, cold.stderr.trim())
+      return diag
+    }
+    await check(0)
+    assert.match(p.read('dist/app.js'), /exports\.x/)
+
+    // Changing root package.json "type" to "module" reloads and switches emit to ESM.
+    p.write('package.json', { type: 'module' })
+    await check(0)
+    assert.match(p.read('dist/app.js'), /export const x/)
+
+    // Modifying node_modules package exports reloads and surfaces the type mismatch.
+    p.write('node_modules/my-lib/package.json', { name: 'my-lib', exports: { '.': { types: './b.d.ts' } } })
+    assert.match(await check(2), /TS2322/)
+
+    // Modifying node_modules declaration file recovers cleanly.
+    p.write('node_modules/my-lib/b.d.ts', 'export declare const value: number;\n')
+    await check(0)
+
+    // Adding a brand new node_modules package recovers from TS2307.
+    p.write('src/app.ts', "import { value } from 'my-lib';\nimport { extra } from 'added-pkg';\nexport const x: number = value + extra;\n")
+    assert.match(await check(2), /TS2307/)
+    p.write('node_modules/added-pkg/package.json', { name: 'added-pkg', types: 'index.d.ts' })
+    p.write('node_modules/added-pkg/index.d.ts', 'export declare const extra: number;\n')
+    await check(0)
+
+    // Editing tsconfig.json directly reloads compiler options.
+    p.write('tsconfig.json', {
+      compilerOptions: {
+        lib: ['es5'], strict: true, noUnusedLocals: true, module: 'nodenext', moduleResolution: 'nodenext',
+        rootDir: 'src', outDir: 'dist',
+      },
+      include: ['src/**/*.ts'],
+    })
+    p.write('src/app.ts', "import { value } from 'my-lib';\nconst unused = 1;\nexport const x: number = value;\n")
+    assert.match(await check(2), /TS6133/)
+    p.write('tsconfig.json', {
+      compilerOptions: {
+        lib: ['es5'], strict: true, noUnusedLocals: false, module: 'nodenext', moduleResolution: 'nodenext',
+        rootDir: 'src', outDir: 'dist',
+      },
+      include: ['src/**/*.ts'],
+    })
+    await check(0)
+  })
+})
+
+test('persistent watch mode selective JS emit updates only modified outputs', {timeout:45000}, async t => {
+  const p = project(t, {
+    'tsconfig.json': {
+      compilerOptions: {
+        lib: ['es5'], strict: true, rootDir: 'src', outDir: 'dist',
+        sourceMap: true, incremental: true, noEmitOnError: true,
+      },
+      include: ['src/**/*.ts'],
+    },
+    'src/math.ts': 'export function add(a: number, b: number): number { return a + b; }\n',
+    'src/app.ts': "import { add } from './math.js';\nexport const total: number = add(1, 2);\n",
+  })
+  await withWatcher(p, ['-p', '.', '-w'], async next => {
+    await next(0)
+    const appOut = join(p.cwd, 'dist/app.js')
+    utimesSync(appOut, 1, 1)
+    p.write('src/math.ts', 'export function add(a: number, b: number): number { return a + b + 5; }\n')
+    await next(0)
+    assert.match(p.read('dist/math.js'), /\+ 5/)
+    assert.equal(statSync(appOut).mtimeMs, 1000)
+    const cold = p.run(tsb, ['-p', '.', '--outDir', 'cold', '--incremental=false'], 0)
+    assert.equal(cold.stderr.trim(), '')
+    assert.equal(p.read('dist/math.js'), p.read('cold/math.js'))
+    assert.equal(p.read('dist/math.js.map'), p.read('cold/math.js.map'))
+
+    // Deleting dist externally before a body-only edit recreates all outputs cleanly.
+    rmSync(join(p.cwd, 'dist'), { recursive: true, force: true })
+    p.write('src/math.ts', 'export function add(a: number, b: number): number { return a + b + 9; }\n')
+    await next(0)
+    assert.match(p.read('dist/math.js'), /\+ 9/)
+    assert.equal(existsSync(join(p.cwd, 'dist/app.js')), true)
+    assert.equal(existsSync(join(p.cwd, 'dist/tsconfig.tsbbuildinfo')), true)
+
+    // Creating node_modules from scratch recovers a bare import TS2307.
+    p.write('src/app.ts', "import { add } from './math.js';\nimport { bump } from 'fresh-pkg/sub';\nexport const total: number = add(1, bump);\n")
+    assert.match(await next(2), /TS2307/)
+    p.write('node_modules/fresh-pkg/sub.d.ts', 'export declare const bump: number;\n')
+    await next(0)
+  })
+})
+
 test('build compiles references once in dependency order and rechecks consumers of changed declarations', t => {
   const compilerOptions = {composite:true,strict:true,skipLibCheck:true,noEmitOnError:true,rootDir:'src',
     outDir:'dist',sourceMap:true, module:'esnext',target:'esnext'}
