@@ -7,13 +7,20 @@ pub struct ParseOptions {
 }
 
 pub struct Parsed {
-    pub root: Node
+    pub tree: SyntaxTree
+    pub root: NodeId
     pub comments: Vec<Span>
     pub doc_errors: Vec<Diagnostic> = []
     pub errors: Vec<Diagnostic>
     /// Errors for TypeScript syntax in a JavaScript file. They do not stop checking or emit.
     pub javascript_errors: Vec<Diagnostic> = []
     jsx: bool = false
+}
+
+priv fn empty_parsed() -> Parsed {
+    let tree = SyntaxTree {}
+    let root = alloc_node(mut tree, .SourceFile)
+    Parsed { tree: move tree, root, comments: [], errors: [] }
 }
 
 pub fn parse(source: str, options: ParseOptions = ParseOptions {}) -> Parsed fails { Unsupported } {
@@ -25,37 +32,56 @@ pub fn parse(source: str, options: ParseOptions = ParseOptions {}) -> Parsed fai
 priv fn parse_context(source: str, options: ParseOptions, module_await: bool, attach_docs: bool = true) -> Parsed fails { Unsupported } {
     let s = Scanner {}
     let token = scan(mut s, source)
-    let p = Parser { javascript: options.javascript, attach_docs: options.javascript && attach_docs, jsx: options.jsx, async_body: module_await, text: source, s: move s, token: move token }
-    let root = begin(p, .SourceFile)
-    statements(mut p, mut root, .SourceElements)
+    let est = source.len() / 10 + 8
+    let tree = SyntaxTree {
+        nodes: Vec.with_capacity(est),
+        children: Vec.with_capacity(est),
+    }
+    let p = Parser {
+        javascript: options.javascript,
+        attach_docs: options.javascript && attach_docs,
+        jsx: options.jsx,
+        async_body: module_await,
+        text: source,
+        s: move s,
+        token: move token,
+        tree: move tree,
+        child_stack: Vec.with_capacity(64),
+    }
+    let root_mark = begin(mut p, .SourceFile)
+    statements(mut p, .SourceFile, .SourceElements)
     if p.limited { fail Unsupported { at: p.pos } }
     // An export can follow an ambiguous expression like await(x). Only
     // retry files that used await as a possible identifier in the first pass.
-    if !module_await && p.possible_await && module_source(root) {
+    if !module_await && p.possible_await && module_source_stack(p, root_mark) {
         return parse_context(source, options, true, attach_docs)?
     }
     // A trailing comment can declare types even in an otherwise empty JS file.
     let eof_node = take_node(mut p, .EndOfFile)
     if p.attach_docs {
-        for comment in p.s.comments {
-            if comment.start >= eof_node.span.start && is_jsdoc(source, comment) { attach_jsdoc(source, comment, mut root, mut eof_node, false) }
+        let eof_start = node_span_start(p.tree, eof_node)
+        let comments = p.s.comments.clone()
+        for comment in comments {
+            if comment.start >= eof_start && is_jsdoc(source, comment) {
+                attach_jsdoc(mut p, comment, .SourceFile, eof_node, false)
+            }
         }
     }
-    root.children.push(move eof_node)
-    root.span.end = source.len()
+    push_child(mut p, eof_node)
+    let root = finish_at(mut p, root_mark, source.len())
     let errors: Vec<Diagnostic> = []
     for d in move p.s.errors {
         if errors.is_empty() || errors[errors.len() - 1].span.start != d.span.start {
             errors.push(move d)
         }
     }
-    let javascript_errors = if options.javascript { javascript_syntax_errors(source, root, p.s.comments) } else { [] }
-    Parsed { root: move root, comments: p.s.comments, errors: move errors, doc_errors: p.doc_errors, javascript_errors: move javascript_errors, jsx: options.jsx }
+    let javascript_errors = if options.javascript { javascript_syntax_errors(source, p.tree, root, p.s.comments) } else { [] }
+    Parsed { tree: move p.tree, root, comments: p.s.comments, errors: move errors, doc_errors: p.doc_errors, javascript_errors: move javascript_errors, jsx: options.jsx }
 }
 
 priv fn parse_trace(source: str, javascript: bool, jsx: bool = false) -> str fails { Unsupported } {
     let result = parse(source, ParseOptions { javascript, jsx })?
-    let out = format_tree(result.root)
+    let out = format_tree(result.tree, result.root)
     for d in result.errors {
         out.push("error ${d.code} ${d.span.start} ${d.span.end}\n")
     }
@@ -131,10 +157,10 @@ priv fn leading_docs(p: Parser, before: u64, start: u64, same_line: bool) -> Vec
 
 // Every comment can declare unhosted types, imports, and overloads, while only
 // the last comment attaches hosted tags to the node that follows.
-priv fn attach_leading_jsdoc(p: Parser, before: u64, mut parent: Node, mut item: Node) {
-    let docs = leading_docs(p, before, item.start, false)
+priv fn attach_leading_jsdoc(mut p: Parser, before: u64, parent_kind: Syntax, item: NodeId) {
+    let docs = leading_docs(p, before, node_start(p.tree, item), false)
     for i in 0..docs.len() {
-        attach_jsdoc(p.text, docs[i], mut parent, mut item, i + 1 == docs.len())
+        attach_jsdoc(mut p, docs[i], parent_kind, item, i + 1 == docs.len())
     }
 }
 
@@ -177,23 +203,23 @@ priv fn enter(mut p: Parser) -> bool {
 }
 
 @inline(always)
-priv fn name_node(mut p: Parser) -> Node {
+priv fn name_node(mut p: Parser) -> NodeId {
     if word_token(p.token) { return take_node(mut p, .Identifier) }
     if p.token.kind == .PrivateIdentifier { return take_node(mut p, .PrivateIdentifier) }
     missing(mut p, 1003, "Identifier expected.")
-    begin(p, .Identifier)
+    empty_node(mut p, .Identifier)
 }
 
 // A reserved word can't name a declaration. It stays in place for the
 // enclosing production to recover from.
-priv fn declaration_name(mut p: Parser) -> Node {
+priv fn declaration_name(mut p: Parser) -> NodeId {
     if !(p.token.kind == .Keyword && reserved(p.token.value)) { return name_node(mut p) }
     let word = p.token.value.clone()
     issue(mut p, 1359, "Identifier expected. '$word' is a reserved word that cannot be used here.")
-    begin(p, .Identifier)
+    empty_node(mut p, .Identifier)
 }
 
-priv fn literal(mut p: Parser) -> Node {
+priv fn literal(mut p: Parser) -> NodeId {
     let kind: Syntax = match p.token.kind {
         .StringLiteral => .StringLiteral,
         .NumericLiteral => .NumericLiteral,
@@ -204,13 +230,14 @@ priv fn literal(mut p: Parser) -> Node {
     take_node(mut p, kind)
 }
 
-priv fn property_name(mut p: Parser) -> Node {
+priv fn property_name(mut p: Parser) -> NodeId {
     if at(p, "[") {
-        let n = begin(p, .ComputedPropertyName, 1)
+        let m = begin(mut p, .ComputedPropertyName)
         bump(mut p)
-        n.children.push(enclosed_expression(mut p, 1))
+        let expr = enclosed_expression(mut p, 1)
+        push_child(mut p, expr)
         expect(mut p, "]")
-        return finish(p, move n)
+        return finish(mut p, m)
     }
     if p.token.kind is .StringLiteral | .NumericLiteral | .BigIntLiteral { return literal(mut p) }
     name_node(mut p)
@@ -264,14 +291,15 @@ priv fn modifier_kind(word: str) -> Syntax {
     }
 }
 
-priv fn parse_decorator(mut p: Parser) -> Node {
-    let decorator = begin(p, .Decorator, 1)
+priv fn parse_decorator(mut p: Parser) -> NodeId {
+    let m = begin(mut p, .Decorator)
     bump(mut p)
-    decorator.children.push(expression(mut p, 15))
-    finish(p, move decorator)
+    let expr = expression(mut p, 15)
+    push_child(mut p, expr)
+    finish(mut p, m)
 }
 
-priv fn can_start_modifier(p: Parser, n: Node, k: Syntax, top: bool) -> bool {
+priv fn can_start_modifier(p: Parser, m: NodeMark, k: Syntax, top: bool) -> bool {
     let next = look(p)
     if top && k == .AsyncKeyword && !declaration_start(next.value) { return false }
     if top && k == .DeclareKeyword && !starts_declaration(p) { return false }
@@ -287,7 +315,7 @@ priv fn can_start_modifier(p: Parser, n: Node, k: Syntax, top: bool) -> bool {
     if !top && k == .DefaultKeyword { return false }
     if top && (k is .PublicKeyword | .PrivateKeyword | .ProtectedKeyword | .StaticKeyword | .ReadonlyKeyword) &&
         !declaration_start(next.value) { return false }
-    if k == .StaticKeyword && has_child(n, .StaticKeyword) { return false }
+    if k == .StaticKeyword && has_open_child(p, m, .StaticKeyword) { return false }
     if !(word_token(next) || next.kind is .StringLiteral | .NumericLiteral | .PrivateIdentifier ||
         next.value == "[" || next.value == "..." || next.value == "*" ||
         (top && (k is .ExportKeyword | .DefaultKeyword) && next.value == "@") ||
@@ -295,16 +323,18 @@ priv fn can_start_modifier(p: Parser, n: Node, k: Syntax, top: bool) -> bool {
     !next.line_break || k is .ExportKeyword | .DefaultKeyword | .StaticKeyword
 }
 
-priv fn modifiers(mut p: Parser, mut n: Node, top: bool) {
+priv fn modifiers(mut p: Parser, m: NodeMark, top: bool) {
     loop {
         if at(p, "@") {
-            n.children.push(parse_decorator(mut p))
+            let dec = parse_decorator(mut p)
+            push_child(mut p, dec)
             continue
         }
         if p.token.kind != .Keyword { break }
         let k = modifier_kind(p.token.value)
-        if k == .Identifier || !can_start_modifier(p, n, k, top) { break }
-        n.children.push(take_node(mut p, k))
+        if k == .Identifier || !can_start_modifier(p, m, k, top) { break }
+        let mod_node = take_node(mut p, k)
+        push_child(mut p, mod_node)
     }
 }
 
@@ -328,31 +358,4 @@ priv fn follows(p: Parser, token: str) -> bool {
         return punctuation_at(b, bytes, i, bytes.len()) == token
     }
     false
-}
-
-// After a list grows beyond the small-node case, project the remaining
-// count from its prefix. A delimiter inside a string, comment or nested
-// expression can skew the estimate but never affects the token stream.
-priv const LIST_SAMPLE: u64 = 16
-
-priv fn reserve_list(p: Parser, mut n: Node, close: str) {
-    if p.pos <= n.start { return }
-    // Bound lookahead even on unfinished lists in a large file.
-    let limit = p.text.floor_char_boundary(std.num.min(p.text.len(), p.pos + 1024 * 1024))
-    let tail: view str = p.text[p.pos..limit]
-    let bytes = if close.is_empty() { tail.len() } else { tail.find(close) ?? tail.len() }
-    let estimate = bytes * LIST_SAMPLE / (p.pos - n.start)
-    if estimate <= LIST_SAMPLE { return }
-    // Cap speculative growth if short statements precede a large literal.
-    let hint = estimate
-    if estimate > 8192 {
-        let delimiters: u64 = 0
-        let input: [u8] = tail
-        for i in 0..bytes {
-            let b = input[i]
-            if b == ',' || b == ';' || b == 10 || b == 13 { delimiters += 1 }
-        }
-        hint = std.num.min(estimate, delimiters)
-    }
-    if hint > LIST_SAMPLE { n.children.reserve(std.num.min(hint + 4, 65536)) }
 }
