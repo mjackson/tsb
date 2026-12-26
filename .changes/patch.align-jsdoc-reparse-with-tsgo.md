@@ -1,0 +1,1 @@
+Align JavaScript JSDoc reparsing with TypeScript for `@overload` signatures, `@satisfies` expression casts, braceless `@type` and `@satisfies` tags, `@type` on parameters, catch clauses, accessors, and return statements, `@return` on constructors, `@this` spans, and coexisting `@typedef`/`@callback` comments.
