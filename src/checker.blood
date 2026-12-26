@@ -1516,25 +1516,29 @@ priv fn narrow_in_expression(mut c: Checker, condition_node: Node, truth: bool) 
         }
         return
     }
-    if rhs.kind != .Identifier { return }
+    let rhs_target = unwrap_target(rhs)
+    let is_this = rhs_target.kind == .ThisKeyword
+    if !is_this && rhs_target.kind != .Identifier { return }
     let prop_opt: Option<str> = if lhs.kind is .StringLiteral | .NoSubstitutionTemplateLiteral {
         .Some(spelling(c.text, lhs))
     } else if lhs.kind == .Identifier {
-        let lt = underlying(c, value_at(c, symbol_at(c, lhs)) ?? BAD)
+        let lt = identity_type(c, value_at(c, symbol_at(c, lhs)) ?? BAD)
         if type_at(c, lt).form == .Literal && type_at(c, lt).base == STRING && type_at(c, lt).name.len() >= 2 {
             let raw = type_at(c, lt).name
             .Some(raw[1..raw.len() - 1].clone())
         } else { .None }
     } else { .None }
     let .Some(prop) = prop_opt else { return }
-    let sym = symbol_at(c, rhs)
-    let old = underlying(c, value_at(c, sym) ?? BAD)
+    let sym = if is_this { 0 } else { symbol_at(c, rhs_target) }
+    let raw_old = if is_this { c.this_type } else { value_at(c, sym) ?? BAD }
+    if raw_old == BAD { return }
+    let old = identity_type(c, raw_old)
     if type_at(c, old).form != .Union {
         if truth && (old == OBJECT ||
             (type_at(c, old).form is .Record | .Intersection | .Parameter && member_type(mut c, old, prop).is_none())) {
             let record = add_type(mut c, Type { form: .Record, fields: [Field { name: move prop, ty: UNKNOWN }] })
             let merged = intersection_of(mut c, [old, record])
-            set_value(mut c, sym, merged)
+            if is_this { c.this_type = merged } else { set_value(mut c, sym, merged) }
         }
         return
     }
@@ -1550,26 +1554,34 @@ priv fn narrow_in_expression(mut c: Checker, condition_node: Node, truth: bool) 
         }
     }
     if !kept.is_empty() && kept.len() != parts.len() {
-        set_value(mut c, sym, union_of(mut c, kept))
+        let next = union_of(mut c, kept)
+        if is_this { c.this_type = next } else { set_value(mut c, sym, next) }
     } else if truth && kept.is_empty() {
         let record = add_type(mut c, Type { form: .Record, fields: [Field { name: move prop, ty: UNKNOWN }] })
         let merged = intersection_of(mut c, [old, record])
-        set_value(mut c, sym, merged)
+        if is_this { c.this_type = merged } else { set_value(mut c, sym, merged) }
     }
 }
 
 priv fn narrow_logical_disjunction(mut c: Checker, left: Node, right: Node, truth: bool) {
+    let old_this = c.this_type
     let m1 = mark_values(mut c)
     narrow(mut c, left, truth)
+    let left_this = c.this_type
     let left_vals: Map<u64,u64> = Map.new()
     for i in m1..c.changes.len() { left_vals.insert(c.changes[i].symbol, c.changes[i].after) }
     restore_values(mut c, m1)
+    c.this_type = old_this
     let m2 = mark_values(mut c)
     narrow(mut c, left, !truth)
     narrow(mut c, right, truth)
+    let right_this = c.this_type
     let right_vals: Map<u64,u64> = Map.new()
     for i in m2..c.changes.len() { right_vals.insert(c.changes[i].symbol, c.changes[i].after) }
     restore_values(mut c, m2)
+    c.this_type = if left_this != old_this && right_this != old_this {
+        if left_this == right_this { left_this } else { union_of(mut c, [left_this, right_this]) }
+    } else { old_this }
     for sym in left_vals.keys_view() {
         if right_vals.lookup(sym) is .Some(rv) && left_vals.lookup(sym) is .Some(lv) {
             let merged = if lv == rv { lv } else { union_of(mut c, [lv, rv]) }
@@ -1858,8 +1870,22 @@ priv fn refine(mut c: Checker, key: Node, ty: u64) {
 priv fn check_try(mut c: Checker, n: Node) {
     let tracked = constructor_slots(c, n)
     let before_try = snapshot_tracked(c, tracked)
+    let entry_this = c.this_type
+    let try_this = entry_this
+    let try_exits = false
+    let saw_try = false
     for part in n.children {
-        if part.kind == .Block { check_block(mut c, part) }
+        if part.kind == .Block && !saw_try {
+            saw_try = true
+            check_block(mut c, part)
+            try_this = c.this_type
+            try_exits = branches_out(part)
+        } else if part.kind == .Block {
+            let before_finally_this = c.this_type
+            c.this_type = entry_this
+            check_block(mut c, part)
+            if c.this_type == entry_this { c.this_type = before_finally_this }
+        }
         if part.kind == .CatchClause {
             let catch_exits = false
             for child in part.children {
@@ -1870,6 +1896,7 @@ priv fn check_try(mut c: Checker, n: Node) {
             let after_try_vals = snapshot_tracked(c, tracked)
             // The try block can throw before or after any of its writes.
             apply_tracked_values(mut c, tracked, merge_tracked_maps(mut c, before_try, after_try_vals, tracked))
+            c.this_type = entry_this
             for child in part.children {
                 if child.kind == .Block { check_block(mut c, child) }
                 if child.kind == .VariableDeclaration {
@@ -1897,13 +1924,21 @@ priv fn check_try(mut c: Checker, n: Node) {
                     record_observation(mut c, name_span(key), !annotated, ty)
                 }
             }
+            let catch_this = c.this_type
             if catch_exits {
                 restore_values(mut c, after_try)
                 c.unassigned = move after_try_unassigned
+                c.this_type = try_this
             } else {
                 let after_catch = snapshot_tracked(c, tracked)
                 apply_tracked_values(mut c, tracked, merge_tracked_maps(mut c, after_try_vals, after_catch, tracked))
+                c.this_type = if try_exits { catch_this }
+                    else if try_this == catch_this { try_this }
+                    else if try_this != BAD && catch_this != BAD { union_of(mut c, [try_this, catch_this]) }
+                    else { entry_this }
             }
+            try_this = c.this_type
+            try_exits = try_exits && catch_exits
         }
     }
 }
@@ -1952,11 +1987,13 @@ priv fn check_switch(mut c: Checker, n: Node) {
     enter_break_target(mut c, n, "")
     if !has_child(n.children[1], .DefaultClause) { record_break(mut c, "") }
     let entry_u = c.unassigned.clone()
+    let entry_this = c.this_type
     let fallthrough = false
     let fallthrough_labels: Vec<u64> = []
     for index in 0..n.children[1].children.len() {
         let clause = n.children[1].children[index]
         let saved = mark_values(mut c)
+        c.this_type = entry_this
         if !fallthrough {
             c.unassigned = entry_u.clone()
             fallthrough_labels = []
@@ -2020,6 +2057,7 @@ priv fn check_switch(mut c: Checker, n: Node) {
         for i in start..clause.children.len() { check_statement_type(mut c, clause.children[i]) }
         if clause.children.len() > start && !branches_out(clause.children[clause.children.len() - 1]) { record_break(mut c, "") }
         restore_values(mut c, saved)
+        c.this_type = entry_this
         fallthrough = true
         if clause.children.len() > start {
             let tail = clause.children[clause.children.len() - 1]
@@ -2038,6 +2076,7 @@ priv fn check_switch(mut c: Checker, n: Node) {
         }
     }
     leave_break_target(mut c, false)
+    c.this_type = entry_this
     c.unassigned = move entry_u
     c.switch_depth -= 1
 }
