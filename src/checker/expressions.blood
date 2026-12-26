@@ -140,6 +140,7 @@ priv fn infer_conditional(mut c: Checker, n: Node, expected: u64) -> u64 {
     if type_at(c, condition_ty).form == .Function && cond.kind == .Identifier {
         problem(mut c, cond, 2774, "This condition will always return true since this function is always defined. Did you mean to call it instead?")
     }
+    let old_this = c.this_type
     let saved = mark_values(mut c)
     let unassigned = c.unassigned.clone()
     narrow(mut c, cond, true)
@@ -149,6 +150,7 @@ priv fn infer_conditional(mut c: Checker, n: Node, expected: u64) -> u64 {
     let yes_before_super = c.super_context.before_call
     c.super_context.before_call = before_super
     restore_values(mut c, saved)
+    c.this_type = old_this
     let saved_no = mark_values(mut c)
     narrow(mut c, cond, false)
     let after_yes = std.mem.replace(mut c.unassigned, move unassigned)
@@ -161,6 +163,7 @@ priv fn infer_conditional(mut c: Checker, n: Node, expected: u64) -> u64 {
     let after_no = std.mem.take(mut c.unassigned)
     c.unassigned = Set.union(move after_yes, move after_no)
     restore_values(mut c, saved_no)
+    c.this_type = old_this
     if !c.options.strict_nulls && nullable(yes) && nullable(no) { return ANY }
     common_type(mut c, [yes, no])
 }
@@ -677,7 +680,7 @@ priv fn check_object_member_duplicate(mut c: Checker, n: Node, p: Node, key: Nod
 
 priv fn object_type(mut c: Checker, n: Node, expected: u64) -> u64 {
     request_members(mut c,expected)
-    let objects: Vec<Type> = [Type { form: .Record }]
+    let objects: Vec<Type> = [Type { form: .Record, flags: TF_OBJECT_LITERAL }]
     let invalid = false
     let seen: Map<str,u64> = Map.new()
     let spread_object = has_child(n, .SpreadAssignment)
@@ -876,13 +879,31 @@ priv fn infer_assignment(mut c: Checker, n: Node, lhs: Node, rhs: Node) -> u64 {
     }
     if constructor_conflict(mut c, lhs) { return infer(mut c, rhs, BAD) }
     let symbol = symbol_at(c, lhs)
+    let prev_access_owner = c.last_access_owner
+    c.last_access_owner = BAD
     let target = if lhs.kind == .Identifier { value_of(mut c, lhs, false) }
         else if lhs.kind is .PropertyAccessExpression | .ElementAccessExpression { access_type(mut c, lhs, true) }
         else { infer(mut c, lhs, BAD) }
+    let lhs_owner = c.last_access_owner
+    c.last_access_owner = prev_access_owner
     let member = own_assigned_member(c, lhs)
     // An assignment that declares its member gets no context from it.
     let declares = member is .Constructor | .Method
+    let unwrapped_rhs: view Node = rhs
+    while unwrapped_rhs.kind == .ParenthesizedExpression && !unwrapped_rhs.children.is_empty() {
+        unwrapped_rhs = unwrapped_rhs.children[0]
+    }
+    let prev_assigned_this = c.assigned_this
+    if !declares && unwrapped_rhs.kind == .FunctionExpression &&
+        lhs.kind is .PropertyAccessExpression | .ElementAccessExpression &&
+        lhs_owner != BAD && (c.options.implicit_this || c.javascript) &&
+        !(c.javascript && lhs.children[0].kind == .Identifier && spelling(c.text, lhs.children[0]) == "exports") {
+        c.assigned_this = widen(c, lhs_owner)
+    } else {
+        c.assigned_this = BAD
+    }
     let actual = infer(mut c, rhs, if declares { BAD } else { target })
+    c.assigned_this = prev_assigned_this
     if declares {
         record_this_write(mut c, lhs, rhs, member, actual)
         if member == .Constructor && c.super_context.in_constructor { return actual }
@@ -950,6 +971,7 @@ priv fn infer_assignment(mut c: Checker, n: Node, lhs: Node, rhs: Node) -> u64 {
 }
 
 priv fn infer_logical_rhs(mut c: Checker, op: Syntax, lhs: Node, rhs: Node, expected: u64) -> u64 {
+    let old_this = c.this_type
     let saved = mark_values(mut c)
     let saved_u = c.unassigned.clone()
     if op != .QuestionQuestionToken { narrow(mut c, lhs, op == .AmpersandAmpersandToken) }
@@ -957,6 +979,7 @@ priv fn infer_logical_rhs(mut c: Checker, op: Syntax, lhs: Node, rhs: Node, expe
     let value = infer(mut c, rhs, expected)
     let (rhs_vals, rhs_touched) = branch_value_changes(c, saved, rhs_mark)
     restore_values(mut c, saved)
+    c.this_type = old_this
     c.unassigned = move saved_u
     for sym in rhs_touched {
         let before_v = value_at(c, sym) ?? BAD
@@ -966,6 +989,51 @@ priv fn infer_logical_rhs(mut c: Checker, op: Syntax, lhs: Node, rhs: Node, expe
         }
     }
     value
+}
+
+priv fn strict_target_fields_ok(mut c: Checker, source: u64, source_is_literal: bool, target: u64, depth: u64) -> bool {
+    if depth > 12 { return true }
+    let tu = identity_type(c, target)
+    let form = type_at(c, tu).form
+    if form == .Intersection {
+        let parts = type_at(c, tu).parts.clone()
+        for p in parts {
+            if !strict_target_fields_ok(mut c, source, source_is_literal, p, depth + 1) { return false }
+        }
+        return true
+    }
+    if form != .Record { return true }
+    let fields = type_at(c, tu).fields.clone()
+    for tp in fields {
+        if tp.index_signature || tp.name == "[string]" || tp.name == "[number]" || tp.name == "[symbol]" { continue }
+        let sf = member_type(mut c, source, tp.name)
+        if sf is .None {
+            if !source_is_literal { return false }
+            continue
+        }
+        if sf is .Some(found) && found.readonly && !tp.readonly { return false }
+    }
+    let bases = extra_of(c, tu).bases.clone()
+    for b in bases {
+        if !strict_target_fields_ok(mut c, source, source_is_literal, b, depth + 1) { return false }
+    }
+    true
+}
+
+priv fn strict_record_subtype(mut c: Checker, source: u64, target: u64) -> bool {
+    if !accepts_demand(mut c, target, source, true) { return false }
+    let su = identity_type(c, source)
+    let tu = identity_type(c, target)
+    let s_class = for f in type_at(c, su).fields { if f.class_member { break true } } else { false }
+    let t_class = for f in type_at(c, tu).fields { if f.class_member { break true } } else { false }
+    if s_class && t_class && !derived_from(c, su, tu, 0) { return false }
+    let s_empty = type_at(c, su).form == .Record && !type_flag(type_at(c, su), TF_IS_SHELL) &&
+        type_at(c, su).fields.is_empty() && extra_of(c, su).bases.is_empty()
+    let t_empty = type_at(c, tu).form == .Record && !type_flag(type_at(c, tu), TF_IS_SHELL) &&
+        type_at(c, tu).fields.is_empty() && extra_of(c, tu).bases.is_empty()
+    if s_empty && t_empty { return false }
+    let source_is_literal = type_flag(type_at(c, su), TF_OBJECT_LITERAL)
+    strict_target_fields_ok(mut c, source, source_is_literal, target, 0)
 }
 
 priv fn logical_result_type(mut c: Checker, op: Syntax, lhs: Node, a: u64, b: u64) -> u64 {
@@ -982,15 +1050,14 @@ priv fn logical_result_type(mut c: Checker, op: Syntax, lhs: Node, a: u64, b: u6
         if c.options.strict_nulls && truth_filter(mut c, a, !keep) == NEVER { return lval }
         lval
     }
-    let lu = underlying(c, left)
-    let bu = underlying(c, b)
-    if (type_at(c, lu).form is .Record | .Intersection) && type_at(c, bu).form == .Record {
+    let lu = identity_type(c, left)
+    let bu = identity_type(c, b)
+    if (op == .BarBarToken || op == .QuestionQuestionToken) &&
+        (type_at(c, lu).form is .Record | .Intersection) && (type_at(c, bu).form is .Record | .Intersection) {
         materialize_for_relation(mut c, b, left)
         materialize_for_relation(mut c, left, b)
-        if accepts_demand(mut c, b, left, true) && !accepts_demand(mut c, left, b, true) { return b }
-        if accepts_demand(mut c, left, b, true) && !accepts_demand(mut c, b, left, true) { return left }
-        let lu_non_empty = type_at(c, lu).form == .Intersection || type_flag(type_at(c, lu), TF_IS_SHELL) || !type_at(c, lu).fields.is_empty()
-        if !type_flag(type_at(c, bu), TF_IS_SHELL) && type_at(c, bu).fields.is_empty() && lu_non_empty && accepts_demand(mut c, left, b, true) { return left }
+        if strict_record_subtype(mut c, b, left) { return left }
+        if strict_record_subtype(mut c, left, b) { return b }
     }
     union_of(mut c, [left, b])
 }

@@ -218,7 +218,7 @@ priv fn access_slot_key(c: Checker, expr: Node) -> Option<(u64, str)> {
     if property_receiver(c, obj) is .Some(owner_sym) {
         return .Some((owner_sym, move seg))
     }
-    if obj.kind == .PropertyAccessExpression {
+    if obj.kind is .PropertyAccessExpression | .ElementAccessExpression {
         let .Some((owner_sym, prefix)) = access_slot_key(c, obj) else { return .None }
         return .Some((owner_sym, "${prefix}\x01${seg}"))
     }
@@ -236,9 +236,9 @@ priv fn current_access_type(mut c: Checker, expr: Node) -> Option<(u64, u64)> {
     let obj = unwrap_target(cur.children[0])
     let owner = if property_receiver(c, obj) is .Some(sym) {
         receiver_type(c, sym)
-    } else if obj.kind == .PropertyAccessExpression {
+    } else if obj.kind is .PropertyAccessExpression | .ElementAccessExpression {
         let .Some((_, parent_ty)) = current_access_type(mut c, obj) else { return .None }
-        underlying(c, parent_ty)
+        identity_type(c, parent_ty)
     } else { return .None }
     if owner == BAD || owner == ANY || owner == UNKNOWN { return .None }
     let key = cur.children[cur.children.len() - 1]
@@ -256,16 +256,26 @@ priv fn current_access_type(mut c: Checker, expr: Node) -> Option<(u64, u64)> {
         ty = index_type(mut c, owner, key_ty, 0, include_undef)
     } else {
         let name = constant ?? spelling(c.text, key)
-        let found = member_type(mut c, owner, name)
-        let from_index_sig = false
-        if found is .None {
-            found = field_of(c, owner, "[string]")
-            if found.is_some() { from_index_sig = true }
-        }
-        if found is .Some(f) {
-            ty = if c.options.strict_nulls && (f.optional || (from_index_sig && c.options.unchecked_indexed_access)) {
-                union_of(mut c, [f.ty, UNDEFINED])
-            } else { f.ty }
+        if cur.kind == .ElementAccessExpression && numeric_key(name) && type_at(c, owner).form is .Array | .Tuple {
+            if type_at(c, owner).form == .Array {
+                let elem = type_at(c, owner).base
+                ty = if c.options.unchecked_indexed_access && c.options.strict_nulls { union_of(mut c, [elem, UNDEFINED]) } else { elem }
+            } else {
+                let include_undef = c.options.unchecked_indexed_access && c.options.strict_nulls
+                ty = tuple_index(mut c, owner, BAD, name, include_undef)
+            }
+        } else {
+            let found = member_type(mut c, owner, name)
+            let from_index_sig = false
+            if found is .None {
+                found = field_of(c, owner, "[string]")
+                if found.is_some() { from_index_sig = true }
+            }
+            if found is .Some(f) {
+                ty = if c.options.strict_nulls && (f.optional || (from_index_sig && c.options.unchecked_indexed_access)) {
+                    union_of(mut c, [f.ty, UNDEFINED])
+                } else { f.ty }
+            }
         }
     }
     if ty == BAD { return .None }
@@ -568,11 +578,13 @@ priv fn begin_loop_fixed_point(c: Checker, tracked: Vec<u64>) -> LoopFixedPoint 
 priv fn evaluate_loop_cond_pass(mut c: Checker, cond: Node, tracked: Vec<u64>, discard: bool) -> (Map<u64,u64>, Set<u64>, u64) {
     if discard { discard_expression(mut c, cond) } else { infer(mut c, cond, BAD) }
     let post_cond_u = c.unassigned.clone()
+    let old_this = c.this_type
     let fm = mark_values(mut c)
     narrow(mut c, cond, false)
     let cond_false = snapshot_tracked(c, tracked)
     let cond_false_u = std.mem.replace(mut c.unassigned, post_cond_u)
     restore_values(mut c, fm)
+    c.this_type = old_this
     let bm = mark_values(mut c)
     narrow(mut c, cond, true)
     (move cond_false, move cond_false_u, bm)
@@ -590,6 +602,7 @@ priv fn check_while(mut c: Checker, n: Node) {
     let tracked: Vec<u64> = []
     collect_assigned_in_node(c, cond, mut tracked)
     collect_assigned_in_node(c, body, mut tracked)
+    let old_this = c.this_type
     if tracked.is_empty() {
         infer(mut c, cond, BAD)
         let before = c.super_context.before_call
@@ -600,6 +613,7 @@ priv fn check_while(mut c: Checker, n: Node) {
         check_statement_type(mut c, body)
         c.loop_depth -= 1
         restore_values(mut c, saved)
+        c.this_type = old_this
         c.unassigned = move saved_u
         c.super_context.before_call = before
         if cond.kind != .TrueKeyword { narrow(mut c, cond, false) }
@@ -607,6 +621,7 @@ priv fn check_while(mut c: Checker, n: Node) {
     }
     let fp = begin_loop_fixed_point(c, tracked)
     for pass in 0..4 {
+        c.this_type = old_this
         c.loops.push(LoopFlow { tracked: tracked.clone() })
         apply_tracked_values(mut c, tracked, fp.header_vals)
         let (cond_false, cond_false_u, bm) = evaluate_loop_cond_pass(mut c, cond, tracked, false)
@@ -616,6 +631,7 @@ priv fn check_while(mut c: Checker, n: Node) {
         c.loop_depth -= 1
         let fall_vals = if !branches_out(body) { snapshot_tracked(c, tracked) } else { Map.new() }
         restore_values(mut c, bm)
+        c.this_type = old_this
         let loop_state = c.loops.pop() ?? LoopFlow {}
         let back_edge = loop_back_edge(mut c, body, fall_vals, loop_state, tracked)
         fp.final_break = move loop_state.break_values
@@ -632,9 +648,46 @@ priv fn check_while(mut c: Checker, n: Node) {
     apply_loop_exit_values(mut c, tracked, cond.kind == .TrueKeyword, fp.cond_false, fp.final_break, fp.has_break)
 }
 
+priv fn nested_loop_escape(n: Node, in_switch: bool) -> bool {
+    if n.kind == .BreakStatement { return !n.children.is_empty() }
+    if n.kind == .ContinueStatement { return in_switch || !n.children.is_empty() }
+    if n.kind is .FunctionDeclaration | .FunctionExpression | .ArrowFunction | .ClassDeclaration | .ClassExpression {
+        return false
+    }
+    let next_switch = in_switch && !(n.kind is .WhileStatement | .DoStatement | .ForStatement | .ForInStatement | .ForOfStatement)
+    for child in n.children {
+        if nested_loop_escape(child, next_switch) { return true }
+    }
+    false
+}
+
+priv fn loop_has_break_or_continue(n: Node) -> bool {
+    if n.kind is .BreakStatement | .ContinueStatement { return true }
+    if n.kind is .FunctionDeclaration | .FunctionExpression | .ArrowFunction | .ClassDeclaration | .ClassExpression {
+        return false
+    }
+    if n.kind is .WhileStatement | .DoStatement | .ForStatement | .ForInStatement | .ForOfStatement {
+        for child in n.children {
+            if nested_loop_escape(child, false) { return true }
+        }
+        return false
+    }
+    if n.kind == .SwitchStatement {
+        for child in n.children {
+            if nested_loop_escape(child, true) { return true }
+        }
+        return false
+    }
+    for child in n.children {
+        if loop_has_break_or_continue(child) { return true }
+    }
+    false
+}
+
 priv fn check_do(mut c: Checker, n: Node) {
     let body = n.children[0]
     let cond = n.children[1]
+    let entry_this = c.this_type
     let tracked: Vec<u64> = []
     collect_assigned_in_node(c, body, mut tracked)
     collect_assigned_in_node(c, cond, mut tracked)
@@ -642,39 +695,53 @@ priv fn check_do(mut c: Checker, n: Node) {
         c.loop_depth += 1
         check_statement_type(mut c, body)
         c.loop_depth -= 1
+        let may_jump = loop_has_break_or_continue(body)
+        if may_jump { c.this_type = entry_this }
         let _ = infer(mut c, cond, BAD)
         if cond.kind != .TrueKeyword { narrow(mut c, cond, false) }
+        if may_jump || cond.kind == .TrueKeyword { c.this_type = entry_this }
         return
     }
     let fp = begin_loop_fixed_point(c, tracked)
     let break_u: Set<u64> = Set.new()
     let has_break_u = false
+    let final_this = entry_this
     for pass in 0..4 {
+        c.this_type = entry_this
         c.loops.push(LoopFlow { tracked: tracked.clone() })
         apply_tracked_values(mut c, tracked, fp.header_vals)
         c.loop_depth += 1
         check_statement_type(mut c, body)
         c.loop_depth -= 1
+        let body_this = c.this_type
         let body_exits = branches_out(body)
         let body_vals = if !body_exits { snapshot_tracked(c, tracked) } else { Map.new() }
         let loop_state = c.loops.pop() ?? LoopFlow {}
         let to_cond = loop_back_edge(mut c, body, body_vals, loop_state, tracked)
         let cond_true: Map<u64,u64> = Map.new()
         let reachable_cond = !body_exits || loop_state.has_continue
+        let cond_entry_this = if loop_state.has_continue { entry_this } else { body_this }
+        let exit_this = cond_entry_this
         if reachable_cond {
             apply_tracked_values(mut c, tracked, to_cond)
+            c.this_type = cond_entry_this
             let _ = infer(mut c, cond, BAD)
             let tm = mark_values(mut c)
             narrow(mut c, cond, true)
             cond_true = snapshot_tracked(c, tracked)
             restore_values(mut c, tm)
+            c.this_type = cond_entry_this
             let fm = mark_values(mut c)
             narrow(mut c, cond, false)
             fp.cond_false = snapshot_tracked(c, tracked)
+            exit_this = c.this_type
             restore_values(mut c, fm)
+            c.this_type = cond_entry_this
         }
         fp.final_break = loop_state.break_values
         fp.has_break = loop_state.has_break
+        final_this = if fp.has_break || loop_state.has_continue || cond.kind == .TrueKeyword || body_exits { entry_this }
+            else { exit_this }
         break_u = loop_state.break_unassigned
         has_break_u = loop_state.has_break_unassigned
         if pass == 3 { break }
@@ -684,6 +751,7 @@ priv fn check_do(mut c: Checker, n: Node) {
         rewind_loop_pass(mut c, fp.err_mark, fp.obs_mark, fp.saved_u, fp.saved_truthy)
     }
     apply_loop_exit_values(mut c, tracked, cond.kind == .TrueKeyword, fp.cond_false, fp.final_break, fp.has_break)
+    c.this_type = final_this
     if has_break_u {
         let cur_u = std.mem.take(mut c.unassigned)
         c.unassigned = Set.union(move cur_u, move break_u)
@@ -727,6 +795,7 @@ priv fn check_for(mut c: Checker, n: Node) {
     if cond_idx >= 0 { collect_assigned_in_node(c, n.children[cond_idx.to_u64()], mut tracked) }
     if incr_idx >= 0 { collect_assigned_in_node(c, n.children[incr_idx.to_u64()], mut tracked) }
     collect_assigned_in_node(c, body, mut tracked)
+    let old_this = c.this_type
     if tracked.is_empty() {
         if cond_idx >= 0 { discard_expression(mut c, n.children[cond_idx.to_u64()]) }
         if incr_idx >= 0 { discard_expression(mut c, n.children[incr_idx.to_u64()]) }
@@ -738,6 +807,7 @@ priv fn check_for(mut c: Checker, n: Node) {
         check_statement_type(mut c, body)
         c.loop_depth -= 1
         restore_values(mut c, saved)
+        c.this_type = old_this
         c.unassigned = move saved_u
         c.super_context.before_call = before
         if cond_idx >= 0 && n.children[cond_idx.to_u64()].kind != .TrueKeyword {
@@ -747,6 +817,7 @@ priv fn check_for(mut c: Checker, n: Node) {
     }
     let fp = begin_loop_fixed_point(c, tracked)
     for pass in 0..4 {
+        c.this_type = old_this
         c.loops.push(LoopFlow { tracked: tracked.clone() })
         apply_tracked_values(mut c, tracked, fp.header_vals)
         let has_cond = cond_idx >= 0
@@ -763,6 +834,7 @@ priv fn check_for(mut c: Checker, n: Node) {
         c.loop_depth -= 1
         let fall_vals = if !branches_out(body) { snapshot_tracked(c, tracked) } else { Map.new() }
         if has_cond { restore_values(mut c, bm) }
+        c.this_type = old_this
         let loop_state = c.loops.pop() ?? LoopFlow {}
         let back_edge = loop_back_edge(mut c, body, fall_vals, loop_state, tracked)
         if incr_idx >= 0 && (!branches_out(body) || loop_state.has_continue) {
