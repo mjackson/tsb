@@ -1,0 +1,1 @@
+Parse JSDoc `@implements`, `@extends`, and `@augments` tags with or without braces, keep `@implements` entries as `TypeReference` nodes inside a single `implements` heritage clause, and only attach `@extends`/`@augments` type arguments to matching non-`null` base classes.
