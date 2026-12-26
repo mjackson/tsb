@@ -481,8 +481,7 @@ priv fn mapped_result(mut c: Checker, move t: Type, mapped_source: u64, depth: u
         if t.parts.is_empty() {
             if !t.name.is_empty() {
                 load_all_members(mut c, source)
-                let method = if t.optional_mode == 1 { "Partial" } else if t.optional_mode == 2 { "Required" } else { "Readonly" }
-                return utility_type(mut c, method, underlying(c, source))
+                return apply_utility_modifiers(mut c, underlying(c, source), t.optional_mode, t.readonly_mode, t.name.clone())
             }
             return source
         }
@@ -499,7 +498,7 @@ priv fn mapped_result(mut c: Checker, move t: Type, mapped_source: u64, depth: u
         }
         if source <= OBJECT && source != ANY && source != UNKNOWN { return source }
         if t.parts.len() == 2 && type_at(c, source).form is .Tuple | .Array {
-            return mapped_sequence(mut c, source, t)
+            return mapped_sequence(mut c, source, t, depth)
         }
     }
     if t.parts.is_empty() || ms_pending || deferred(c, keys) {
@@ -995,6 +994,19 @@ priv fn instantiate_operator(mut c: Checker, id: u64, args: Map<u64,u64>, mut me
         c.instantiation_depth -= 1
         return out
     }
+    if form == .Mapped {
+        let orig_mapped_source = homomorphic_mapped_source(c, id)
+        if orig_mapped_source != BAD {
+            let mapped_source = instantiate(mut c, orig_mapped_source, args, mut memo, depth + 1)
+            let ms_id = identity_type(c, mapped_source)
+            if ms_id != identity_type(c, orig_mapped_source) {
+                if try_instantiate_homomorphic_mapped(mut c, id, orig_mapped_source, ms_id, args, depth) is .Some(out) {
+                    c.instantiation_depth -= 1
+                    return out
+                }
+            }
+        }
+    }
     let t = type_at(c, id).to_owned()
     let te = extra_at(c, t.extra.to_u64()).to_owned()
     t.extra = 0
@@ -1010,15 +1022,6 @@ priv fn instantiate_operator(mut c: Checker, id: u64, args: Map<u64,u64>, mut me
     }
     if t.form != .Template && t.base != BAD { t.base = instantiate(mut c, t.base, args, mut memo, depth + 1) }
     for part in mut t.parts { part = instantiate(mut c, part, args, mut memo, depth + 1) }
-    if t.form == .Mapped && t.parts.len() == 2 && identity_type(c, mapped_source) == ANY &&
-        orig_mapped_source != BAD && type_at(c, orig_mapped_source).form == .Parameter &&
-        type_at(c, orig_mapped_source).base != BAD && array_parameter(c, type_at(c, orig_mapped_source).base, 0) {
-        let env: Map<u64,u64> = Map.new()
-        env.insert(t.parts[0], NUMBER)
-        let elem = substitute(mut c, t.parts[1], env, depth + 1)
-        c.instantiation_depth -= 1
-        return array_of(mut c, elem)
-    }
     let out = match t.form {
         .Uppercase | .Lowercase | .Capitalize | .Uncapitalize => map_string(mut c, t.form, t.base),
         .Template => {
@@ -1037,41 +1040,480 @@ priv fn instantiate_operator(mut c: Checker, id: u64, args: Map<u64,u64>, mut me
     out
 }
 
-priv fn utility_type(mut c: Checker, name: str, source: u64) -> u64 {
-    if c.libraries_ready { load_all_members(mut c, source) }
-    let ty = underlying(c, source)
-    if !deferred(c, ty) && type_at(c, ty).form == .Union {
-        let parts = type_at(c, ty).parts.clone()
-        let mapped: Vec<u64> = Vec.with_capacity(parts.len())
-        for part in parts { mapped.push(utility_type(mut c, name, part)) }
-        return union_of(mut c, mapped)
+priv fn modified_readonly(state: bool, readonly_mode: u8) -> bool {
+    if readonly_mode == 1 { true }
+    else if readonly_mode == 2 { false }
+    else { state }
+}
+
+priv fn contains_undefined_or_void(c: Checker, ty: u64) -> bool {
+    let id = identity_type(c, ty)
+    if id == ANY || id == UNKNOWN || id == UNDEFINED || id == VOID { return true }
+    if type_at(c, id).form == .Union {
+        for part in type_at(c, id).parts {
+            let pid = identity_type(c, part)
+            if pid == UNDEFINED || pid == VOID { return true }
+        }
     }
-    let optional: u8 = if name == "Partial" { 1 } else if name == "Required" { 2 } else { type_at(c, ty).optional_mode }
-    let readonly: u8 = if name == "Readonly" { 1 } else { type_at(c, ty).readonly_mode }
-    let display = "$name<${type_name(c, source)}>"
-    if pending_var_query(c, source) is .Some(placeholder) {
-        let keys = key_set(mut c, placeholder)
-        let out = add_type_extra(mut c, Type { form: .Mapped, name: move display,
-            base: keys, optional_mode: optional, readonly_mode: readonly }, TypeExtra { mapped_source: placeholder })
-        c.deferred_var_types.push(out)
-        return out
+    false
+}
+
+priv fn remove_undefined_type(mut c: Checker, id: u64) -> u64 {
+    let u = identity_type(c, id)
+    if u == UNDEFINED { return NEVER }
+    if type_at(c, u).form != .Union { return id }
+    let parts = type_at(c, u).parts.clone()
+    let kept: Vec<u64> = Vec.with_capacity(parts.len())
+    let changed = false
+    for p in parts {
+        if identity_type(c, p) == UNDEFINED { changed = true } else { kept.push(p) }
     }
+    if !changed { return id }
+    union_of(mut c, kept)
+}
+
+priv fn apply_mapped_template_modifiers(mut c: Checker, prop_type: u64, optional_mode: u8, is_optional: bool) -> u64 {
+    if !c.options.strict_nulls { return prop_type }
+    if optional_mode == 1 && !contains_undefined_or_void(c, prop_type) {
+        return union_of(mut c, [prop_type, UNDEFINED])
+    }
+    if optional_mode == 2 && is_optional && !c.options.exact_optional {
+        return remove_undefined_type(mut c, prop_type)
+    }
+    prop_type
+}
+
+priv fn is_array_or_tuple_intersection(c: Checker, id: u64) -> bool {
+    let u = identity_type(c, id)
+    let t = type_at(c, u)
+    if t.form != .Intersection || t.parts.is_empty() { return false }
+    for part in t.parts {
+        if !(type_at(c, identity_type(c, part)).form is .Array | .Tuple) { return false }
+    }
+    true
+}
+
+priv fn is_all_array_or_tuple(c: Checker, ty: u64, depth: u64) -> bool {
+    if depth >= 8 || ty == BAD { return false }
+    let id = identity_type(c, ty)
+    let t = type_at(c, id)
+    if t.form is .Array | .Tuple { return true }
+    if t.form == .Intersection { return is_array_or_tuple_intersection(c, id) }
+    if t.form == .Union && !t.parts.is_empty() {
+        for part in t.parts {
+            if !is_all_array_or_tuple(c, part, depth + 1) { return false }
+        }
+        return true
+    }
+    false
+}
+
+priv fn homomorphic_mapped_source(c: Checker, id: u64) -> u64 {
+    let mapped_source = extra_of(c, id).mapped_source
+    if mapped_source == BAD { return BAD }
+    let src_id = identity_type(c, mapped_source)
+    if !(type_at(c, src_id).form is .Parameter | .Mapped) { return BAD }
+    let base_key = underlying(c, type_at(c, id).base)
+    if type_at(c, base_key).form != .KeySet { return BAD }
+    if identity_type(c, type_at(c, base_key).base) == src_id { return mapped_source }
+    if type_at(c, src_id).form == .Mapped && underlying(c, type_at(c, src_id).base) == base_key {
+        return mapped_source
+    }
+    BAD
+}
+
+priv fn is_plain_indexed_body(c: Checker, body: u64, expected_obj: u64, param: u64) -> bool {
+    let bt = type_at(c, body)
+    bt.form == .Indexed && bt.parts.len() == 2 &&
+        identity_type(c, bt.parts[0]) == identity_type(c, expected_obj) &&
+        bt.parts[1] == param
+}
+
+priv fn seed_mapped_memo(c: Checker, mut memo: Map<u64,u64>, orig_src: u64, actual_src: u64) {
+    if type_at(c, orig_src).form != .Parameter {
+        memo.insert(orig_src, actual_src)
+        let orig_id = identity_type(c, orig_src)
+        if orig_id != orig_src { memo.insert(orig_id, actual_src) }
+    }
+}
+
+priv fn substitute_mapped_body(
+    mut c: Checker,
+    body: u64,
+    orig_src: u64,
+    actual_src: u64,
+    param: u64,
+    key: u64,
+    args: Map<u64,u64>,
+    depth: u64,
+) -> u64 {
+    let env = args.clone()
+    env.insert(orig_src, actual_src)
+    if param != BAD { env.insert(param, key) }
+    let memo: Map<u64,u64> = Map.new()
+    seed_mapped_memo(c, mut memo, orig_src, actual_src)
+    instantiate(mut c, body, env, mut memo, depth)
+}
+
+priv fn has_uncompleted_alias_in(c: Checker, ty: u64, depth: u64) -> bool {
+    if depth >= 8 || ty == BAD { return false }
+    let t = type_at(c, ty)
+    if t.form == .Alias { return t.base == BAD || has_uncompleted_alias_in(c, t.base, depth + 1) }
+    if t.form is .Parameter | .Array { return t.base != BAD && has_uncompleted_alias_in(c, t.base, depth + 1) }
+    if t.form is .Union | .Intersection | .Tuple {
+        for part in t.parts {
+            if has_uncompleted_alias_in(c, part, depth + 1) { return true }
+        }
+    }
+    false
+}
+
+priv fn instantiate_mapped_tuple(
+    mut c: Checker,
+    source: u64,
+    mapped_id: u64,
+    orig_src: u64,
+    args: Map<u64,u64>,
+    depth: u64,
+) -> u64 {
+    let mapping = type_at(c, mapped_id).to_owned()
+    let param = mapping.parts[0]
+    let body = mapping.parts[1]
+    let plain_indexed = is_plain_indexed_body(c, body, orig_src, param)
+    let src_t = type_at(c, source).to_owned()
+    let slots = extra_of(c, source).tuple_slots.clone()
+    let src_ro = type_flag(src_t, TF_READONLY_COLLECTION)
+    let new_ro = modified_readonly(src_ro, mapping.readonly_mode)
+    let result = Type { form: .Tuple, rest: src_t.rest, flags: type_flag_or(new_ro, TF_READONLY_COLLECTION) }
+    pad_tuple_slots(mut slots, src_t.parts.len())
+    let fixed_len = src_t.parts.len()
+    for i in 0..slots.len() {
+        if slots[i].rest { fixed_len = i; break }
+    }
+    for i in 0..src_t.parts.len() {
+        let value: u64 = BAD
+        if i < fixed_len {
+            if slots[i].optional && plain_indexed {
+                value = src_t.parts[i]
+            } else {
+                let key = literal_type(mut c, STRING, "\"$i\"")
+                value = substitute_mapped_body(mut c, body, orig_src, source, param, key, args, depth + 1)
+            }
+            value = apply_tuple_slot_optional(mut c, mut slots[i], value, mapping.optional_mode)
+        } else if slots[i].rest {
+            let elem_ty = src_t.parts[i]
+            let elem_id = identity_type(c, elem_ty)
+            if type_at(c, elem_id).form == .Array {
+                let mapped_elem = substitute_mapped_body(mut c, body, orig_src, elem_id, param, NUMBER, args, depth + 1)
+                mapped_elem = apply_mapped_template_modifiers(mut c, mapped_elem, mapping.optional_mode, true)
+                value = array_of(mut c, mapped_elem)
+            } else {
+                let env = args.clone()
+                env.insert(orig_src, elem_ty)
+                let memo: Map<u64,u64> = Map.new()
+                seed_mapped_memo(c, mut memo, orig_src, elem_ty)
+                if type_at(c, orig_src).form != .Parameter && mapping.base != BAD {
+                    memo.insert(mapping.base, key_set(mut c, elem_ty))
+                }
+                value = instantiate(mut c, mapped_id, env, mut memo, depth + 1)
+            }
+        } else {
+            if slots[i].optional && plain_indexed {
+                value = src_t.parts[i]
+            } else {
+                let arr_e = array_of(mut c, src_t.parts[i])
+                value = substitute_mapped_body(mut c, body, orig_src, arr_e, param, NUMBER, args, depth + 1)
+            }
+            value = apply_tuple_slot_optional(mut c, mut slots[i], value, mapping.optional_mode)
+        }
+        result.parts.push(value)
+    }
+    add_tuple_type(mut c, move result, move slots)
+}
+
+priv fn try_instantiate_homomorphic_constituent(
+    mut c: Checker,
+    id: u64,
+    orig_src: u64,
+    raw_s: u64,
+    args: Map<u64,u64>,
+    depth: u64,
+    force: bool,
+) -> Option<u64> {
+    let s = identity_type(c, raw_s)
+    if s == BAD || s == NEVER { return .Some(s) }
+    if s != ANY && s != UNKNOWN && (s <= OBJECT || type_at(c, s).form is .Intrinsic | .Literal | .Template | .Enum) {
+        return .Some(s)
+    }
+    let parts_len = type_at(c, id).parts.len()
+    if parts_len == 0 {
+        let opt = type_at(c, id).optional_mode
+        let ro = type_at(c, id).readonly_mode
+        if !type_at(c, id).name.is_empty() {
+            load_all_members(mut c, s)
+            let sname = type_name(c, s)
+            let display = if opt == 1 && ro == 1 { "Readonly<Partial<$sname>>" }
+                else if opt == 2 && ro == 1 { "Readonly<Required<$sname>>" }
+                else if opt == 1 { "Partial<$sname>" }
+                else if opt == 2 { "Required<$sname>" }
+                else { "Readonly<$sname>" }
+            return .Some(apply_utility_modifiers(mut c, underlying(c, s), opt, ro, move display))
+        }
+        return .Some(s)
+    }
+    if parts_len == 2 {
+        let s_form = type_at(c, s).form
+        let orig_bound = if type_at(c, orig_src).form == .Parameter { resolve_constraint(c, orig_src) } else { BAD }
+        if s_form == .Array || (s == ANY && orig_bound != BAD && is_all_array_or_tuple(c, orig_bound, 0)) {
+            let elem = substitute_mapped_body(mut c, type_at(c, id).parts[1], orig_src, s, type_at(c, id).parts[0], NUMBER, args, depth + 1)
+            elem = apply_mapped_template_modifiers(mut c, elem, type_at(c, id).optional_mode, true)
+            let src_ro = s_form == .Array && type_flag(type_at(c, s), TF_READONLY_COLLECTION)
+            let ro = modified_readonly(src_ro, type_at(c, id).readonly_mode)
+            return .Some(array_of_readonly(mut c, elem, ro))
+        }
+        if s_form == .Tuple {
+            return .Some(instantiate_mapped_tuple(mut c, s, id, orig_src, args, depth))
+        }
+        if s_form == .Intersection && is_array_or_tuple_intersection(c, s) {
+            let parts = type_at(c, s).parts.clone()
+            let mapped: Vec<u64> = Vec.with_capacity(parts.len())
+            for part in parts {
+                let item = try_instantiate_homomorphic_constituent(mut c, id, orig_src, part, args, depth, true) ?? part
+                mapped.push(item)
+            }
+            return .Some(intersection_of(mut c, mapped))
+        }
+    }
+    if !force { return .None }
+    let env = args.clone()
+    env.insert(orig_src, s)
+    let t = type_at(c, id).to_owned()
+    t.extra = 0
+    let local_memo: Map<u64,u64> = Map.new()
+    seed_mapped_memo(c, mut local_memo, orig_src, s)
+    if t.base != BAD {
+        t.base = if type_at(c, orig_src).form != .Parameter { key_set(mut c, s) }
+            else { instantiate(mut c, t.base, env, mut local_memo, depth + 1) }
+    }
+    for part in mut t.parts { part = instantiate(mut c, part, env, mut local_memo, depth + 1) }
+    .Some(mapped_result(mut c, move t, s, depth))
+}
+
+priv fn try_instantiate_homomorphic_mapped(
+    mut c: Checker,
+    id: u64,
+    orig_src: u64,
+    ms: u64,
+    args: Map<u64,u64>,
+    depth: u64,
+) -> Option<u64> {
+    if type_at(c, ms).form == .Union {
+        let parts = type_at(c, ms).parts.clone()
+        let results: Vec<u64> = Vec.with_capacity(parts.len())
+        for part in parts {
+            let item = try_instantiate_homomorphic_constituent(mut c, id, orig_src, part, args, depth, true) ?? part
+            results.push(item)
+        }
+        return .Some(union_of(mut c, results))
+    }
+    try_instantiate_homomorphic_constituent(mut c, id, orig_src, ms, args, depth, false)
+}
+
+// Compute and cache the apparent type of a deferred homomorphic mapped type
+// whose source type variable is constrained to array/tuple types (matching
+// tsgo's getResolvedApparentTypeOfMappedType).
+priv fn resolve_mapped_apparent(mut c: Checker, id: u64, depth: u64 = 0) -> u64 {
+    if depth >= 8 || id <= OBJECT { return id }
+    let t = type_at(c, id)
+    if t.form != .Mapped || (!t.parts.is_empty() && t.parts.len() != 2) { return id }
+    let extra_idx = t.extra.to_u64()
+    if extra_idx == 0 { return id }
+    let te = extra_at(c, extra_idx)
+    if te.mapped_apparent != BAD { return te.mapped_apparent }
+    let mapped_source = homomorphic_mapped_source(c, id)
+    if mapped_source == BAD {
+        if has_uncompleted_alias_in(c, te.mapped_source, 0) { return id }
+        with_extra_mut(mut c, extra_idx) { mut e => e.mapped_apparent = id }
+        return id
+    }
+    with_extra_mut(mut c, extra_idx) { mut e => e.mapped_apparent = id }
+    let src_id = identity_type(c, mapped_source)
+    let base_constraint: u64 = BAD
+    if type_at(c, src_id).form == .Mapped {
+        let inner = resolve_mapped_apparent(mut c, src_id, depth + 1)
+        if extra_of(c, src_id).mapped_apparent == BAD {
+            with_extra_mut(mut c, extra_idx) { mut e => e.mapped_apparent = BAD }
+            return id
+        }
+        if inner != src_id { base_constraint = inner }
+    } else if type_at(c, src_id).form == .Parameter {
+        if has_uncompleted_alias_in(c, src_id, 0) {
+            with_extra_mut(mut c, extra_idx) { mut e => e.mapped_apparent = BAD }
+            return id
+        }
+        let resolved = resolve_constraint(c, src_id)
+        if resolved != src_id { base_constraint = resolved }
+    }
+    if base_constraint != BAD && has_uncompleted_alias_in(c, base_constraint, 0) {
+        with_extra_mut(mut c, extra_idx) { mut e => e.mapped_apparent = BAD }
+        return id
+    }
+    if base_constraint == BAD || !is_all_array_or_tuple(c, base_constraint, 0) {
+        return id
+    }
+    let prev_overflow = c.instantiation_overflow
+    let prev_uncompleted = c.saw_uncompleted_alias
+    let prev_uncompleted_id = c.uncompleted_alias_id
+    c.instantiation_overflow = false
+    c.saw_uncompleted_alias = false
+    c.uncompleted_alias_id = BAD
+    let env: Map<u64,u64> = Map.new()
+    env.insert(mapped_source, base_constraint)
+    let apparent = try_instantiate_homomorphic_mapped(mut c, id, mapped_source, base_constraint, env, depth) ?? id
+    let overflowed = c.instantiation_overflow
+    let uncompleted = c.saw_uncompleted_alias
+    c.instantiation_overflow = prev_overflow
+    c.saw_uncompleted_alias = prev_uncompleted || uncompleted
+    if prev_uncompleted_id != BAD { c.uncompleted_alias_id = prev_uncompleted_id }
+    if uncompleted || overflowed {
+        with_extra_mut(mut c, extra_idx) { mut e => e.mapped_apparent = BAD }
+        return if overflowed || apparent == BAD { id } else { apparent }
+    }
+    if apparent == BAD || apparent == id {
+        return id
+    }
+    with_extra_mut(mut c, extra_idx) { mut e => e.mapped_apparent = apparent }
+    apparent
+}
+
+priv fn resolve_mapped_apparent_in(mut c: Checker, id: u64, depth: u64 = 0) -> bool {
+    if depth >= 4 || id <= OBJECT { return false }
+    let u = identity_type(c, id)
+    if u <= OBJECT { return false }
+    let form = type_at(c, u).form
+    if form == .Mapped {
+        let extra_idx = type_at(c, u).extra.to_u64()
+        if extra_idx != 0 && extra_at(c, extra_idx).mapped_apparent == BAD {
+            let apparent = resolve_mapped_apparent(mut c, u, 0)
+            return apparent != u && apparent != BAD
+        }
+        return false
+    }
+    let changed = false
+    if form is .Union | .Intersection | .Tuple {
+        let parts = type_at(c, u).parts.clone()
+        let limit = std.num.min(parts.len(), 16)
+        for i in 0..limit {
+            if resolve_mapped_apparent_in(mut c, parts[i], depth + 1) { changed = true }
+        }
+        return changed
+    }
+    if form == .Indexed && !type_at(c, u).parts.is_empty() {
+        return resolve_mapped_apparent_in(mut c, type_at(c, u).parts[0], depth + 1)
+    }
+    if form == .Array {
+        return resolve_mapped_apparent_in(mut c, type_at(c, u).base, depth + 1)
+    }
+    if form == .Parameter && type_at(c, u).base != BAD {
+        return resolve_mapped_apparent_in(mut c, type_at(c, u).base, depth + 1)
+    }
+    if form == .Conditional && type_at(c, u).parts.len() == 4 {
+        let p2 = type_at(c, u).parts[2]
+        let p3 = type_at(c, u).parts[3]
+        if resolve_mapped_apparent_in(mut c, p2, depth + 1) { changed = true }
+        if resolve_mapped_apparent_in(mut c, p3, depth + 1) { changed = true }
+        return changed
+    }
+    if form == .Function {
+        let ret = type_at(c, u).base
+        if ret != BAD && resolve_mapped_apparent_in(mut c, ret, depth + 1) { changed = true }
+        let params = type_at(c, u).parameters.clone()
+        let limit = std.num.min(params.len(), 16)
+        for i in 0..limit {
+            if resolve_mapped_apparent_in(mut c, params[i].ty, depth + 1) { changed = true }
+        }
+        return changed
+    }
+    if form == .Record {
+        let args = extra_of(c, u).arguments.clone()
+        let arg_limit = std.num.min(args.len(), 8)
+        for i in 0..arg_limit {
+            if resolve_mapped_apparent_in(mut c, args[i], depth + 1) { changed = true }
+        }
+        if depth < 2 && type_at(c, u).fields.len() <= 16 {
+            let fields = type_at(c, u).fields.clone()
+            for f in fields {
+                if resolve_mapped_apparent_in(mut c, f.ty, depth + 1) { changed = true }
+            }
+        }
+        return changed
+    }
+    false
+}
+
+priv fn map_utility_parts(mut c: Checker, ty: u64, optional: u8, readonly: u8) -> Vec<u64> {
+    let parts = type_at(c, ty).parts.clone()
+    let mapped: Vec<u64> = Vec.with_capacity(parts.len())
+    for part in parts {
+        mapped.push(apply_utility_modifiers(mut c, underlying(c, part), optional, readonly, ""))
+    }
+    move mapped
+}
+
+priv fn apply_utility_modifiers(mut c: Checker, ty: u64, optional: u8, readonly: u8, move display: str) -> u64 {
     if deferred(c, ty) {
-        let ms = extra_of(c, ty).mapped_source
+        let is_plain_utility = type_at(c, ty).form == .Mapped && type_at(c, ty).parts.is_empty()
+        let ms = if is_plain_utility { extra_of(c, ty).mapped_source } else { BAD }
         let root = if ms != BAD { ms } else { ty }
         let keys = key_set(mut c, root)
-        let out = add_type_extra(mut c, Type { form: .Mapped, name: move display,
-            base: keys, optional_mode: optional, readonly_mode: readonly }, TypeExtra { mapped_source: root })
-        return apply_name(mut c, out, name, [source])
+        let opt = if optional != 0 { optional } else if is_plain_utility { type_at(c, ty).optional_mode } else { 0 }
+        let ro = if readonly != 0 { readonly } else if is_plain_utility { type_at(c, ty).readonly_mode } else { 0 }
+        return add_type_extra(mut c, Type { form: .Mapped, name: move display,
+            base: keys, optional_mode: opt, readonly_mode: ro }, TypeExtra { mapped_source: root })
     }
     if ty == NEVER { return NEVER }
     // keyof unknown is never. A homomorphic utility has no properties
     // in that case but still accepts non-nullish values.
-    if ty == UNKNOWN { return add_type(mut c,Type { form: .Record, name: move display }) }
+    if ty == UNKNOWN { return add_type(mut c, Type { form: .Record, name: move display }) }
     // A mapped type over a primitive or `object` is that type.
     if ty > ANY && type_at(c, ty).form is .Intrinsic | .Literal | .Template | .Enum { return ty }
+    let form = type_at(c, ty).form
+    if form == .Union {
+        return union_of(mut c, map_utility_parts(mut c, ty, optional, readonly))
+    }
+    if form == .Array {
+        let ro = modified_readonly(type_flag(type_at(c, ty), TF_READONLY_COLLECTION), readonly)
+        let elem = apply_mapped_template_modifiers(mut c, type_at(c, ty).base, optional, true)
+        return array_of_readonly(mut c, elem, ro)
+    }
+    if form == .Tuple {
+        let src_t = type_at(c, ty).to_owned()
+        let ro = modified_readonly(type_flag(src_t, TF_READONLY_COLLECTION), readonly)
+        let result = Type { form: .Tuple, rest: src_t.rest, flags: type_flag_or(ro, TF_READONLY_COLLECTION) }
+        let slots = extra_of(c, ty).tuple_slots.clone()
+        pad_tuple_slots(mut slots, src_t.parts.len())
+        for i in 0..src_t.parts.len() {
+            let elem = src_t.parts[i]
+            if slots[i].rest {
+                let elem_id = identity_type(c, elem)
+                if type_at(c, elem_id).form == .Array {
+                    let mapped_elem = apply_mapped_template_modifiers(mut c, type_at(c, elem_id).base, optional, true)
+                    result.parts.push(array_of(mut c, mapped_elem))
+                } else {
+                    result.parts.push(apply_utility_modifiers(mut c, underlying(c, elem), optional, readonly, ""))
+                }
+            } else {
+                elem = apply_tuple_slot_optional(mut c, mut slots[i], elem, optional)
+                result.parts.push(elem)
+            }
+        }
+        return add_tuple_type(mut c, move result, move slots)
+    }
+    if form == .Intersection && is_array_or_tuple_intersection(c, ty) {
+        return intersection_of(mut c, map_utility_parts(mut c, ty, optional, readonly))
+    }
     materialize_shells_in(mut c, ty)
-    let result = if type_at(c, ty).form == .Intersection {
+    let result = if form == .Intersection {
         Type { form: .Record, name: move display, fields: record_fields(c, ty) }
     } else {
         let copy = clone_type(mut c, ty)
@@ -1084,6 +1526,36 @@ priv fn utility_type(mut c: Checker, name: str, source: u64) -> u64 {
     }
     let out = add_type(mut c, move result)
     copy_field_displays(mut c, ty, out)
+    out
+}
+
+priv fn utility_type(mut c: Checker, name: str, source: u64) -> u64 {
+    if c.libraries_ready { load_all_members(mut c, source) }
+    let ty = underlying(c, source)
+    if !deferred(c, ty) && type_at(c, ty).form == .Union {
+        let parts = type_at(c, ty).parts.clone()
+        let mapped: Vec<u64> = Vec.with_capacity(parts.len())
+        for part in parts { mapped.push(utility_type(mut c, name, part)) }
+        return union_of(mut c, mapped)
+    }
+    let is_plain_utility = type_at(c, ty).form == .Mapped && type_at(c, ty).parts.is_empty()
+    let optional: u8 = if name == "Partial" { 1 } else if name == "Required" { 2 }
+        else if is_plain_utility { type_at(c, ty).optional_mode } else { 0 }
+    let readonly: u8 = if name == "Readonly" { 1 }
+        else if is_plain_utility { type_at(c, ty).readonly_mode } else { 0 }
+    let display = "$name<${type_name(c, source)}>"
+    if pending_var_query(c, source) is .Some(placeholder) {
+        let keys = key_set(mut c, placeholder)
+        let out = add_type_extra(mut c, Type { form: .Mapped, name: move display,
+            base: keys, optional_mode: optional, readonly_mode: readonly }, TypeExtra { mapped_source: placeholder })
+        c.deferred_var_types.push(out)
+        return out
+    }
+    let out = apply_utility_modifiers(mut c, ty, optional, readonly, move display)
+    if out == ty || out == NEVER || out == BAD ||
+        type_at(c, out).form is .Array | .Union | .Intersection | .Intrinsic | .Literal | .Template | .Enum {
+        return out
+    }
     apply_name(mut c, out, name, [source])
 }
 
