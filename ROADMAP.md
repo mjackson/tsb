@@ -167,9 +167,10 @@ and can be executed in parallel; run Item 0.4 afterward before starting Phase 1.
     [src/syntax/query.blood](src/syntax/query.blood) and
     [src/syntax/ast.blood](src/syntax/ast.blood).
   - Route direct reads/mutations of `Type.parts`, `Type.fields`, and
-    `Type.parameters` through `@inline(always)` arena view helpers so swapping
-    embedded `Vec`s for `(offset: u32, len: u32)` slice handles in Phase 1.2 is
-    confined to the arena module.
+    `Type.parameters` through `@inline(always)` arena view helpers
+    (`type_parts`, `type_fields`, `type_params`) matching the borrowed slice
+    shapes exposed publicly in Phase 1.2, confining the `(offset: u32, len: u32)`
+    pool swap to the arena module.
 - **Done when:** Zero benchmark regressions (`make verify-bench`) and
   `make test && make bandage && make verify` pass.
 
@@ -233,26 +234,43 @@ simpler.
 - **Scope:**
   - Replace recursive `Node { children: Vec<Node> }` in
     [src/syntax/ast.blood](src/syntax/ast.blood) with per-file contiguous pools:
-    `nodes: Vec<NodeData>` + `children: Vec<NodeId>` (`NodeId = u32`, `u32` byte
-    spans, ~16–20 bytes/node, two allocations per file instead of thousands).
-  - Update typed AST accessors/visitors in
-    [src/syntax/query.blood](src/syntax/query.blood) and `print_ast` in
-    [src/emit/codegen.blood](src/emit/codegen.blood) so callers keep ergonomic
-    traversal APIs.
-  - Narrow `TypeId` from `u64` to `u32` and replace the three per-`Type` heap
-    vectors (`parts`, `fields`, `parameters`) in `TypeArena` with pooled slice
-    handles `(offset: u32, len: u32)`, strengthening structural hash-consing for
-    generic instantiations and unions.
+    `nodes: Vec<NodeData>` + `children: Vec<NodeId>` (`NodeId`: `@derive(Copy, Eq)`
+    `u32` handle with `NODE_NONE`, `u32` byte spans, ~16–20 bytes/node, two
+    allocations per file instead of thousands).
+  - **Public `NodeId` API:** Expose zero-copy borrowed accessors on `Parsed`
+    (`node_data`, `node_children -> [NodeId]`, `node_text`), update all
+    accessors/visitors in [src/syntax/query.blood](src/syntax/query.blood) to
+    take `(tree, id)` and return `NodeId` / `[NodeId]` (never cloned subtrees),
+    and update `print_ast` in [src/emit/codegen.blood](src/emit/codegen.blood)
+    to take `(source, tree, root_id, options)` alongside a minimal `AstBuilder`
+    (`push_node`) for constructed/mutated ASTs.
+  - Index `SemanticFile.expression_types` directly by `NodeId` (dense
+    `Vec<TypeId>` for O(1), unambiguous `semantic_type_of_node`), keeping
+    `semantic_type_at(start, end)` as a span-lookup wrapper.
+  - Narrow `TypeId` from `u64` to `u32` (preserving reserved intrinsic slots
+    `TYPE_BAD = 0` .. `TYPE_OBJECT = 12`) and replace `Type`'s embedded
+    `parts`/`fields`/`parameters` vectors with pooled `(offset: u32, len: u32)`
+    handles, strengthening structural hash-consing for generics and unions.
+  - **Public `TypeId` API (no leaked pool offsets or `Type.clone()`):** Expose
+    zero-copy borrowed accessors on `SemanticProgram` and `Session` —
+    `semantic_type_form`, `semantic_type_parts -> [TypeId]`,
+    `semantic_type_fields -> [Field]`, `semantic_type_params -> [Field]`, and
+    `semantic_type_return -> TypeId` — alongside `TypeId`-based relation,
+    widening, and member queries.
   - Delete `clear_program_parallel`, `clear_states_parallel`,
     `clear_checker_parallel`, and `DeferredCheckDrop` (`defer_drop`) workarounds
     now that dropping arenas is O(1).
 - **Starting points:** [src/syntax/ast.blood](src/syntax/ast.blood),
   [src/syntax/query.blood](src/syntax/query.blood),
+  [src/semantic.blood](src/semantic.blood),
   [src/checker/model.blood](src/checker/model.blood),
   [src/driver.blood](src/driver.blood).
 - **Done when:** `large-2048` peak RSS drops to or below `tsrs` (~45 MB),
   generic-heavy peak RSS drops substantially, parallel teardown workarounds are
-  deleted, and `make verify && make realworld-ci` pass with zero regressions.
+  deleted, [docs/09_api_stability.md](docs/09_api_stability.md),
+  `src/api_tests.blood`, and a `.changes/minor.*.md` `BREAKING CHANGE:`
+  migration note are updated in the same PR, and `make verify && make realworld-ci`
+  pass with zero regressions.
 
 ### 1.3 Demand-driven symbol resolution (`get_type_of_symbol`)
 - [ ] **Goal:** Replace the 5 eager global passes (`Declare` → `Prepare` →
@@ -298,6 +316,13 @@ simpler.
     sharded locks to mutate `SharedTypeArena` from body workers — locking on
     interning/subtype hot paths kills scaling and risks non-deterministic
     `TypeId` ordering across worker counts.
+  - **Guardrail (semantic query retention):** Diagnostics/emit mode
+    (`check_program` / `session_check`) resets each worker's `BodyArena` after
+    every file, while semantic query mode (`check_program_semantic` /
+    `session_check_semantic`) must retain per-file `BodyArena` slices (or intern
+    observed expression types into the retained semantic arena) so
+    `semantic_type_of_node` and `semantic_type_*` queries never see dangling
+    `TypeId`s.
   - Delete `FrozenChecker`, `arena_overlay*` / `values_overlay*` /
     `decls_overlay*`, and `find_parallel_files` settled-export heuristics.
 - **Starting points:** [src/program.blood](src/program.blood),
