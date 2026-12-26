@@ -1,0 +1,255 @@
+namespace tsb
+
+priv fn format_decorate_array(decs: Vec<str>) -> str {
+    "[\n    ${std.text.join(decs, ",\n    ")}\n]"
+}
+
+priv fn has_class_or_ctor_param_decorators(source: str, cls: Node) -> bool {
+    for part in cls.children {
+        if part.kind == .Decorator { return true }
+        if part.kind == .Constructor && has_child(part, .Block) {
+            for p in part.children {
+                if p.kind == .Parameter && !this_parameter(source, p) && has_child(p, .Decorator) { return true }
+            }
+        }
+    }
+    false
+}
+
+priv fn find_class_keyword_start(source: str, cls: Node) -> u64 {
+    let pos = cls.start
+    for child in cls.children {
+        if child.kind is .Decorator | .ExportKeyword | .DefaultKeyword | .AbstractKeyword | .DeclareKeyword {
+            if child.span.end > pos { pos = child.span.end }
+        } else {
+            break
+        }
+    }
+    let s = Scanner { pos }
+    while s.pos < cls.span.end {
+        let tok = scan(mut s, source)
+        if tok.value == "class" { return tok.span.start }
+        if tok.kind == .EndOfFile { break }
+    }
+    cls.start
+}
+
+priv fn class_has_static_block_or_static_property(cls: Node) -> bool {
+    for part in cls.children {
+        if part.kind == .ClassStaticBlockDeclaration { return true }
+        if part.kind == .PropertyDeclaration && has_child(part, .StaticKeyword) && !type_only_statement(part, true) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn strip_cjs_default_publish(publish: str) -> (str, bool) {
+    let needle = "exports.default = "
+    match try publish.find(needle) {
+        .Ok(pos) => {
+            let before = publish[0..pos]
+            let after = publish[(pos + needle.len())..publish.len()]
+            ("$before$after", true)
+        },
+        .Err(_) => (publish.clone(), false),
+    }
+}
+
+priv fn accessor_static_key(source: str, part: Node) -> Option<str> {
+    let nidx = name_index(part)
+    if nidx >= part.children.len() { return .None }
+    key_name(source, part.children[nidx])
+}
+
+// Legacy decorators apply to a static-named accessor pair only once, on the
+// first accessor (getter or setter) that carries decorators. Dynamic computed
+// names are never paired and each decorated accessor emits its own call.
+priv fn first_decorated_accessor_start(source: str, cls: Node, part: Node) -> Option<u64> {
+    if !has_child(part, .Block) { return .None }
+    let target_key = match accessor_static_key(source, part) {
+        .Some(k) => k,
+        .None => return if has_child(part, .Decorator) { .Some(part.start) } else { .None },
+    }
+    let is_static = has_child(part, .StaticKeyword)
+    for other in cls.children {
+        if !(other.kind is .GetAccessor | .SetAccessor) || !has_child(other, .Block) { continue }
+        if has_child(other, .StaticKeyword) != is_static { continue }
+        if accessor_static_key(source, other) is .Some(same) && same == target_key && has_child(other, .Decorator) {
+            return .Some(other.start)
+        }
+    }
+    .None
+}
+
+priv fn next_class_alias(mut plan: Transform, source: str, base: str) -> str {
+    let i: u64 = 1
+    loop {
+        let name = "${base}_$i"
+        if !names_word(source, name) && !plan.generated_names.contains(name) {
+            plan.generated_names.insert(name.clone())
+            return move name
+        }
+        i += 1
+    }
+}
+
+priv struct LegacyAliasIndex {
+    class_symbols: Map<(u64, u64), Vec<u64>> = Map.new()
+    value_refs: Map<u64, Vec<(u64, u64)>> = Map.new()
+}
+
+priv fn build_legacy_alias_index(b: Bindings) -> LegacyAliasIndex {
+    let idx = LegacyAliasIndex {}
+    let wanted: Set<u64> = Set.new()
+    for sid in 1..b.symbols.len() {
+        let sym = b.symbols[sid]
+        for d in declarations(b, sym) {
+            if d.kind != .ClassDeclaration { continue }
+            let key = (d.span.start.to_u64(), d.span.end.to_u64())
+            let ids = idx.class_symbols.lookup(key) ?? []
+            if !ids.contains(sid) { ids.push(sid) }
+            wanted.insert(sid)
+            if sym.exported != 0 {
+                let exp_id = sym.exported.to_u64()
+                if !ids.contains(exp_id) { ids.push(exp_id) }
+                wanted.insert(exp_id)
+            }
+            idx.class_symbols.insert(key, move ids)
+        }
+    }
+    if wanted.is_empty() { return move idx }
+    for r in b.references {
+        if r.symbol == 0 || r.meaning.to_u64() != VALUES { continue }
+        let sym_id = r.symbol.to_u64()
+        if !wanted.contains(sym_id) { continue }
+        let list = idx.value_refs.lookup(sym_id) ?? []
+        list.push((r.span.start.to_u64(), r.span.end.to_u64()))
+        idx.value_refs.insert(sym_id, move list)
+    }
+    move idx
+}
+
+priv fn span_in_ranges(start: u64, end: u64, ranges: Vec<(u64, u64)>) -> bool {
+    for (rs, re) in ranges {
+        if start >= rs && end <= re { return true }
+    }
+    false
+}
+
+priv fn internal_class_self_refs(idx: LegacyAliasIndex, cls: Node) -> Vec<(u64, u64)> {
+    let ids = idx.class_symbols.lookup((cls.span.start, cls.span.end)) ?? { return [] }
+    let member_spans: Vec<(u64, u64)> = []
+    let excluded_spans: Vec<(u64, u64)> = []
+    for part in cls.children {
+        if part.kind is .Constructor | .MethodDeclaration | .PropertyDeclaration |
+            .GetAccessor | .SetAccessor | .ClassStaticBlockDeclaration {
+            member_spans.push((part.start, part.span.end))
+        }
+        // Constructor parameter decorators evaluate outside the class body,
+        // so references to the class inside them are not substituted with the alias.
+        if part.kind == .Constructor {
+            for p in part.children {
+                if p.kind != .Parameter { continue }
+                for d in p.children {
+                    if d.kind == .Decorator { excluded_spans.push((d.start, d.span.end)) }
+                }
+            }
+        }
+    }
+    if member_spans.is_empty() { return [] }
+    let refs: Vec<(u64, u64)> = []
+    for sid in ids {
+        let list = idx.value_refs.lookup(sid) ?? { continue }
+        for (start, end) in list {
+            if span_in_ranges(start, end, member_spans) && !span_in_ranges(start, end, excluded_spans) {
+                refs.push((start, end))
+            }
+        }
+    }
+    move refs
+}
+
+priv fn collect_legacy_class_aliases(
+    mut plan: Transform,
+    source: str,
+    n: Node,
+    idx: LegacyAliasIndex,
+    mut scope_vars: Vec<str>,
+    is_file_scope: bool,
+) {
+    if type_only_statement(n, true) { return }
+    match n.kind {
+        .FunctionDeclaration | .FunctionExpression | .ArrowFunction | .ClassStaticBlockDeclaration => {
+            let body_idx = n.children.len()
+            if body_idx > 0 && n.children[body_idx - 1].kind == .Block {
+                for i in 0..(body_idx - 1) {
+                    collect_legacy_class_aliases(mut plan, source, n.children[i], idx, mut scope_vars, is_file_scope)
+                }
+                let body = n.children[body_idx - 1]
+                let inner: Vec<str> = []
+                for child in body.children {
+                    collect_legacy_class_aliases(mut plan, source, child, idx, mut inner, false)
+                }
+                hoist_vars_into_block(mut plan, source, body, inner)
+                return
+            }
+        },
+        .ModuleBlock => {
+            let inner: Vec<str> = []
+            for child in n.children {
+                collect_legacy_class_aliases(mut plan, source, child, idx, mut inner, false)
+            }
+            hoist_vars_into_block(mut plan, source, n, inner)
+            return
+        },
+        .ClassDeclaration if has_class_or_ctor_param_decorators(source, n) => {
+            let cls_idx = name_index(n)
+            if cls_idx < n.children.len() && n.children[cls_idx].kind == .Identifier {
+                let refs = internal_class_self_refs(idx, n)
+                if !refs.is_empty() {
+                    let cls_name = spelling(source, n.children[cls_idx])
+                    let alias = next_class_alias(mut plan, source, cls_name)
+                    plan.class_aliases.insert(n.start, alias.clone())
+                    if is_file_scope {
+                        plan.hoisted_vars.push(alias.clone())
+                    } else {
+                        scope_vars.push(alias.clone())
+                    }
+                    for (r_start, r_end) in refs {
+                        plan.replacements.insert((r_start, r_end), alias.clone())
+                        plan.alias_refs.push((r_start, r_end, alias.clone()))
+                    }
+                }
+            }
+        },
+        _ => {},
+    }
+    for child in n.children {
+        collect_legacy_class_aliases(mut plan, source, child, idx, mut scope_vars, is_file_scope)
+    }
+}
+
+priv fn prepare_legacy_class_aliases(mut plan: Transform, source: str, root: Node, b: Bindings) {
+    let idx = build_legacy_alias_index(b)
+    if idx.class_symbols.is_empty() { return }
+    let dummy: Vec<str> = []
+    collect_legacy_class_aliases(mut plan, source, root, idx, mut dummy, true)
+}
+
+priv fn apply_class_alias_references(mut plan: Transform, source: str) {
+    if plan.alias_refs.is_empty() { return }
+    let edits: Vec<Edit> = []
+    for (start, end, alias) in plan.alias_refs {
+        if erased_at(plan.edits, start) { continue }
+        let replacement = if plan.shorthand.contains(start) {
+            "${source[start..end]}: $alias"
+        } else {
+            alias.clone()
+        }
+        edits.push(Edit { start, end, replacement })
+    }
+    if edits.is_empty() { return }
+    for edit in move edits { plan.edits.push(move edit) }
+    plan.edits.sort_by_key { edit => edit_order(edit) }
+}
