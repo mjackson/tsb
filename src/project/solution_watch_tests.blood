@@ -1,0 +1,372 @@
+namespace tsb
+
+priv fn run_solution_tick_captured(mut sw: SolutionWatchState) -> (u8, str, str)
+    needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    provide { std.sys.Stdio.Capture } {
+        let code = solution_watch_tick(mut sw)?
+        let out = std.sys.Stdio.Capture.stdout_text() ?? ""
+        let err = std.sys.Stdio.Capture.stderr_text() ?? ""
+        (code, move out, move err)
+    }
+}
+
+priv fn setup_three_package_solution() needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_stub_es5_lib("/libs")?
+    std.sys.Fs.make_dir_all("/repo/base/src")?
+    std.sys.Fs.make_dir_all("/repo/mid/src")?
+    std.sys.Fs.make_dir_all("/repo/app/src")?
+    let lib_opts = r#"{"composite":true,"lib":["es5"],"strict":true,"rootDir":"src","outDir":"dist","noEmitOnError":true}"#
+    let app_opts = r#"{"incremental":true,"lib":["es5"],"strict":true,"rootDir":"src","outDir":"dist","noEmitOnError":true}"#
+    std.sys.write_text("/repo/tsconfig.json", r#"{
+        "files": [],
+        "references": [{ "path": "base" }, { "path": "mid" }, { "path": "app" }]
+    }"#)?
+    std.sys.write_text("/repo/base/tsconfig.json", "{\"compilerOptions\":$lib_opts,\"include\":[\"src/**/*.ts\"]}")?
+    std.sys.write_text("/repo/mid/tsconfig.json", "{\"compilerOptions\":$lib_opts,\"include\":[\"src/**/*.ts\"],\"references\":[{\"path\":\"../base\"}]}")?
+    std.sys.write_text("/repo/app/tsconfig.json", "{\"compilerOptions\":$app_opts,\"include\":[\"src/**/*.ts\"],\"references\":[{\"path\":\"../mid\"}]}")?
+    std.sys.write_text("/repo/base/src/base.ts", "export function scale(n: number): number { return n * 2; }\n")?
+    std.sys.write_text("/repo/mid/src/mid.ts", "import { scale } from '../../base/src/base.js';\nexport function compute(n: number) { return scale(n); }\n")?
+    std.sys.write_text("/repo/app/src/app.ts", "import { compute } from '../../mid/dist/mid.js';\nexport function run(x: number): number { return compute(x) + 1; }\n")?
+}
+
+test "SolutionWatchState shares stdlib, skips unchanged consumers, uses selective leaf edits, and propagates SharedDtsEntry transitively" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.Tasks.Deterministic } {
+        setup_three_package_solution()?
+        let sw = new_solution_watch_state_with_env(["/repo"], true, "/libs", "test-exe", true)
+
+        // Initial cold tick builds all three packages in topological order and populates shared_libs once.
+        let (code1, out1, err1) = run_solution_tick_captured(mut sw)?
+        assert code1 == 0 && err1.is_empty()
+        assert out1 == "/repo/base/tsconfig.json\n/repo/mid/tsconfig.json\n/repo/app/tsconfig.json\n"
+        assert sw.shared_libs.contains("/libs/lib.es5.d.ts")
+        assert sw.sessions.len() == 3
+        let lib_stamp = (sw.shared_libs.get_view("/libs/lib.es5.d.ts") ?? SharedLibEntry { path: "", text: "", deps: [] }).stamp
+
+        // Leaf body-only edit in app rebuilds only app and takes the selective Session fast path.
+        std.sys.write_text("/repo/app/src/app.ts", "import { compute } from '../../mid/dist/mid.js';\nexport function run(x: number): number { return compute(x) + 2; }\n")?
+        let (code2, out2, err2) = run_solution_tick_captured(mut sw)?
+        assert code2 == 0 && err2.is_empty()
+        assert out2 == "/repo/app/tsconfig.json\n"
+        assert std.sys.Fs.read_text("/repo/app/dist/app.js")?.contains("+ 2")
+        let app_canon = canonical_config_path("/repo/app/tsconfig.json")
+        if sw.sessions.get_view(app_canon) is .Some(app_ws) {
+            assert check_session_used_selective(app_ws.session)
+        } else {
+            assert false
+        }
+
+        // Upstream body-only edit in base leaves base.d.ts identical and skips mid and app completely.
+        let mid_info_stamp = watch_stamp("/repo/mid/dist/tsconfig.tsbbuildinfo")
+        let app_info_stamp = watch_stamp("/repo/app/dist/tsconfig.tsbbuildinfo")
+        std.sys.write_text("/repo/base/src/base.ts", "export function scale(n: number): number { return n * 3; }\n")?
+        let (code3, out3, err3) = run_solution_tick_captured(mut sw)?
+        assert code3 == 0 && err3.is_empty()
+        assert out3 == "/repo/base/tsconfig.json\n"
+        assert std.sys.Fs.read_text("/repo/base/dist/base.js")?.contains("* 3")
+        assert watch_stamp("/repo/mid/dist/tsconfig.tsbbuildinfo") == mid_info_stamp
+        assert watch_stamp("/repo/app/dist/tsconfig.tsbbuildinfo") == app_info_stamp
+
+        // Transitive exported-API edit in base (number -> string return) propagates through mid's
+        // inferred .d.ts into app via in-memory SharedDtsEntry and reports TS2322 in app.ts.
+        std.sys.write_text("/repo/base/src/base.ts", "export function scale(n: number): string { return \"\" + n; }\n")?
+        let (code4, out4, err4) = run_solution_tick_captured(mut sw)?
+        assert code4 == 2
+        assert out4 == "/repo/base/tsconfig.json\n/repo/mid/tsconfig.json\n/repo/app/tsconfig.json\n"
+        assert err4.contains("app.ts") && err4.contains("TS2322")
+
+        // Fixing base's return type propagates cleanly back through mid to app.
+        std.sys.write_text("/repo/base/src/base.ts", "export function scale(n: number): number { return n * 4; }\n")?
+        let (code5, out5, err5) = run_solution_tick_captured(mut sw)?
+        assert code5 == 0 && err5.is_empty()
+        assert out5 == "/repo/base/tsconfig.json\n/repo/mid/tsconfig.json\n/repo/app/tsconfig.json\n"
+        assert sw.shared_libs.contains("/libs/lib.es5.d.ts")
+        let lib_stamp_after = (sw.shared_libs.get_view("/libs/lib.es5.d.ts") ?? SharedLibEntry { path: "", text: "", deps: [] }).stamp
+        assert lib_stamp_after == lib_stamp
+    }
+}
+
+test "SolutionWatchState handles upstream failures, recovery, cycles, session pruning, and config reloads" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.Tasks.Deterministic } {
+        setup_three_package_solution()?
+        let sw = new_solution_watch_state_with_env(["/repo"], true, "/libs", "test-exe", true)
+
+        let (code1, _, err1) = run_solution_tick_captured(mut sw)?
+        assert code1 == 0 && err1.is_empty()
+
+        // Breaking base's body under noEmitOnError skips mid and app while retaining sessions and shared_libs.
+        std.sys.write_text("/repo/base/src/base.ts", "export function scale(n: number): number { return \"bad\"; }\n")?
+        let (code2, out2, err2) = run_solution_tick_captured(mut sw)?
+        assert code2 == 2 && err2.contains("TS2322")
+        assert out2 == "/repo/base/tsconfig.json\n"
+        assert sw.sessions.len() == 3
+        assert sw.shared_libs.contains("/libs/lib.es5.d.ts")
+        let app_canon = canonical_config_path("/repo/app/tsconfig.json")
+        assert sw.last_ok.lookup(app_canon) == .Some(false)
+
+        // Fixing base recovers and re-verifies mid and app rather than falsely skipping them.
+        std.sys.write_text("/repo/base/src/base.ts", "export function scale(n: number): number { return n * 5; }\n")?
+        let (code3, out3, err3) = run_solution_tick_captured(mut sw)?
+        assert code3 == 0 && err3.is_empty()
+        assert out3 == "/repo/base/tsconfig.json\n/repo/mid/tsconfig.json\n/repo/app/tsconfig.json\n"
+        assert sw.last_ok.lookup(app_canon) == .Some(true)
+
+        // Introducing a circular project reference reports exit 1, retains shared_libs, and keeps
+        // watching base/tsconfig.json so fixing the cycle wakes immediately.
+        let base_opts = r#"{"composite":true,"lib":["es5"],"strict":true,"rootDir":"src","outDir":"dist","noEmitOnError":true}"#
+        std.sys.write_text("/repo/base/tsconfig.json", "{\"compilerOptions\":$base_opts,\"include\":[\"src/**/*.ts\"],\"references\":[{\"path\":\"../app\"}]}")?
+        let (code4, _, err4) = run_solution_tick_captured(mut sw)?
+        assert code4 == 1 && err4.contains("Circular project reference")
+        assert sw.shared_libs.contains("/libs/lib.es5.d.ts")
+        assert solution_watched_paths(sw).contains("/repo/base/tsconfig.json")
+
+        // Fixing the cycle recovers cleanly while retaining shared_libs.
+        std.sys.write_text("/repo/base/tsconfig.json", "{\"compilerOptions\":$base_opts,\"include\":[\"src/**/*.ts\"]}")?
+        let (code5, _, err5) = run_solution_tick_captured(mut sw)?
+        assert code5 == 0 && err5.is_empty()
+        assert sw.shared_libs.contains("/libs/lib.es5.d.ts")
+
+        // Removing app from root references prunes app's WatchSession and known_configs, skipping unchanged base/mid.
+        std.sys.write_text("/repo/tsconfig.json", r#"{
+            "files": [],
+            "references": [{ "path": "base" }, { "path": "mid" }]
+        }"#)?
+        let (code6, out6, err6) = run_solution_tick_captured(mut sw)?
+        assert code6 == 0 && err6.is_empty() && out6.is_empty()
+        assert sw.sessions.len() == 2
+        assert !sw.sessions.contains(app_canon)
+        assert !solution_watched_paths(sw).contains("/repo/app/tsconfig.json")
+
+        // Re-adding app builds only app and reuses shared_libs while skipping base and mid.
+        std.sys.write_text("/repo/tsconfig.json", r#"{
+            "files": [],
+            "references": [{ "path": "base" }, { "path": "mid" }, { "path": "app" }]
+        }"#)?
+        let (code7, out7, err7) = run_solution_tick_captured(mut sw)?
+        assert code7 == 0 && err7.is_empty()
+        assert out7 == "/repo/app/tsconfig.json\n"
+        assert sw.sessions.len() == 3
+
+        // Reloading mid/tsconfig.json (enabling noUnusedLocals) reloads only mid, skips base,
+        // skips app due to mid's failure, and keeps shared_libs + base/app sessions intact.
+        std.sys.write_text("/repo/mid/src/mid.ts", "import { scale } from '../../base/src/base.js';\nexport function compute(n: number) { const unused = 1; return scale(n); }\n")?
+        let (code8, out8, err8) = run_solution_tick_captured(mut sw)?
+        assert code8 == 0 && err8.is_empty()
+        assert out8 == "/repo/mid/tsconfig.json\n"
+
+        let mid_strict_opts = r#"{"composite":true,"lib":["es5"],"strict":true,"noUnusedLocals":true,"rootDir":"src","outDir":"dist","noEmitOnError":true}"#
+        std.sys.write_text("/repo/mid/tsconfig.json", "{\"compilerOptions\":$mid_strict_opts,\"include\":[\"src/**/*.ts\"],\"references\":[{\"path\":\"../base\"}]}")?
+        let (code9, out9, err9) = run_solution_tick_captured(mut sw)?
+        assert code9 == 2 && err9.contains("TS6133")
+        assert out9 == "/repo/mid/tsconfig.json\n"
+        assert sw.shared_libs.contains("/libs/lib.es5.d.ts")
+        let base_canon = canonical_config_path("/repo/base/tsconfig.json")
+        if sw.sessions.get_view(base_canon) is .Some(bws) { assert bws.active } else { assert false }
+
+        // Restoring mid/tsconfig.json recovers mid and re-verifies app without rebuilding base.
+        std.sys.write_text("/repo/mid/tsconfig.json", "{\"compilerOptions\":$base_opts,\"include\":[\"src/**/*.ts\"],\"references\":[{\"path\":\"../base\"}]}")?
+        let (code10, out10, err10) = run_solution_tick_captured(mut sw)?
+        assert code10 == 0 && err10.is_empty()
+        assert out10 == "/repo/mid/tsconfig.json\n/repo/app/tsconfig.json\n"
+        assert sw.shared_libs.contains("/libs/lib.es5.d.ts")
+    }
+}
+
+test "WatchSession consumes in-memory SharedDtsEntry on both hard reset and warm ticks" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.Tasks.Deterministic } {
+        write_stub_es5_lib("/libs")?
+        std.sys.Fs.make_dir_all("/repo/base/src")?
+        std.sys.Fs.make_dir_all("/repo/app/src")?
+        let opts = r#"{"composite":true,"lib":["es5"],"strict":true,"rootDir":"src","outDir":"dist","noEmitOnError":true}"#
+        std.sys.write_text("/repo/base/tsconfig.json", "{\"compilerOptions\":$opts,\"include\":[\"src/**/*.ts\"]}")?
+        std.sys.write_text("/repo/app/tsconfig.json", "{\"compilerOptions\":$opts,\"include\":[\"src/**/*.ts\"],\"references\":[{\"path\":\"../base\"}]}")?
+        std.sys.write_text("/repo/base/src/lib.ts", "export function read(n: number): number { return n; }\n")?
+        std.sys.write_text("/repo/app/src/app.ts", "import { read } from '../../base/dist/lib.js';\nexport const v: number = read(1);\n")?
+
+        let libs: Map<str,SharedLibEntry> = Map.new()
+        let lib_dir = ""
+        let base_ws = new_watch_session_with_env(["-p", "/repo/base/tsconfig.json", "--incremental"], "/libs", "test-exe", true)
+        let app_ws = new_watch_session_with_env(["-p", "/repo/app/tsconfig.json", "--incremental"], "/libs", "test-exe", true)
+
+        // Upstream tick emits SharedDtsEntry for /repo/base/dist/lib.d.ts.
+        let base_res = provide { std.sys.Stdio.Capture } {
+            watch_session_tick_with_libs(mut base_ws, mut libs, mut lib_dir, Map.new(), Map.new(), true)?
+        }
+        assert base_res.status == 0
+        assert base_res.emitted_dts.len() == 1
+        assert base_res.emitted_dts[0].0 == "/repo/base/dist/lib.d.ts"
+
+        let shared_dts: Map<str,SharedDtsEntry> = Map.new()
+        for pair in move base_res.emitted_dts { shared_dts.insert(pair.0, pair.1) }
+
+        // Downstream initial hard reset consumes SharedDtsEntry cleanly.
+        let app_res1 = provide { std.sys.Stdio.Capture } {
+            watch_session_tick_with_libs(mut app_ws, mut libs, mut lib_dir, Map.new(), shared_dts, false)?
+        }
+        assert app_res1.status == 0
+        assert app_ws.active
+
+        // Supplying an updated in-memory SharedDtsEntry (even without changing disk bytes) is
+        // consumed directly on a warm tick and surfaces TS2345 immediately.
+        let .Some(mutated_entry) = parse_shared_dts("export declare function read(n: string): string;\n", fingerprint("export declare function read(n: string): string;\n")) else {
+            assert false
+            return
+        }
+        let updated_dts: Map<str,SharedDtsEntry> = Map.new()
+        updated_dts.insert("/repo/base/dist/lib.d.ts", move mutated_entry)
+        let (app_code2, app_err2) = provide { std.sys.Stdio.Capture } {
+            let r = watch_session_tick_with_libs(mut app_ws, mut libs, mut lib_dir, Map.new(), updated_dts, false)?
+            (r.status, std.sys.Stdio.Capture.stderr_text() ?? "")
+        }
+        assert app_code2 == 2 && app_err2.contains("TS2345")
+    }
+}
+
+test "SolutionWatchState does not spuriously wake solution_changed for symlinked or mixed root path spellings" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.Tasks.Deterministic } {
+        write_stub_es5_lib("/libs")?
+        std.sys.Fs.make_dir_all("/repo/base/src")?
+        std.sys.Fs.make_dir_all("/repo/app/src")?
+        std.sys.Fs.symlink("/repo/base", "/repo/base-link")?
+        let lib_opts = r#"{"composite":true,"lib":["es5"],"strict":true,"rootDir":"src","outDir":"dist","noEmitOnError":true}"#
+        let app_opts = r#"{"incremental":true,"lib":["es5"],"strict":true,"rootDir":"src","outDir":"dist","noEmitOnError":true}"#
+        std.sys.write_text("/repo/base/tsconfig.json", "{\"compilerOptions\":$lib_opts,\"include\":[\"src/**/*.ts\"]}")?
+        std.sys.write_text("/repo/app/tsconfig.json", "{\"compilerOptions\":$app_opts,\"include\":[\"src/**/*.ts\"],\"references\":[{\"path\":\"../base\"}]}")?
+        std.sys.write_text("/repo/base/src/base.ts", "export const val: number = 1;\n")?
+        std.sys.write_text("/repo/app/src/app.ts", "import { val } from '../../base/dist/base.js';\nexport const out: number = val;\n")?
+
+        // Mix symlinked "/repo/base-link" root with "/repo/app" referencing "../base" so
+        // precomputed_redirects uses "/repo/base-link/dist/base.d.ts" while reference_redirects
+        // without precomputed redirects resolves to "/repo/base/dist/base.d.ts".
+        let sw = new_solution_watch_state_with_env(["/repo/base-link", "/repo/app"], true, "/libs", "test-exe", true)
+        let (code1, _, err1) = run_solution_tick_captured(mut sw)?
+        assert code1 == 0 && err1.is_empty()
+        assert !sw.last_redirects.is_empty()
+
+        // Without redirects, watch_request mismatches on path spelling; with sw.last_redirects,
+        // solution_changed reports an idle tree (no spurious watch wake loop).
+        assert solution_changed(sw.roots, sw.last_key, sw.last_states, Map.new())?
+        assert !solution_changed(sw.roots, sw.last_key, sw.last_states, sw.last_redirects)?
+
+        // Editing an upstream source file wakes solution_changed immediately.
+        std.sys.write_text("/repo/base/src/base.ts", "export const val: number = 2;\n")?
+        assert solution_changed(sw.roots, sw.last_key, sw.last_states, sw.last_redirects)?
+    }
+}
+
+test "SolutionWatchState detects same-length coarse-mtime dts edits without skipping consumers" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.Tasks.Deterministic } {
+        write_stub_es5_lib("/libs")?
+        std.sys.Fs.make_dir_all("/repo/base/src")?
+        std.sys.Fs.make_dir_all("/repo/app/src")?
+        let lib_opts = r#"{"composite":true,"lib":["es5"],"strict":true,"rootDir":"src","outDir":"dist","noEmitOnError":true}"#
+        let app_opts = r#"{"incremental":true,"lib":["es5"],"strict":true,"rootDir":"src","outDir":"dist","noEmitOnError":true}"#
+        std.sys.write_text("/repo/tsconfig.json", r#"{"files":[],"references":[{"path":"base"},{"path":"app"}]}"#)?
+        std.sys.write_text("/repo/base/tsconfig.json", "{\"compilerOptions\":$lib_opts,\"include\":[\"src/**/*.ts\"]}")?
+        std.sys.write_text("/repo/app/tsconfig.json", "{\"compilerOptions\":$app_opts,\"include\":[\"src/**/*.ts\"],\"references\":[{\"path\":\"../base\"}]}")?
+        std.sys.write_text("/repo/base/src/base.ts", "export const x: number = 1;\n")?
+        std.sys.write_text("/repo/app/src/app.ts", "import { x } from '../../base/src/base.js';\nexport const y: number = x;\n")?
+
+        let sw = new_solution_watch_state_with_env(["/repo"], true, "/libs", "test-exe", true)
+        let (code1, _, err1) = run_solution_tick_captured(mut sw)?
+        assert code1 == 0 && err1.is_empty()
+
+        // Directly verify solution_watch_can_skip rejects skipping app when in-memory SharedDtsEntry
+        // changed even with an identical disk WatchStamp (coarse-mtime + same byte length).
+        let app_canon = canonical_config_path("/repo/app/tsconfig.json")
+        let next_dts_text = "export declare const x: string;\n"
+        let .Some(next_entry) = parse_shared_dts(next_dts_text.clone(), fingerprint(next_dts_text)) else {
+            assert false
+            return
+        }
+        let stale_map: Map<str,SharedDtsEntry> = Map.new()
+        stale_map.insert("/repo/base/dist/base.d.ts", move next_entry)
+        assert solution_watch_can_skip(
+            sw, app_canon, watched_arguments("/repo/app/tsconfig.json"), sw.last_redirects, stale_map,
+        )?.is_none()
+
+        // Same-length type change ("number" -> "string", both 32-byte .d.ts) must rebuild app and fail.
+        std.sys.write_text("/repo/base/src/base.ts", "export const x: string = \"\";\n")?
+        let (code2, out2, err2) = run_solution_tick_captured(mut sw)?
+        assert code2 == 2
+        assert out2 == "/repo/base/tsconfig.json\n/repo/app/tsconfig.json\n"
+        assert err2.contains("app.ts") && err2.contains("TS2322")
+    }
+}
+
+test "SolutionWatchState prunes deleted upstream declarations and surfaces TS2307 downstream" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.Tasks.Deterministic } {
+        write_stub_es5_lib("/libs")?
+        std.sys.Fs.make_dir_all("/repo/base/src")?
+        std.sys.Fs.make_dir_all("/repo/app/src")?
+        let lib_opts = r#"{"composite":true,"lib":["es5"],"strict":true,"rootDir":"src","outDir":"dist","noEmitOnError":true}"#
+        let app_opts = r#"{"incremental":true,"lib":["es5"],"strict":true,"rootDir":"src","outDir":"dist","noEmitOnError":true}"#
+        std.sys.write_text("/repo/tsconfig.json", r#"{"files":[],"references":[{"path":"base"},{"path":"app"}]}"#)?
+        std.sys.write_text("/repo/base/tsconfig.json", "{\"compilerOptions\":$lib_opts,\"include\":[\"src/**/*.ts\"]}")?
+        std.sys.write_text("/repo/app/tsconfig.json", "{\"compilerOptions\":$app_opts,\"include\":[\"src/**/*.ts\"],\"references\":[{\"path\":\"../base\"}]}")?
+        std.sys.write_text("/repo/base/src/keep.ts", "export const keep: number = 1;\n")?
+        std.sys.write_text("/repo/base/src/extra.ts", "export const extra: number = 2;\n")?
+        std.sys.write_text("/repo/app/src/app.ts", "import { keep } from '../../base/dist/keep.js';\nimport { extra } from '../../base/dist/extra.js';\nexport const sum: number = keep + extra;\n")?
+
+        let sw = new_solution_watch_state_with_env(["/repo"], true, "/libs", "test-exe", true)
+        let (code1, _, err1) = run_solution_tick_captured(mut sw)?
+        assert code1 == 0 && err1.is_empty()
+        assert std.sys.Fs.exists("/repo/base/dist/extra.d.ts")?
+
+        // Deleting base/src/extra.ts prunes base/dist/extra.d.ts and causes app to fail with TS2307.
+        std.sys.Fs.remove("/repo/base/src/extra.ts")?
+        let (code2, out2, err2) = run_solution_tick_captured(mut sw)?
+        assert code2 == 2
+        assert out2 == "/repo/base/tsconfig.json\n/repo/app/tsconfig.json\n"
+        assert !std.sys.Fs.exists("/repo/base/dist/extra.d.ts")?
+        assert err2.contains("app.ts") && err2.contains("TS2307")
+    }
+}
+
+test "SolutionWatchState retains mixed stdlib targets without thrashing and propagates failures through solution_only aggregators" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.Tasks.Deterministic } {
+        write_stub_es5_lib("/libs")?
+        std.sys.write_text("/libs/lib.es2022.d.ts", "declare const ES2022_TOKEN: number;\n")?
+        std.sys.Fs.make_dir_all("/repo/base/src")?
+        std.sys.Fs.make_dir_all("/repo/mid/src")?
+        std.sys.Fs.make_dir_all("/repo/libs")?
+        std.sys.Fs.make_dir_all("/repo/app/src")?
+        let base_opts = r#"{"composite":true,"lib":["es5"],"strict":true,"rootDir":"src","outDir":"dist","noEmitOnError":true}"#
+        let mid_opts = r#"{"composite":true,"lib":["es5","es2022"],"strict":true,"rootDir":"src","outDir":"dist","noEmitOnError":true}"#
+        let app_opts = r#"{"incremental":true,"lib":["es5","es2022"],"strict":true,"rootDir":"src","outDir":"dist","noEmitOnError":true}"#
+        std.sys.write_text("/repo/tsconfig.json", r#"{"files":[],"references":[{"path":"libs"},{"path":"app"}]}"#)?
+        std.sys.write_text("/repo/libs/tsconfig.json", r#"{"files":[],"references":[{"path":"../base"},{"path":"../mid"}]}"#)?
+        std.sys.write_text("/repo/base/tsconfig.json", "{\"compilerOptions\":$base_opts,\"include\":[\"src/**/*.ts\"]}")?
+        std.sys.write_text("/repo/mid/tsconfig.json", "{\"compilerOptions\":$mid_opts,\"include\":[\"src/**/*.ts\"],\"references\":[{\"path\":\"../base\"}]}")?
+        std.sys.write_text("/repo/app/tsconfig.json", "{\"compilerOptions\":$app_opts,\"include\":[\"src/**/*.ts\"],\"references\":[{\"path\":\"../libs\"}]}")?
+        std.sys.write_text("/repo/base/src/base.ts", "export const baseVal: number = 1;\n")?
+        std.sys.write_text("/repo/mid/src/mid.ts", "import { baseVal } from '../../base/src/base.js';\nexport const midVal: number = baseVal + ES2022_TOKEN;\n")?
+        std.sys.write_text("/repo/app/src/app.ts", "import { midVal } from '../../mid/dist/mid.js';\nexport const appVal: number = midVal + ES2022_TOKEN;\n")?
+
+        let sw = new_solution_watch_state_with_env(["/repo"], true, "/libs", "test-exe", true)
+        let (code1, out1, err1) = run_solution_tick_captured(mut sw)?
+        assert code1 == 0 && err1.is_empty()
+        assert out1 == "/repo/base/tsconfig.json\n/repo/mid/tsconfig.json\n/repo/app/tsconfig.json\n"
+        assert sw.shared_libs.contains("/libs/lib.es5.d.ts")
+        assert sw.shared_libs.contains("/libs/lib.es2022.d.ts")
+        let es5_stamp = (sw.shared_libs.get_view("/libs/lib.es5.d.ts") ?? SharedLibEntry { path: "", text: "", deps: [] }).stamp
+        let es2022_stamp = (sw.shared_libs.get_view("/libs/lib.es2022.d.ts") ?? SharedLibEntry { path: "", text: "", deps: [] }).stamp
+
+        // Breaking base must propagate failure through the solution_only libs/tsconfig.json aggregator
+        // so both mid and app are skipped while both stdlib entries stay cached without thrashing.
+        std.sys.write_text("/repo/base/src/base.ts", "export const baseVal: number = \"broken\";\n")?
+        let (code2, out2, err2) = run_solution_tick_captured(mut sw)?
+        assert code2 == 2 && err2.contains("TS2322")
+        assert out2 == "/repo/base/tsconfig.json\n"
+        let app_canon = canonical_config_path("/repo/app/tsconfig.json")
+        assert sw.last_ok.lookup(app_canon) == .Some(false)
+        assert (sw.shared_libs.get_view("/libs/lib.es5.d.ts") ?? SharedLibEntry { path: "", text: "", deps: [] }).stamp == es5_stamp
+        assert (sw.shared_libs.get_view("/libs/lib.es2022.d.ts") ?? SharedLibEntry { path: "", text: "", deps: [] }).stamp == es2022_stamp
+
+        // Fixing base recovers cleanly and re-verifies mid and app.
+        std.sys.write_text("/repo/base/src/base.ts", "export const baseVal: number = 2;\n")?
+        let (code3, out3, err3) = run_solution_tick_captured(mut sw)?
+        assert code3 == 0 && err3.is_empty()
+        assert out3 == "/repo/base/tsconfig.json\n/repo/mid/tsconfig.json\n/repo/app/tsconfig.json\n"
+        assert sw.last_ok.lookup(app_canon) == .Some(true)
+    }
+}
