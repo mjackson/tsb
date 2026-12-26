@@ -1,0 +1,783 @@
+namespace tsb
+
+priv fn owner_has_key(c: Checker, owner: u64, key: str, depth: u64) -> bool {
+    if depth > 12 { return false }
+    let u = underlying(c, owner)
+    if u == BAD || u == NEVER { return false }
+    let t = type_at(c, u)
+    if t.form == .Parameter {
+        return t.base != BAD && owner_has_key(c, t.base, key, depth + 1)
+    }
+    if t.form == .Union {
+        return !t.parts.is_empty() && for part in t.parts {
+            if !owner_has_key(c, part, key, depth + 1) { break false }
+        } else { true }
+    }
+    if t.form == .Intersection {
+        return for part in t.parts {
+            if owner_has_key(c, part, key, depth + 1) { break true }
+        } else { false }
+    }
+    field_of(c, u, key, depth + 1).is_some()
+}
+
+priv fn key_matches_filter(c: Checker, filter: u64, key: str, depth: u64) -> bool {
+    if depth > 12 { return false }
+    let u = underlying(c, filter)
+    if u == ANY || u == UNKNOWN || u == STRING { return true }
+    if u == NUMBER { return numeric_key(key) }
+    let t = type_at(c, u)
+    if t.form == .Literal { return literal_text(c, u) == key }
+    if t.form == .Union {
+        return for part in t.parts {
+            if key_matches_filter(c, part, key, depth + 1) { break true }
+        } else { false }
+    }
+    if t.form == .KeySet { return owner_has_key(c, t.base, key, depth + 1) }
+    false
+}
+
+priv fn known_key_in(c: Checker, keys: u64, key: str, depth: u64) -> bool {
+    if depth > 12 { return false }
+    let u = underlying(c, keys)
+    if u == STRING { return true }
+    let t = type_at(c, u)
+    if t.form == .Literal { return literal_text(c, u) == key }
+    if t.form == .Union {
+        return for part in t.parts {
+            if known_key_in(c, part, key, depth + 1) { break true }
+        } else { false }
+    }
+    if t.form == .KeySet { return owner_has_key(c, t.base, key, depth + 1) }
+    if t.form == .Extract && t.parts.len() == 2 {
+        return known_key_in(c, t.parts[0], key, depth + 1) && key_matches_filter(c, t.parts[1], key, depth + 1)
+    }
+    if t.form == .Exclude && t.parts.len() == 2 {
+        return known_key_in(c, t.parts[0], key, depth + 1) && !key_matches_filter(c, t.parts[1], key, depth + 1)
+    }
+    false
+}
+
+@derive(Copy)
+priv struct FieldMeta {
+    ty: u64
+    optional: bool = false
+    private_owner: u32 = 0
+}
+
+priv fn resolve_constraint(c: Checker, id: u64) -> u64 {
+    let cur = id
+    for i in 0..24 {
+        if type_at(c, cur).form != .Parameter || type_at(c, cur).base == BAD { break }
+        cur = underlying(c, type_at(c, cur).base)
+    }
+    cur
+}
+
+priv fn global_object_field_ty(c: Checker, id: u64, key: str) -> Option<u64> {
+    if key == "globalThis" { return .Some(id) }
+    if key == "undefined" { return .Some(UNDEFINED) }
+    if lookup_global(c, key) is .Some(binding) {
+        let flags = decl_at(c, binding.id).flags
+        if (flags & (VAR | FUNCTION | ENUM | MODULE)) != 0 {
+            return .Some(value_at(c, binding.id) ?? BAD)
+        }
+    }
+    .None
+}
+
+priv fn tuple_field_meta(t: Type, te: TypeExtra, key: str) -> Option<FieldMeta> {
+    let i = std.num.parse_u64(key) ?? { return .None }
+    if i >= t.parts.len() || (i < te.tuple_slots.len() && te.tuple_slots[i].rest) { return .None }
+    let optional = i < te.tuple_slots.len() && te.tuple_slots[i].optional
+    .Some(FieldMeta { ty: t.parts[i], optional })
+}
+
+priv fn check_lazy_missing_member(c: Checker, id: u64, t: Type, key: str) {
+    if type_flag(t, TF_LAZY_MEMBERS) && key != "[string]" && key != "[number]" && !key.is_empty() &&
+        !c.missing_members.contains((id, key.clone())) {
+        set_demand_miss(c, true, id)
+    }
+}
+
+priv fn mapped_field_meta_of(c: Checker, t: Type, te: TypeExtra, key: str, depth: u64) -> Option<FieldMeta> {
+    if te.mapped_source != BAD {
+        let src = underlying(c, te.mapped_source)
+        let found: Option<FieldMeta> = if type_at(c, src).form == .Union {
+            let first: Option<FieldMeta> = .None
+            let all_have = !type_at(c, src).parts.is_empty() && for part in type_at(c, src).parts {
+                let pf = field_meta_of(c, part, key, depth + 1)
+                if pf.is_none() { break false }
+                if first.is_none() { first = pf }
+            } else { true }
+            if all_have { first } else { .None }
+        } else {
+            field_meta_of(c, te.mapped_source, key, depth + 1)
+        }
+        if found is .Some(m) {
+            let opt = if t.optional_mode == 1 { true } else if t.optional_mode == 2 { false } else { m.optional }
+            return .Some(FieldMeta { ty: m.ty, optional: opt, private_owner: m.private_owner })
+        }
+    } else if t.parts.len() == 2 && !deferred(c, t.parts[1]) {
+        return .Some(FieldMeta { ty: t.parts[1], optional: t.optional_mode == 1 })
+    }
+    .None
+}
+
+priv fn field_meta_of(c: Checker, owner: u64, key: str, depth: u64 = 0) -> Option<FieldMeta> {
+    if depth > 12 { return .None }
+    let klen = key.len()
+    if owner > OBJECT && owner != c.global_object {
+        let t0 = type_at(c, owner)
+        if t0.form == .Record {
+            for f in t0.fields {
+                if f.name.len() == klen && f.name == key {
+                    return .Some(FieldMeta { ty: f.ty, optional: f.optional, private_owner: f.private_owner })
+                }
+            }
+            check_lazy_missing_member(c, owner, t0, key)
+            for parent in type_extra(c, t0).bases {
+                if field_meta_of(c, parent, key, depth + 1) is .Some(m) { return .Some(m) }
+            }
+            return .None
+        }
+    }
+    let id = resolve_constraint(c, underlying(c, widen(c, owner)))
+    if id != BAD && id == c.global_object {
+        return match global_object_field_ty(c, id, key) {
+            .Some(ty) => .Some(FieldMeta { ty }),
+            .None => .None,
+        }
+    }
+    let t = type_at(c, id)
+    let te = type_extra(c, t)
+    if t.form == .Tuple && numeric_key(key) { return tuple_field_meta(t, te, key) }
+    if t.form == .ClassValue && key == "[number]" && type_at(c, t.base).form == .Enum {
+        for member in t.fields {
+            if type_at(c, member.ty).base == NUMBER { return .Some(FieldMeta { ty: STRING }) }
+        }
+    }
+    if t.form == .ClassValue && key == "prototype" && type_at(c, t.base).form == .Record {
+        return .Some(FieldMeta { ty: t.base })
+    }
+    for f in t.fields {
+        if f.name.len() == klen && f.name == key {
+            return .Some(FieldMeta { ty: f.ty, optional: f.optional, private_owner: f.private_owner })
+        }
+    }
+    check_lazy_missing_member(c, id, t, key)
+    if t.form == .ClassValue && key.starts_with("@#") { return .None }
+    for parent in te.bases {
+        if field_meta_of(c, parent, key, depth + 1) is .Some(m) { return .Some(m) }
+    }
+    if t.form == .Intersection {
+        for part in t.parts {
+            if field_meta_of(c, part, key, depth + 1) is .Some(m) { return .Some(m) }
+        }
+    }
+    if t.form == .Mapped && known_key_in(c, t.base, key, depth + 1) {
+        if mapped_field_meta_of(c, t, te, key, depth) is .Some(m) { return .Some(m) }
+    }
+    if t.form == .ClassValue && type_at(c, t.base).form != .Enum &&
+        key != "call" && key != "apply" && key != "bind" && key != "[string]" && key != "[number]" {
+        if c.intrinsic.lookup("Function") is .Some(fn_ty) && fn_ty != id {
+            require_shape(c, fn_ty)
+            if field_meta_of(c, fn_ty, key, depth + 1) is .Some(m) { return .Some(m) }
+        }
+    }
+    if t.form != .Record {
+        let key_type = if t.form == .Template || is_mapping(t.form) { STRING } else { id }
+        let wrapper = wrapper_for(c, key_type)
+        if wrapper != 0 && wrapper != id {
+            require_shape(c, wrapper)
+            for f in type_at(c, wrapper).fields {
+                if f.name.len() == klen && f.name == key {
+                    return .Some(FieldMeta { ty: f.ty, optional: f.optional, private_owner: f.private_owner })
+                }
+            }
+        }
+    }
+    .None
+}
+
+@inline(always)
+priv fn name_hash_bit(s: str) -> u64 {
+    let n = s.len()
+    if n == 0 { return 1u64 }
+    let b0 = s.byte(0).to_u64()
+    let b1 = s.byte(n - 1).to_u64()
+    let b2 = s.byte(n >> 1).to_u64()
+    let h = n ^ (b0 * 31) ^ (b1 * 17) ^ (b2 * 7) ^ (b0 >> 3)
+    1u64 << (h & 63)
+}
+
+priv fn fields_bloom(fields: [Field]) -> u64 {
+    let mask: u64 = 0
+    for f in fields { mask = mask | name_hash_bit(f.name) }
+    mask
+}
+
+priv fn field_index_near(fields: [Field], key: str, hint: u64) -> Option<u64> {
+    let n = fields.len()
+    let klen = key.len()
+    if hint < n && fields[hint].name.len() == klen && fields[hint].name == key { return .Some(hint) }
+    if hint + 1 < n && fields[hint + 1].name.len() == klen && fields[hint + 1].name == key { return .Some(hint + 1) }
+    for i in 0..n {
+        if fields[i].name.len() == klen && fields[i].name == key { return .Some(i) }
+    }
+    .None
+}
+
+priv fn mapped_field_of(c: Checker, t: Type, te: TypeExtra, key: str, depth: u64) -> Option<Field> {
+    if te.mapped_source != BAD {
+        let src = underlying(c, te.mapped_source)
+        let found: Option<Field> = if type_at(c, src).form == .Union {
+            let first: Option<Field> = .None
+            let all_have = !type_at(c, src).parts.is_empty() && for part in type_at(c, src).parts {
+                let pf = field_of(c, part, key, depth + 1)
+                if pf.is_none() { break false }
+                if first.is_none() { first = move pf }
+            } else { true }
+            if all_have { move first } else { .None }
+        } else {
+            field_of(c, te.mapped_source, key, depth + 1)
+        }
+        if found is .Some(f) {
+            let copy = f.clone()
+            if t.optional_mode == 1 { copy.optional = true }
+            else if t.optional_mode == 2 { copy.optional = false }
+            if t.readonly_mode == 1 { copy.readonly = true }
+            else if t.readonly_mode == 2 { copy.readonly = false }
+            return .Some(move copy)
+        }
+    } else if t.parts.len() == 2 && !deferred(c, t.parts[1]) {
+        return .Some(Field { name: key.clone(), ty: t.parts[1], optional: t.optional_mode == 1, readonly: t.readonly_mode == 1 })
+    }
+    .None
+}
+
+priv fn field_of(c: Checker, owner: u64, key: str, depth: u64 = 0) -> Option<Field> {
+    if depth > 12 { return .None }
+    let id = resolve_constraint(c, underlying(c, widen(c, owner)))
+    // Global declarations are populated in several passes. Resolve them
+    // through their live symbols so forward declarations and subsequent
+    // writes do not leave a stale copy on the global object.
+    if id != BAD && id == c.global_object {
+        if key == "globalThis" { return .Some(Field { name: key.clone(), ty: id }) }
+        if key == "undefined" { return .Some(Field { name: key.clone(), ty: UNDEFINED, readonly: true }) }
+        if lookup_global(c, key) is .Some(binding) {
+            let flags = decl_at(c, binding.id).flags
+            if (flags & (VAR | FUNCTION | ENUM | MODULE)) != 0 {
+                let ty = value_at(c, binding.id) ?? BAD
+                return .Some(Field { name: key.clone(), ty })
+            }
+        }
+        return .None
+    }
+    let t = type_at(c, id)
+    let te = type_extra(c, t)
+    if t.form == .Tuple && numeric_key(key) {
+        let i = std.num.parse_u64(key) ?? { return .None }
+        if i >= t.parts.len() || (i < te.tuple_slots.len() && te.tuple_slots[i].rest) { return .None }
+        let optional = i < te.tuple_slots.len() && te.tuple_slots[i].optional
+        return .Some(Field { name: key.clone(), ty: t.parts[i], optional })
+    }
+    if t.form == .ClassValue && key == "[number]" && type_at(c, t.base).form == .Enum {
+        for member in t.fields {
+            if type_at(c, member.ty).base == NUMBER { return .Some(Field { name: "[number]", ty: STRING, readonly: true }) }
+        }
+    }
+    if t.form == .ClassValue && key == "prototype" && type_at(c, t.base).form == .Record {
+        return .Some(Field { name: "prototype", ty: t.base })
+    }
+    let klen = key.len()
+    for f in t.fields {
+        if f.name.len() == klen && f.name == key { return .Some(f.clone()) }
+    }
+    if type_flag(t, TF_LAZY_MEMBERS) && key != "[string]" && key != "[number]" && !key.is_empty() &&
+        !c.missing_members.contains((id, key.clone())) {
+        set_demand_miss(c, true, id)
+    }
+    // A static private identifier is branded on the declaring constructor.
+    // Subclass constructors do not inherit it through their prototype.
+    if t.form == .ClassValue && key.starts_with("@#") { return .None }
+    // Members can refer to inherited fields while their own signatures are
+    // still being checked, before the inherited table is materialized.
+    for parent in te.bases {
+        if field_of(c, parent, key, depth + 1) is .Some(f) { return .Some(f.clone()) }
+    }
+    if t.form == .Intersection {
+        for part in t.parts {
+            if field_of(c, part, key, depth + 1) is .Some(f) { return .Some(f.clone()) }
+        }
+    }
+    if t.form == .Mapped && known_key_in(c, t.base, key, depth + 1) {
+        if mapped_field_of(c, t, te, key, depth) is .Some(f) { return .Some(move f) }
+    }
+    if t.form == .ClassValue && type_at(c, t.base).form != .Enum &&
+        key != "call" && key != "apply" && key != "bind" && key != "[string]" && key != "[number]" {
+        if c.intrinsic.lookup("Function") is .Some(fn_ty) && fn_ty != id {
+            require_shape(c, fn_ty)
+            if field_of(c, fn_ty, key, depth + 1) is .Some(f) { return .Some(f) }
+        }
+    }
+    let key_type = if t.form == .Template || is_mapping(t.form) { STRING } else { id }
+    let wrapper = wrapper_for(c, key_type)
+    if wrapper != 0 && wrapper != id {
+        require_shape(c, wrapper)
+        for f in type_at(c, wrapper).fields {
+            if f.name.len() == klen && f.name == key { return .Some(f.clone()) }
+        }
+    }
+    .None
+}
+
+priv fn record_array_base_fits(c: Checker, mut path: Vec<(u64,u64)>, to_elem: u64, to_readonly: bool, from: u64, next_depth: u64) -> bool {
+    let visited: Vec<u64> = []
+    let queue: Vec<u64> = [from]
+    while !queue.is_empty() {
+        let cur = queue.pop() ?? { break }
+        let cu = identity_type(c, cur)
+        if cu == BAD || visited.contains(cu) { continue }
+        visited.push(cu)
+        let ct = type_at(c, cu)
+        if ct.form == .Array {
+            if type_flag(ct, TF_READONLY_COLLECTION) && !to_readonly { continue }
+            if compatible(c, mut path, to_elem, ct.base, next_depth) { return true }
+            continue
+        }
+        if ct.form == .Record {
+            require_shape(c, cu)
+            let ce = type_extra(c, ct)
+            for base in ce.bases { queue.push(base) }
+            if ce.bases.is_empty() && ce.array_element != BAD {
+                if type_flag(ct, TF_READONLY_COLLECTION) && !to_readonly { continue }
+                if compatible(c, mut path, to_elem, ce.array_element, next_depth) { return true }
+            }
+        }
+    }
+    false
+}
+
+priv fn compare_array_target(c: Checker, mut path: Vec<(u64,u64)>, to: u64, a: Type, from: u64, b: Type, be: TypeExtra, next_depth: u64) -> bool {
+    if type_flag(b, TF_READONLY_COLLECTION) && !type_flag(a, TF_READONLY_COLLECTION) { return false }
+    if b.form == .Tuple {
+        for i in 0..b.parts.len() {
+            if !compatible(c, mut path, a.base, tuple_part(c, b, i), next_depth) { return false }
+        }
+        return true
+    }
+    if b.form == .Array { return compatible(c, mut path, a.base, b.base, next_depth) }
+    if b.form == .Record {
+        return record_array_base_fits(c, mut path, a.base, type_flag(a, TF_READONLY_COLLECTION), from, next_depth)
+    }
+    false
+}
+
+priv fn compare_tuple_target(c: Checker, mut path: Vec<(u64,u64)>, a: Type, ae: TypeExtra, b: Type, next_depth: u64) -> bool {
+    if type_flag(b, TF_READONLY_COLLECTION) && !type_flag(a, TF_READONLY_COLLECTION) { return false }
+    if a.rest && ae.tuple_slots.len() > 1 {
+        for i in 0..ae.tuple_slots.len() {
+            if ae.tuple_slots[i].rest && type_at(c, a.parts[i]).form == .Parameter && !b.rest { return false }
+        }
+    }
+    if b.form == .Array && a.rest && tuple_min(c, a) == 0 && a.parts.len() == 1 {
+        return compatible(c, mut path, tuple_part(c, a, 0), b.base, next_depth)
+    }
+    if b.form != .Tuple || tuple_min(c, b) < tuple_min(c, a) || (!a.rest && (b.rest || b.parts.len() > a.parts.len())) { return false }
+    for i in 0..b.parts.len() {
+        let want = tuple_part(c, a, i)
+        let got = tuple_part(c, b, i)
+        if got == UNDEFINED && i < ae.tuple_slots.len() && ae.tuple_slots[i].optional { continue }
+        if !compatible(c, mut path, want, got, next_depth) { return false }
+    }
+    true
+}
+
+priv fn is_index_name(name: str) -> bool {
+    name == "[string]" || name == "[number]" || name == "[symbol]"
+}
+
+priv fn is_symbol_field(f: Field) -> bool {
+    f.symbol_key || (f.index_signature && f.name == "[symbol]")
+}
+
+priv fn compare_record_index_field(c: Checker, mut path: Vec<(u64,u64)>, f: Field, from: u64, b: Type, next_depth: u64) -> bool {
+    if b.form == .Function { return false }
+    if b.form is .Intrinsic | .Literal | .Template | .Enum || is_mapping(b.form) {
+        if f.name == "[number]" && (widen(c, from) == STRING || b.form == .Template || is_mapping(b.form)) {
+            return compatible(c, mut path, f.ty, STRING, next_depth)
+        }
+        return false
+    }
+    if f.name == "[number]" && b.form == .Array && !compatible(c, mut path, f.ty, b.base, next_depth) { return false }
+    if f.name == "[number]" && b.form == .Tuple {
+        for item in b.parts {
+            if !compatible(c, mut path, f.ty, item, next_depth) { return false }
+        }
+    }
+    if b.form == .Parameter && (b.base == BAD || has_restrictive_entry(path)) && c.options.strict_nulls { return false }
+    if type_flag(b, TF_LAZY_MEMBERS) { set_demand_miss(c, true, from) }
+    for member in b.fields {
+        if f.name == "[number]" && member.name != "[number]" && !numeric_key(member.name) { continue }
+        if f.name == "[symbol]" && !is_symbol_field(member) { continue }
+        if f.name == "[string]" && is_symbol_field(member) { continue }
+        if f.name == "[number]" && member.optional && c.options.strict_nulls && !accepts(c, f.ty, UNDEFINED) { return false }
+        if !compatible(c, mut path, f.ty, member.ty, next_depth) { return false }
+    }
+    true
+}
+
+priv fn compare_method_field(c: Checker, mut path: Vec<(u64,u64)>, hint: u64, f: Field, b: Type, next_depth: u64) -> Option<bool> {
+    let klen = f.name.len()
+    let checked_fi = hint < b.fields.len() && b.fields[hint].name.len() == klen && b.fields[hint].name == f.name
+    if checked_fi && (!b.fields[hint].optional || f.optional) &&
+        compatible(c, mut path, f.ty, b.fields[hint].ty, next_depth) {
+        return .Some(true)
+    }
+    let matched_name = checked_fi
+    let found = for ci in 0..b.fields.len() {
+        if checked_fi && ci == hint { continue }
+        let candidate = b.fields[ci]
+        if candidate.name.len() == klen && f.name == candidate.name {
+            matched_name = true
+            if (!candidate.optional || f.optional) &&
+                compatible(c, mut path, f.ty, candidate.ty, next_depth) { break true }
+        }
+    } else { false }
+    if found { return .Some(true) }
+    if matched_name && b.form != .Intersection && !(f.optional && !c.options.exact_optional) {
+        return .Some(false)
+    }
+    .None
+}
+
+priv fn compare_found_field(c: Checker, mut path: Vec<(u64,u64)>, f: Field, other: FieldMeta, from: u64, b: Type, next_depth: u64) -> bool {
+    if other.private_owner != f.private_owner {
+        return f.private_owner != 0 && f.name.starts_with("@#") && derived_from(c, from, f.private_owner.to_u64(), 0)
+    }
+    if other.optional && !f.optional { return false }
+    if f.optional && !c.options.exact_optional && contains_undefined(c, other.ty) {
+        if other.ty == UNDEFINED { return true }
+        let source_id = underlying(c, other.ty)
+        if type_at(c, source_id).form == .Union {
+            for part in type_at(c, source_id).parts {
+                if part != UNDEFINED && !compatible(c, mut path, f.ty, part, next_depth) { return false }
+            }
+            return true
+        }
+    }
+    if compatible(c, mut path, f.ty, other.ty, next_depth) { return true }
+    if b.form == .Intersection {
+        let domains: u64 = 0xffff
+        let matched_part = for part in b.parts {
+            if field_meta_of(c, part, f.name) is .Some(pf) {
+                domains = domains & possible_domains(c, pf.ty)
+                if compatible(c, mut path, f.ty, pf.ty, next_depth) { break true }
+            }
+        } else { false }
+        if matched_part || domains == 0 { return true }
+    }
+    false
+}
+
+priv fn accepts_length_value(c: Checker, target: u64, n: u64, depth: u64 = 0) -> bool {
+    if depth > 8 { return false }
+    let u = identity_type(c, target)
+    if u == NUMBER || u == ANY || u == UNKNOWN { return true }
+    let t = type_at(c, u)
+    if t.form == .Literal && t.base == NUMBER && t.name == "$n" { return true }
+    if t.form == .Union {
+        for part in t.parts {
+            if accepts_length_value(c, part, n, depth + 1) { return true }
+        }
+    }
+    false
+}
+
+priv fn compare_record_field(
+    c: Checker,
+    mut path: Vec<(u64,u64)>,
+    mut hint: u64,
+    f: Field,
+    from: u64,
+    b: Type,
+    b_simple: bool,
+    object_id: u64,
+    obj_simple: bool,
+    next_depth: u64,
+) -> bool {
+    if is_index_name(f.name) {
+        return compare_record_index_field(c, mut path, f, from, b, next_depth)
+    }
+    if f.name == "length" && b.form is .Array | .Tuple {
+        if f.ty == NUMBER { return true }
+        if b.form == .Tuple && !b.rest {
+            let min_len = tuple_min(c, b)
+            let max_len = b.parts.len()
+            if max_len >= min_len && max_len - min_len <= 16 {
+                return for k in min_len..(max_len + 1) {
+                    if !accepts_length_value(c, f.ty, k) { break false }
+                } else { true }
+            }
+        }
+    }
+    if f.method && f.private_owner == 0 {
+        if compare_method_field(c, mut path, hint, f, b, next_depth) is .Some(result) { return result }
+    }
+    if b.form == .Record {
+        if field_index_near(b.fields.view_of(), f.name, hint) is .Some(idx) {
+            hint = idx + 1
+            let bf = b.fields[idx]
+            return compare_found_field(c, mut path, f, FieldMeta { ty: bf.ty, optional: bf.optional, private_owner: bf.private_owner }, from, b, next_depth)
+        }
+    }
+    let field: Option<FieldMeta> = if b_simple { .None } else { field_meta_of(c, from, f.name) }
+    if field.is_none() && f.private_owner == 0 && b.form is .Record | .Array | .Tuple | .Function {
+        if object_id != BAD && object_id != from {
+            if field_index_near(type_at(c, object_id).fields.view_of(), f.name, 0) is .Some(oi) {
+                let of = type_at(c, object_id).fields[oi]
+                return compare_found_field(c, mut path, f, FieldMeta { ty: of.ty, optional: of.optional, private_owner: of.private_owner }, from, b, next_depth)
+            }
+            if !obj_simple { field = field_meta_of(c, object_id, f.name) }
+        }
+    }
+    let .Some(other) = field else { return f.optional }
+    compare_found_field(c, mut path, f, other, from, b, next_depth)
+}
+
+priv fn compare_record_target(c: Checker, mut path: Vec<(u64,u64)>, to: u64, a: Type, ae: TypeExtra, from: u64, b: Type, be: TypeExtra, next_depth: u64) -> bool {
+    if !c.real_lib && ae.generic_origin != BAD && promise_payload(c, to, true) is .Some(needed) {
+        let like = c.intrinsic.lookup("PromiseLike") == .Some(ae.generic_origin)
+        if promise_payload(c, from, like) is .Some(value) {
+            return compatible(c, mut path, needed, value, next_depth)
+        }
+        if like && field_of(c, from, "then") is .Some(member) {
+            let method = type_at(c, member.ty)
+            if method.form == .Function && !method.parameters.is_empty() &&
+                fulfillment(c, method.parameters[0].ty) is .Some(value) {
+                return compatible(c, mut path, needed, value, next_depth)
+            }
+        }
+        return false
+    }
+    if b.form == .Parameter && (b.base == BAD || has_restrictive_entry(path)) && c.options.strict_nulls { return false }
+    let bound = has_binder_entry(path)
+    if ae.generic_origin != BAD && ae.generic_origin == be.generic_origin {
+        if !bound && ae.arguments == be.arguments { return true }
+        if ae.arguments.len() == be.arguments.len() {
+            let all_same = for i in 0..ae.arguments.len() {
+                let ta = if bound { resolve_bound_target(c, path, ae.arguments[i]) } else { ae.arguments[i] }
+                let fa = if bound { resolve_bound_source(c, path, be.arguments[i]) } else { be.arguments[i] }
+                if ta == fa && (!bound || !type_mentions_bound_param(c, path, ta, 0)) { continue }
+                if !bound && same_type(c, ta, fa) { continue }
+                break false
+            } else { true }
+            if all_same { return true }
+            if !bound && (!type_flag(b, TF_READONLY_COLLECTION) || type_flag(a, TF_READONLY_COLLECTION)) {
+                let all_equiv = for i in 0..ae.arguments.len() {
+                    let ta = ae.arguments[i]
+                    let fa = be.arguments[i]
+                    if ta != ANY && fa != ANY && !same_type(c, ta, fa) {
+                        break false
+                    }
+                } else { true }
+                if all_equiv { return true }
+            }
+        }
+    }
+    if ae.generic_origin != BAD && ae.generic_origin == be.generic_origin && ae.arguments.len() == 1 && be.arguments.len() == 1 &&
+        (type_at(c, ae.generic_origin).name == "Promise" || type_at(c, ae.generic_origin).name == "PromiseLike") {
+        return compatible(c, mut path, ae.arguments[0], be.arguments[0], next_depth)
+    }
+    if ae.generic_origin != BAD && !ae.arguments.is_empty() {
+        if ae.generic_origin == be.generic_origin && ae.arguments.len() == be.arguments.len() {
+            if check_origin_variance(c, mut path, ae.generic_origin, ae.arguments.view_of(), be.arguments.view_of(), next_depth) {
+                return true
+            }
+        } else if be.generic_origin != ae.generic_origin && !be.bases.is_empty() {
+            let intermediates: Vec<u64> = []
+            let matched_base = find_base_with_origin(c, from, ae.generic_origin, 0, mut intermediates)
+            if matched_base != BAD {
+                let mbe = extra_of(c, matched_base)
+                let args_match = (!bound && (matched_base == to || mbe.arguments == ae.arguments)) ||
+                    (mbe.arguments.len() == ae.arguments.len() && (for i in 0..ae.arguments.len() {
+                        let ta = if bound { resolve_bound_target(c, path, ae.arguments[i]) } else { ae.arguments[i] }
+                        let fa = if bound { resolve_bound_source(c, path, mbe.arguments[i]) } else { mbe.arguments[i] }
+                        if ta == fa && (!bound || !type_mentions_bound_param(c, path, ta, 0)) { continue }
+                        break false
+                    } else { true }))
+                let base_ok = args_match ||
+                    (mbe.arguments.len() == ae.arguments.len() &&
+                        check_origin_variance(c, mut path, ae.generic_origin, ae.arguments.view_of(), mbe.arguments.view_of(), next_depth))
+                if base_ok {
+                    if base_override_status(c, mut path, a, ae.generic_origin, from, b, intermediates.view_of(), next_depth) is .Some(ok) {
+                        return ok
+                    }
+                }
+            }
+        }
+    }
+    if b.form is .Array | .Tuple && ae.generic_origin != BAD && !ae.arguments.is_empty() {
+        let oname = type_at(c, ae.generic_origin).name
+        let is_iterable = oname == "Iterable" && (ae.arguments.len() == 1 ||
+            ae.arguments[1] == ANY || ae.arguments[1] == UNDEFINED || ae.arguments[1] == UNKNOWN)
+        if is_iterable || ((oname == "ArrayLike" || oname == "ConcatArray") && ae.arguments.len() == 1) {
+            let need = ae.arguments[0]
+            if b.form == .Array { return compatible(c, mut path, need, b.base, next_depth) }
+            for i in 0..b.parts.len() {
+                if !compatible(c, mut path, need, tuple_part(c, b, i), next_depth) { return false }
+            }
+            return true
+        }
+    }
+    if a.base != 0 && b.form == .Function {
+        let sig_count: u64 = 0
+        for field in a.fields {
+            if field.name.is_empty() && type_at(c, field.ty).form == .Function { sig_count += 1 }
+        }
+        for field in a.fields {
+            if field.name.is_empty() {
+                let ok = if sig_count > 1 {
+                    compare_erased_signature(c, mut path, field.ty, from, next_depth, false)
+                } else {
+                    compatible(c, mut path, field.ty, from, next_depth)
+                }
+                if !ok { return false }
+            }
+            if !field.name.is_empty() && !field.optional { return false }
+        }
+        return true
+    }
+    if (a.construct || (a.base != BAD && type_at(c, a.base).construct)) && b.form == .ClassValue {
+        let target_abstract = type_flag(a, TF_ABSTRACT_CONSTRUCTOR) || (a.base != BAD && type_flag(type_at(c, a.base), TF_ABSTRACT_CONSTRUCTOR))
+        if type_flag(b, TF_ABSTRACT_CONSTRUCTOR) && !target_abstract { return false }
+        if !compatible(c, mut path, type_at(c, a.base).base, b.base, next_depth) { return false }
+        return named_fields_compatible(c, mut path, a.fields.view_of(), from, next_depth)
+    }
+    if a.name == "Object" && !own_field(c, to, "[string]") {
+        if field_of(c, from, "toString") is .Some(f) {
+            let result = type_at(c, f.ty).base
+            if result != BAD && !compatible(c, mut path, STRING, result, next_depth) { return false }
+        }
+        return true
+    }
+    if a.name == "Function" { return b.form == .Function || (b.form == .Record && b.base != BAD) || b.form == .ClassValue || be.bases.contains(to) }
+    if b.form != .Record && b.form != .Function && b.form != .Tuple && b.form != .Array {
+        let wrapper = wrapper_for(c, widen(c, from))
+        if wrapper == to { return true }
+    }
+    if type_flag(a, TF_STANDARD) && type_flag(b, TF_STANDARD) && derived_from(c, from, to, 0) { return true }
+    if type_flag(a, TF_LAZY_MEMBERS) {
+        if derived_from(c, from, to, 0) { return true }
+        set_demand_miss(c, true, to)
+    }
+    let (object_id, b_simple, obj_simple) = record_lookup_profile(c, from, b, be)
+    let can_bloom = b_simple && !type_flag(b, TF_IS_SHELL) &&
+        a.fields.len() >= 16 && b.fields.len() * 2 <= a.fields.len()
+    let bloom_ready = false
+    let b_bloom: u64 = 0xffffffffffffffff
+    let obj_bloom: u64 = 0xffffffffffffffff
+    let hint: u64 = 0
+    for fi in 0..a.fields.len() {
+        let f = a.fields[fi]
+        if can_bloom && fi == 2 && !bloom_ready {
+            bloom_ready = true
+            b_bloom = fields_bloom(b.fields.view_of())
+            obj_bloom = if obj_simple {
+                fields_bloom(type_at(c, object_id).fields.view_of())
+            } else if object_id == BAD {
+                0
+            } else {
+                0xffffffffffffffff
+            }
+        }
+        if bloom_ready && !f.name.is_empty() && !is_index_name(f.name) {
+            let bit = name_hash_bit(f.name)
+            if (b_bloom & bit) == 0 && (f.private_owner != 0 || (obj_bloom & bit) == 0) {
+                if f.optional { continue }
+                return false
+            }
+        }
+        if !compare_record_field(c, mut path, mut hint, f, from, b, b_simple, object_id, obj_simple, next_depth) { return false }
+    }
+    true
+}
+
+priv fn record_lookup_profile(c: Checker, from: u64, b: Type, be: TypeExtra) -> (u64, bool, bool) {
+    let object_id = if b.form is .Record | .Array | .Tuple | .Function { c.object_interface } else { BAD }
+    let b_simple = b.form == .Record && be.bases.is_empty() && from != c.global_object &&
+        !type_flag(b, TF_LAZY_MEMBERS) && !type_flag(b, TF_DEFERRED_SHAPE)
+    let obj_simple = object_id != BAD && object_id != from &&
+        extra_of(c, object_id).bases.is_empty() && !type_flag(type_at(c, object_id), TF_LAZY_MEMBERS) &&
+        !type_flag(type_at(c, object_id), TF_DEFERRED_SHAPE)
+    (object_id, b_simple, obj_simple)
+}
+
+priv fn record_type(mut c: Checker, keys: u64, value: u64) -> u64 {
+    let name = "Record<${type_name(c, keys)}, ${type_name(c, value)}>"
+    if deferred(c, keys) {
+        let param = add_type(mut c, Type { form: .Parameter, name: "P", base: keys })
+        let out = add_type(mut c, Type { form: .Mapped, name: move name, base: keys, parts: [param, value] })
+        let ku = underlying(c, keys)
+        if !c.pending_var_queries.is_empty() && type_at(c, ku).form == .KeySet && is_pending_var_query(c, type_at(c, ku).base) {
+            c.deferred_var_types.push(out)
+        }
+        return apply_name(mut c, out, "Record", [keys, value])
+    }
+    let record = Type { form: .Record, name: move name }
+    let t = type_at(c, underlying(c, keys))
+    let parts: Vec<u64> = if t.form is .Union | .Enum { t.parts.clone() } else { [keys] }
+    for k in parts {
+        let ku = identity_type(c, k)
+        let is_idx = ku == STRING || ku == NUMBER || ku == SYMBOL
+        let key = if ku == STRING { "[string]" } else if ku == NUMBER { "[number]" } else if ku == SYMBOL { "[symbol]" }
+            else if type_at(c, ku).form == .Literal && type_at(c, ku).base == SYMBOL { literal_text(c, ku) }
+            else { type_name(c, ku).replace("\"", "") }
+        let symbol_key = ku == SYMBOL || (type_at(c, ku).form == .Literal && type_at(c, ku).base == SYMBOL)
+        record.fields.push(Field { name: move key, ty: value, index_signature: is_idx, symbol_key })
+    }
+    let out = add_type(mut c, move record)
+    apply_name(mut c, out, "Record", [keys, value])
+}
+
+priv fn field_rank(f: Field) -> u64 {
+    if f.name.is_empty() { return 0 }
+    if f.index_signature { 1 } else { 2 }
+}
+
+priv fn fields_unordered(fields: [Field]) -> bool {
+    let last: u64 = 0
+    for f in fields {
+        let rank = field_rank(f)
+        if rank < last { return true }
+        last = rank
+    }
+    false
+}
+
+priv fn order_fields(mut fields: Vec<Field>) {
+    // Named fields are already in declaration order. Sort only if a
+    // call or index signature needs to move ahead of an earlier group.
+    if fields_unordered(fields.view_of()) { fields.sort_by_key { f => field_rank(f) } }
+}
+
+priv fn own_field(c: Checker, id: u64, name: str) -> bool {
+    require_shape(c,id)
+    for f in type_at(c, id).fields { if f.name == name { return true } }
+    if type_flag(type_at(c, id), TF_LAZY_MEMBERS) && !is_index_name(name) && !name.is_empty() &&
+        !c.missing_members.contains((id, name.clone())) {
+        set_demand_miss(c, true, id)
+    }
+    false
+}
+
+priv fn named_fields_compatible(c: Checker, mut path: Vec<(u64,u64)>, fields: [Field], from: u64, next_depth: u64) -> bool {
+    for f in fields {
+        if f.name.is_empty() { continue }
+        if field_of(c, from, f.name) is .Some(other) {
+            if !compatible(c, mut path, f.ty, other.ty, next_depth) { return false }
+        } else if !f.optional { return false }
+    }
+    true
+}
