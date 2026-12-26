@@ -1,7 +1,6 @@
 # tsb Documentation
 
-Documentation for `tsb`, a small, fast TypeScript compiler written in Blood
-targeting Microsoft TypeScript 7.1.2 (`tsgo`) compatibility.
+Documentation for `tsb`, a tiny, fast TypeScript compiler and toolchain.
 
 ## Contents
 
