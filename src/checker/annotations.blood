@@ -11,9 +11,49 @@ priv fn primitive_keyword(kind: Syntax) -> u32 {
 }
 
 priv fn ensure_library_type(mut c: Checker, symbol: u64) {
-    if symbol != 0 && c.prog.libraries_ready && lookup_type(c, symbol).is_none() && has_omitted_type(c, symbol) {
-        materialize_library_type(mut c, symbol)
+    if symbol == 0 { return }
+    if is_standard(c) && !linked_prog(c).libraries_ready { return }
+    if decl_type_state_of(c, symbol) == RES_IN_PROGRESS {
+        if lookup_type(c, symbol) is .Some(in_prog_id) && in_prog_id != c.body.eval.current_alias &&
+            type_at(c, in_prog_id).form == .Record {
+            c.body.eval.saw_in_progress_dep = true
+        }
+        return
     }
+    if lookup_type(c, symbol).is_none() {
+        let _ = get_declared_type_of_symbol(mut c, symbol)
+    }
+}
+
+priv fn ensure_type_operand_completed(mut c: Checker, operand_node: NodeId) {
+    if c.overlay.leaf_worker || c.body.eval.in_read_defaults { return }
+    let cur = operand_node
+    while c_kind(c, cur) == .ParenthesizedType && c_has_children(c, cur) {
+        cur = c_first_child(c, cur)
+    }
+    if c_kind(c, cur) != .TypeReference || !c_has_children(c, cur) { return }
+    let name_node = c_first_child(c, cur)
+    let sym = if c_kind(c, name_node) == .QualifiedName {
+        qualified_target(mut c, name_node, true)
+    } else {
+        symbol_at(c, name_node)
+    }
+    if sym == 0 { return }
+    let st = decl_type_state_of(c, sym)
+    if st == RES_IN_PROGRESS {
+        if lookup_type(c, sym) is .Some(in_prog_id) && in_prog_id != c.body.eval.current_alias {
+            c.body.eval.saw_in_progress_dep = true
+        }
+        return
+    }
+    if st != RES_UNRESOLVED { return }
+    if c.store.queues.preparing_types && lookup_type(c, sym).is_some() && !has_omitted_type(c, sym) { return }
+    if same_file_symbol(c, sym) && !in_pull_context(c) { return }
+    if lookup_type(c, sym) is .Some(id) {
+        if declared_type_already_settled(c, id) { return }
+        if c.store.queues.defer_fn_queries && type_at(c, id).form == .Alias && c.store.queues.deferred_fn_aliases.contains(id) { return }
+    }
+    let _ = get_declared_type_of_symbol(mut c, sym)
 }
 
 @inline(always)
@@ -200,7 +240,7 @@ priv fn type_reference(mut c: Checker, n: NodeId) -> u32 {
     }
     note_uncompleted_alias(mut c, id)
     let imported_alias = name_kind == .Identifier && checker_imports(c).contains(c_start(c, name_node))
-    let res = apply_arguments(mut c, n, id, name, move args, 1)
+    let res = apply_arguments(mut c, n, id, name, move args, 1, symbol)
     if imported_alias && child_count == 1 && type_at(c, id).form == .Alias && res != BAD && res != id {
         return add_type(mut c, Type { form: .Alias, base: res, name: name.clone() })
     }
@@ -303,7 +343,7 @@ priv fn fill_default_type_arguments(mut c: Checker, id: u32, mut args: Vec<u32>)
     }
 }
 
-priv fn apply_arguments(mut c: Checker, n: NodeId, id: u32, name: str, move args: Vec<u32>, first: u64) -> u32 {
+priv fn apply_arguments(mut c: Checker, n: NodeId, id: u32, name: str, move args: Vec<u32>, first: u64, symbol: u64 = 0) -> u32 {
     let count = extra_generics(c, id).len()
     if count == 0 && !c.prog.real_lib && iterator_name(name) && c.store.intrinsic.lookup(name) == .Some(id) {
         if args.is_empty() && (name == "Generator" || name == "AsyncGenerator") { args.push(UNKNOWN) }
@@ -333,6 +373,9 @@ priv fn apply_arguments(mut c: Checker, n: NodeId, id: u32, name: str, move args
         return BAD
     }
     let supplied = args.len()
+    if symbol != 0 && supplied < count && !c.overlay.leaf_worker && lookup_default(c, extra_generics(c, id)[supplied]).is_none() {
+        ensure_defaults_read(mut c, symbol)
+    }
     fill_default_type_arguments(mut c, id, mut args)
     if args.len() != count {
         problem(mut c, n, 2314, "Generic type '$name' requires $count type argument(s).")
@@ -525,8 +568,9 @@ priv fn read_annotation(mut c: Checker, n: NodeId) -> u32 {
         .FunctionType | .ConstructorType => signature_type(mut c, n, BAD),
         .TypeOperator => {
             let first = c_first_child(c, n)
-            let operand = read_type(mut c, first)
             let op = c_op(c, n)
+            if op == .KeyOf { ensure_type_operand_completed(mut c, first) }
+            let operand = read_type(mut c, first)
             if op == .Readonly {
                 let target = identity_type(c, operand)
                 if !(c_kind(c, first) is .ArrayType | .TupleType) ||
@@ -555,6 +599,7 @@ priv fn read_annotation(mut c: Checker, n: NodeId) -> u32 {
             BAD
         },
         .IndexedAccessType => {
+            ensure_type_operand_completed(mut c, c_first_child(c, n))
             let base = read_type(mut c, c_first_child(c, n))
             let idx_node = c_child(c, n, 1)
             let index = read_type(mut c, idx_node)
@@ -795,11 +840,21 @@ priv fn query_type(mut c: Checker, name: NodeId) -> u32 {
     if c.store.queues.defer_fn_queries && is_fn && (unpublished_fn || (c.store.queues.defer_merged_fn_queries && decl_at(c, sym).merged)) {
         c.store.queues.saw_fn_query = true
     }
-    if sym != 0 && c.prog.libraries_ready && value_at(c, sym).is_none() && linked_prog(c).omitted_values.contains(sym) {
-        set_demand_miss(c, true)
-        return BAD
+    let (qtarget, _) = if sym != 0 { follow_alias_chain(c, sym) } else { (0u64, false) }
+    if sym != 0 && c.prog.libraries_ready && value_at(c, sym).is_none() &&
+        (linked_prog(c).omitted_values.contains(sym) || (qtarget != sym && linked_prog(c).omitted_values.contains(qtarget))) {
+        let pulled = get_type_of_symbol(mut c, sym)
+        return if pulled != BAD { pulled } else { BAD }
     }
-    if !namespace_only(c, sym) && (decl_flags(c, sym) & (VAR | BLOCK_VAR | FUNCTION)) == 0 && value_at(c, sym).is_none() && lookup_namespace_type(c, sym) is .Some(ns) { return ns }
+    if !namespace_only(c, sym) && (decl_flags(c, sym) & (VAR | BLOCK_VAR | FUNCTION)) == 0 && value_at(c, sym).is_none() && lookup_namespace_type(c, sym) is .Some(ns) {
+        return resolve_namespace_by_type(mut c, ns)
+    }
+    if sym != 0 && !c.overlay.leaf_worker && !c.store.queues.preparing_types &&
+        value_at(c, sym).is_none() && !same_file_symbol(c, sym) && !c.store.queues.defer_fn_queries &&
+        !decl_at(c, sym).initializing && (decl_flags(c, sym) & (VALUES | MODULE | ALIAS)) != 0 {
+        let pulled = get_type_of_symbol(mut c, sym)
+        if pulled != BAD { return pulled }
+    }
     if unpublished_fn && !decl_at(c, sym).initializing && lookup_forward(c, sym).is_none() {
         let placeholder = add_type(mut c, Type { form: .Alias, base: BAD })
         c.store.queues.pending_fn_queries.push((placeholder, sym))
@@ -823,6 +878,8 @@ priv fn query_type(mut c: Checker, name: NodeId) -> u32 {
 // Read defaults separately from constraints. All named type identities
 // must exist before an earlier declaration can use a later type's defaults.
 priv fn read_defaults(mut c: Checker, n: NodeId) {
+    let prev = c.body.eval.in_read_defaults
+    c.body.eval.in_read_defaults = true
     for ci in 0..c_child_count(c, n) {
         let param = c_child(c, n, ci)
         if c_kind(c, param) != .TypeParameter || c_op(c, param) != .Equals || c_child_count(c, param) < 2 { continue }
@@ -833,6 +890,7 @@ priv fn read_defaults(mut c: Checker, n: NodeId) {
         let value = read_type(mut c, c_last_child(c, param))
         c.store.defaults.insert(id, value)
     }
+    c.body.eval.in_read_defaults = prev
 }
 
 priv fn read_merged_interface_bounds(mut c: Checker, n: NodeId) {
@@ -841,6 +899,8 @@ priv fn read_merged_interface_bounds(mut c: Checker, n: NodeId) {
     if idx >= c_child_count(c, n) { return }
     let sym = symbol_at(c, c_child(c, n, idx))
     if sym == 0 || !decl_at(c, sym).merged { return }
+    let prev = c.body.eval.in_read_defaults
+    c.body.eval.in_read_defaults = true
     for ci in 0..c_child_count(c, n) {
         let child = c_child(c, n, ci)
         if c_kind(c, child) != .TypeParameter { continue }
@@ -857,6 +917,7 @@ priv fn read_merged_interface_bounds(mut c: Checker, n: NodeId) {
             with_type_mut(mut c, id) { mut _t => _t.base = target }
         }
     }
+    c.body.eval.in_read_defaults = prev
 }
 
 priv fn all_values_of(c: Checker, n: NodeId) -> bool {

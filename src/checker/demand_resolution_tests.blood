@@ -1,0 +1,315 @@
+namespace tsb
+
+// Unit tests for Phase 1.3a demand-driven symbol resolution pull infrastructure:
+// DeclIndex, ResolutionStack, cross-file context switching, cycle diagnostics,
+// merged declarations, omitted library materialization, and determinism.
+
+test "cross-file out-of-order type alias, interface heritage, class extends, typeof query, and namespace merge" {
+    let a_src = "import { BaseIface, BaseClass, sharedVal, MergedFn } from './b';
+export type DerivedAlias = BaseIface & { extra: typeof sharedVal };
+export interface ChildIface extends BaseIface { flag: boolean; }
+export class ChildClass extends BaseClass {
+    extra(): string { return this.label + MergedFn.tag; }
+}
+const c = new ChildClass();
+const okNum: number = c.count;
+const okStr: string = c.extra();
+const okTag: string = MergedFn(1) + MergedFn.tag;
+const badNum: number = c.extra();
+export { okNum, okStr, okTag, badNum };"
+    let b_src = "import type { DerivedAlias } from './a';
+export const sharedVal = 'hello';
+export interface BaseIface { count: number; }
+export class BaseClass {
+    count: number = 1;
+    label: string = 'base';
+    meta?: DerivedAlias;
+}
+export function MergedFn(x: number): string { return String(x); }
+export namespace MergedFn {
+    export const tag: string = 'v1';
+}"
+
+    // Forward order (a.ts then b.ts)
+    let p1 = new_program()
+    let a1 = add_source(mut p1, "a.ts", a_src.clone())?
+    let b1 = add_source(mut p1, "b.ts", b_src.clone())?
+    let r1 = check_program(mut p1, CheckOptions {}, true)
+    assert r1[a1].unsupported.is_none() && r1[b1].unsupported.is_none()
+    assert r1[a1].diagnostics.len() == 1 && r1[a1].diagnostics[0].code == 2322
+    assert r1[b1].diagnostics.is_empty()
+
+    // Reverse order (b.ts then a.ts) produces identical diagnostics and trace
+    let p2 = new_program()
+    let b2 = add_source(mut p2, "b.ts", b_src)?
+    let a2 = add_source(mut p2, "a.ts", a_src)?
+    let r2 = check_program(mut p2, CheckOptions {}, true)
+    assert r2[a2].unsupported.is_none() && r2[b2].unsupported.is_none()
+    assert r2[a2].diagnostics.len() == 1 && r2[a2].diagnostics[0].code == 2322
+    assert r2[b2].diagnostics.is_empty()
+    assert r1[a1].trace == r2[a2].trace
+    assert r1[b1].trace == r2[b2].trace
+}
+
+test "recursive structural alias succeeds while direct alias, heritage, var, function, and import cycles report exact diagnostics" {
+    // Valid recursive structural alias
+    let valid = checked_example("type Tree = { value: number; children: Tree[] };
+        const t: Tree = { value: 1, children: [{ value: 2, children: [] }] };")?
+    assert valid.unsupported.is_none() && valid.diagnostics.is_empty()
+
+    // Illegal direct alias cycle -> TS2456
+    let direct_alias = checked_example("type A = B; type B = A;")?
+    assert direct_alias.unsupported.is_none()
+    assert [d.code for d in direct_alias.diagnostics].contains(2456)
+
+    // Cross-file recursive interface heritage -> TS2310
+    let pi = new_program()
+    let ia = add_source(mut pi, "ia.ts", "import type { B } from './ib'; export interface A extends B { a: number }")?
+    let ib = add_source(mut pi, "ib.ts", "import type { A } from './ia'; export interface B extends A { b: string }")?
+    let ri = check_program(mut pi, CheckOptions {}, false)
+    assert ri[ia].unsupported.is_none() && ri[ib].unsupported.is_none()
+    let icodes = [d.code for d in ri[ia].diagnostics]
+    for d in ri[ib].diagnostics { icodes.push(d.code) }
+    assert icodes.contains(2310)
+
+    // Cross-file recursive class heritage -> TS2506
+    let pc = new_program()
+    let ca = add_source(mut pc, "ca.ts", "import { B } from './cb'; export class A extends B {}")?
+    let cb = add_source(mut pc, "cb.ts", "import { A } from './ca'; export class B extends A {}")?
+    let rc = check_program(mut pc, CheckOptions {}, false)
+    assert rc[ca].unsupported.is_none() && rc[cb].unsupported.is_none()
+    let ccodes = [d.code for d in rc[ca].diagnostics]
+    for d in rc[cb].diagnostics { ccodes.push(d.code) }
+    assert ccodes.contains(2506)
+
+    // Circular unannotated var under noImplicitAny -> TS7022
+    let pv = new_program()
+    let vf = add_source(mut pv, "v.ts", "const x = [x];")?
+    let rv = check_program(mut pv, CheckOptions { implicit_any: true }, false)
+    assert rv[vf].unsupported.is_none()
+    assert [d.code for d in rv[vf].diagnostics].contains(7022)
+
+    // Circular unannotated function return under noImplicitAny -> TS7023
+    let pf = new_program()
+    let ff = add_source(mut pf, "f.ts", "function f() { return g(); } function g() { return f(); }")?
+    let rf = check_program(mut pf, CheckOptions { implicit_any: true }, false)
+    assert rf[ff].unsupported.is_none()
+    assert [d.code for d in rf[ff].diagnostics].contains(7023)
+
+    // Circular import alias -> TS2303
+    let imp_cycle = checked_example("import a = a;")?
+    assert imp_cycle.unsupported.is_none()
+    assert [d.code for d in imp_cycle.diagnostics].contains(2303)
+}
+
+test "merged declarations across files including declare global and declare module augmentations" {
+    let p = new_program()
+    add_library(mut p, "lib.d.ts", "interface GlobalBox { base: number; }
+        declare const box: GlobalBox;")?
+    add_source(mut p, "mod.ts", "export interface Widget { id: number; }
+        export class Service { run(): number { return 1; } }
+        export namespace Service { export const version: string = '2'; }
+        export function helper(n: number): number { return n; }
+        export namespace helper { export const label: string = 'h'; }")?
+    add_source(mut p, "augment.ts", "export {};
+        declare global {
+            interface GlobalBox { added: string; }
+        }
+        declare module './mod' {
+            interface Widget { title: string; }
+        }")?
+    let app = add_source(mut p, "app.ts", "import { Widget, Service, helper } from './mod';
+        const w: Widget = { id: 1, title: 'ok' };
+        const v: string = Service.version;
+        const h: string = helper.label;
+        const gBase: number = box.base;
+        const gAdded: string = box.added;
+        const bad: number = box.added;
+        export { w, v, h, gBase, gAdded, bad };")?
+    let res = check_program(mut p, CheckOptions { skip_lib_check: true }, false)
+    assert res[app].unsupported.is_none()
+    assert res[app].diagnostics.len() == 1 && res[app].diagnostics[0].code == 2322
+}
+
+test "omitted library declare const, declare function, and declare namespace resolve on demand without replay" {
+    let p = new_program()
+    let lib_src = "declare const secretVal: { count: number };
+        declare function secretFn(x: string): boolean;
+        declare namespace SecretNs {
+            export interface Info { code: number; }
+            export const tag: string;
+            export function make(): Info;
+        }
+        interface UnusedBig { a: number; b: string; c: boolean; }
+        interface Api {
+            val: typeof secretVal;
+            fn: typeof secretFn;
+            nsTag: typeof SecretNs.tag;
+        }
+        declare const api: Api;"
+    add_library(mut p, "lib.d.ts", lib_src.clone())?
+    let app = add_source(mut p, "app.ts", "const n: number = api.val.count;
+        const b: boolean = api.fn('hi');
+        const t: string = api.nsTag;
+        const info: SecretNs.Info = SecretNs.make();
+        const c: number = info.code;
+        const bad: string = info.code;")?
+    let options = CheckOptions { skip_lib_check: true }
+    let eager = check_pass(mut p, options, true, false)
+    let lazy = check_pass(mut p, options, true, true)
+    assert !lazy.retry && lazy.results[app].unsupported.is_none()
+    assert lazy.results[app].trace == eager.results[app].trace
+    assert lazy.results[app].diagnostics.len() == 1 && lazy.results[app].diagnostics[0].code == 2322
+}
+
+test "pulling unannotated const or hoisted function produces no duplicate diagnostics and matches parallel runs" {
+    // Pull unannotated const and hoisted function across cyclic cross-file imports
+    let p_dup = new_program()
+    let consumer = add_source(mut p_dup, "consumer.ts", "import { inferredVal, hoistedFn } from './producer';
+        const a: number = inferredVal;
+        const b: string = hoistedFn();
+        export const marker = 1;")?
+    let producer = add_source(mut p_dup, "producer.ts", "import { marker } from './consumer';
+        const badInInit: number = 'oops';
+        export const inferredVal = marker + 1;
+        export function hoistedFn() {
+            const badInFn: boolean = 123;
+            return 'ok';
+        }")?
+    let r_dup = check_program(mut p_dup, CheckOptions {}, false)
+    assert r_dup[consumer].unsupported.is_none() && r_dup[consumer].diagnostics.is_empty()
+    // Exactly one error for badInInit and one for badInFn — zero duplicates
+    assert r_dup[producer].unsupported.is_none() && r_dup[producer].diagnostics.len() == 2
+    assert r_dup[producer].diagnostics[0].code == 2322 && r_dup[producer].diagnostics[1].code == 2322
+
+    // Determinism across single-threaded vs parallel runs (>= 16 files to trigger parallel path)
+    let p_seq = new_program()
+    let p_par = new_program()
+    let base_src = "export interface Shared { id: number; name: string; }
+        export const shared = { id: 1, name: 'x' };
+        export function getShared(): Shared { return shared; }"
+    add_source(mut p_seq, "base.ts", base_src.clone())?
+    add_source(mut p_par, "base.ts", base_src)?
+    for i in 0..18 {
+        let padding = "// padding to ensure parallel leaf threshold is exceeded comfortably across many files\n"
+        let body = "import { Shared, shared, getShared } from './base';
+            const item_$i: Shared = getShared();
+            const val_$i: number = shared.id + item_$i.id;
+            const err_$i: number = item_$i.name;
+            export { val_$i, err_$i };\n"
+        let src = body.clone()
+        for _ in 0..10 { src.push(padding) }
+        add_source(mut p_seq, "leaf_$i.ts", src.clone())?
+        add_source(mut p_par, "leaf_$i.ts", src)?
+    }
+    let res_seq = check_program_with_facts(mut p_seq, CheckOptions {}, false, false)
+    let res_par = provide { std.tasks.PoolTasks } {
+        check_program_parallel(mut p_par, CheckOptions {}, false, false)
+    }
+    assert res_seq.len() == res_par.len()
+    for i in 0..res_seq.len() {
+        assert res_seq[i].diagnostics.len() == res_par[i].diagnostics.len()
+        for j in 0..res_seq[i].diagnostics.len() {
+            assert res_seq[i].diagnostics[j].code == res_par[i].diagnostics[j].code
+            assert res_seq[i].diagnostics[j].span.start == res_par[i].diagnostics[j].span.start
+            assert res_seq[i].diagnostics[j].message == res_par[i].diagnostics[j].message
+        }
+    }
+}
+
+test "destructuring defaults index bound names and avoid duplicate diagnostics when pulled across files" {
+    let p = new_program()
+    let consumer = add_source(mut p, "consumer.ts", "import { a, b, c, fallback } from './defs';
+        const okA: number = a;
+        const okB: string = b;
+        const okC: boolean = c;
+        const okFallback: number = fallback;
+        const badA: string = a;
+        export const seed = 1;")?
+    let defs = add_source(mut p, "defs.ts", "import { seed } from './consumer';
+        export const fallback: number = seed;
+        const strFallback = 'hi';
+        const boolFallback = true;
+        const obj: { a?: number; p?: string } = {};
+        const arr: [boolean?] = [];
+        export const { a = fallback } = obj;
+        export const { p: b = strFallback } = obj;
+        export const [c = boolFallback] = arr;
+        const badObj: { x: number } = { x: 'wrong' };
+        export const { x = 0 } = badObj;")?
+    let res = check_program(mut p, CheckOptions { strict_nulls: true }, false)
+    assert res[consumer].unsupported.is_none()
+    assert res[consumer].diagnostics.len() == 1 && res[consumer].diagnostics[0].code == 2322
+    assert res[defs].unsupported.is_none()
+    assert res[defs].diagnostics.len() == 1 && res[defs].diagnostics[0].code == 2322
+}
+
+test "indirect import-equals cycle reports TS2303 and empty enum settles cleanly when pulled" {
+    let p_imp = new_program()
+    let f_imp = add_source(mut p_imp, "imp.ts", "type UseA = a;
+        import a = b;
+        import b = a;")?
+    let r_imp = check_program(mut p_imp, CheckOptions {}, false)
+    assert r_imp[f_imp].unsupported.is_none()
+    assert [d.code for d in r_imp[f_imp].diagnostics].contains(2303)
+
+    let p_enum = new_program()
+    let e_use = add_source(mut p_enum, "use.ts", "import { Empty } from './empty';
+        export type E1 = Empty;
+        export type E2 = Empty;
+        const x: Empty = 1 as unknown as Empty;
+        export { x };")?
+    let e_def = add_source(mut p_enum, "empty.ts", "export enum Empty {}")?
+    let r_enum = check_program(mut p_enum, CheckOptions {}, false)
+    assert r_enum[e_use].unsupported.is_none() && r_enum[e_use].diagnostics.is_empty()
+    assert r_enum[e_def].unsupported.is_none() && r_enum[e_def].diagnostics.is_empty()
+
+    // Pulled unannotated destructuring with an error inside initializer emits only one diagnostic
+    let p_dest = new_program()
+    let d_use = add_source(mut p_dest, "d_use.ts", "import { picked } from './d_def';
+        const ok: number = picked;
+        export const k = 1;")?
+    let d_def = add_source(mut p_dest, "d_def.ts", "import { k } from './d_use';
+        function make(n: number): { picked: number } { return { picked: n }; }
+        export const { picked } = make('bad' as any === 0 ? k : 'nope');")?
+    let r_dest = check_program(mut p_dest, CheckOptions {}, false)
+    assert r_dest[d_use].unsupported.is_none() && r_dest[d_use].diagnostics.is_empty()
+    assert r_dest[d_def].unsupported.is_none()
+    assert r_dest[d_def].diagnostics.len() == 1 && r_dest[d_def].diagnostics[0].code == 2345
+}
+
+test "resolved cross-file overloads select async/promise callback overload without speculative rollback" {
+    let p = new_program()
+    add_library(mut p, "lib.d.ts", "interface Promise<T> { then<U>(f?: (v: T) => U): Promise<U>; }
+        declare const UNDEFINED_VOID_ONLY: unique symbol;
+        type VoidOrUndefinedOnly = void | { [UNDEFINED_VOID_ONLY]: never };
+        declare function reactAct(callback: () => VoidOrUndefinedOnly): void;
+        declare function reactAct<T>(callback: () => T | Promise<T>): Promise<T>;
+        declare const act: typeof reactAct;
+        declare function asyncStep(): Promise<number>;")?
+    let app = add_source(mut p, "app.ts", "async function run() {
+            await act(() => asyncStep());
+            await act(async () => { await asyncStep(); });
+            act(() => { const x = 1; void x; });
+        }")?
+    let res = check_program(mut p, CheckOptions { strict_nulls: true, skip_lib_check: true }, false)
+    assert res[app].unsupported.is_none() && res[app].diagnostics.is_empty()
+}
+
+test "declaration emit leaves resolved cross-file optional parameter as written" {
+    let p = new_program()
+    add_source(mut p, "a.ts", "export interface Foo {}")?
+    add_source(mut p, "b.ts", "import * as a from './a';
+        declare global {
+            namespace ns {
+                export import Foo = a.Foo;
+            }
+        }")?
+    let c_idx = add_source(mut p, "c.ts", "type Foo = ns.Foo;
+        export const bar = (p?: Foo) => {};")?
+    let res = check_program(mut p, CheckOptions { strict_nulls: true, declaration: true }, false)
+    assert res[c_idx].unsupported.is_none() && res[c_idx].diagnostics.is_empty()
+    let .Some(output) = res[c_idx].declaration else { assert false; return }
+    assert output.text.contains("(p?: Foo) => void")
+    assert !output.text.contains("Foo | undefined")
+}

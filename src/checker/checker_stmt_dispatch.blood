@@ -18,7 +18,10 @@ priv fn check_return_statement(mut c: Checker, n: NodeId) {
         return
     }
     let expected = c.body.eval.expected_return
+    let old_in_ret = c.body.eval.in_return_expr
+    if expected == BAD && has_ch { c.body.eval.in_return_expr = true }
     let actual = if !has_ch { UNDEFINED } else { return_value(mut c, c_first_child(c, n)) }
+    c.body.eval.in_return_expr = old_in_ret
     record_constructor_exit(mut c)
     if expected != BAD && !(!has_ch && c.body.eval.super_context.in_constructor) {
         if has_ch && c_kind(c, c_first_child(c, n)) is .ArrayLiteralExpression | .ObjectLiteralExpression {
@@ -98,10 +101,17 @@ priv fn check_statement_type(mut c: Checker, n: NodeId) {
         .VariableDeclarationList => check_variables(mut c, n, false),
         .FunctionDeclaration => {
             let ty = resolve_function_signature(mut c, n)
-            if !is_ambient(c) && c_has_child(c, n, .Block) { check_body(mut c, n, ty) }
+            let cur_file = current_file_index(c).to_u32()
+            if !is_ambient(c) && c_has_child(c, n, .Block) && !is_decl_checked(c, cur_file, n) {
+                check_body(mut c, n, ty)
+                mark_decl_checked(mut c, cur_file, n)
+                let fn_sym = function_symbol(c, n)
+                if fn_sym != 0 && !c.overlay.leaf_worker { set_value_type_state(mut c, fn_sym, RES_RESOLVED) }
+            }
         },
         .Block | .ModuleBlock => check_block(mut c, n),
         .ExportAssignment => {
+            if is_decl_checked(c, current_file_index(c).to_u32(), n) { return }
             let idx = c_name_index(c, n)
             if idx < nd.child_len.to_u64() {
                 let key = c_child(c, n, idx)
@@ -312,6 +322,44 @@ priv fn resolve_pending_var_queries(mut c: Checker, sym: u64, ty: u32, circular:
     if resolved_any { flush_deferred_var_types(mut c) }
 }
 
+priv fn inferred_unannotated_var_type(mut c: Checker, rhs: NodeId, actual: u32, constant: bool) -> u32 {
+    let rk = c_kind(c, rhs)
+    if (!constant || !c.prog.options.strict_nulls) && nullable(actual) && rk is .NullKeyword | .Identifier { return ANY }
+    if rk == .ArrayLiteralExpression && !c_has_children(c, rhs) && c.prog.options.implicit_any {
+        return array_of(mut c, ANY)
+    }
+    if constant || rk is .AsExpression | .TypeAssertionExpression {
+        if constant && !(rk is .AsExpression | .TypeAssertionExpression) &&
+            type_at(c, actual).form == .Literal && type_at(c, actual).base == SYMBOL {
+            return SYMBOL
+        }
+        return actual
+    }
+    inferred_value(mut c, actual)
+}
+
+priv fn resolve_const_unique_symbol(mut c: Checker, sym: u64, key: NodeId, key_start: u64, previous: u32) -> u32 {
+    if type_at(c, previous).form == .Literal && type_at(c, previous).base == SYMBOL { return previous }
+    if lookup_forward(c, sym) is .Some(fv) && fv.declaration == key_start &&
+        type_at(c, fv.ty).form == .Literal && type_at(c, fv.ty).base == SYMBOL {
+        return fv.ty
+    }
+    unique_symbol(mut c, sym, c_spelling(c, key))
+}
+
+priv fn check_merged_var_redeclaration(mut c: Checker, key: NodeId, previous: u32, ty: u32, actual: u32, has_init: bool) -> (u32, u32) {
+    let shape = if type_at(c, ty).form == .Namespace && type_at(c, previous).form == .Record {
+        module_object(mut c, ty)
+    } else { ty }
+    if ty != BAD && !same_type(c, previous, ty) && type_name(c, previous) != type_name(c, ty) &&
+        (!equivalent_types_demand(mut c, previous, shape) || (previous != ANY && shape != ANY &&
+            !{ let vis: Vec<(u32,u32)> = []; any_consistent(c, previous, shape, mut vis, 0) })) {
+        problem(mut c, key, 2403, "Subsequent variable declarations must have the same type. Variable '${c_spelling(c, key)}' must be of type '${type_name(c, previous)}', but here has type '${type_name(c, ty)}'.")
+    }
+    let flow_ty = if has_init { narrow_by_assignment(mut c, previous, actual) } else { previous }
+    (previous, flow_ty)
+}
+
 priv fn check_variables(mut c: Checker, list: NodeId, ambient: bool, exported: bool = false) {
     let ld = c_data(c, list)
     let is_using = ld.operator is .Using | .AwaitUsing
@@ -322,13 +370,20 @@ priv fn check_variables(mut c: Checker, list: NodeId, ambient: bool, exported: b
         let key = c_first_child(c, decl)
         let kd = c_data(c, key)
         if kd.kind is .ObjectBindingPattern | .ArrayBindingPattern {
-            pattern_initializer(mut c, decl, constant)
+            let cur_file = current_file_index(c).to_u32()
+            if !is_decl_checked(c, cur_file, decl) {
+                pattern_initializer(mut c, decl, constant)
+            }
             continue
         }
         if !(kd.kind is .Identifier | .PrivateIdentifier) {
             continue
         }
         let sym = symbol_at(c, key)
+        if sym != 0 && !c.overlay.leaf_worker && ld.operator == .Var && decl_at(c, sym).merged &&
+            linked_prog(c).omitted_values.contains(sym) {
+            let _ = get_type_of_symbol(mut c, sym)
+        }
         let previous = declared_type_of(c, sym)
         let circular = false
         let has_excl = c_has_child(c, decl, .ExclamationToken)
@@ -336,6 +391,22 @@ priv fn check_variables(mut c: Checker, list: NodeId, ambient: bool, exported: b
         let annotated = dd.child_len.to_u64() > index && annotation_node(c_kind(c, c_child(c, decl, index)))
         if has_excl { check_definite_assignment_assertion(mut c, decl, ambient, constant, annotated) }
         let has_init = dd.operator == .Equals
+        let cur_file = current_file_index(c).to_u32()
+        if !annotated && is_decl_checked(c, cur_file, decl) {
+            let pulled = value_at(c, sym) ?? declared_type_of(c, sym)
+            if pulled != BAD {
+                if has_init {
+                    let rhs = c_last_child(c, decl)
+                    record_variable_narrowing_hints(mut c, sym, rhs, constant, false)
+                    c.body.flow.unassigned.remove(sym)
+                }
+                if constant && sym != 0 { set_decl_constant(mut c, sym, true) }
+                set_value(mut c, sym, pulled)
+                let obs_ty = if sym != 0 && declared_type_of(c, sym) != BAD { declared_type_of(c, sym) } else { pulled }
+                record_observation(mut c, c_name_span(c, key), true, obs_ty)
+                continue
+            }
+        }
         let reuse_ambient = annotated && !has_init && (ambient || is_ambient(c)) && !c.prog.record_observations &&
             lookup_forward(c, sym) is .Some(afv) && afv.declaration == kd.start.to_u64() && afv.ambient && (is_skip_decl_checks(c) || afv.clean)
         let ty = if reuse_ambient {
@@ -355,22 +426,15 @@ priv fn check_variables(mut c: Checker, list: NodeId, ambient: bool, exported: b
         let evolving = false
         if has_init {
             let rhs = c_last_child(c, decl)
-            let rk = c_kind(c, rhs)
             let (inferred_actual, checked, was_circular) = infer_variable_initializer(mut c, key, sym, rhs, ty, annotated)
             actual = inferred_actual
             circular = was_circular
             record_variable_narrowing_hints(mut c, sym, rhs, constant, annotated)
             if annotated {
                 if !checked { check_initializer(mut c, ty, actual, key, rhs) }
-            } else if (!constant || !c.prog.options.strict_nulls) && nullable(actual) && rk is .NullKeyword | .Identifier { ty = ANY }
-            else if rk == .ArrayLiteralExpression && !c_has_children(c, rhs) && c.prog.options.implicit_any {
-                ty = array_of(mut c, ANY)
-            } else if constant || rk is .AsExpression | .TypeAssertionExpression {
-                if constant && !(rk is .AsExpression | .TypeAssertionExpression) &&
-                    type_at(c, actual).form == .Literal && type_at(c, actual).base == SYMBOL {
-                    ty = SYMBOL
-                } else { ty = actual }
-            } else { ty = inferred_value(mut c, actual) }
+            } else {
+                ty = inferred_unannotated_var_type(mut c, rhs, actual, constant)
+            }
             if is_using && !ambient {
                 check_disposable_initializer(mut c, ld.operator == .AwaitUsing, ty, rhs)
             }
@@ -394,23 +458,13 @@ priv fn check_variables(mut c: Checker, list: NodeId, ambient: bool, exported: b
             }
         }
         if constant && ty == SYMBOL && (unique_annotation(checker_tree(c), decl) || (!annotated && creates_symbol(c, decl))) {
-            if type_at(c, previous).form == .Literal && type_at(c, previous).base == SYMBOL { ty = previous }
-            else if lookup_forward(c, sym) is .Some(fv) && fv.declaration == kd.start.to_u64() &&
-                type_at(c, fv.ty).form == .Literal && type_at(c, fv.ty).base == SYMBOL { ty = fv.ty }
-            else { ty = unique_symbol(mut c, sym, c_spelling(c, key)) }
+            ty = resolve_const_unique_symbol(mut c, sym, key, kd.start.to_u64(), previous)
             flow_ty = ty
         }
         if previous != BAD && ld.operator == .Var && (decl_flags(c, sym) & (VALUES | ALIAS)) == VAR && decl_at(c, sym).merged {
-            let shape = if type_at(c, ty).form == .Namespace && type_at(c, previous).form == .Record {
-                module_object(mut c, ty)
-            } else { ty }
-            if ty != BAD && !same_type(c, previous, ty) && type_name(c, previous) != type_name(c, ty) &&
-                (!equivalent_types_demand(mut c, previous, shape) || (previous != ANY && shape != ANY &&
-                    !{ let vis: Vec<(u32,u32)> = []; any_consistent(c, previous, shape, mut vis, 0) })) {
-                problem(mut c, key, 2403, "Subsequent variable declarations must have the same type. Variable '${c_spelling(c, key)}' must be of type '${type_name(c, previous)}', but here has type '${type_name(c, ty)}'.")
-            }
-            ty = previous
-            flow_ty = if has_init { narrow_by_assignment(mut c, previous, actual) } else { previous }
+            let (merged_ty, merged_flow) = check_merged_var_redeclaration(mut c, key, previous, ty, actual, has_init)
+            ty = merged_ty
+            flow_ty = merged_flow
         }
         if constant && sym != 0 { set_decl_constant(mut c, sym, true) }
         if sym != 0 && sym < decl_len(c) {
