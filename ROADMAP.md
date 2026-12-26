@@ -340,18 +340,27 @@ simpler.
 Exploit `tsb`'s pure architecture to skip orders of magnitude of work that
 `tsgo` is forced to repeat on every build.
 
-### 2.1 Automatic `.tsb-index` lazy indexing for `node_modules`
+### 2.1 Automatic `.tsb-index` lazy indexing & pre-baked binary library images
 - [ ] **Goal:** Turn cold project checking from **O(all installed `node_modules`
-  `.d.ts` code)** into **O(declarations your project actually imports)**.
+  `.d.ts` code + disk UTF-8 lib re-parsing)** into **O(declarations your
+  project actually imports)** with near-zero cold-start parse overhead.
 - **Scope:**
+  - **Pre-baked binary library slabs:** Leverage Phase 1.2's flat `NodeData` /
+    `NodeId(u32)` pools to build compact, columnar/delta-encoded binary AST +
+    binding slabs (with chunk directories and matching-brace skip offsets for
+    O(1) body skipping) for bundled `lib.*.d.ts` files — eliminating per-run
+    UTF-8 scanning/parsing of referenced library declarations while preserving
+    `tsb`'s ~4 MB binary budget via lightweight compression and on-demand chunk
+    decompression.
   - Generalize [src/program/library_index.blood](src/program/library_index.blood)
     and [src/program/interface_bodies.blood](src/program/interface_bodies.blood)
     from global `lib.*.d.ts` files to external module `.d.ts` packages in
     `node_modules` when `skipLibCheck` is active.
-  - Automatically generate and mmap/cache content-addressed package indexes
-    (keyed by package manifest + `.d.ts` tree digest) recording exported symbol
-    tables, `export *` / `export * as` barrel re-export edges (handling cycles),
-    and declaration byte spans.
+  - Automatically generate and cache content-addressed package indexes (keyed by
+    package manifest + `.d.ts` tree digest) recording exported symbol tables,
+    `export *` / `export * as` barrel re-export edges (handling cycles),
+    declaration byte spans, and brace-skip offsets for unreferenced interface /
+    namespace bodies.
   - **Guardrail (never skip augmentations or side-effect directives):** Package
     indexes **must** scan and record every `declare global { ... }`,
     `declare module "..." { ... }` module augmentation, `/// <reference ... />`
@@ -359,40 +368,62 @@ Exploit `tsb`'s pure architecture to skip orders of magnitude of work that
     `.d.ts` tree, and eagerly activate them whenever any file in that package is
     reached (critical for `@types/*`, `vite/client`, `hono`, `vitest`,
     `express`, and `zustand`).
-  - Lazily parse and materialize only the exported declarations, interface
-    members, and active augmentations transitively reached from user code,
-    skipping untouched `.d.ts` files and unreferenced declarations completely.
+  - Lazily parse/materialize only the exported declarations, interface members,
+    and active augmentations transitively reached from user code, skipping
+    untouched `.d.ts` files and unreferenced declarations completely.
 - **Starting points:** [src/program/library_index.blood](src/program/library_index.blood),
   [src/program/interface_bodies.blood](src/program/interface_bodies.blood),
+  [src/driver/libraries.blood](src/driver/libraries.blood),
   [src/driver/loader.blood](src/driver/loader.blood).
 - **Done when:** Cold `tsb --noEmit` on `node_modules`-heavy, augmentation-heavy,
   and deep-barrel repos (`hono`, `vite`, `zustand`, `date-fns-core`, `zod`,
   `tanstack-query-core`) skips >80% of unreferenced `.d.ts` parsing with **zero**
-  diagnostic differences against unindexed runs, and `make verify` passes.
+  diagnostic differences against unindexed runs, bundled `lib.*.d.ts` cold-start
+  load time drops significantly without bloating binary size, and `make verify`
+  passes.
 
 ### 2.2 Zero-config sub-10ms warm checks for `tsb --noEmit`
 - [ ] **Goal:** Deliver persistent-`Session` incremental speed (<10 ms) on
   ordinary stateless `tsb --noEmit` CLI runs, git hooks, CI caches, and coding
   agent loops — with zero `tsconfig.json` changes required.
 - **Scope:**
-  - Persist compact, content-addressed module interface summaries (`api_hash`,
-    resolved dependency digests, and pre-indexed `.d.ts` stubs) in an automatic
-    out-of-tree cache (with `--noCache` / `TSB_NO_CACHE=1` opt-out).
-  - **Guardrail (never pollute project trees):** Store automatic caches outside
-    the repository in the platform user cache directory (e.g.
-    `$XDG_CACHE_HOME/tsb` / `~/Library/Caches/tsb`, overridable via
-    `TSB_CACHE_DIR`), keyed by canonical project + config path — never write
-    untracked cache files into the user's working tree by default.
+  - **4-primitive filesystem observation recorder:** Instead of inferring cache
+    dependencies ad hoc, record every filesystem query made during a check as
+    one of four primitives:
+    1. `Read(path)` → `BLAKE3@stat_sig` (with settled `mtime`/`ctime` guard to
+       avoid racy same-second edits, falling back to full content hashing)
+    2. `Probe(path)` → missing / dir / file+size (soundly invalidates negative
+       module-resolution lookups when a new file shadows a fallback path)
+    3. `Canon(path)` → resolved `realpath` (soundly handles symlinks and `pnpm`
+       store target swaps)
+    4. `Dir(path)` → sorted directory listing + entry-kind digest (soundly
+       invalidates `tsconfig.json` `include` globs on file add/delete)
+    Plus an `uncacheable` tripwire if any observed file changes mid-check.
+  - **Lock-free, two-level content-addressed store:** Map project/config keys
+    to multi-candidate manifest files (`m/<key>` holding up to 8 candidate
+    observation lists, avoiding cache thrashing across branch switches or flag
+    toggles) pointing to immutable result blobs (`r/<result_hash>`) containing
+    diagnostics and compact module interface summaries (`api_hash`, resolved
+    dependency digests, and pre-indexed `.d.ts` stubs), with `--noCache` /
+    `TSB_NO_CACHE=1` opt-out.
+  - **Guardrail (never pollute project trees & bound disk usage):** Store
+    automatic caches outside the repository in the platform user cache directory
+    (e.g. `$XDG_CACHE_HOME/tsb` / `~/Library/Caches/tsb`, overridable via
+    `TSB_CACHE_DIR`), write a standard `CACHEDIR.TAG` marker, memoize compiler
+    binary `build_id` keyed by `(dev, ino, size, mtime, ctime)` under `id/`,
+    and enforce bounded LRU eviction (`TSB_CACHE_SIZE`, touching hits via
+    `mtime`). Never write untracked cache files into the user's working tree by
+    default.
   - **Guardrail (fail closed on any invalidation ambiguity):** Key cache entries
-    on compiler version + cache schema, the **full resolved `tsconfig.json`
+    on compiler `build_id` + cache schema, the **full resolved `tsconfig.json`
     `extends` chain** (including preset configs inside `node_modules`), CLI flag
-    fingerprint, and canonical realpath + `mtime`/size/content hash (resolving
-    symlinks and pnpm store links safely). Any mismatch must fall back cleanly
-    to a full cold check.
-  - **Guardrail (concurrent-run safe):** Write cache files via temp file +
-    atomic rename and perform lock-free reads so simultaneous invocations
-    (coding agent + pre-commit hook + watch mode) never corrupt or block each
-    other.
+    fingerprint, and the full recorded observation log. Any mismatch or corrupt
+    checksum must unlink/ignore the entry and fall back cleanly to a full cold
+    check.
+  - **Guardrail (concurrent-run safe & lock-free):** Write cache blobs via temp
+    file + atomic rename and perform lock-free reads (no advisory `.lock` files)
+    so simultaneous invocations (coding agent + pre-commit hook + watch mode)
+    never corrupt or block each other.
   - On `tsb --noEmit`, short-circuit unchanged clean builds in single-digit
     milliseconds and use selective single-file checking whenever edits are
     confined to function/method bodies, falling back transparently to full
@@ -403,8 +434,8 @@ Exploit `tsb`'s pure architecture to skip orders of magnitude of work that
 - **Done when:** Unchanged repeat `tsb --noEmit` and body-only CLI edits on
   `app-512` and `large-2048` finish in <10 ms with verified diagnostic
   equivalence to cold `--noCache` checks, and integration tests cover
-  `tsconfig` `extends` edits, symlink/package updates, and concurrent
-  invocations.
+  `tsconfig` `extends` edits, negative probe shadowing, glob additions,
+  symlink/`pnpm` updates, branch switches, and concurrent invocations.
 
 ### 2.3 Automated upstream TypeScript diff radar (`tools/upstream-diff.mjs`)
 - [ ] **Goal:** Make keeping up with future TypeScript `7.x+` releases fast,
@@ -479,7 +510,8 @@ ledgers.
     rather than stacking overlapping byte-offset patches.
 - **Conformance targets:** Burn down remaining pending fixtures in
   [tests/emit-pending.json](tests/emit-pending.json) (386 pending, verified by
-  Node runtime execution parity) and
+  Node runtime execution parity, including differential unminified vs.
+  `--minify` and fast-path vs. AST-lowering equivalence checks) and
   [tests/declarations-pending.json](tests/declarations-pending.json) (446
   pending, verified by `tsgo` consumer checks).
 
@@ -493,32 +525,56 @@ processes for checking, type-aware linting, JS bundling, and `.d.ts` rollups.
 checker (`4.1` and `4.2`) and pure Blood embedding (`4.3`) before tackling
 non-type-aware syntax tooling (`4.4`).
 
-### 4.1 Zero-IPC type-aware linter (`tsb lint` & `tsb --lint`)
-- [ ] **Goal:** Deliver instant **type-aware linting** directly over `tsb`'s
-  live `Program` and `TypeArena` — with zero external process spawning or JSON
-  IPC serialization.
+### 4.1 Zero-IPC type-aware linter, compiler auto-fixes & coding-agent UX (`tsb lint`, `--fix`, `docs/agents.md`)
+- [ ] **Goal:** Deliver instant **type-aware linting** and safe **auto-fixes**
+  directly over `tsb`'s live `Program` and `TypeArena` — with zero external
+  process spawning or JSON IPC serialization — alongside first-class structured
+  diagnostics for coding agents.
 - **User-facing API & CLI:**
+  - **Structured `fixits` on core diagnostics (`src/diagnostics.blood`):**
+    Extend both core compiler `Diagnostic`s and `LintDiagnostic`s with optional
+    byte-span `SourceEdit` fix-its carrying an explicit confidence flag
+    (`applies: true|false`) so unambiguous mechanical fixes (typo suggestions,
+    missing `import type` under `verbatimModuleSyntax`, missing `override` /
+    `async`, unused imports, and safe lint fixes) can be applied directly via
+    `tsb --fix` (with `--fix-dry-run` printing a diff) while ambiguous
+    suggestions remain visible in JSONL output without auto-mutating code.
+  - **High-signal diagnostics & agent ergonomics:**
+    - Support human/agent-friendly **library-frame collapsing** and
+      **closeness-ranked overload explanations** for deep generic libraries
+      (`zod`, `trpc`, `kysely`) while keeping exact `tsgo` diagnostic formatting
+      intact for conformance mode.
+    - Ship a concise, high-signal `docs/agents.md` documenting invocations,
+      JSONL diagnostic/fix-it schema, and a strict exit-code contract (`0`
+      success, `1` source/lint errors, `2` invalid CLI/config, `4` internal
+      compiler error).
   - Pure Blood API: `LintOptions`, `LintRule`, `LintDiagnostic` (with optional
     autofix `Vec<SourceEdit>`), `lint_program`, and `apply_lint_fixes`.
   - Suppression comments (`// tsb-disable-next-line <rule>`).
-  - High-signal starter rule set combining syntax, scope, and type queries:
-    `no-floating-promises`, `await-thenable`, `no-misused-promises`,
-    `no-unnecessary-condition`, `no-unsafe-return`, `eqeqeq`, `no-debugger`,
-    `no-unused-vars`, and `prefer-const`.
-  - CLI: `tsb lint [--fix] [--format ...]` plus `--lint` flag to run rules in
-    the same pass as `tsb --noEmit` at near-zero extra wall time.
-- **Starting points:** [src/semantic.blood](src/semantic.blood),
+  - High-signal starter rule set combining syntax, scope, import-graph, and
+    type queries: `no-floating-promises`, `await-thenable`,
+    `no-misused-promises`, `no-unnecessary-condition`, `no-unsafe-return`,
+    `no-unused-imports`, `eqeqeq`, `no-debugger`, `no-unused-vars`, and
+    `prefer-const`.
+  - CLI: `tsb lint [--fix] [--fix-dry-run] [--format ...]` plus `--lint` and
+    `--fix` flags to run rules/fixes in the same pass as `tsb --noEmit` at
+    near-zero extra wall time.
+- **Starting points:** [src/diagnostics.blood](src/diagnostics.blood),
+  [src/diagnostic_format.blood](src/diagnostic_format.blood),
+  [src/semantic.blood](src/semantic.blood),
   [src/session.blood](src/session.blood),
   [src/checker/directives.blood](src/checker/directives.blood),
   [src/emit/source_map.blood](src/emit/source_map.blood).
-- **Done when:** Every rule has positive, negative, suppression, and autofix
-  tests, runs both in-memory and via CLI, and passes `make test && make bandage`.
+- **Done when:** Every rule and compiler fix-it has positive, negative,
+  suppression, `--fix-dry-run`, and autofix tests, `docs/agents.md` and exit
+  codes are documented and tested, runs both in-memory and via CLI, and passes
+  `make test && make bandage`.
 
-### 4.2 Single-pass type-checked bundler & `.d.ts` rollup (`tsb bundle`)
+### 4.2 Single-pass type-checked bundler, `.d.ts` rollup & compiler `--facts` (`tsb bundle`)
 - [ ] **Goal:** Replace multi-tool `tsc` + `esbuild`/`rolldown` +
   `rollup-plugin-dts` build pipelines with a single-pass bundler that checks
-  types, tree-shakes JS, and emits rolled-up `.d.ts` declarations from one
-  in-memory graph.
+  types, tree-shakes JS, emits rolled-up `.d.ts` declarations, and explains its
+  decisions from one in-memory graph.
 - **Step A — Core JS/TS Bundler (`tsb bundle` & `bundle_program`):**
   - Type-checking enabled by default (`--no-check` escape hatch) with automatic
     `tsconfig.json` discovery.
@@ -530,7 +586,10 @@ non-type-aware syntax tooling (`4.4`).
     scope-hoisted ESM statement/export tree-shaking (`"sideEffects"` &
     `/* @__PURE__ */`), safe `__commonJS` wrapping, JSON/text/binary loaders,
     `--define K=V`, `--drop debugger|console`, `--minify`, remapped Source Map
-    v3 output, and `--metafile`.
+    v3 output, `--metafile`, and structured `--facts=<file>` JSON introspection
+    explaining *why* compiler/bundler decisions happened (exact file:line
+    side-effect witnesses keeping a module/export alive, top generic
+    instantiation hotspots, and selective-check fallback reasons).
 - **Step B — Bundled `.d.ts` Rollups, Code Splitting & Watch (`--dts`, `--splitting`, `-w`):**
   - `--dts`: emit clean, self-contained `.d.ts` declaration bundles directly
     from the linked symbol/type graph alongside JS outputs, verified by `tsgo`
@@ -545,8 +604,11 @@ non-type-aware syntax tooling (`4.4`).
 ### 4.3 Capability-free `tsb_core` Blood library package split
 - [ ] **Goal:** Separate the pure, capability-free compiler/linter/bundler
   library (`caps: []`) from the CLI/OS driver (`src/main.blood`, `src/driver*`,
-  `src/project/*`) so downstream Blood applications can embed `tsb_core` without
-  declaring host filesystem/process capabilities.
+  `src/project/*`) so downstream Blood applications — and fused native-speed
+  plugins (custom lint rules, schema/data validators, and type-checked code
+  generators running directly over `Program` and `TypeArena` with zero IPC or
+  AST serialization overhead) — can embed `tsb_core` without declaring host
+  filesystem/process capabilities.
 - **Starting points:** [package.blood](package.blood),
   [docs/09_api_stability.md](docs/09_api_stability.md).
 - **Done when:** A downstream Blood package with `caps: []` compiles and runs
