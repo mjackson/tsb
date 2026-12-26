@@ -272,14 +272,16 @@ servers, type-aware linters, codemods, and documentation generators:
   `semantic_symbol_is_merged`, `semantic_scope_locals`,
   `semantic_scope_members`, `semantic_scope_exports`, `semantic_find_in_scope`,
   `semantic_reference_at`, `semantic_resolve_reference`
-- Type & relation queries (reading directly from the owned checker arena without cloning):
-  `semantic_type`, `semantic_type_count`, `semantic_type_at`,
-  `semantic_type_of_node`, `semantic_symbol_type`, `semantic_widen_type`,
-  `semantic_type_name`, `semantic_is_assignable`, `semantic_same_type`,
-  `semantic_field_of`, `semantic_type_generics`, `semantic_type_arguments`,
-  `semantic_type_bases`
+- Type & relation queries (using compact `u32` type IDs and reading directly
+  from the pooled type arena with zero copying):
+  `semantic_type_form`, `semantic_type_parts`, `semantic_type_fields`,
+  `semantic_type_params`, `semantic_type_return`, `semantic_type_count`,
+  `semantic_type_at`, `semantic_type_of_node`, `semantic_symbol_type`,
+  `semantic_widen_type`, `semantic_type_name`, `semantic_is_assignable`,
+  `semantic_same_type`, `semantic_field_of`, `semantic_type_generics`,
+  `semantic_type_arguments`, `semantic_type_bases`
 - Cross-file dependencies: `SemanticFile.dependencies` (resolved file IDs)
-- Intrinsic type constants: `TYPE_BAD` through `TYPE_OBJECT`
+- Intrinsic `u32` type ID constants: `TYPE_BAD` through `TYPE_OBJECT` (`0..12`)
 
 ```rust
 pub fn inspect_types() -> (Vec<str>, str, bool) fails { tsb.Unsupported } {
@@ -325,11 +327,14 @@ selective body-only re-checking, and two explicit memory-retention modes:
     source files so library files do not pin stale snapshots across incremental
     edits.
 - Status, diagnostics, dependencies & semantic queries (all keyed by
-  normalized `path: str`): `session_file_id`, `session_used_selective`,
+  normalized `path: str`, with compact `u32` type IDs and zero-copy borrowed
+  slice accessors): `session_file_id`, `session_used_selective`,
   `session_snapshot_count`, `session_diagnostics`, `session_checked`,
   `session_file_dependencies`, `session_type_at`, `session_type_of_node`,
-  `session_symbol_type`, `session_type_name`, `session_widen_type`,
-  `session_is_assignable`, `session_same_type`, `session_field_of`
+  `session_symbol_type`, `session_type_form`, `session_type_parts`,
+  `session_type_fields`, `session_type_params`, `session_type_return`,
+  `session_type_name`, `session_widen_type`, `session_is_assignable`,
+  `session_same_type`, `session_field_of`
 
 ```rust
 pub fn incremental_edit_loop() -> (bool, Vec<tsb.Diagnostic>, str) fails { tsb.Unsupported } {
