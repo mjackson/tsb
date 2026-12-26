@@ -444,7 +444,12 @@ priv fn infer_node(mut c: Checker, n: Node, expected: u64) -> u64 {
             if was_unassigned { c.unassigned.remove(sym) }
             let t = infer(mut c, child, BAD)
             if was_unassigned { c.unassigned.insert(sym) }
-            without_null(mut c, t)
+            let stripped = without_null(mut c, t)
+            if stripped == NEVER && child.kind == .Identifier {
+                let id_sym = symbol_at(c, child)
+                if id_sym != 0 && decl_at(c, id_sym).evolving { return ANY }
+            }
+            stripped
         },
         .AsExpression | .TypeAssertionExpression | .SatisfiesExpression => infer_type_assertion(mut c, n, expected),
         .PropertyAccessExpression | .ElementAccessExpression => access_type(mut c, n, false),
@@ -635,10 +640,10 @@ priv fn apply_object_spread(mut c: Checker, n: Node, p: Node, mut objects: Vec<T
 }
 
 priv fn infer_object_member(mut c: Checker, n: Node, p: Node, position: u64, key: Node, name: str,
-    want: u64, spread_object: bool, objects: Vec<Type>, seen: Map<str, u64>, mut bodies: Vec<(u64, u64)>) -> u64 {
+    want: u64, spread_object: bool, objects: Vec<Type>, seen: Map<str, u64>, mut bodies: Vec<(u64, u64)>, init_sym: u64 = 0) -> u64 {
     let last = p.children[p.children.len() - 1]
     if !spread_object && (p.kind is .MethodDeclaration | .GetAccessor | .SetAccessor ||
-        (p.kind == .PropertyAssignment && last.kind == .FunctionExpression)) {
+        (p.kind == .PropertyAssignment && (last.kind == .FunctionExpression || (init_sym != 0 && last.kind == .ArrowFunction)))) {
         let fn_node: view Node = if p.kind is .MethodDeclaration | .GetAccessor | .SetAccessor { p } else { last }
         let member_want = want
         if p.kind == .SetAccessor && member_want == BAD {
@@ -678,7 +683,7 @@ priv fn check_object_member_duplicate(mut c: Checker, n: Node, p: Node, key: Nod
     false
 }
 
-priv fn object_type(mut c: Checker, n: Node, expected: u64) -> u64 {
+priv fn object_type(mut c: Checker, n: Node, expected: u64, init_sym: u64 = 0) -> u64 {
     request_members(mut c,expected)
     let objects: Vec<Type> = [Type { form: .Record, flags: TF_OBJECT_LITERAL }]
     let invalid = false
@@ -710,7 +715,7 @@ priv fn object_type(mut c: Checker, n: Node, expected: u64) -> u64 {
         }
         if c.libraries_ready && expected != BAD { request_member(mut c, expected, name) }
         let want = contextual_member(mut c, identity_type(c, expected), name)
-        let mut_type = infer_object_member(mut c, n, p, position, key, name, want, spread_object, objects, seen, mut bodies)
+        let mut_type = infer_object_member(mut c, n, p, position, key, name, want, spread_object, objects, seen, mut bodies, init_sym)
         if p.kind == .GetAccessor { mut_type = type_at(c, mut_type).base }
         if p.kind == .SetAccessor {
             if seen.lookup(name) is .Some(index) {
@@ -772,9 +777,13 @@ priv fn object_type(mut c: Checker, n: Node, expected: u64) -> u64 {
         if !duplicate { alternatives.push(next) }
     }
     if alternatives.len() == 1 {
-        // Resolve object methods against the complete shape. An arrow keeps
-        // its lexical receiver and has already been checked above.
-        if !bodies.is_empty() { object_bodies(mut c, n, bodies, alternatives[0], expected) }
+        // Resolve object methods against the complete shape. When initializing a
+        // variable, publish the shape first so deferred method/arrow bodies can
+        // reference the variable recursively without triggering TS7022.
+        if init_sym != 0 && !bodies.is_empty() && !decl_at(c, init_sym).circular {
+            set_value(mut c, init_sym, alternatives[0])
+        }
+        if !bodies.is_empty() { object_bodies(mut c, n, bodies, alternatives[0], expected, init_sym) }
         return alternatives[0]
     }
     union_of(mut c, alternatives)
@@ -958,7 +967,10 @@ priv fn infer_assignment(mut c: Checker, n: Node, lhs: Node, rhs: Node) -> u64 {
         assignment(mut c, target, actual, rhs)
     } else { assignment(mut c, target, actual, lhs) }
     if lhs.kind == .Identifier && symbol != 0 {
-        let narrowed = narrow_by_assignment(mut c, target, actual)
+        let narrowed = if decl_at(c, symbol).evolving && actual != BAD {
+            if rhs.kind == .ArrayLiteralExpression && rhs.children.is_empty() { array_of(mut c, ANY) }
+            else { inferred_value(mut c, actual) }
+        } else { narrow_by_assignment(mut c, target, actual) }
         set_value(mut c, symbol, narrowed)
     } else if lhs.kind is .PropertyAccessExpression | .ElementAccessExpression {
         if current_access_type(mut c, lhs) is .Some((slot, read_ty)) &&
@@ -1093,9 +1105,11 @@ priv fn infer_logical_assignment(mut c: Checker, n: Node, op: Syntax, lhs: Node,
         _ => .QuestionQuestionToken,
     }
     if constructor_conflict(mut c, lhs) { return infer(mut c, rhs, expected) }
+    let symbol = symbol_at(c, lhs)
     let a = if lhs.kind == .Identifier { value_of(mut c, lhs, false) }
         else if lhs.kind is .PropertyAccessExpression | .ElementAccessExpression { access_type(mut c, lhs, true) }
         else { infer(mut c, lhs, BAD) }
+    let read_a = if lhs.kind == .Identifier && symbol != 0 { value_at(c, symbol) ?? a } else { a }
     let slot = constructor_member_slot(c, lhs)
     let current = if slot is .Some(s) { value_at(c, s) ?? a } else { a }
     let before_super = c.super_context.before_call
@@ -1103,7 +1117,6 @@ priv fn infer_logical_assignment(mut c: Checker, n: Node, op: Syntax, lhs: Node,
     let b = infer_logical_rhs(mut c, base_op, lhs, rhs, target_ctx)
     c.super_context.before_call = before_super
     if base_op != .QuestionQuestionToken { check_truth_test(mut c, lhs) }
-    let symbol = symbol_at(c, lhs)
     if lhs.kind == .Identifier {
         let flags = decl_at(c, symbol).flags
         let name = spelling(c.text, lhs)
@@ -1124,7 +1137,12 @@ priv fn infer_logical_assignment(mut c: Checker, n: Node, op: Syntax, lhs: Node,
     if !optional_write(mut c, lhs, b, false) {
         assignment(mut c, a, b, lhs)
     }
-    let result = logical_result_type(mut c, base_op, lhs, a, b)
+    let rhs_val = if lhs.kind == .Identifier && symbol != 0 && decl_at(c, symbol).evolving && b != BAD {
+        if read_a == UNDEFINED && rhs.kind == .ArrayLiteralExpression && rhs.children.is_empty() {
+            array_of(mut c, ANY)
+        } else { inferred_value(mut c, b) }
+    } else { b }
+    let result = logical_result_type(mut c, base_op, lhs, read_a, rhs_val)
     if lhs.kind == .Identifier && symbol != 0 {
         set_value(mut c, symbol, result)
     }
