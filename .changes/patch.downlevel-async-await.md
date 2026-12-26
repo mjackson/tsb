@@ -1,1 +1,0 @@
-Downlevel ES2017 `async` functions, methods, and arrow functions to `__awaiter` and ES2015 generator functions with `yield` when targeting below ES2017, including operator precedence parenthesization, non-simple parameter forwarding, lexical `this` and `arguments` capture, `super` property and element access helpers, and colliding `var` hoisting to match TypeScript 7.1.2 emit.

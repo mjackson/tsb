@@ -1,1 +1,0 @@
-Treat a parameter with a default value as defined inside the function. `function f(a: string | undefined = "x") { a.length }` reported TS18048, and in JavaScript `/** @param {string} [x] */ function f(x = "a") {}` also reported TS1015.

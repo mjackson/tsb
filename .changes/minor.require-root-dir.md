@@ -1,1 +1,0 @@
-BREAKING CHANGE: `outDir` or `declarationDir` without `rootDir` is now an error (TS5011) when all input files are in a subdirectory, as in TypeScript 7. Set `rootDir` to `"src"` for `dist/main.js`, or to `"."` to keep the current paths such as `dist/src/main.js`. Errors in files are hidden until this is fixed. Projects with `composite` or `noEmit` are not affected.

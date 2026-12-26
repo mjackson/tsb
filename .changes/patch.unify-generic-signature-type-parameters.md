@@ -1,1 +1,0 @@
-Unify generic function signature type parameters during assignability and identity checks so type-level equality idioms like `IsEqual<A, B>` accurately distinguish `readonly`, optional, `any`, `unknown`, `never`, tuple/array, and intersection types, and generic function assignments enforce correlated parameters, constraints, and higher-order variance.

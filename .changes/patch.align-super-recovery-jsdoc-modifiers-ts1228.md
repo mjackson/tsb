@@ -1,1 +1,0 @@
-Align parser recovery and spans with TypeScript 7 for misplaced type predicates (TS1228), bare `super` expressions (including `super<...>` tagged templates), and JavaScript JSDoc modifier tags (`@public`, `@private`, `@protected`, `@readonly`, and `@override`) spanning through trailing comments in source order.

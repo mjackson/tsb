@@ -1,1 +1,0 @@
-Emit enums declared inside functions, blocks and `switch` clauses instead of failing, and give enum members that refer to other enums their values, including numbering of the members after them and no reverse mapping for strings. `const enum` declarations in `else`, loop bodies and `switch` are now inlined as well

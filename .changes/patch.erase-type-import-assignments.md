@@ -1,1 +1,0 @@
-Erase `import type x = require("...")` and `import x = require("...")` declarations that are only used as types, so CommonJS output no longer loads those modules at runtime, and keep the import of the JSX factory when `jsx` is `preserve`

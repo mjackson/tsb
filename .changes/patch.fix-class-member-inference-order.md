@@ -1,1 +1,0 @@
-Fix false `TS2339` errors in class members without type annotations that read a value through a namespace import, `import x = require()`, or a namespace, or that use a class declared later or in a file that imports this one.

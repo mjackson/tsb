@@ -1,1 +1,0 @@
-Fix a false syntax error on a member named `is` after a line that ends in a type, such as `a: undefined` followed by `is?: string`. Type predicates about a parameter are now accepted only as return types.

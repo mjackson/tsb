@@ -1,1 +1,0 @@
-Align generic mapped type assignability and indexed-access relations with TypeScript so deferred mapped types compare optionality modifiers, contravariant key constraints, key remappings, and covariant template bodies structurally, and indexing into deferred mapped types substitutes the index type into the template body in both source and target positions.
