@@ -1,0 +1,505 @@
+namespace tsb
+
+priv struct LibraryJob {
+    path: str
+    text: str
+}
+
+priv struct LibraryPlan {
+    path: str
+    text: str = ""
+    index_data: Option<std.bytes.Bytes> = .None
+    cached_file: Option<SourceFile> = .None
+    parse_slot: u64 = 0
+}
+
+priv struct SharedLibEntry {
+    path: str
+    text: str
+    digest: str = ""
+    stamped_digest: str = ""
+    deps: Vec<str>
+    has_index: bool = false
+    index_bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    file: Option<SourceFile> = .None
+}
+
+priv struct LibraryReadResult {
+    path: str
+    text: str = ""
+    digest: str = ""
+    deps: Vec<str> = []
+    index_data: Option<std.bytes.Bytes> = .None
+    error: LoadError = .None
+}
+
+priv fn read_one_library(move path: str, use_indexes: bool, compute_digest: bool = false) -> LibraryReadResult needs { std.sys.Fs } {
+    let text = try { read_source_text(path)? } catch {
+        std.sys.IoError { .. } => { return LibraryReadResult { path, error: .Io } },
+        std.Malformed { .. } => { return LibraryReadResult { path, error: .Utf8 } },
+    }
+    let deps = library_references(text)
+    let digest = if compute_digest { fingerprint(text) } else { "" }
+    let index_data: Option<std.bytes.Bytes> = if use_indexes && text.len() >= 65536 {
+        let data = std.sys.Fs.read_regular_bounded("$path.tsb-index", 16*1024*1024) ?? std.bytes.Bytes.new()
+        if valid_library_index(data.view_of(), text) { .Some(move data) } else { .None }
+    } else { .None }
+    LibraryReadResult { path, text: move text, digest: move digest, deps: move deps, index_data: move index_data }
+}
+
+priv fn parse_one_library(path: str, move text: str, resolution: ResolutionOptions) -> Option<SourceFile> {
+    try { .Some(parse_and_bind_source(path, move text, resolution)?) } catch {
+        Unsupported { .. } => .None,
+    }
+}
+
+priv struct LibraryLoadItem {
+    path: str
+    text: str = ""
+    digest: str = ""
+    stamped_digest: str = ""
+    deps: Vec<str> = []
+    index_data: Option<std.bytes.Bytes> = .None
+    file: Option<SourceFile> = .None
+    error: LoadError = .None
+}
+
+priv struct LibraryWorkQueue {
+    queue: Vec<str> = []
+    seen: Set<str> = Set.new()
+    in_flight: u64 = 0
+    invalid_dep: str = ""
+}
+
+priv fn load_and_parse_one_library(move path: str, use_indexes: bool, compute_digest: bool, now_ns: i64, resolution: ResolutionOptions) -> LibraryLoadItem needs { std.sys.Fs } {
+    let read = read_one_library(move path, use_indexes, compute_digest)
+    if read.error != .None {
+        return LibraryLoadItem { path: read.path, error: read.error }
+    }
+    let stamped_digest = if compute_digest && now_ns != 0 {
+        stamp_input_digest(read.path, read.digest.clone(), now_ns)
+    } else { "" }
+    if read.index_data.is_some() {
+        return LibraryLoadItem {
+            path: read.path, text: read.text, digest: read.digest,
+            stamped_digest: move stamped_digest, deps: read.deps, index_data: read.index_data,
+        }
+    }
+    let .Some(file) = parse_one_library(read.path, move read.text, resolution) else {
+        return LibraryLoadItem { path: read.path, deps: read.deps, error: .Nesting }
+    }
+    file.library = true
+    LibraryLoadItem {
+        path: read.path, digest: read.digest, stamped_digest: move stamped_digest,
+        deps: read.deps, file: .Some(move file),
+    }
+}
+
+priv fn enqueue_worker_deps(mut st: LibraryWorkQueue, move deps: Vec<str>, directory: str) {
+    for dep in move deps {
+        let df = library_filename(dep)
+        if df.is_empty() {
+            if st.invalid_dep.is_empty() { st.invalid_dep = dep }
+        } else if st.seen.insert(df.clone()) {
+            st.queue.push(std.path.join(directory, df))
+        }
+    }
+}
+
+priv fn run_library_worker(work: view std.sync.Shared<std.sync.Mutex<LibraryWorkQueue>>, directory: str, use_indexes: bool, compute_digest: bool, now_ns: i64, resolution: ResolutionOptions) -> Vec<LibraryLoadItem>
+    needs { std.sys.Fs } {
+    let local: Vec<LibraryLoadItem> = []
+    let pending_deps: Vec<str> = []
+    let had_job = false
+    loop {
+        let next_path: Option<str> = std.sync.Shared.with_mutex(work) { mut st =>
+            if had_job {
+                enqueue_worker_deps(mut st, std.mem.take(mut pending_deps), directory)
+                st.in_flight -= 1
+            }
+            if (try st.queue.pop()) is .Ok(p) {
+                st.in_flight += 1
+                .Some(move p)
+            } else if st.in_flight == 0 {
+                .None
+            } else {
+                .Some("")
+            }
+        }
+        let .Some(path) = next_path else { break }
+        if path.is_empty() {
+            had_job = false
+            std.tasks.fiber_yield()
+            continue
+        }
+        had_job = true
+        let item = load_and_parse_one_library(move path, use_indexes, compute_digest, now_ns, resolution)
+        if item.error == .None {
+            for dep in item.deps { pending_deps.push(dep.clone()) }
+        }
+        local.push(move item)
+    }
+    move local
+}
+
+priv fn load_library_graph_parallel(directory: str, names: Vec<str>, use_indexes: bool, compute_digest: bool, resolution: ResolutionOptions, now_ns: i64 = 0, max_workers: u64 = 0) -> (Vec<LibraryLoadItem>, str)
+    needs { std.sys.Fs, std.tasks.Tasks } {
+    let init = LibraryWorkQueue {}
+    for name in names {
+        let df = library_filename(name)
+        if df.is_empty() { return ([], name.clone()) }
+        if init.seen.insert(df.clone()) {
+            init.queue.push(std.path.join(directory, df))
+        }
+    }
+    if init.queue.is_empty() { return ([], "") }
+    let limit = if max_workers != 0 { max_workers } else if use_indexes { 6 } else { 10 }
+    let workers = std.num.min(std.tasks.Tasks.width(), limit)
+    let work = std.sync.Shared.new_mutex(move init)
+    let chunks = std.tasks.run_workers(workers) { _ =>
+        run_library_worker(work, directory, use_indexes, compute_digest, now_ns, resolution)
+    }
+    let invalid = match std.sync.Shared.try_unwrap_mutex(move work) {
+        .Ok(done) => done.invalid_dep,
+        .Err(s) => {
+            std.sync.Shared.release_mutex(move s)
+            ""
+        },
+    }
+    let total: u64 = 0
+    for chunk in chunks { total += chunk.len() }
+    let all: Vec<LibraryLoadItem> = Vec.with_capacity(total)
+    for chunk in move chunks {
+        for item in move chunk { all.push(move item) }
+    }
+    (move all, move invalid)
+}
+
+priv fn preload_library_cache(directory: str, names: Vec<str>, use_indexes: bool, now_ns: i64 = 0) -> Map<str,SharedLibEntry>
+    needs { std.sys.Fs, std.tasks.Tasks } {
+    let cache: Map<str,SharedLibEntry> = Map.new()
+    if directory.is_empty() || names.is_empty() { return move cache }
+    let (items, _) = load_library_graph_parallel(directory, names, use_indexes, true, ResolutionOptions {}, now_ns)
+    for item in move items {
+        if item.error != .None { continue }
+        let key = item.path.clone()
+        let has_index = item.index_data.is_some()
+        let index_bytes = item.index_data ?? std.bytes.Bytes.new()
+        cache.insert(move key, SharedLibEntry {
+            path: item.path,
+            text: item.text,
+            digest: item.digest,
+            stamped_digest: item.stamped_digest,
+            deps: item.deps,
+            has_index,
+            index_bytes: move index_bytes,
+            file: item.file,
+        })
+    }
+    move cache
+}
+
+priv fn enqueue_lib_deps(mut program: Program, deps: [str], directory: str, override_anchor: str, silent_missing: bool,
+    mut seen_read: Set<str>, mut path_of_name: Map<str,str>, mut frontier: Vec<(str,str)>) -> u8
+    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    for dep in deps {
+        let df = library_filename(dep)
+        if df.is_empty() {
+            if !silent_missing { std.sys.Stdio.eprintln("tsb: invalid library name '$dep'") }
+            return 1
+        }
+        if !seen_read.insert(df.clone()) { continue }
+        let override_path: Option<str> = if !override_anchor.is_empty() { resolve_lib_override(mut program, override_anchor, dep)? } else { .None }
+        let dp = if override_path is .Some(p) { move p } else { std.path.join(directory, df) }
+        path_of_name.insert(df.clone(), dp.clone())
+        frontier.push((move df, move dp))
+    }
+    0
+}
+
+priv fn push_reverse_names(mut pending: Vec<(str,bool)>, names: [str]) {
+    let count = names.len()
+    for i in 0..count { pending.push((names[count - 1 - i].clone(), false)) }
+}
+
+priv fn register_library_file(mut program: Program, path: str, move file: SourceFile, trusted: bool = true) {
+    let name = std.path.normalize(path)
+    if program.paths.contains(name) { return }
+    file.library = true
+    file.trusted_lib = trusted
+    let id = program.files.len()
+    if program.track_reasons && !program.reasons.contains(name) {
+        program.reasons.insert(name.clone(), "Library referenced via 'lib'")
+    }
+    program.paths.insert(move name, id)
+    program.files.push(move file)
+    program.libraries += 1
+}
+
+priv fn register_indexed_library(mut program: Program, path: str, move text: str, move data: std.bytes.Bytes, move shared_path: str, mut indexes: Vec<IndexedLibrary>, trusted: bool = true) -> bool {
+    if program.paths.contains(path) { return true }
+    let id = add_library(mut program, path, "") ?? { return false }
+    program.files[id].trusted_lib = trusted
+    if !text.is_empty() { program.files[id].text = move text }
+    if program.track_reasons && !program.reasons.contains(program.files[id].path) {
+        program.reasons.insert(program.files[id].path.clone(), "Library referenced via 'lib'")
+    }
+    indexes.push(IndexedLibrary { id, data: move data, shared_path })
+    true
+}
+
+priv fn index_loaded_libraries(mut program: Program, move items: Vec<LibraryLoadItem>, silent_missing: bool) -> (Map<str, LibraryLoadItem>, u8)
+    needs { std.sys.Stdio } {
+    let by_path: Map<str, LibraryLoadItem> = Map.with_capacity(items.len())
+    for item in move items {
+        if item.error != .None {
+            if item.error == .Io && program.track_probes { program.absent.insert(item.path.clone()) }
+            return (Map.new(), report_load_error(item.path, item.error, silent_missing))
+        }
+        let key = item.path.clone()
+        by_path.insert(move key, move item)
+    }
+    (move by_path, 0)
+}
+
+priv fn register_loaded_libraries(mut program: Program, directory: str, names: Vec<str>, move items: Vec<LibraryLoadItem>, invalid: str, mut indexes: Vec<IndexedLibrary>, silent_missing: bool) -> u8
+    needs { std.sys.Stdio } {
+    if !invalid.is_empty() {
+        if !silent_missing { std.sys.Stdio.eprintln("tsb: invalid library name '$invalid'") }
+        return 1
+    }
+    let (by_path, status) = index_loaded_libraries(mut program, move items, silent_missing)
+    if status != 0 { return status }
+    let pending: Vec<(str,bool)> = []
+    let seen: Set<str> = Set.new()
+    push_reverse_names(mut pending, names.view_of())
+    while !pending.is_empty() {
+        let visit = pending.pop() ?? { break }
+        if visit.1 {
+            let path = visit.0
+            let .Some(item) = by_path.remove(path) else { continue }
+            if item.file is .Some(file) {
+                register_library_file(mut program, path, move file)
+            } else if item.index_data is .Some(data) {
+                if !register_indexed_library(mut program, path, move item.text, move data, "", mut indexes) { return 3 }
+            }
+            continue
+        }
+        let file = library_filename(visit.0)
+        if !seen.insert(file.clone()) { continue }
+        let path = std.path.join(directory, file)
+        let deps = if by_path.get_view(path) is .Some(item) { item.deps.clone() } else { Vec.new() }
+        pending.push((move path, true))
+        push_reverse_names(mut pending, deps.view_of())
+    }
+    0
+}
+
+priv fn all_libraries_cached(directory: str, names: [str], shared: Map<str,SharedLibEntry>, silent_missing: bool) -> Option<bool>
+    needs { std.sys.Stdio } {
+    let stack: Vec<str> = [n.clone() for n in names]
+    let seen: Set<str> = Set.new()
+    while !stack.is_empty() {
+        let name = stack.pop() ?? { break }
+        let file = library_filename(name)
+        if file.is_empty() {
+            if !silent_missing { std.sys.Stdio.eprintln("tsb: invalid library name '$name'") }
+            return .None
+        }
+        if !seen.insert(file.clone()) { continue }
+        let path = std.path.join(directory, file)
+        let .Some(hit) = shared.get_view(path) else { return .Some(false) }
+        for dep in hit.deps { stack.push(dep.clone()) }
+    }
+    .Some(true)
+}
+
+priv fn register_shared_libraries(mut program: Program, directory: str, names: [str], shared: Map<str,SharedLibEntry>, mut indexes: Vec<IndexedLibrary>) -> u8 {
+    let pending: Vec<(str,bool)> = []
+    let seen: Set<str> = Set.new()
+    push_reverse_names(mut pending, names)
+    while !pending.is_empty() {
+        let visit = pending.pop() ?? { break }
+        if visit.1 {
+            let path = visit.0
+            let .Some(hit) = shared.get_view(path) else { continue }
+            if hit.file is .Some(f) {
+                register_library_file(mut program, path, f.clone())
+            } else if hit.has_index {
+                if !register_indexed_library(mut program, path, "", std.bytes.Bytes.new(), path.clone(), mut indexes) { return 3 }
+            }
+            continue
+        }
+        let file = library_filename(visit.0)
+        if !seen.insert(file.clone()) { continue }
+        let path = std.path.join(directory, file)
+        pending.push((path.clone(), true))
+        if shared.get_view(path) is .Some(hit) {
+            push_reverse_names(mut pending, hit.deps.view_of())
+        }
+    }
+    0
+}
+
+priv struct LibraryWaveData {
+    loaded: Map<str,LibraryReadResult> = Map.new()
+    cached_files: Map<str,SourceFile> = Map.new()
+    path_of_name: Map<str,str> = Map.new()
+    status: u8 = 0
+}
+
+priv fn partition_shared_lib_batch(mut program: Program, move batch: Vec<(str,str)>, directory: str, override_anchor: str, silent_missing: bool,
+    shared: Map<str,SharedLibEntry>, mut data: LibraryWaveData, mut seen_read: Set<str>, mut frontier: Vec<(str,str)>) -> (Vec<(str,str)>, u8)
+    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let to_read: Vec<(str,str)> = []
+    for entry in move batch {
+        let .Some(hit) = shared.get_view(entry.1) else {
+            to_read.push(move entry)
+            continue
+        }
+        let dep_status = enqueue_lib_deps(mut program, hit.deps.view_of(), directory, override_anchor, silent_missing,
+            mut seen_read, mut data.path_of_name, mut frontier)?
+        if dep_status != 0 { return ([], dep_status) }
+        if hit.file is .Some(f) { data.cached_files.insert(entry.1.clone(), f.clone()) }
+        data.loaded.insert(entry.1.clone(), LibraryReadResult {
+            path: entry.1,
+            text: if hit.file.is_some() { "" } else { hit.text.clone() },
+            deps: hit.deps.clone(),
+            index_data: if hit.has_index { .Some(hit.index_bytes.clone()) } else { .None },
+        })
+    }
+    (move to_read, 0)
+}
+
+priv fn ingest_read_lib_results(mut program: Program, move results: Vec<LibraryReadResult>, directory: str, override_anchor: str, silent_missing: bool,
+    mut data: LibraryWaveData, mut seen_read: Set<str>, mut frontier: Vec<(str,str)>) -> u8
+    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    for item in move results {
+        if item.error != .None {
+            if program.track_probes { program.absent.insert(item.path.clone()) }
+            return report_load_error(item.path, item.error, silent_missing)
+        }
+        let dep_status = enqueue_lib_deps(mut program, item.deps.view_of(), directory, override_anchor, silent_missing,
+            mut seen_read, mut data.path_of_name, mut frontier)?
+        if dep_status != 0 { return dep_status }
+        let key = item.path.clone()
+        data.loaded.insert(move key, move item)
+    }
+    0
+}
+
+priv fn discover_library_waves(mut program: Program, directory: str, names: [str], use_indexes: bool, override_anchor: str, silent_missing: bool, shared: Map<str,SharedLibEntry>) -> LibraryWaveData
+    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let data = LibraryWaveData {}
+    let seen_read: Set<str> = Set.new()
+    let frontier: Vec<(str,str)> = []
+    let init_status = enqueue_lib_deps(mut program, names, directory, override_anchor, silent_missing, mut seen_read, mut data.path_of_name, mut frontier)?
+    if init_status != 0 {
+        data.status = init_status
+        return move data
+    }
+    while !frontier.is_empty() {
+        let batch = std.mem.take(mut frontier)
+        let (to_read, part_status) = partition_shared_lib_batch(mut program, move batch, directory, override_anchor, silent_missing, shared, mut data, mut seen_read, mut frontier)?
+        if part_status != 0 { data.status = part_status; return move data }
+        if to_read.is_empty() { continue }
+        let results = if to_read.len() >= 2 {
+            std.tasks.par_map(to_read.view_of()) { entry => read_one_library(entry.1.clone(), use_indexes) }
+        } else {
+            [read_one_library(entry.1.clone(), use_indexes) for entry in to_read]
+        }
+        let ingest_status = ingest_read_lib_results(mut program, move results, directory, override_anchor, silent_missing, mut data, mut seen_read, mut frontier)?
+        if ingest_status != 0 { data.status = ingest_status; return move data }
+    }
+    move data
+}
+
+priv fn plan_libraries_postorder(program: Program, names: [str], mut data: LibraryWaveData) -> (Vec<LibraryPlan>, Vec<LibraryJob>, u8) {
+    let pending: Vec<(str,bool)> = []
+    let seen: Set<str> = Set.new()
+    let plans: Vec<LibraryPlan> = []
+    let to_parse: Vec<LibraryJob> = []
+    push_reverse_names(mut pending, names)
+    while !pending.is_empty() {
+        let visit = pending.pop() ?? { break }
+        if visit.1 {
+            let path = visit.0
+            let .Some(item) = data.loaded.remove(path) else { continue }
+            if program.paths.contains(path) { continue }
+            if data.cached_files.remove(path) is .Some(f) {
+                plans.push(LibraryPlan { path: move path, cached_file: .Some(move f) })
+            } else if item.index_data is .Some(idx) {
+                plans.push(LibraryPlan { path: move path, text: item.text, index_data: .Some(move idx) })
+            } else {
+                let slot = to_parse.len()
+                to_parse.push(LibraryJob { path: path.clone(), text: item.text })
+                plans.push(LibraryPlan { path: move path, parse_slot: slot })
+            }
+            continue
+        }
+        let file = library_filename(visit.0)
+        if !seen.insert(file.clone()) { continue }
+        let .Some(path) = data.path_of_name.lookup(file) else { return ([], [], 1) }
+        let deps = if data.loaded.get_view(path) is .Some(item) { item.deps.clone() } else { Vec.new() }
+        pending.push((move path, true))
+        push_reverse_names(mut pending, deps.view_of())
+    }
+    (move plans, move to_parse, 0)
+}
+
+priv fn parse_and_register_library_plans(mut program: Program, directory: str, move plans: Vec<LibraryPlan>, move to_parse: Vec<LibraryJob>, mut indexes: Vec<IndexedLibrary>) -> u8
+    needs { std.sys.Stdio, std.tasks.Tasks } {
+    let resolution = program.resolution.clone()
+    let parsed: Vec<Option<SourceFile>> = if to_parse.len() >= 4 {
+        std.tasks.par_map(to_parse.view_of()) { job =>
+            parse_one_library(job.path, job.text.clone(), resolution)
+        }
+    } else {
+        let out: Vec<Option<SourceFile>> = Vec.with_capacity(to_parse.len())
+        for job in move to_parse {
+            out.push(parse_one_library(job.path, move job.text, resolution))
+        }
+        move out
+    }
+    for plan in move plans {
+        let is_trusted = !directory.is_empty() && plan.path.starts_with(directory)
+        if plan.cached_file is .Some(file) {
+            register_library_file(mut program, plan.path, move file, is_trusted)
+            continue
+        }
+        if plan.index_data is .Some(data) {
+            if !register_indexed_library(mut program, plan.path, move plan.text, move data, "", mut indexes, is_trusted) { return 3 }
+            continue
+        }
+        let .Some(file) = std.mem.take(mut parsed[plan.parse_slot]) else {
+            return report_load_error(plan.path, .Nesting)
+        }
+        register_library_file(mut program, plan.path, move file, is_trusted)
+    }
+    0
+}
+
+priv fn load_libraries(mut program: Program, directory: str, names: Vec<str>, use_indexes: bool, mut indexes: Vec<IndexedLibrary>, override_anchor: str = "", silent_missing: bool = false, shared: Map<str,SharedLibEntry> = Map.new()) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    // Fast path: when there are no libReplacement overrides and no shared cache,
+    // read and parse the entire transitive library graph in one concurrent worklist
+    // pass, then register in exact deterministic DFS postorder.
+    if override_anchor.is_empty() && shared.is_empty() && !directory.is_empty() {
+        let (items, invalid) = load_library_graph_parallel(directory, names, use_indexes, false, program.resolution)
+        return register_loaded_libraries(mut program, directory, names, move items, invalid, mut indexes, silent_missing)
+    }
+    // Fast path for solution builds where the shared library cache already holds
+    // all required libraries: register directly in deterministic DFS postorder.
+    if override_anchor.is_empty() && !shared.is_empty() && !directory.is_empty() {
+        let .Some(cached) = all_libraries_cached(directory, names.view_of(), shared, silent_missing) else { return 1 }
+        if cached {
+            return register_shared_libraries(mut program, directory, names.view_of(), shared, mut indexes)
+        }
+    }
+    // Fallback path supporting libReplacement overrides and partial shared cache hits.
+    let wave_data = discover_library_waves(mut program, directory, names.view_of(), use_indexes, override_anchor, silent_missing, shared)?
+    if wave_data.status != 0 { return wave_data.status }
+    let (plans, to_parse, plan_status) = plan_libraries_postorder(program, names.view_of(), mut wave_data)
+    if plan_status != 0 { return plan_status }
+    parse_and_register_library_plans(mut program, directory, move plans, move to_parse, mut indexes)
+}

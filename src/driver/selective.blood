@@ -1,0 +1,163 @@
+namespace tsb
+
+priv fn selective_changed_set(config: ProjectConfig, saved: SavedBuild) -> Option<Set<str>> needs { std.sys.Fs } {
+    if config.list_files || config.list_emitted_files || config.explain_files ||
+        !config.generate_trace.is_empty() || config.diagnostics || (config.pretty ?? false) ||
+        !config.diagnostics_format.is_empty() ||
+        config.trace_types || config.trace_resolution || config.no_lib || config.no_emit || config.declaration_map {
+        return .None
+    }
+    if !saved.manifests_unchanged || !saved.absent_unchanged || !saved.all_outputs_valid {
+        return .None
+    }
+    if saved.changed_inputs.is_empty() || saved.changed_inputs.len() > 16 || saved.modules.is_empty() {
+        return .None
+    }
+    let changed_set: Set<str> = Set.new()
+    for path in saved.changed_inputs {
+        let .Some(summary) = saved.modules.get_view(path) else { return .None }
+        if !summary.reusable || !(std.sys.Fs.exists(path) ?? false) { return .None }
+        changed_set.insert(path.clone())
+    }
+    .Some(move changed_set)
+}
+
+priv fn load_selective_file_deps(mut small: Program, index: u64, saved: SavedBuild, changed_set: Set<str>, mut cache: Map<str,str>, mut probes: ProbeCache) -> bool
+    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let cur = small.files[index]
+    if !cur.library && !changed_set.contains(cur.path) &&
+        saved.modules.get_view(cur.path) is .Some(cached) && cached.reusable {
+        return true
+    }
+    let deferred_rel: Vec<(u64, u64)> = []
+    let missing = missing_sources(mut small, index, mut cache, mut probes, mut deferred_rel)
+    for pair in deferred_rel {
+        let found = probe_candidates_only(small.files[pair.0].requests[pair.1].candidates.view_of())
+        if found.0.is_empty() || small.paths.contains(found.0) { continue }
+        if needs_jsx(small, found.0) && !small.files[pair.0].requests[pair.1].path_reference { small.skipped.insert(found.0) }
+        else { missing.push(found.0) }
+    }
+    let disk_wave: Vec<str> = []
+    for path in move missing {
+        let norm = std.path.normalize(path)
+        if small.paths.contains(norm) { continue }
+        if !changed_set.contains(norm) &&
+            saved.modules.get_view(norm) is .Some(dep) && dep.reusable && !dep.api_decl.is_empty() {
+            let file = try { parse_and_bind_source(norm, dep.api_decl.clone(), small.resolution)? } catch {
+                Unsupported { .. } => { return false },
+            }
+            let id = small.files.len()
+            small.paths.insert(move norm, id)
+            small.files.push(move file)
+            continue
+        }
+        disk_wave.push(move norm)
+    }
+    disk_wave.is_empty() || load_source_wave(mut small, disk_wave.view_of()) == 0
+}
+
+priv fn load_selective_program(config: ProjectConfig, saved: SavedBuild, changed_set: Set<str>) -> Option<Program>
+    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let small = new_program(config.lookup.clone())
+    if !config.lookup.jsx { small.directory = canonicalize_virtual_path(".") }
+    let indexes: Vec<IndexedLibrary> = []
+    let override_anchor = if config.lib_replacement { project_path(config.directory, "tsconfig.json") } else { "" }
+    if !config.libs.is_empty() {
+        let lib_status = load_libraries(mut small, config.library_dir, config.libs, config.skip_lib_check, mut indexes, override_anchor)?
+        if lib_status != 0 { return .None }
+    }
+    if load_source_wave(mut small, saved.changed_inputs.view_of()) != 0 { return .None }
+    // Load dependencies of changed files: unchanged reusable modules come from
+    // cached public declarations, while .d.ts / package files load from disk.
+    let cache: Map<str,str> = Map.new()
+    let probes = ProbeCache {}
+    let index: u64 = 0
+    while index < small.files.len() {
+        if !load_selective_file_deps(mut small, index, saved, changed_set, mut cache, mut probes) { return .None }
+        index += 1
+    }
+    finish_libraries(mut small, indexes) ?? { return .None }
+    .Some(move small)
+}
+
+@derive(Copy, Eq)
+priv enum SelectiveOutcome { Ready, HasErrors, Fallback }
+
+priv fn verify_selective_results(small: Program, saved: SavedBuild, changed_set: Set<str>, results: Vec<Checked>) -> (SelectiveOutcome, Map<str,str>) {
+    let has_error = false
+    let updated_inputs: Map<str,str> = Map.new()
+    for i in 0..small.files.len() {
+        let file = small.files[i]
+        if !changed_set.contains(file.path) { continue }
+        if results[i].unsupported.is_some() { return (.Fallback, Map.new()) }
+        if !results[i].diagnostics.is_empty() {
+            has_error = true
+            continue
+        }
+        if !module_reusable(file, results[i].facts, results[i].declaration) { return (.Fallback, Map.new()) }
+        let .Some(prev) = saved.modules.get_view(file.path) else { return (.Fallback, Map.new()) }
+        if file_resolved_deps(file, small) != prev.deps { return (.Fallback, Map.new()) }
+        let .Some(decl) = results[i].declaration else { return (.Fallback, Map.new()) }
+        if fingerprint(decl.text) != prev.api_hash { return (.Fallback, Map.new()) }
+        updated_inputs.insert(file.path.clone(), fingerprint(file.text))
+    }
+    if has_error { return (.HasErrors, Map.new()) }
+    (.Ready, move updated_inputs)
+}
+
+priv fn emit_selective_artifacts(small: Program, config: ProjectConfig, changed_set: Set<str>, results: Vec<Checked>) -> Option<Vec<Artifact>> {
+    let maps = config.source_map || config.inline_map
+    let jsx = JsxEmit {
+        mode: config.jsx.clone(),
+        import_source: config.jsx_import_source.clone(),
+        factory: config.jsx_factory.clone(),
+        fragment: config.jsx_fragment.clone(),
+    }
+    let outputs: Vec<Artifact> = []
+    for i in 0..small.files.len() {
+        let file = small.files[i]
+        if !changed_set.contains(file.path) { continue }
+        let commonjs = file_is_commonjs(file.path, config.module_kind, small.manifests)
+        let path = output_path(config, file.path) ?? { return .None }
+        let job = EmitJob {
+            file_index: i, path: path.clone(), commonjs, linked: false,
+            has_map: config.source_map && !config.inline_map, slot_js: 0, slot_map: 0,
+        }
+        let pair = emit_one_artifact(file, results[i].facts, job, config, maps, jsx)
+        if pair.unsupported_at.is_some() { return .None }
+        if job.has_map { outputs.push(Artifact { path: "$path.map", text: pair.map_json }) }
+        outputs.push(Artifact { path: move path, text: pair.js })
+    }
+    .Some(move outputs)
+}
+
+priv fn try_selective_build(config: ProjectConfig, info: str, key: str, saved: SavedBuild) -> Option<u8>
+    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let changed_set = selective_changed_set(config, saved) ?? { return .None }
+    let small = load_selective_program(config, saved, changed_set)? ?? { return .None }
+    let options = config_options(config)
+    options.declaration = true
+    let results = check_program(mut small, options, false)
+    let (outcome, updated_inputs) = verify_selective_results(small, saved, changed_set, results)
+    match outcome {
+        .Fallback => return .None,
+        .HasErrors => {
+            // The full build still has to emit, and reports the errors itself.
+            if !config.no_emit && !config.no_emit_on_error { return .None }
+            for i in 0..small.files.len() {
+                let file = small.files[i]
+                if changed_set.contains(file.path) { print_errors(file.text, file.path, results[i].diagnostics) }
+            }
+            return .Some(2)
+        },
+        .Ready => (),
+    }
+    let outputs = emit_selective_artifacts(small, config, changed_set, results) ?? { return .None }
+    try {
+        write_artifacts(outputs, emit_destination(config), true)?
+        save_selective_build_record(info, saved, key, updated_inputs, outputs)?
+    } catch {
+        std.sys.IoError { .. } => { return .None },
+    }
+    .Some(0)
+}
