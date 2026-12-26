@@ -50,24 +50,367 @@ priv fn is_internal_node(text: str, n: Node) -> bool {
     false
 }
 
-priv fn declaration_interface_filtered(mut w: DeclarationWriter, c: Checker, n: Node) -> bool {
-    let raw = c.text[n.start..n.span.end]
-    let brace = raw.find("{") ?? { return false }
-    mark_declaration(mut w, c, n)
-    declaration_text(mut w, raw[0..brace + 1])
-    declaration_text(mut w, "\n")
+priv struct DeclEdit {
+    start: u64
+    end: u64
+    replacement: str
+}
+
+priv fn find_token_after(text: str, pos: u64, limit: u64, target: str) -> Option<(u64, u64)> {
+    let sc = Scanner { pos }
+    loop {
+        let tok = scan(mut sc, text)
+        if tok.kind == .EndOfFile || tok.span.start >= limit { return .None }
+        if tok.value == target { return .Some((tok.span.start, tok.span.end)) }
+    }
+}
+
+priv fn implicit_binding_type(text: str, n: Node) -> str {
+    if n.kind == .ArrayBindingPattern {
+        let items: Vec<str> = []
+        for elem in n.children {
+            if elem.kind != .BindingElement { continue }
+            if has_child(elem, .DotDotDotToken) { items.push("...any[]") }
+            else if elem.children.is_empty() { items.push("any") }
+            else { items.push(implicit_binding_type(text, elem.children[0])) }
+        }
+        return "[${std.text.join(items, ", ")}]"
+    }
+    if n.kind == .ObjectBindingPattern {
+        let items: Vec<str> = []
+        let has_rest = false
+        for elem in n.children {
+            if elem.kind != .BindingElement { continue }
+            if has_child(elem, .DotDotDotToken) { has_rest = true; continue }
+            if elem.children.is_empty() { continue }
+            let prop = text[elem.children[0].start..elem.children[0].span.end]
+            let target = if elem.operator == .Colon && elem.children.len() >= 2 { elem.children[1] } else { elem.children[0] }
+            let ty = implicit_binding_type(text, target)
+            items.push("$prop: $ty;")
+        }
+        if has_rest {
+            let all: Vec<str> = ["[x: string]: any;"]
+            for item in items { all.push(item.clone()) }
+            return "{ ${std.text.join(all, " ")} }"
+        }
+        if items.is_empty() { return "{}" }
+        return "{ ${std.text.join(items, " ")} }"
+    }
+    "any"
+}
+
+priv fn last_separator_edit(text: str, search_from: u64, member_end: u64, mut edits: Vec<DeclEdit>) {
+    let sc = Scanner { pos: search_from }
+    let last_val = ""
+    let last_start: u64 = 0
+    let last_end: u64 = 0
+    loop {
+        let tok = scan(mut sc, text)
+        if tok.kind == .EndOfFile || tok.span.end > member_end { break }
+        last_val = tok.value.clone()
+        last_start = tok.span.start
+        last_end = tok.span.end
+    }
+    if last_val == "," {
+        edits.push(DeclEdit { start: last_start, end: last_end, replacement: ";" })
+    } else if last_val != ";" {
+        edits.push(DeclEdit { start: member_end, end: member_end, replacement: ";" })
+    }
+}
+
+priv fn signature_close_end(text: str, n: Node, close_tok: str) -> Option<u64> {
+    let after = n.start
+    for ch in n.children {
+        if annotation_node(ch.kind) || ch.kind == .Block { break }
+        if ch.span.end > after { after = ch.span.end }
+    }
+    let (_, end) = find_token_after(text, after, n.span.end, close_tok)?
+    .Some(end)
+}
+
+priv fn property_insert_pos(n: Node) -> Option<u64> {
+    let idx = name_index(n)
+    if idx >= n.children.len() { return .None }
+    let pos = n.children[idx].span.end
+    if idx + 1 < n.children.len() && n.children[idx + 1].kind is .QuestionToken | .ExclamationToken {
+        pos = n.children[idx + 1].span.end
+    }
+    .Some(pos)
+}
+
+priv fn collect_param_edits(text: str, p: Node, strip_internal: bool, mut edits: Vec<DeclEdit>) {
+    let has_ty = false
+    for ch in p.children {
+        if annotation_node(ch.kind) {
+            has_ty = true
+            collect_decl_edits(text, ch, strip_internal, false, mut edits)
+        }
+    }
+    if has_ty { return }
+    let idx = name_index(p)
+    if idx >= p.children.len() { return }
+    let name_node = p.children[idx]
+    let pos = name_node.span.end
+    if idx + 1 < p.children.len() && p.children[idx + 1].kind == .QuestionToken {
+        pos = p.children[idx + 1].span.end
+    }
+    let ty = if has_child(p, .DotDotDotToken) { "any[]" } else { implicit_binding_type(text, name_node) }
+    edits.push(DeclEdit { start: pos, end: pos, replacement: ": $ty" })
+}
+
+priv fn collect_signature_edits(text: str, n: Node, close_tok: str, strip_internal: bool, is_member: bool, mut edits: Vec<DeclEdit>) {
+    let has_ret = false
+    let ret_end: u64 = 0
+    for ch in n.children {
+        if ch.kind == .Parameter {
+            collect_param_edits(text, ch, strip_internal, mut edits)
+        } else if annotation_node(ch.kind) {
+            has_ret = true
+            ret_end = ch.span.end
+            collect_decl_edits(text, ch, strip_internal, false, mut edits)
+        } else {
+            collect_decl_edits(text, ch, strip_internal, false, mut edits)
+        }
+    }
+    let sep_from = ret_end
+    if !has_ret {
+        let close_end = signature_close_end(text, n, close_tok) ?? n.span.end
+        sep_from = close_end
+        if !(n.kind is .SetAccessor | .Constructor) {
+            edits.push(DeclEdit { start: close_end, end: close_end, replacement: ": any" })
+        }
+    }
+    if is_member { last_separator_edit(text, sep_from, n.span.end, mut edits) }
+}
+
+priv fn collect_mapped_type_edits(text: str, n: Node, strip_internal: bool, mut edits: Vec<DeclEdit>) {
+    let tp_idx: Option<u64> = for i in 0..n.children.len() {
+        if n.children[i].kind == .TypeParameter { break .Some(i) }
+    } else { .None }
+    let .Some(ti) = tp_idx else {
+        for ch in n.children { collect_decl_edits(text, ch, strip_internal, false, mut edits) }
+        return
+    }
+    let after_key = n.children[ti].span.end
+    let sc = Scanner { pos: after_key }
+    if scan(mut sc, text).value == "as" && ti + 1 < n.children.len() {
+        after_key = n.children[ti + 1].span.end
+    }
+    let rbracket_end: u64 = if find_token_after(text, after_key, n.span.end, "]") is .Some((_, end)) { end } else { 0 }
+    let has_template = false
+    for ch in n.children {
+        if rbracket_end > 0 && ch.start > rbracket_end && annotation_node(ch.kind) {
+            has_template = true
+        }
+        collect_decl_edits(text, ch, strip_internal, false, mut edits)
+    }
+    if rbracket_end > 0 && !has_template {
+        let ins = rbracket_end
+        let s = Scanner { pos: rbracket_end }
+        let t1 = scan(mut s, text)
+        if t1.span.end <= n.span.end && (t1.value == "+" || t1.value == "-") {
+            let t2 = scan(mut s, text)
+            if t2.span.end <= n.span.end && t2.value == "?" { ins = t2.span.end }
+        } else if t1.span.end <= n.span.end && t1.value == "?" {
+            ins = t1.span.end
+        }
+        edits.push(DeclEdit { start: ins, end: ins, replacement: ": any" })
+    }
+}
+
+priv fn collect_type_container_edits(text: str, n: Node, strip_internal: bool, mut edits: Vec<DeclEdit>) {
+    for ch in n.children {
+        if ch.kind is .PropertySignature | .MethodSignature | .CallSignature | .ConstructSignature |
+            .IndexSignature | .GetAccessor | .SetAccessor {
+            if strip_internal && is_internal_node(text, ch) {
+                edits.push(DeclEdit { start: ch.span.start, end: ch.span.end, replacement: "" })
+                continue
+            }
+            collect_decl_edits(text, ch, strip_internal, true, mut edits)
+        } else if ch.kind == .SemicolonClassElement {
+            edits.push(DeclEdit { start: ch.start, end: ch.span.end, replacement: "" })
+        } else {
+            collect_decl_edits(text, ch, strip_internal, false, mut edits)
+        }
+    }
+}
+
+priv fn collect_decl_edits(text: str, n: Node, strip_internal: bool, is_member: bool, mut edits: Vec<DeclEdit>) {
+    match n.kind {
+        .UnionType | .IntersectionType => {
+            if !n.children.is_empty() && n.start < n.children[0].start {
+                let del_end = n.start + 1
+                while del_end < n.children[0].start && (text.byte(del_end) == ' ' || text.byte(del_end) == '\t') {
+                    del_end += 1
+                }
+                let needs_space = n.start > 0 && {
+                    let prev = text.byte(n.start - 1)
+                    ascii_start(prev) || digit(prev) || prev >= 128
+                }
+                edits.push(DeclEdit { start: n.start, end: del_end, replacement: if needs_space { " " } else { "" } })
+            }
+            for ch in n.children { collect_decl_edits(text, ch, strip_internal, false, mut edits) }
+        },
+        .InterfaceDeclaration | .TypeLiteral => collect_type_container_edits(text, n, strip_internal, mut edits),
+        .PropertySignature => {
+            let has_ty = false
+            let sep_from = n.start
+            for ch in n.children {
+                if annotation_node(ch.kind) { has_ty = true }
+                if ch.span.end > sep_from { sep_from = ch.span.end }
+                collect_decl_edits(text, ch, strip_internal, false, mut edits)
+            }
+            if !has_ty && n.operator != .Equals {
+                if property_insert_pos(n) is .Some(pos) {
+                    edits.push(DeclEdit { start: pos, end: pos, replacement: ": any" })
+                    if pos > sep_from { sep_from = pos }
+                }
+            }
+            if is_member { last_separator_edit(text, sep_from, n.span.end, mut edits) }
+        },
+        .MethodSignature | .CallSignature | .ConstructSignature | .GetAccessor | .SetAccessor => {
+            collect_signature_edits(text, n, ")", strip_internal, is_member, mut edits)
+        },
+        .IndexSignature => collect_signature_edits(text, n, "]", strip_internal, is_member, mut edits),
+        .FunctionType | .ConstructorType => {
+            for ch in n.children {
+                if ch.kind == .Parameter { collect_param_edits(text, ch, strip_internal, mut edits) }
+                else { collect_decl_edits(text, ch, strip_internal, false, mut edits) }
+            }
+        },
+        .MappedType => collect_mapped_type_edits(text, n, strip_internal, mut edits),
+        _ => {
+            for ch in n.children { collect_decl_edits(text, ch, strip_internal, false, mut edits) }
+        },
+    }
+}
+
+priv fn collect_ambient_typed_decl(text: str, decl: Node, allow_any: bool, strip_internal: bool, is_member: bool, mut edits: Vec<DeclEdit>) {
+    let has_ty = false
+    let sep_from = decl.start
+    for ch in decl.children {
+        if ch.span.end > sep_from { sep_from = ch.span.end }
+        if ch.kind == .ExclamationToken {
+            edits.push(DeclEdit { start: ch.start, end: ch.span.end, replacement: "" })
+        } else if annotation_node(ch.kind) {
+            has_ty = true
+            collect_decl_edits(text, ch, strip_internal, false, mut edits)
+        }
+    }
+    if allow_any && !has_ty && decl.operator != .Equals {
+        if property_insert_pos(decl) is .Some(pos) {
+            edits.push(DeclEdit { start: pos, end: pos, replacement: ": any" })
+            if pos > sep_from { sep_from = pos }
+        }
+    }
+    if is_member { last_separator_edit(text, sep_from, decl.span.end, mut edits) }
+}
+
+priv fn collect_ambient_class_edits(text: str, n: Node, strip_internal: bool, mut edits: Vec<DeclEdit>) {
     for part in n.children {
-        if !(part.kind is .PropertySignature | .MethodSignature | .CallSignature | .ConstructSignature | .IndexSignature) {
+        if strip_internal && is_internal_node(text, part) {
+            edits.push(DeclEdit { start: part.span.start, end: part.span.end, replacement: "" })
             continue
         }
-        if is_internal_node(c.text, part) { continue }
-        let member = c.text[part.start..part.span.end].trim()
-        mark_declaration(mut w, c, part)
-        if member.ends_with(";") || member.ends_with("}") { declaration_text(mut w, "    $member\n") }
-        else { declaration_text(mut w, "    $member;\n") }
+        if part.kind == .SemicolonClassElement {
+            edits.push(DeclEdit { start: part.start, end: part.span.end, replacement: "" })
+            continue
+        }
+        let is_private = has_child(part, .PrivateKeyword) || has_child(part, .PrivateIdentifier)
+        if part.kind == .PropertyDeclaration {
+            collect_ambient_typed_decl(text, part, !is_private, strip_internal, true, mut edits)
+        } else if part.kind is .MethodDeclaration | .Constructor | .GetAccessor | .SetAccessor {
+            if !is_private {
+                collect_signature_edits(text, part, ")", strip_internal, true, mut edits)
+            } else {
+                let sep_from = signature_close_end(text, part, ")") ?? part.start
+                last_separator_edit(text, sep_from, part.span.end, mut edits)
+            }
+        } else {
+            collect_decl_edits(text, part, strip_internal, part.kind == .IndexSignature, mut edits)
+        }
     }
-    declaration_text(mut w, "}\n")
-    true
+}
+
+priv fn collect_ambient_stmt_edits(text: str, stmt: Node, strip_internal: bool, mut edits: Vec<DeclEdit>) {
+    match stmt.kind {
+        .ModuleDeclaration => collect_ambient_module_edits(text, stmt, strip_internal, mut edits),
+        .InterfaceDeclaration | .TypeAliasDeclaration => collect_decl_edits(text, stmt, strip_internal, false, mut edits),
+        .ClassDeclaration => collect_ambient_class_edits(text, stmt, strip_internal, mut edits),
+        .FunctionDeclaration => collect_signature_edits(text, stmt, ")", strip_internal, false, mut edits),
+        .VariableStatement => {
+            for list in stmt.children {
+                if list.kind != .VariableDeclarationList { continue }
+                for decl in list.children {
+                    collect_ambient_typed_decl(text, decl, true, strip_internal, false, mut edits)
+                }
+            }
+        },
+        _ => {},
+    }
+}
+
+priv fn collect_ambient_module_edits(text: str, n: Node, strip_internal: bool, mut edits: Vec<DeclEdit>) {
+    let cur: view Node = n
+    loop {
+        let i = name_index(cur)
+        if i + 1 >= cur.children.len() { return }
+        let body: view Node = cur.children[i + 1]
+        if body.kind == .ModuleBlock {
+            let has_marker = for stmt in body.children {
+                if is_scope_marker(stmt) { break true }
+            } else { false }
+            let strip = cur.operator != .Global && !has_marker
+            for stmt in body.children {
+                if strip_internal && is_internal_node(text, stmt) {
+                    edits.push(DeclEdit { start: stmt.span.start, end: stmt.span.end, replacement: "" })
+                    continue
+                }
+                if strip && stmt.kind != .ImportEqualsDeclaration && !has_child(stmt, .DefaultKeyword) {
+                    for m in stmt.children {
+                        if m.kind == .ExportKeyword {
+                            let scanner = Scanner { pos: m.span.end }
+                            edits.push(DeclEdit { start: m.start, end: scan(mut scanner, text).span.start, replacement: "" })
+                            break
+                        }
+                    }
+                }
+                collect_ambient_stmt_edits(text, stmt, strip_internal, mut edits)
+            }
+            return
+        }
+        if body.kind != .ModuleDeclaration { return }
+        cur = body
+    }
+}
+
+priv fn copy_with_edits(mut w: DeclarationWriter, c: Checker, start: u64, end: u64, edits: Vec<DeclEdit>) {
+    let pos = start
+    for e in edits {
+        if e.start >= pos && e.end <= end {
+            if e.start > pos { copy_js(mut w.out, mut w.map, c.text, pos, e.start, w.maps) }
+            if !e.replacement.is_empty() { insert_js(mut w.out, mut w.map, e.replacement, w.maps) }
+            pos = e.end
+        }
+    }
+    if pos < end { copy_js(mut w.out, mut w.map, c.text, pos, end, w.maps) }
+}
+
+priv fn render_declaration_node(text: str, n: Node, strip_internal: bool, is_member: bool = false) -> str {
+    let edits: Vec<DeclEdit> = []
+    collect_decl_edits(text, n, strip_internal, is_member, mut edits)
+    if edits.is_empty() { return text[n.start..n.span.end].clone() }
+    let out = ""
+    let pos = n.start
+    for e in edits {
+        if e.start >= pos && e.end <= n.span.end {
+            if e.start > pos { out.push(text[pos..e.start]) }
+            if !e.replacement.is_empty() { out.push(e.replacement) }
+            pos = e.end
+        }
+    }
+    if pos < n.span.end { out.push(text[pos..n.span.end]) }
+    move out
 }
 
 priv fn declaration_indent(mut w: DeclarationWriter) {
@@ -98,9 +441,9 @@ priv fn refers_to_default(text: str, n: Node) -> bool {
     false
 }
 
-priv fn declared_type(c: Checker, n: Node, inferred: u64) -> Option<str> {
+priv fn declared_type(c: Checker, n: Node, inferred: u64, strip_internal: bool = false) -> Option<str> {
     for child in n.children {
-        if annotation_node(child.kind) { return .Some(c.text[child.start..child.span.end].clone()) }
+        if annotation_node(child.kind) { return .Some(render_declaration_node(c.text, child, strip_internal)) }
     }
     if inferred == BAD { return .None }
     // A class expression's display name refers to the variable itself.
@@ -135,8 +478,8 @@ priv fn declaration_prefix(w: DeclarationWriter, n: Node) -> str {
     "declare "
 }
 
-priv fn declared_generics(c: Checker, n: Node) -> str {
-    let params = [c.text[p.start..p.span.end].clone() for p in n.children if p.kind == .TypeParameter]
+priv fn declared_generics(c: Checker, n: Node, strip_internal: bool = false) -> str {
+    let params = [render_declaration_node(c.text, p, strip_internal) for p in n.children if p.kind == .TypeParameter]
     if params.is_empty() { return "" }
     "<${std.text.join(params, ", ")}>"
 }
@@ -152,7 +495,7 @@ priv fn full_parameter_type(c: Checker, sig: u64, p: Node, index: u64) -> str {
 
 priv fn write_declaration_signature(mut w: DeclarationWriter, c: Checker, n: Node, sig: u64) -> bool {
     let full = has_child(n, .FullSignature)
-    declaration_text(mut w, if full { describe_generics(c, extra_of(c, sig).generics) } else { declared_generics(c, n) })
+    declaration_text(mut w, if full { describe_generics(c, extra_of(c, sig).generics) } else { declared_generics(c, n, w.strip_internal) })
     declaration_text(mut w, "(")
     let index: u64 = 0
     let first = true
@@ -163,7 +506,7 @@ priv fn write_declaration_signature(mut w: DeclarationWriter, c: Checker, n: Nod
         let name = binding_label(c.text, p.children[i])
         let inferred = if index < type_at(c, sig).parameters.len() { type_at(c, sig).parameters[index].ty } else { BAD }
         let ty = if full { full_parameter_type(c, sig, p, index) }
-            else { declared_type(c, p, inferred) ?? { return false } }
+            else { declared_type(c, p, inferred, w.strip_internal) ?? { return false } }
         if ty.contains("unique symbol") { w.unresolved_unique_symbols = true }
         if name != "this" { index += 1 }
         let rest = if has_child(p, .DotDotDotToken) { "..." } else { "" }
@@ -180,7 +523,7 @@ priv fn write_declaration_signature(mut w: DeclarationWriter, c: Checker, n: Nod
             if full { c.printed_guards.lookup(sig) ?? "boolean" } else { predicate_text(c, type_at(c, sig), 0) }
         } else {
             // A body with an error can leave the return type unknown.
-            declared_type(c, n, type_at(c, sig).base) ?? { if full { "any" } else { return false } }
+            declared_type(c, n, type_at(c, sig).base, w.strip_internal) ?? { if full { "any" } else { return false } }
         }
         if ty.contains("unique symbol") { w.unresolved_unique_symbols = true }
         declaration_text(mut w, ": $ty")
@@ -229,7 +572,7 @@ priv fn declaration_binding(mut w: DeclarationWriter, c: Checker, key: Node, dec
     let declares_unique = constant && declares_unique_symbol(c, key, id)
     let is_unique_decl = constant && ((annotated_member(decl) && unique_annotation(decl)) || (!annotated_member(decl) && declares_unique))
     let ty = if constant && !annotated_member(decl) && declares_unique { "unique symbol" }
-        else { declared_type(c, decl, id) ?? { return false } }
+        else { declared_type(c, decl, id, w.strip_internal) ?? { return false } }
     if !is_unique_decl && ty.contains("unique symbol") { w.unresolved_unique_symbols = true }
     let literal = constant && !annotated_member(decl) &&
         type_at(c, id).form == .Literal && type_at(c, id).base != SYMBOL && extra_of(c, id).enum_owner == BAD
@@ -304,7 +647,13 @@ priv fn copy_declaration(mut w: DeclarationWriter, c: Checker, n: Node) {
         n.kind is .TypeAliasDeclaration | .InterfaceDeclaration {
         strip_export_start(c.text, n)
     } else { n.start }
-    copy_js(mut w.out, mut w.map, c.text, start, n.span.end, w.maps)
+    if n.kind is .TypeAliasDeclaration | .InterfaceDeclaration {
+        let edits: Vec<DeclEdit> = []
+        collect_decl_edits(c.text, n, w.strip_internal, false, mut edits)
+        copy_with_edits(mut w, c, start, n.span.end, edits)
+    } else {
+        copy_js(mut w.out, mut w.map, c.text, start, n.span.end, w.maps)
+    }
     let needs_semi = n.kind is .TypeAliasDeclaration | .ImportDeclaration | .ImportEqualsDeclaration |
         .ExportDeclaration | .ExportAssignment | .NamespaceExportDeclaration ||
         (n.kind == .ModuleDeclaration && module_block_of(n).is_none())
@@ -314,53 +663,14 @@ priv fn copy_declaration(mut w: DeclarationWriter, c: Checker, n: Node) {
     declaration_text(mut w, "\n")
 }
 
-priv fn collect_ambient_export_skips(text: str, n: Node, mut skips: Vec<(u64, u64)>) {
-    let cur: view Node = n
-    loop {
-        let i = name_index(cur)
-        if i + 1 >= cur.children.len() { return }
-        let body: view Node = cur.children[i + 1]
-        if body.kind == .ModuleBlock {
-            let has_marker = for stmt in body.children {
-                if is_scope_marker(stmt) { break true }
-            } else { false }
-            let strip = cur.operator != .Global && !has_marker
-            for stmt in body.children {
-                if strip && stmt.kind != .ImportEqualsDeclaration && !has_child(stmt, .DefaultKeyword) {
-                    for m in stmt.children {
-                        if m.kind == .ExportKeyword {
-                            let scanner = Scanner { pos: m.span.end }
-                            skips.push((m.start, scan(mut scanner, text).span.start))
-                            break
-                        }
-                    }
-                }
-                if stmt.kind == .ModuleDeclaration {
-                    collect_ambient_export_skips(text, stmt, mut skips)
-                }
-            }
-            return
-        }
-        if body.kind != .ModuleDeclaration { return }
-        cur = body
-    }
-}
-
 priv fn copy_ambient_module(mut w: DeclarationWriter, c: Checker, n: Node) {
     declaration_indent(mut w)
     let start = if !w.indent.is_empty() && !w.explicit && !has_child(n, .DefaultKeyword) {
         strip_export_start(c.text, n)
     } else { n.start }
-    let skips: Vec<(u64, u64)> = []
-    collect_ambient_export_skips(c.text, n, mut skips)
-    let pos = start
-    for (s, e) in skips {
-        if s >= pos && e <= n.span.end {
-            copy_js(mut w.out, mut w.map, c.text, pos, s, w.maps)
-            pos = e
-        }
-    }
-    copy_js(mut w.out, mut w.map, c.text, pos, n.span.end, w.maps)
+    let edits: Vec<DeclEdit> = []
+    collect_ambient_module_edits(c.text, n, w.strip_internal, mut edits)
+    copy_with_edits(mut w, c, start, n.span.end, edits)
     if module_block_of(n).is_none() && !c.text[start..n.span.end].trim_end().ends_with(";") {
         declaration_text(mut w, ";")
     }
@@ -1080,12 +1390,7 @@ priv fn declaration_block(mut w: DeclarationWriter, c: Checker, root: Node, modu
             },
             .NamespaceExportDeclaration => copy_declaration(mut w, c, n),
             .InterfaceDeclaration => {
-                let has_internal = w.strip_internal && for part in n.children {
-                    if is_internal_node(c.text, part) { break true }
-                } else { false }
-                if has_internal {
-                    if !declaration_interface_filtered(mut w, c, n) { return false }
-                } else { copy_declaration(mut w, c, n) }
+                copy_declaration(mut w, c, n)
                 if has_child(n, .ExportKeyword) { has_ext_indicator = true }
                 else { needs_marker = true }
             },
@@ -1199,7 +1504,7 @@ priv fn declaration_param_properties(mut w: DeclarationWriter, c: Checker, n: No
             mark_declaration(mut w, c, param.children[idx])
             declaration_text(mut w, "$key$mark")
             if !has_child(param, .PrivateKeyword) {
-                let ty = declared_type(c, param, field.ty) ?? { return false }
+                let ty = declared_type(c, param, field.ty, w.strip_internal) ?? { return false }
                 if ty.contains("unique symbol") { w.unresolved_unique_symbols = true }
                 declaration_text(mut w, ": $ty")
             }
@@ -1283,7 +1588,7 @@ priv fn declaration_class_member(mut w: DeclarationWriter, c: Checker, part: Nod
         let is_unique_decl = is_static && has_child(part, .ReadonlyKeyword) &&
             ((annotated_member(part) && unique_annotation(part)) || (!annotated_member(part) && creates_symbol(c, part)))
         let ty = if is_static && has_child(part, .ReadonlyKeyword) && !annotated_member(part) && creates_symbol(c, part) { "unique symbol" }
-            else { declared_type(c, part, field.ty) ?? { return false } }
+            else { declared_type(c, part, field.ty, w.strip_internal) ?? { return false } }
         if !is_unique_decl && ty.contains("unique symbol") { w.unresolved_unique_symbols = true }
         declaration_text(mut w, ": $ty;\n")
         return true
@@ -1309,7 +1614,7 @@ priv fn declaration_class(mut w: DeclarationWriter, c: Checker, n: Node) -> bool
         mark_declaration(mut w, c, name)
         declaration_text(mut w, spelling(c.text, name))
     }
-    declaration_text(mut w, declared_generics(c, n))
+    declaration_text(mut w, declared_generics(c, n, w.strip_internal))
     let overloaded: Set<str> = Set.new()
     let has_private_brand = false
     for part in n.children {
@@ -1317,13 +1622,13 @@ priv fn declaration_class(mut w: DeclarationWriter, c: Checker, n: Node) -> bool
         if part.kind == .HeritageClause {
             if part.operator == .Extends && !base_name.is_empty() { declaration_text(mut w, " extends $base_name") }
             else {
-                let raw_clause = c.text[part.start..part.span.end]
+                let raw_clause = render_declaration_node(c.text, part, w.strip_internal)
                 if part.operator == .Implements && !raw_clause.starts_with("implements") {
                     let first = true
                     for ch in part.children {
                         if ch.start >= ch.span.end { continue }
                         declaration_text(mut w, if first { " implements " } else { ", " })
-                        declaration_text(mut w, c.text[ch.start..ch.span.end])
+                        declaration_text(mut w, render_declaration_node(c.text, ch, w.strip_internal))
                         first = false
                     }
                 } else {
@@ -1347,7 +1652,7 @@ priv fn declaration_class(mut w: DeclarationWriter, c: Checker, n: Node) -> bool
             if !declaration_class_member(mut w, c, part, owner, static_ty, overloaded, mut private_methods) { return false }
         } else if part.kind == .IndexSignature {
             mark_declaration(mut w, c, part)
-            declaration_text(mut w, "    ${c.text[part.start..part.span.end]}\n")
+            declaration_text(mut w, "    ${render_declaration_node(c.text, part, w.strip_internal, true)}\n")
         } else if part.kind == .PrivateIdentifier { return false }
     }
     declaration_text(mut w, "}\n")
