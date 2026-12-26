@@ -201,7 +201,7 @@ deferral queues and makes downstream conformance and tooling work dramatically
 simpler.
 
 ### 1.1 Three-tier `Checker` state decomposition
-- [ ] **Goal:** Break apart monolithic checker state so program data, shared
+- [x] **Goal:** Break apart monolithic checker state so program data, shared
   types, and per-file body checking have clean, explicit ownership boundaries
   before changing arena layouts or symbol evaluation.
 - **Scope:**
