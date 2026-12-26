@@ -1,1 +1,0 @@
-Keep an unnamed `export default` function or class in CommonJS output apart from the statement after it. A following call of an imported function called the exported class or function instead, and other statements could fail to parse

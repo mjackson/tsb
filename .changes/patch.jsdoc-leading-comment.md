@@ -1,1 +1,0 @@
-Read JSDoc in JavaScript files from the comment TypeScript uses. When several comments precede a declaration, only the last one describes it. A comment on the same line as the code before it, such as `class A { /** @type {string} */ name; }`, no longer describes the next declaration or member.

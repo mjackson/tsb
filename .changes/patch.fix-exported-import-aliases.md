@@ -1,1 +1,0 @@
-Resolve exported import aliases such as `export import A = B.C` within their own file, let a global or outer name be used when an import of the same name has no matching meaning (`import { Event } from "./types"` next to `new Event("x")`), and keep the `require` of an `import x = require()` that only an exported alias uses
