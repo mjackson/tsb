@@ -5,6 +5,13 @@ pub struct DeclarationOutput {
     pub mappings: str
 }
 
+priv struct UsedType {
+    id: u64
+    scope: str
+    type_params: Vec<str>
+    value_params: Vec<str>
+}
+
 priv struct DeclarationWriter {
     out: JavaScript = JavaScript {}
     map: MappingWriter = MappingWriter {}
@@ -13,9 +20,87 @@ priv struct DeclarationWriter {
     scope: str = ""
     explicit: bool = false
     strip_internal: bool = false
+    defer_import_check: bool = false
+    had_deferred_import: bool = false
     unresolved_unique_symbols: bool = false
     omitted: Set<str> = Set.new()
     prunable: Set<str> = Set.new()
+    type_params: Vec<str> = []
+    value_params: Vec<str> = []
+    scoped_labels: Map<str, Map<u64, str>> = Map.new()
+    used_types: Vec<UsedType> = []
+}
+
+priv struct DeclarationPass {
+    output: DeclarationOutput
+    unresolved_unique_symbols: bool
+    had_deferred_import: bool
+    used_types: Vec<UsedType>
+}
+
+priv fn record_used_type(mut w: DeclarationWriter, id: u64) {
+    if id > OBJECT {
+        w.used_types.push(UsedType {
+            id,
+            scope: w.scope.clone(),
+            type_params: w.type_params.clone(),
+            value_params: w.value_params.clone(),
+        })
+    }
+}
+
+priv fn push_node_type_params(text: str, n: Node, mut out: Vec<str>) {
+    for child in n.children {
+        if child.kind != .TypeParameter || child.children.is_empty() { continue }
+        let idx = name_index(child)
+        if idx < child.children.len() && child.children[idx].kind == .Identifier {
+            out.push(spelling(text, child.children[idx]))
+        }
+    }
+}
+
+priv fn push_binding_names(text: str, n: Node, mut out: Vec<str>) {
+    if n.kind == .Identifier {
+        let name = spelling(text, n)
+        if !name.is_empty() && name != "this" { out.push(move name) }
+        return
+    }
+    if n.kind == .BindingElement {
+        if n.children.is_empty() { return }
+        let target = if n.children.len() > 1 && n.children[0].kind is .Identifier | .StringLiteral | .NumericLiteral | .ComputedPropertyName &&
+            n.children[1].kind is .Identifier | .ObjectBindingPattern | .ArrayBindingPattern { n.children[1] }
+            else { n.children[0] }
+        push_binding_names(text, target, mut out)
+        return
+    }
+    if n.kind is .ObjectBindingPattern | .ArrayBindingPattern {
+        for child in n.children { push_binding_names(text, child, mut out) }
+    }
+}
+
+priv fn push_node_value_params(text: str, n: Node, mut out: Vec<str>) {
+    for child in n.children {
+        if child.kind != .Parameter { continue }
+        let idx = name_index(child)
+        if idx < child.children.len() { push_binding_names(text, child.children[idx], mut out) }
+    }
+}
+
+priv fn truncate_names(mut list: Vec<str>, len: u64) {
+    while list.len() > len {
+        if (try list.pop()) is .Err(_) { break }
+    }
+}
+
+priv fn swap_scope_labels(mut c: Checker, scoped_labels: Map<str, Map<u64, str>>, scope: str) -> Option<Map<u64, str>> {
+    if scoped_labels.is_empty() { return .None }
+    let prev = std.mem.take(mut c.type_labels)
+    c.type_labels = if scoped_labels.lookup(scope) is .Some(labels) { labels.clone() } else { Map.new() }
+    .Some(move prev)
+}
+
+priv fn restore_scope_labels(mut c: Checker, move saved: Option<Map<u64, str>>) {
+    if saved is .Some(prev) { c.type_labels = move prev }
 }
 
 priv fn fresh_name(text: str, stem: str) -> str {
@@ -441,7 +526,7 @@ priv fn refers_to_default(text: str, n: Node) -> bool {
     false
 }
 
-priv fn declared_type(c: Checker, n: Node, inferred: u64, strip_internal: bool = false) -> Option<str> {
+priv fn declared_type(mut w: DeclarationWriter, c: Checker, n: Node, inferred: u64, strip_internal: bool = false) -> Option<str> {
     for child in n.children {
         if annotation_node(child.kind) { return .Some(render_declaration_node(c.text, child, strip_internal)) }
     }
@@ -456,15 +541,20 @@ priv fn declared_type(c: Checker, n: Node, inferred: u64, strip_internal: bool =
                 break !(i < ch.children.len() && ch.children[i].kind == .Identifier)
             }
         } else { false }
-        return declared_constructor(c, inferred, anonymous)
+        return declared_constructor(mut w, c, inferred, anonymous)
     }
-    inferred_declaration_type(c, inferred)
+    inferred_declaration_type(mut w, c, inferred)
 }
 
-priv fn inferred_declaration_type(c: Checker, inferred: u64) -> Option<str> {
+priv fn inferred_declaration_type(mut w: DeclarationWriter, c: Checker, inferred: u64) -> Option<str> {
     if inferred == BAD { return .None }
+    record_used_type(mut w, inferred)
     let text = declaration_type_name(c, inferred)
-    if text == "..." || text.contains("typeof import(\"/") { return .None }
+    if text == "..." { return .None }
+    if text.contains("typeof import(\"/") {
+        if w.defer_import_check { w.had_deferred_import = true }
+        else { return .None }
+    }
     .Some(move text)
 }
 
@@ -486,15 +576,35 @@ priv fn declared_generics(c: Checker, n: Node, strip_internal: bool = false) -> 
 
 // A parameter that a full signature types takes its type by position, with
 // `undefined` when the signature's own parameter is optional.
-priv fn full_parameter_type(c: Checker, sig: u64, p: Node, index: u64) -> str {
+priv fn full_parameter_type(mut w: DeclarationWriter, c: Checker, sig: u64, p: Node, index: u64) -> str {
     let key = p.children[name_index(p)]
-    if key.kind == .Identifier { return declaration_type_name(c, declared_type_of(c, symbol_at(c, key))) }
+    if key.kind == .Identifier {
+        let ty = declared_type_of(c, symbol_at(c, key))
+        record_used_type(mut w, ty)
+        return declaration_type_name(c, ty)
+    }
     let slot = argument_slot(c, type_at(c, sig), index) ?? { return "any" }
+    record_used_type(mut w, slot.ty)
     declaration_type_name(c, slot.ty)
 }
 
 priv fn write_declaration_signature(mut w: DeclarationWriter, c: Checker, n: Node, sig: u64) -> bool {
     let full = has_child(n, .FullSignature)
+    let prev_tp = w.type_params.len()
+    let prev_vp = w.value_params.len()
+    if full {
+        for g in extra_of(c, sig).generics { w.type_params.push(type_at(c, g).name.clone()) }
+    } else {
+        push_node_type_params(c.text, n, mut w.type_params)
+    }
+    push_node_value_params(c.text, n, mut w.value_params)
+    let ok = write_declaration_signature_inner(mut w, c, n, sig, full)
+    truncate_names(mut w.type_params, prev_tp)
+    truncate_names(mut w.value_params, prev_vp)
+    ok
+}
+
+priv fn write_declaration_signature_inner(mut w: DeclarationWriter, c: Checker, n: Node, sig: u64, full: bool) -> bool {
     declaration_text(mut w, if full { describe_generics(c, extra_of(c, sig).generics) } else { declared_generics(c, n, w.strip_internal) })
     declaration_text(mut w, "(")
     let index: u64 = 0
@@ -505,8 +615,8 @@ priv fn write_declaration_signature(mut w: DeclarationWriter, c: Checker, n: Nod
         if i >= p.children.len() || !(p.children[i].kind is .Identifier | .ArrayBindingPattern | .ObjectBindingPattern) { return false }
         let name = binding_label(c.text, p.children[i])
         let inferred = if index < type_at(c, sig).parameters.len() { type_at(c, sig).parameters[index].ty } else { BAD }
-        let ty = if full { full_parameter_type(c, sig, p, index) }
-            else { declared_type(c, p, inferred, w.strip_internal) ?? { return false } }
+        let ty = if full { full_parameter_type(mut w, c, sig, p, index) }
+            else { declared_type(mut w, c, p, inferred, w.strip_internal) ?? { return false } }
         if ty.contains("unique symbol") { w.unresolved_unique_symbols = true }
         if name != "this" { index += 1 }
         let rest = if has_child(p, .DotDotDotToken) { "..." } else { "" }
@@ -520,10 +630,11 @@ priv fn write_declaration_signature(mut w: DeclarationWriter, c: Checker, n: Nod
     declaration_text(mut w, ")")
     if !(n.kind is .Constructor | .SetAccessor) {
         let ty = if extra_of(c, sig).predicate != BAD && (full || !type_flag(type_at(c, sig), TF_ANNOTATED_RETURN)) {
+            record_used_type(mut w, extra_of(c, sig).predicate)
             if full { c.printed_guards.lookup(sig) ?? "boolean" } else { predicate_text(c, type_at(c, sig), 0) }
         } else {
             // A body with an error can leave the return type unknown.
-            declared_type(c, n, type_at(c, sig).base, w.strip_internal) ?? { if full { "any" } else { return false } }
+            declared_type(mut w, c, n, type_at(c, sig).base, w.strip_internal) ?? { if full { "any" } else { return false } }
         }
         if ty.contains("unique symbol") { w.unresolved_unique_symbols = true }
         declaration_text(mut w, ": $ty")
@@ -572,7 +683,7 @@ priv fn declaration_binding(mut w: DeclarationWriter, c: Checker, key: Node, dec
     let declares_unique = constant && declares_unique_symbol(c, key, id)
     let is_unique_decl = constant && ((annotated_member(decl) && unique_annotation(decl)) || (!annotated_member(decl) && declares_unique))
     let ty = if constant && !annotated_member(decl) && declares_unique { "unique symbol" }
-        else { declared_type(c, decl, id, w.strip_internal) ?? { return false } }
+        else { declared_type(mut w, c, decl, id, w.strip_internal) ?? { return false } }
     if !is_unique_decl && ty.contains("unique symbol") { w.unresolved_unique_symbols = true }
     let literal = constant && !annotated_member(decl) &&
         type_at(c, id).form == .Literal && type_at(c, id).base != SYMBOL && extra_of(c, id).enum_owner == BAD
@@ -681,7 +792,7 @@ priv fn child_scope_name(parent: str, segment: str) -> str {
     if parent.is_empty() { segment.clone() } else { "$parent.$segment" }
 }
 
-priv fn declaration_namespace(mut w: DeclarationWriter, c: Checker, n: Node) -> bool {
+priv fn declaration_namespace(mut w: DeclarationWriter, mut c: Checker, n: Node) -> bool {
     if has_child(n, .DeclareKeyword) || is_ambient_module(n) {
         copy_ambient_module(mut w, c, n)
         return true
@@ -706,8 +817,11 @@ priv fn declaration_namespace(mut w: DeclarationWriter, c: Checker, n: Node) -> 
             let explicit = w.explicit
             w.indent.push("    ")
             w.scope = next_scope.clone()
-            w.prunable.insert(move next_scope)
-            if !declaration_block(mut w,c,body,true) { return false }
+            w.prunable.insert(next_scope.clone())
+            let saved = swap_scope_labels(mut c, w.scoped_labels, next_scope)
+            let ok = declaration_block(mut w, mut c, body, true)
+            restore_scope_labels(mut c, move saved)
+            if !ok { return false }
             w.indent = move indent
             w.scope = move prev_scope
             w.explicit = explicit
@@ -1197,28 +1311,66 @@ priv fn declares_symbols(w: DeclarationWriter, c: Checker, n: Node) -> bool {
 
 // Only public overloads belong in the surface. Body-local declarations and
 // initializers have already contributed their types to the shared checker.
-priv fn declaration_output_checked(c: Checker, root: Node, b: Bindings, maps: bool, strip_internal: bool = false) -> Option<(DeclarationOutput, bool)> {
-    let w = DeclarationWriter { maps, strip_internal }
+priv fn declaration_output_with_types(
+    mut c: Checker,
+    root: Node,
+    b: Bindings,
+    maps: bool,
+    strip_internal: bool = false,
+    defer_import_check: bool = false,
+    scoped_labels: Map<str, Map<u64, str>> = Map.new(),
+) -> Option<DeclarationPass> {
+    let saved_root = swap_scope_labels(mut c, scoped_labels, "")
+    let w = DeclarationWriter { maps, strip_internal, defer_import_check, scoped_labels: scoped_labels.clone() }
     if b.module_file { w.prunable.insert("") }
-    if !declaration_block(mut w,c,root,b.module_file) { return .None }
-    let verify = parse(w.out.js) ?? { return .None }
-    if !verify.errors.is_empty() || (!c.class_names.path.is_empty() && refers_to_default(w.out.js, verify.root)) { return .None }
+    if !declaration_block(mut w, mut c, root, b.module_file) {
+        restore_scope_labels(mut c, move saved_root)
+        return .None
+    }
+    let verify = parse(w.out.js) ?? {
+        restore_scope_labels(mut c, move saved_root)
+        return .None
+    }
+    if !verify.errors.is_empty() || (!c.class_names.path.is_empty() && refers_to_default(w.out.js, verify.root)) {
+        restore_scope_labels(mut c, move saved_root)
+        return .None
+    }
     if !w.prunable.is_empty() {
         let omitted = unused_declarations(w.out.js, verify.root, w.prunable)
         if !omitted.is_empty() {
             // Reprint the retained surface so map offsets and the ambient
             // export marker agree with the reduced declaration file.
-            w = DeclarationWriter { maps, strip_internal, omitted: move omitted }
-            if !declaration_block(mut w,c,root,b.module_file) { return .None }
-            let final_tree = parse(w.out.js) ?? { return .None }
-            if !final_tree.errors.is_empty() { return .None }
+            w = DeclarationWriter { maps, strip_internal, defer_import_check, omitted: move omitted, scoped_labels: scoped_labels.clone() }
+            if !declaration_block(mut w, mut c, root, b.module_file) {
+                restore_scope_labels(mut c, move saved_root)
+                return .None
+            }
+            let final_tree = parse(w.out.js) ?? {
+                restore_scope_labels(mut c, move saved_root)
+                return .None
+            }
+            if !final_tree.errors.is_empty() {
+                restore_scope_labels(mut c, move saved_root)
+                return .None
+            }
         }
     }
-    .Some((DeclarationOutput { text: w.out.js, mappings: finish_mappings(move w.map) }, w.unresolved_unique_symbols))
+    restore_scope_labels(mut c, move saved_root)
+    .Some(DeclarationPass {
+        output: DeclarationOutput { text: w.out.js, mappings: finish_mappings(move w.map) },
+        unresolved_unique_symbols: w.unresolved_unique_symbols,
+        had_deferred_import: w.had_deferred_import,
+        used_types: move w.used_types,
+    })
 }
 
-priv fn declaration_output(c: Checker, root: Node, b: Bindings, maps: bool, strip_internal: bool = false) -> Option<DeclarationOutput> {
-    let (output, _) = declaration_output_checked(c, root, b, maps, strip_internal)?
+priv fn declaration_output_checked(mut c: Checker, root: Node, b: Bindings, maps: bool, strip_internal: bool = false, scoped_labels: Map<str, Map<u64, str>> = Map.new()) -> Option<(DeclarationOutput, bool)> {
+    let pass = declaration_output_with_types(mut c, root, b, maps, strip_internal, false, scoped_labels)?
+    .Some((move pass.output, pass.unresolved_unique_symbols))
+}
+
+priv fn declaration_output(mut c: Checker, root: Node, b: Bindings, maps: bool, strip_internal: bool = false, scoped_labels: Map<str, Map<u64, str>> = Map.new()) -> Option<DeclarationOutput> {
+    let (output, _) = declaration_output_checked(mut c, root, b, maps, strip_internal, scoped_labels)?
     .Some(move output)
 }
 
@@ -1245,7 +1397,7 @@ priv fn declaration_export_assignment(mut w: DeclarationWriter, c: Checker, n: N
     }
     if n.operator == .ExportEquals || c.export_value == 0 { return false }
     let ty_id = value_at(c, c.export_value) ?? BAD
-    let ty = declared_type(c, n, ty_id) ?? { return false }
+    let ty = declared_type(mut w, c, n, ty_id) ?? { return false }
     if ty.contains("unique symbol") { w.unresolved_unique_symbols = true }
     let name = fresh_name(c.text, "_default")
     mark_declaration(mut w, c, n)
@@ -1272,7 +1424,7 @@ priv fn declaration_commonjs_assignment(mut w: DeclarationWriter, c: Checker, n:
             mark_declaration(mut w, c, n)
             declaration_text(mut w, "export = ${spelling(c.text, rhs)};\n")
             return 2
-        } else if declared_type(c, bin, ty_id) is .Some(ty) {
+        } else if declared_type(mut w, c, bin, ty_id) is .Some(ty) {
             if ty.contains("unique symbol") { w.unresolved_unique_symbols = true }
             let dname = fresh_name(c.text, "_exports")
             mark_declaration(mut w, c, n)
@@ -1281,7 +1433,7 @@ priv fn declaration_commonjs_assignment(mut w: DeclarationWriter, c: Checker, n:
         }
     } else if base_str == "exports" || base_str == "module.exports" {
         let ty_id = value_at(c, symbol_at(c, key_node)) ?? BAD
-        if declared_type(c, bin, ty_id) is .Some(ty) {
+        if declared_type(mut w, c, bin, ty_id) is .Some(ty) {
             if ty.contains("unique symbol") { w.unresolved_unique_symbols = true }
             mark_declaration(mut w, c, key_node)
             declaration_text(mut w, "export declare const $key: $ty;\n")
@@ -1359,7 +1511,7 @@ priv fn scan_declaration_block(w: DeclarationWriter, c: Checker, root: Node, mod
 // Ambient namespaces implicitly export all members until an explicit
 // export list is present. Emit a marker when keeping private helper types
 // or when an external module loses all other module indicators.
-priv fn declaration_block(mut w: DeclarationWriter, c: Checker, root: Node, module_file: bool) -> bool {
+priv fn declaration_block(mut w: DeclarationWriter, mut c: Checker, root: Node, module_file: bool) -> bool {
     let overloads: Set<u64> = Set.new()
     let exported: Set<str> = Set.new()
     w.explicit = scan_declaration_block(w, c, root, module_file, mut overloads, mut exported)
@@ -1413,7 +1565,7 @@ priv fn declaration_block(mut w: DeclarationWriter, c: Checker, root: Node, modu
                 if module_file { has_ext_indicator = true }
             },
             .ModuleDeclaration => {
-                if !declaration_namespace(mut w, c, n) { return false }
+                if !declaration_namespace(mut w, mut c, n) { return false }
                 if has_child(n, .ExportKeyword) { has_ext_indicator = true }
                 else if !is_ambient_module(n) { needs_marker = true }
             },
@@ -1477,8 +1629,11 @@ priv fn declaration_class_base(mut w: DeclarationWriter, c: Checker, n: Node, st
     if extra_of(c, static_ty).bases.is_empty() { return .None }
     let constructor = extra_of(c, static_ty).bases[0]
     let ty = if type_at(c, constructor).name.is_empty() {
-        declared_constructor(c, constructor) ?? { return .None }
-    } else { type_name(c, constructor) }
+        declared_constructor(mut w, c, constructor) ?? { return .None }
+    } else {
+        record_used_type(mut w, constructor)
+        type_name(c, constructor)
+    }
     if ty.contains("unique symbol") { w.unresolved_unique_symbols = true }
     let stem = if anonymous_default { "default_base" } else { "${spelling(c.text, n.children[index])}_base" }
     let base_name = fresh_name(c.text, stem)
@@ -1504,7 +1659,7 @@ priv fn declaration_param_properties(mut w: DeclarationWriter, c: Checker, n: No
             mark_declaration(mut w, c, param.children[idx])
             declaration_text(mut w, "$key$mark")
             if !has_child(param, .PrivateKeyword) {
-                let ty = declared_type(c, param, field.ty, w.strip_internal) ?? { return false }
+                let ty = declared_type(mut w, c, param, field.ty, w.strip_internal) ?? { return false }
                 if ty.contains("unique symbol") { w.unresolved_unique_symbols = true }
                 declaration_text(mut w, ": $ty")
             }
@@ -1588,7 +1743,7 @@ priv fn declaration_class_member(mut w: DeclarationWriter, c: Checker, part: Nod
         let is_unique_decl = is_static && has_child(part, .ReadonlyKeyword) &&
             ((annotated_member(part) && unique_annotation(part)) || (!annotated_member(part) && creates_symbol(c, part)))
         let ty = if is_static && has_child(part, .ReadonlyKeyword) && !annotated_member(part) && creates_symbol(c, part) { "unique symbol" }
-            else { declared_type(c, part, field.ty, w.strip_internal) ?? { return false } }
+            else { declared_type(mut w, c, part, field.ty, w.strip_internal) ?? { return false } }
         if !is_unique_decl && ty.contains("unique symbol") { w.unresolved_unique_symbols = true }
         declaration_text(mut w, ": $ty;\n")
         return true
@@ -1641,20 +1796,32 @@ priv fn declaration_class(mut w: DeclarationWriter, c: Checker, n: Node) -> bool
         }
     }
     declaration_text(mut w, " {\n")
+    let prev_tp = w.type_params.len()
+    push_node_type_params(c.text, n, mut w.type_params)
     if has_private_brand { declaration_text(mut w, "    #private;\n") }
     declaration_assigned_members(mut w, c, owner, static_ty)
-    if !declaration_param_properties(mut w, c, n, owner) { return false }
+    if !declaration_param_properties(mut w, c, n, owner) {
+        truncate_names(mut w.type_params, prev_tp)
+        return false
+    }
     // Private members keep their names for nominal compatibility. Exposing
     // their implementation signatures can leak names unavailable to consumers.
     let private_methods: Set<str> = Set.new()
     for part in n.children {
         if part.kind is .Constructor | .PropertyDeclaration | .MethodDeclaration | .GetAccessor | .SetAccessor {
-            if !declaration_class_member(mut w, c, part, owner, static_ty, overloaded, mut private_methods) { return false }
+            if !declaration_class_member(mut w, c, part, owner, static_ty, overloaded, mut private_methods) {
+                truncate_names(mut w.type_params, prev_tp)
+                return false
+            }
         } else if part.kind == .IndexSignature {
             mark_declaration(mut w, c, part)
             declaration_text(mut w, "    ${render_declaration_node(c.text, part, w.strip_internal, true)}\n")
-        } else if part.kind == .PrivateIdentifier { return false }
+        } else if part.kind == .PrivateIdentifier {
+            truncate_names(mut w.type_params, prev_tp)
+            return false
+        }
     }
+    truncate_names(mut w.type_params, prev_tp)
     declaration_text(mut w, "}\n")
     true
 }
@@ -1688,7 +1855,7 @@ priv fn declaration_enum(mut w: DeclarationWriter, c: Checker, n: Node, mut scop
     true
 }
 
-priv fn declared_constructor(c: Checker, value: u64, anonymous: bool = false) -> Option<str> {
+priv fn declared_constructor(mut w: DeclarationWriter, c: Checker, value: u64, anonymous: bool = false) -> Option<str> {
     let class_type = type_at(c, value)
     let instance = type_at(c, class_type.base)
     if type_flag(class_type, TF_PRIVATE_CONSTRUCTOR) || type_flag(class_type, TF_PROTECTED_CONSTRUCTOR) ||
@@ -1696,6 +1863,8 @@ priv fn declared_constructor(c: Checker, value: u64, anonymous: bool = false) ->
     for field in instance.fields {
         if field.private_owner != 0 || field.protected_owner != 0 { return .None }
     }
+    record_used_type(mut w, class_type.base)
+    for field in instance.fields { record_used_type(mut w, field.ty) }
     let budget: u64 = 65536
     let shape = describe_type_budgeted(c, class_type.base, 0, false, anonymous, BAD, mut budget)
     let text = "{ "
@@ -1703,6 +1872,7 @@ priv fn declared_constructor(c: Checker, value: u64, anonymous: bool = false) ->
     for id in class_type.parts {
         let params: Vec<str> = []
         for p in type_at(c, id).parameters {
+            record_used_type(mut w, p.ty)
             let optional = if p.optional { "?" } else { "" }
             params.push("${p.name}$optional: ${type_name(c,p.ty)}")
         }
@@ -1711,6 +1881,7 @@ priv fn declared_constructor(c: Checker, value: u64, anonymous: bool = false) ->
     for field in class_type.fields {
         if field.private_owner != 0 || field.protected_owner != 0 { return .None }
         if c.omitted_members.contains((value, field.name.clone())) { continue }
+        record_used_type(mut w, field.ty)
         let name = std.json.encode(field.name)
         if field.readonly { text.push("readonly ") }
         text.push("$name: ${c.assigned_types.lookup((value, field.name.clone())) ?? type_name(c,field.ty)}; ")
