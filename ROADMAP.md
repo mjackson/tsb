@@ -228,7 +228,7 @@ simpler.
   regressions; `make test && make bandage && make verify` pass cleanly.
 
 ### 1.2 Flat `NodeId(u32)` AST & pooled `u32` `Type` arena
-- [ ] **Goal:** Cut AST and `Type` memory footprint by 2–3×, make tree/arena
+- [x] **Goal:** Cut AST and `Type` memory footprint by 2–3×, make tree/arena
   teardown O(1), and drop `large-2048` and `zod`/`valibot` peak RSS below both
   `tsgo` and `tsrs`.
 - **Scope:**

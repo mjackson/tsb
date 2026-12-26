@@ -47,8 +47,12 @@ Defined in `src/syntax/`, `src/binder.blood`, and `src/diagnostics.blood`:
 - Lexical classification: `WordClass`, `word_class`, `is_keyword`,
   `is_reserved_word`, `is_identifier_start`, `is_identifier_continue`,
   `operator_text`
-- Parsing, binding & AST inspection: `parse`, `bind_file`, `format_tree`
-- Typed AST accessors (`src/syntax/query.blood`): `node_name`,
+- Parsing, binding & flat AST arena (`src/syntax/ast.blood`, `src/syntax/parser.blood`):
+  `parse`, `bind_file`, `format_tree(tree, root)`, `NodeId`, `NODE_NONE`,
+  `NodeData`, `SyntaxTree`, `node_span`, `node_data`, `node_children`,
+  `node_text`, `AstBuilder`, `new_ast_builder`, `push_node`, `finish_ast`
+- Typed AST accessors (`src/syntax/query.blood`, taking `(tree, id)` and returning
+  `NodeId` / `[NodeId]` with zero subtree cloning): `node_name`,
   `node_name_text`, `node_modifiers`, `has_modifier`, `is_exported`,
   `is_type_node`, `function_params`, `function_body`, `call_callee`,
   `call_arguments`, `import_specifier`, `export_specifier`, `class_members`
@@ -76,15 +80,15 @@ pub fn diagnostic_location(source: str, span: tsb.Span) -> tsb.SourcePosition {
 pub fn exported_functions(source: str, offset: u64) -> (Vec<str>, Option<tsb.Syntax>) fails { tsb.Unsupported } {
     let parsed = tsb.parse(source)?
     let names: Vec<str> = []
-    tsb.walk_ast(parsed.root) { node, _ =>
-        if node.kind == .FunctionDeclaration && tsb.is_exported(node) {
-            if tsb.node_name_text(source, node) is .Some(name) { names.push(name) }
+    tsb.walk_ast(parsed.tree, parsed.root) { id, _ =>
+        if tsb.node_data(parsed.tree, id).kind == .FunctionDeclaration && tsb.is_exported(parsed.tree, id) {
+            if tsb.node_name_text(source, parsed.tree, id) is .Some(name) { names.push(name) }
             return .SkipChildren
         }
         .Continue
     }
-    let kind: Option<tsb.Syntax> = if tsb.node_at_offset(parsed.root, offset) is .Some(n) {
-        .Some(n.kind)
+    let kind: Option<tsb.Syntax> = if tsb.node_at_offset(parsed.tree, parsed.root, offset) is .Some(id) {
+        .Some(tsb.node_data(parsed.tree, id).kind)
     } else { .None }
     (names, kind)
 }
@@ -114,7 +118,7 @@ Defined in `src/compiler.blood`, `src/emit/modern.blood`,
 - `emit_checked(source: str, file: Parsed, bindings: Bindings, checked: Checked, options: EmitOptions = EmitOptions {}, preserve_const_enums: bool = false) -> JavaScript fails { Unsupported }`
 - Direct AST-to-source printing (JS, TS, JSX, operator precedence, ASI safety,
   comment preservation, and Source Map v3 VLQ mappings): `CodegenOptions`,
-  `default_codegen_options`, `print_ast(source: str, root: Node, options: CodegenOptions = CodegenOptions {}) -> JavaScript`
+  `default_codegen_options`, `print_ast(source: str, tree: SyntaxTree, root: NodeId, options: CodegenOptions = CodegenOptions {}) -> JavaScript`
 - Scope-safe identifier mangling & JavaScript minification: `MangleOptions`,
   `mangle`, `mangle_parsed`, `MinifyOptions`, `minify`
 - Source Map v3 JSON & custom source patching: `SourceMapOptions`,
@@ -167,7 +171,7 @@ pub fn dts_for_file(source: str) -> tsb.DeclarationResult fails { tsb.Unsupporte
 // Print a parsed, mutated, or constructed AST directly with Source Map v3 mappings.
 pub fn reprint_compact(source: str) -> tsb.JavaScript fails { tsb.Unsupported } {
     let parsed = tsb.parse(source)?
-    tsb.print_ast(source, parsed.root, tsb.CodegenOptions {
+    tsb.print_ast(source, parsed.tree, parsed.root, tsb.CodegenOptions {
         compact: true,
         single_quote: true,
         source_map: true,
@@ -268,12 +272,14 @@ Defined in `src/semantic.blood`, designed as the foundation for language
 servers, type-aware linters, codemods, and documentation generators:
 
 - `check_program_semantic(mut program: Program, options: CheckOptions = CheckOptions {}) -> SemanticProgram`
-- Binder & scope helpers: `semantic_node_text`, `semantic_symbol_declarations`,
-  `semantic_symbol_is_merged`, `semantic_scope_locals`,
-  `semantic_scope_members`, `semantic_scope_exports`, `semantic_find_in_scope`,
-  `semantic_reference_at`, `semantic_resolve_reference`
-- Type & relation queries (using compact `u32` type IDs and reading directly
-  from the pooled type arena with zero copying):
+- Binder & scope helpers: `semantic_node_text(text, tree, id)`,
+  `semantic_symbol_declarations`, `semantic_symbol_is_merged`,
+  `semantic_scope_locals`, `semantic_scope_members`, `semantic_scope_exports`,
+  `semantic_find_in_scope`, `semantic_reference_at`, `semantic_resolve_reference`
+- Type & relation queries (using compact `u32` type IDs, dense `NodeId`-indexed
+  `SemanticFile.expression_types: Vec<u32>` for O(1) unambiguous
+  `semantic_type_of_node(sem, file_id, id)` lookups, and reading directly from
+  the pooled type arena with zero copying):
   `semantic_type_form`, `semantic_type_parts`, `semantic_type_fields`,
   `semantic_type_params`, `semantic_type_return`, `semantic_type_count`,
   `semantic_type_at`, `semantic_type_of_node`, `semantic_symbol_type`,
@@ -327,8 +333,9 @@ selective body-only re-checking, and two explicit memory-retention modes:
     source files so library files do not pin stale snapshots across incremental
     edits.
 - Status, diagnostics, dependencies & semantic queries (all keyed by
-  normalized `path: str`, with compact `u32` type IDs and zero-copy borrowed
-  slice accessors): `session_file_id`, `session_used_selective`,
+  normalized `path: str`, with compact `u32` type IDs, `NodeId`-indexed
+  `session_type_of_node(session, path, id)`, and zero-copy borrowed slice
+  accessors): `session_file_id`, `session_used_selective`,
   `session_snapshot_count`, `session_diagnostics`, `session_checked`,
   `session_file_dependencies`, `session_type_at`, `session_type_of_node`,
   `session_symbol_type`, `session_type_form`, `session_type_parts`,
