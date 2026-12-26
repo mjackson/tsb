@@ -1,0 +1,850 @@
+namespace tsb
+
+// Demand-driven symbol resolution pull infrastructure:
+//   - Per-file FileCheckOutput switching & FlowState/EvalCursor isolation
+//   - get_declared_type_of_symbol(mut c, sym)
+//   - get_type_of_symbol(mut c, sym)
+//   - resolve_namespace_of_symbol(mut c, sym) / resolve_namespace_by_type(mut c, ns)
+
+priv struct SavedFileCtx {
+    swapped_file: bool
+    prev_file_out: Option<u64>
+    prev_interface_src: Option<u64>
+    flow: FlowState
+    in_library_context: bool
+    ambient_override: bool
+    this_type: u32
+    static_owner: u32
+    super_context: SuperContext
+    enclosing_classes: Vec<u32>
+    local_decls: Vec<LocalDeclEntry>
+    swapped_locals: bool
+    function_depth: u64
+    static_block_depth: u64
+    type_only_allowed: bool
+    const_context: bool
+    in_with: bool
+    refined_params: Vec<(u32,u32)>
+    refined_indexes: Vec<(u32,u32)>
+    current_alias: u32
+    saw_uncompleted_alias: bool
+    saw_in_progress_dep: bool
+    in_read_defaults: bool
+    active_signature: u32
+    open_signatures: Vec<u32>
+    expected_return: u32
+    return_context: u32
+    in_return_expr: bool
+    returns: Vec<u32>
+    bare_return: bool
+    async_body: bool
+    await_context: AwaitContext
+    param_init_name: str
+    in_computed_property_name: bool
+    loop_depth: u64
+    switch_depth: u64
+    outer_loop_depth: u64
+    generators: Vec<GeneratorBody>
+    initializing_field: Initialization
+    arguments_available: bool
+    implicit_receiver: bool
+    assigned_this: u32
+    inferred_params: Vec<InferredParameter>
+    open_call_hints: bool
+    printing_declarations: bool
+    record_observations: bool
+}
+
+priv fn checkout_file_output(mut c: Checker, idx: u64) {
+    std.mem.swap(mut c.body.out, mut c.file_outputs[idx])
+    c.active_file_out = .Some(idx)
+}
+
+priv fn checkin_file_output(mut c: Checker, idx: u64) {
+    std.mem.swap(mut c.body.out, mut c.file_outputs[idx])
+    c.active_file_out = .None
+}
+
+// Park whichever FileCheckOutput is currently live in c.body.out back into its
+// home slot (either c.prog.interface_sources[src].output or c.file_outputs[idx]).
+priv fn park_current_out(mut c: Checker) -> (Option<u64>, Option<u64>) {
+    if c.body.out.active_interface_source is .Some(osrc) {
+        c.body.out.active_interface_source = .None
+        std.mem.swap(mut c.body.out, mut c.prog.interface_sources[osrc].output)
+        return (.None, .Some(osrc))
+    }
+    if c.active_file_out is .Some(cur) {
+        c.active_file_out = .None
+        std.mem.swap(mut c.body.out, mut c.file_outputs[cur])
+        return (.Some(cur), .None)
+    }
+    (.None, .None)
+}
+
+priv fn load_file_out(mut c: Checker, file_opt: Option<u64>, isrc_opt: Option<u64>) {
+    if isrc_opt is .Some(tsrc) {
+        std.mem.swap(mut c.body.out, mut c.prog.interface_sources[tsrc].output)
+        c.body.out.active_interface_source = .Some(tsrc)
+        return
+    }
+    if file_opt is .Some(fidx) && fidx < c.file_outputs.len() {
+        std.mem.swap(mut c.body.out, mut c.file_outputs[fidx])
+        c.active_file_out = .Some(fidx)
+    }
+}
+
+priv fn enter_file_context(mut c: Checker, target_file: u64, ambient: bool) -> SavedFileCtx {
+    let cur_file = current_file_index(c)
+    let swapped_file = false
+    let prev_file_out: Option<u64> = .None
+    let prev_interface_src: Option<u64> = .None
+    let need_swap = target_file != cur_file || (!c.file_outputs.is_empty() && c.active_file_out.is_none() && c.body.out.active_interface_source.is_none())
+    if need_swap && !c.overlay.leaf_worker && target_file < c.prog.files.len() {
+        let (pf, ps) = park_current_out(mut c)
+        prev_file_out = pf
+        prev_interface_src = ps
+        if c.prog.interface_source_by_file.lookup(target_file) is .Some(tsrc) {
+            load_file_out(mut c, .None, .Some(tsrc))
+        } else {
+            load_file_out(mut c, .Some(target_file), .None)
+        }
+        swapped_file = true
+    }
+    let swapped_locals = swapped_file
+    let saved_locals = if swapped_locals { std.mem.take(mut c.body.eval.local_decls) } else { Vec.new<LocalDeclEntry>() }
+    let saved = SavedFileCtx {
+        swapped_file,
+        prev_file_out,
+        prev_interface_src,
+        flow: std.mem.replace(mut c.body.flow, FlowState {}),
+        in_library_context: c.body.eval.in_library_context,
+        ambient_override: c.body.eval.ambient_override,
+        this_type: c.body.eval.this_type,
+        static_owner: c.body.eval.static_owner,
+        super_context: c.body.eval.super_context,
+        enclosing_classes: std.mem.take(mut c.body.eval.enclosing_classes),
+        local_decls: move saved_locals,
+        swapped_locals,
+        function_depth: c.body.eval.function_depth,
+        static_block_depth: c.body.eval.static_block_depth,
+        type_only_allowed: c.body.eval.type_only_allowed,
+        const_context: c.body.eval.const_context,
+        in_with: c.body.eval.in_with,
+        refined_params: std.mem.take(mut c.body.eval.refined_params),
+        refined_indexes: std.mem.take(mut c.body.eval.refined_indexes),
+        current_alias: c.body.eval.current_alias,
+        saw_uncompleted_alias: c.body.eval.saw_uncompleted_alias,
+        saw_in_progress_dep: c.body.eval.saw_in_progress_dep,
+        in_read_defaults: c.body.eval.in_read_defaults,
+        active_signature: c.body.eval.active_signature,
+        open_signatures: std.mem.take(mut c.body.eval.open_signatures),
+        expected_return: c.body.eval.expected_return,
+        return_context: c.body.eval.return_context,
+        in_return_expr: c.body.eval.in_return_expr,
+        returns: std.mem.take(mut c.body.eval.returns),
+        bare_return: c.body.eval.bare_return,
+        async_body: c.body.eval.async_body,
+        await_context: c.body.eval.await_context,
+        param_init_name: std.mem.take(mut c.body.eval.param_init_name),
+        in_computed_property_name: c.body.eval.in_computed_property_name,
+        loop_depth: c.body.eval.loop_depth,
+        switch_depth: c.body.eval.switch_depth,
+        outer_loop_depth: c.body.eval.outer_loop_depth,
+        generators: std.mem.take(mut c.body.eval.generators),
+        initializing_field: std.mem.replace(mut c.body.eval.initializing_field, Initialization {}),
+        arguments_available: c.body.eval.arguments_available,
+        implicit_receiver: c.body.eval.implicit_receiver,
+        assigned_this: c.body.eval.assigned_this,
+        inferred_params: std.mem.take(mut c.body.eval.inferred_params),
+        open_call_hints: c.body.eval.open_call_hints,
+        printing_declarations: c.body.eval.printing_declarations,
+        record_observations: c.prog.record_observations,
+    }
+    if !swapped_file {
+        c.body.flow.evaluating_writes = saved.flow.evaluating_writes
+    }
+    let target_is_lib = target_file < linked_prog(c).files.len() && linked_prog(c).files[target_file].library
+    c.body.eval.in_library_context = target_is_lib
+    c.body.eval.ambient_override = ambient
+    c.body.eval.this_type = ANY
+    c.body.eval.static_owner = BAD
+    c.body.eval.super_context = SuperContext {}
+    c.body.eval.function_depth = 0
+    c.body.eval.static_block_depth = 0
+    c.body.eval.type_only_allowed = false
+    c.body.eval.const_context = false
+    c.body.eval.in_with = false
+    c.body.eval.current_alias = BAD
+    c.body.eval.saw_uncompleted_alias = false
+    c.body.eval.saw_in_progress_dep = false
+    c.body.eval.in_read_defaults = false
+    c.body.eval.active_signature = BAD
+    c.body.eval.expected_return = BAD
+    c.body.eval.return_context = BAD
+    c.body.eval.in_return_expr = false
+    c.body.eval.bare_return = false
+    c.body.eval.async_body = false
+    c.body.eval.await_context = .TopLevel
+    c.body.eval.in_computed_property_name = false
+    c.body.eval.loop_depth = 0
+    c.body.eval.switch_depth = 0
+    c.body.eval.outer_loop_depth = 0
+    c.body.eval.arguments_available = false
+    c.body.eval.implicit_receiver = false
+    c.body.eval.assigned_this = BAD
+    c.body.eval.open_call_hints = false
+    c.body.eval.printing_declarations = false
+    if !c.overlay.leaf_worker && target_is_lib { c.prog.record_observations = false }
+    move saved
+}
+
+priv fn exit_file_context(mut c: Checker, move saved: SavedFileCtx) {
+    if !c.overlay.leaf_worker { c.prog.record_observations = saved.record_observations }
+    c.body.eval.printing_declarations = saved.printing_declarations
+    c.body.eval.open_call_hints = saved.open_call_hints
+    c.body.eval.inferred_params = move saved.inferred_params
+    c.body.eval.assigned_this = saved.assigned_this
+    c.body.eval.implicit_receiver = saved.implicit_receiver
+    c.body.eval.arguments_available = saved.arguments_available
+    c.body.eval.initializing_field = move saved.initializing_field
+    c.body.eval.generators = move saved.generators
+    c.body.eval.outer_loop_depth = saved.outer_loop_depth
+    c.body.eval.switch_depth = saved.switch_depth
+    c.body.eval.loop_depth = saved.loop_depth
+    c.body.eval.in_computed_property_name = saved.in_computed_property_name
+    c.body.eval.param_init_name = move saved.param_init_name
+    c.body.eval.await_context = saved.await_context
+    c.body.eval.async_body = saved.async_body
+    c.body.eval.bare_return = saved.bare_return
+    c.body.eval.returns = move saved.returns
+    c.body.eval.in_return_expr = saved.in_return_expr
+    c.body.eval.return_context = saved.return_context
+    c.body.eval.expected_return = saved.expected_return
+    c.body.eval.open_signatures = move saved.open_signatures
+    c.body.eval.active_signature = saved.active_signature
+    c.body.eval.in_read_defaults = saved.in_read_defaults
+    c.body.eval.saw_in_progress_dep = saved.saw_in_progress_dep
+    c.body.eval.saw_uncompleted_alias = saved.saw_uncompleted_alias
+    c.body.eval.current_alias = saved.current_alias
+    c.body.eval.refined_indexes = move saved.refined_indexes
+    c.body.eval.refined_params = move saved.refined_params
+    c.body.eval.in_with = saved.in_with
+    c.body.eval.const_context = saved.const_context
+    c.body.eval.type_only_allowed = saved.type_only_allowed
+    c.body.eval.static_block_depth = saved.static_block_depth
+    c.body.eval.function_depth = saved.function_depth
+    if saved.swapped_locals { c.body.eval.local_decls = move saved.local_decls }
+    c.body.eval.enclosing_classes = move saved.enclosing_classes
+    c.body.eval.super_context = saved.super_context
+    c.body.eval.static_owner = saved.static_owner
+    c.body.eval.this_type = saved.this_type
+    c.body.eval.ambient_override = saved.ambient_override
+    c.body.eval.in_library_context = saved.in_library_context
+    c.body.flow = move saved.flow
+    if saved.swapped_file {
+        let _ = park_current_out(mut c)
+        load_file_out(mut c, saved.prev_file_out, saved.prev_interface_src)
+    }
+}
+
+priv fn is_type_decl_site(c: Checker, site: DeclSite) -> bool {
+    let fidx = site.file.to_u64()
+    if fidx >= linked_prog(c).files.len() { return false }
+    let k = node_kind(linked_prog(c).files[fidx].tree, site.node)
+    k is .InterfaceDeclaration | .TypeAliasDeclaration | .JSTypeAliasDeclaration |
+        .ClassDeclaration | .EnumDeclaration | .ImportEqualsDeclaration
+}
+
+priv fn declared_type_already_settled(c: Checker, id: u32) -> bool {
+    let t = type_at(c, id)
+    if type_flag(t, TF_DEFERRED_SHAPE) || type_flag(t, TF_LAZY_MEMBERS) { return true }
+    match t.form {
+        .Alias => t.base != BAD,
+        .Record => completed_record(c, id),
+        .Enum => completed_record(c, id) || !type_parts(c, id).is_empty(),
+        .Parameter | .Namespace => true,
+        _ => true,
+    }
+}
+
+// Resolve a single ImportEqualsDeclaration on demand.
+priv fn pull_import_equals(mut c: Checker, site: DeclSite, alias: u64) {
+    if is_decl_checked(c, site.file, site.node) { return }
+    let fidx = site.file.to_u64()
+    let saved = enter_file_context(mut c, fidx, (site.flags & DS_AMBIENT) != 0)
+    let n = site.node
+    let i = c_name_index(c, n)
+    let resolved = false
+    if i + 1 < c_child_count(c, n) {
+        let name_node = c_child(c, n, i)
+        let rhs = c_child(c, n, i + 1)
+        if c_kind(c, rhs) == .ExternalModuleReference {
+            bind_external_module_alias(mut c, alias, rhs, false)
+            resolved = true
+        } else {
+            let target = qualified_target(mut c, rhs, false)
+            if target == alias || (target != 0 && (resolution_active(c, target, .DeclaredType) || resolution_active(c, target, .ValueType))) {
+                if !is_skip_decl_checks(c) {
+                    let key_name = c_spelling(c, name_node)
+                    problem(mut c, name_node, 2303, "Circular definition of import alias '$key_name'.")
+                }
+                set_value(mut c, alias, ANY)
+                resolved = true
+            } else if target != 0 {
+                let dty = get_declared_type_of_symbol(mut c, target)
+                if dty != BAD { c.store.types.insert(alias, dty) }
+                let vty = get_type_of_symbol(mut c, target)
+                if vty != BAD { set_value(mut c, alias, vty) }
+                if lookup_namespace_type(c, target) is .Some(ns) {
+                    c.prog.namespace_types.insert(alias, ns)
+                    set_decl_namespace_only(mut c, alias, namespace_only(c, target))
+                }
+                resolved = true
+            }
+        }
+    }
+    if resolved { mark_decl_checked(mut c, site.file, site.node) }
+    exit_file_context(mut c, move saved)
+}
+
+// Read generic type-parameter defaults for a declaration node, only committing
+// defaults that do not depend on uncompleted/waiting types.
+priv fn read_defaults_safe(mut c: Checker, n: NodeId) {
+    let prev = c.body.eval.in_read_defaults
+    c.body.eval.in_read_defaults = true
+    for ci in 0..c_child_count(c, n) {
+        let param = c_child(c, n, ci)
+        if c_kind(c, param) != .TypeParameter || c_op(c, param) != .Equals || c_child_count(c, param) < 2 { continue }
+        let i = c_name_index(c, param)
+        if i >= c_child_count(c, param) { continue }
+        let pid = lookup_type(c, symbol_at(c, c_child(c, param, i))) ?? BAD
+        if pid == BAD || lookup_default(c, pid).is_some() { continue }
+        let err_mark = c.body.out.errors.len()
+        let wait_before = c.store.queues.waiting_reads
+        let unset_before = c.store.queues.unsettled_reads
+        c.body.eval.saw_uncompleted_alias = false
+        let value = read_type(mut c, c_last_child(c, param))
+        let clean = value != BAD && !c.body.eval.saw_uncompleted_alias &&
+            c.store.queues.waiting_reads == wait_before &&
+            c.store.queues.unsettled_reads == unset_before &&
+            c.body.out.errors.len() == err_mark
+        if clean {
+            c.store.defaults.insert(pid, value)
+        } else {
+            truncate_errors(mut c, err_mark)
+        }
+    }
+    c.body.eval.in_read_defaults = prev
+}
+
+// Read generic type-parameter defaults for a symbol on demand when referenced
+// with fewer type arguments than parameters before its file runs Prepare.
+priv fn ensure_defaults_read(mut c: Checker, sym: u64) {
+    if sym == 0 || c.overlay.leaf_worker || same_file_symbol(c, sym) { return }
+    let (target, cyclic) = follow_alias_chain(c, sym)
+    if cyclic { return }
+    if c.store.queues.preparing_types && !has_omitted_type(c, target) { return }
+    for site in collect_decl_sites(c, target) {
+        if !is_type_decl_site(c, site) { continue }
+        let fidx = site.file.to_u64()
+        let saved = enter_file_context(mut c, fidx, (site.flags & DS_AMBIENT) != 0)
+        read_defaults_safe(mut c, site.node)
+        exit_file_context(mut c, move saved)
+    }
+}
+
+// Demand-driven pull for a symbol's declared type (interface, type alias, class, enum).
+priv fn get_declared_type_of_symbol(mut c: Checker, sym: u64) -> u32 {
+    if sym == 0 { return BAD }
+    if decl_type_state_of(c, sym) == RES_RESOLVED {
+        return lookup_type(c, sym) ?? BAD
+    }
+    let (target, cyclic_alias) = follow_alias_chain(c, sym)
+    if cyclic_alias { return ANY }
+    if target != sym { return get_declared_type_of_symbol(mut c, target) }
+    if !decl_at(c, sym).merged && lookup_type(c, sym) is .Some(existing) && declared_type_already_settled(c, existing) {
+        if !c.overlay.leaf_worker && !type_flag(type_at(c, existing), TF_DEFERRED_SHAPE) &&
+            !type_flag(type_at(c, existing), TF_LAZY_MEMBERS) {
+            set_decl_type_state(mut c, sym, RES_RESOLVED)
+        }
+        return existing
+    }
+    if decl_type_state_of(c, sym) == RES_IN_PROGRESS || resolution_active(c, sym, .DeclaredType) {
+        let placeholder = lookup_type(c, sym) ?? ANY
+        if placeholder != BAD && placeholder != c.body.eval.current_alias &&
+            type_at(c, placeholder).form == .Record {
+            c.body.eval.saw_in_progress_dep = true
+        }
+        return placeholder
+    }
+    if c.overlay.leaf_worker {
+        if has_omitted_type(c, sym) { set_demand_miss(c, true) }
+        return lookup_type(c, sym) ?? BAD
+    }
+    if lookup_type(c, sym).is_none() && has_omitted_type(c, sym) {
+        materialize_library_type(mut c, sym)
+        if lookup_type(c, sym) is .Some(mat) {
+            if declared_type_already_settled(c, mat) && !type_flag(type_at(c, mat), TF_DEFERRED_SHAPE) &&
+                !type_flag(type_at(c, mat), TF_LAZY_MEMBERS) && !decl_at(c, sym).merged {
+                set_decl_type_state(mut c, sym, RES_RESOLVED)
+            }
+            return mat
+        }
+    }
+    let all_sites = collect_decl_sites(c, sym)
+    let sites: Vec<DeclSite> = []
+    let skipped_omitted = false
+    for s in all_sites {
+        if !is_type_decl_site(c, s) { continue }
+        if (s.flags & DS_OMITTED) != 0 && !linked_prog(c).libraries_ready {
+            skipped_omitted = true
+            continue
+        }
+        sites.push(s)
+    }
+    if sites.is_empty() { return lookup_type(c, sym) ?? BAD }
+    if !push_resolution(mut c, sym, .DeclaredType) { return lookup_type(c, sym) ?? ANY }
+    set_decl_type_state(mut c, sym, RES_IN_PROGRESS)
+    // Phase 1: allocate shells in declaration order across all merged sites.
+    for site in sites {
+        if (site.flags & DS_OMITTED) != 0 && !linked_prog(c).libraries_ready { continue }
+        let fidx = site.file.to_u64()
+        if (site.flags & DS_OMITTED) != 0 {
+            let st_start = node_start(c.prog.files[fidx].tree, site.node)
+            let _ = ensure_omitted_site_indexed(mut c, fidx, st_start)
+        }
+        let kind = node_kind(c.prog.files[fidx].tree, site.node)
+        if kind == .ImportEqualsDeclaration {
+            pull_import_equals(mut c, site, sym)
+            continue
+        }
+        if lookup_type(c, sym).is_none() || (kind == .ClassDeclaration && value_at(c, sym).is_none()) {
+            let saved = enter_file_context(mut c, fidx, (site.flags & DS_AMBIENT) != 0)
+            declare_type(mut c, site.node)
+            exit_file_context(mut c, move saved)
+        }
+    }
+    // Phase 2: read type-parameter defaults and complete each merged site in order.
+    let all_settled = !skipped_omitted
+    let propagated_in_progress = false
+    for site in sites {
+        if (site.flags & DS_OMITTED) != 0 && !linked_prog(c).libraries_ready { continue }
+        let fidx = site.file.to_u64()
+        let kind = node_kind(c.prog.files[fidx].tree, site.node)
+        if kind == .ImportEqualsDeclaration { continue }
+        if is_decl_checked(c, site.file, site.node) { continue }
+        // Don't prematurely complete classes with dynamic expression bases before values exist.
+        if kind == .ClassDeclaration && expression_base(c.prog.files[fidx].tree, site.node, .Some(c), .Some(c.prog.files[fidx].symbols)) {
+            all_settled = false
+            continue
+        }
+        let saved = enter_file_context(mut c, fidx, (site.flags & DS_AMBIENT) != 0)
+        let err_mark = c.body.out.errors.len()
+        let con_mark = c.body.out.constraints.len()
+        let waiting_before = c.store.queues.waiting_reads
+        let unsettled_before = c.store.queues.unsettled_reads
+        let alias_id = lookup_type(c, sym) ?? BAD
+        let prev_alias_base = if alias_id != BAD && type_at(c, alias_id).form == .Alias { type_at(c, alias_id).base } else { BAD }
+        if kind is .TypeAliasDeclaration | .JSTypeAliasDeclaration {
+            c.body.eval.current_alias = alias_id
+            c.body.eval.saw_uncompleted_alias = false
+        }
+        c.body.eval.saw_in_progress_dep = false
+        read_defaults_safe(mut c, site.node)
+        complete_type(mut c, site.node)
+        let is_alias = kind is .TypeAliasDeclaration | .JSTypeAliasDeclaration
+        let saw_in_prog = c.body.eval.saw_in_progress_dep
+        let hit_waiting = c.store.queues.waiting_reads != waiting_before ||
+            c.store.queues.unsettled_reads != unsettled_before ||
+            c.body.eval.saw_uncompleted_alias || saw_in_prog
+        if is_alias && hit_waiting {
+            truncate_errors(mut c, err_mark)
+            c.body.out.constraints.truncate(con_mark)
+            if saw_in_prog {
+                if alias_id != BAD && type_at(c, alias_id).form == .Alias && prev_alias_base == BAD {
+                    with_type_mut(mut c, alias_id) { mut _t => _t.base = BAD }
+                    invalidate_origin(mut c, alias_id)
+                }
+                propagated_in_progress = true
+            }
+        }
+        exit_file_context(mut c, move saved)
+        if !is_alias || !hit_waiting {
+            mark_decl_checked(mut c, site.file, site.node)
+        } else {
+            all_settled = false
+        }
+    }
+    pop_resolution(mut c)
+    if propagated_in_progress { c.body.eval.saw_in_progress_dep = true }
+    let result = lookup_type(c, sym) ?? BAD
+    if all_settled && result != BAD && declared_type_already_settled(c, result) &&
+        !type_flag(type_at(c, result), TF_DEFERRED_SHAPE) &&
+        !type_flag(type_at(c, result), TF_LAZY_MEMBERS) {
+        set_decl_type_state(mut c, sym, RES_RESOLVED)
+    } else {
+        set_decl_type_state(mut c, sym, RES_UNRESOLVED)
+    }
+    result
+}
+
+// Pull a single VariableDeclaration declarator on demand.
+// Annotated variables read ONLY the annotation without evaluating the initializer.
+// Unannotated variables evaluate the initializer once and record in checked_decls.
+priv fn pull_variable_site(mut c: Checker, site: DeclSite, sym: u64) {
+    let fidx = site.file.to_u64()
+    let ambient = (site.flags & DS_AMBIENT) != 0
+    let exported = (site.flags & DS_EXPORTED) != 0
+    let omitted = (site.flags & DS_OMITTED) != 0
+    if omitted {
+        let _ = ensure_omitted_site_indexed(mut c, fidx, site.name_start.to_u64())
+    }
+    let saved = enter_file_context(mut c, fidx, ambient)
+    let decl = site.node
+    let list = site.parent
+    let dd = c_data(c, decl)
+    let key = c_first_child(c, decl)
+    let kd = c_data(c, key)
+    let is_using = list != NODE_NONE && c_op(c, list) is .Using | .AwaitUsing
+    let constant = (list != NODE_NONE && c_op(c, list) == .Const) || is_using
+    let has_excl = c_has_child(c, decl, .ExclamationToken)
+    let ann_idx: u64 = if has_excl { 2 } else { 1 }
+    let annotated = dd.child_len.to_u64() > ann_idx && annotation_node(c_kind(c, c_child(c, decl, ann_idx)))
+    let has_init = dd.operator == .Equals
+    if kd.kind is .ObjectBindingPattern | .ArrayBindingPattern {
+        if !is_decl_checked(c, site.file, decl) {
+            pattern_initializer(mut c, decl, constant)
+            mark_decl_checked(mut c, site.file, decl)
+        }
+        exit_file_context(mut c, move saved)
+        return
+    }
+    let previous = declared_type_of(c, sym)
+    let is_merged_var = previous != BAD && list != NODE_NONE && c_op(c, list) == .Var &&
+        (decl_flags(c, sym) & (VALUES | ALIAS)) == VAR && decl_at(c, sym).merged
+    if annotated {
+        if is_merged_var && !has_init && is_skip_decl_checks(c) {
+            if omitted { mark_decl_checked(mut c, site.file, decl) }
+            exit_file_context(mut c, move saved)
+            return
+        }
+        set_decl_initializing(mut c, sym, true)
+        let ty = read_type(mut c, c_child(c, decl, ann_idx))
+        set_decl_initializing(mut c, sym, false)
+        set_decl_circular(mut c, sym, false)
+        if constant && ty == SYMBOL && unique_annotation(checker_tree(c), decl) {
+            if type_at(c, previous).form == .Literal && type_at(c, previous).base == SYMBOL { ty = previous }
+            else { ty = unique_symbol(mut c, sym, c_spelling(c, key)) }
+        }
+        if is_merged_var { ty = previous }
+        set_value(mut c, sym, ty)
+        set_decl_declared_type(mut c, sym, ty)
+        if constant { set_decl_constant(mut c, sym, true) }
+        resolve_pending_var_queries(mut c, sym, ty, false)
+        if omitted && !has_init { mark_decl_checked(mut c, site.file, decl) }
+        exit_file_context(mut c, move saved)
+        return
+    }
+    if is_decl_checked(c, site.file, decl) {
+        exit_file_context(mut c, move saved)
+        return
+    }
+    let ty = BAD
+    let actual = BAD
+    let flow_ty = BAD
+    let circular = false
+    let evolving = false
+    if has_init {
+        let rhs = c_last_child(c, decl)
+        let (inferred_actual, _, was_circular) = infer_variable_initializer(mut c, key, sym, rhs, BAD, false)
+        actual = inferred_actual
+        circular = was_circular
+        record_variable_narrowing_hints(mut c, sym, rhs, constant, false)
+        ty = inferred_unannotated_var_type(mut c, rhs, actual, constant)
+        if is_using && !is_ambient(c) {
+            check_disposable_initializer(mut c, c_op(c, list) == .AwaitUsing, ty, rhs)
+        }
+        flow_ty = ty
+    } else {
+        ty = ANY
+        if constant && !is_ambient(c) {
+            let kw = if list != NODE_NONE && c_op(c, list) == .AwaitUsing { "await using" } else if is_using { "using" } else { "const" }
+            grammar_error(mut c, key, 1155, "'$kw' declarations must be initialized.")
+        }
+        if !constant && !is_ambient(c) && !exported && previous == BAD &&
+            c.prog.options.implicit_any && c.prog.options.strict_nulls {
+            evolving = true
+            flow_ty = UNDEFINED
+        } else {
+            flow_ty = ty
+        }
+    }
+    if constant && ty == SYMBOL && creates_symbol(c, decl) {
+        ty = resolve_const_unique_symbol(mut c, sym, key, kd.start.to_u64(), previous)
+        flow_ty = ty
+    }
+    if is_merged_var {
+        let (merged_ty, merged_flow) = check_merged_var_redeclaration(mut c, key, previous, ty, actual, has_init)
+        ty = merged_ty
+        flow_ty = merged_flow
+    }
+    if constant && sym != 0 { set_decl_constant(mut c, sym, true) }
+    if sym != 0 && sym < decl_len(c) {
+        set_decl_declared_type(mut c, sym, ty)
+        set_decl_inferred(mut c, sym, true)
+        if evolving { set_decl_evolving(mut c, sym, true) }
+    }
+    set_value(mut c, sym, if circular { ANY } else { flow_ty })
+    resolve_pending_var_queries(mut c, sym, ty, circular)
+    mark_decl_checked(mut c, site.file, decl)
+    exit_file_context(mut c, move saved)
+}
+
+// Pull all overload signatures and (when return type is unannotated) body of a function symbol.
+priv fn pull_function_sites(mut c: Checker, sym: u64, sites: [DeclSite]) {
+    let overloads: Vec<u32> = []
+    let impl_site: Option<DeclSite> = .None
+    for site in sites {
+        if (site.flags & DS_OMITTED) != 0 && !linked_prog(c).libraries_ready { continue }
+        let fidx = site.file.to_u64()
+        let ambient = (site.flags & DS_AMBIENT) != 0
+        if (site.flags & DS_OMITTED) != 0 || !c.prog.files[fidx].omitted.is_empty() {
+            let st_start = node_start(c.prog.files[fidx].tree, site.node)
+            let _ = ensure_omitted_site_indexed(mut c, fidx, st_start)
+        }
+        let saved = enter_file_context(mut c, fidx, ambient)
+        let n = site.node
+        let has_blk = c_has_child(c, n, .Block)
+        let existing_sig = if sites.len() == 1 { decl_at(c, sym).signature } else { BAD }
+        let sig = if existing_sig != BAD { existing_sig } else {
+            c.body.out.signatures.lookup(c_start(c, n)) ?? {
+                let s = signature_type(mut c, n, BAD, true, ambient)
+                c.body.out.signatures.insert(c_start(c, n), s)
+                s
+            }
+        }
+        if !has_blk || sites.len() == 1 {
+            overloads.push(sig)
+        }
+        if has_blk && !ambient {
+            impl_site = .Some(site)
+        }
+        exit_file_context(mut c, move saved)
+    }
+    let fn_ty = if overloads.len() == 1 {
+        let s = overloads[0]
+        set_decl_signature(mut c, sym, s)
+        s
+    } else if !overloads.is_empty() {
+        c.store.published_overloads.insert(sym)
+        callable_set(mut c, overloads)
+    } else { BAD }
+    if fn_ty != BAD {
+        publish_value(mut c, sym, fn_ty)
+    }
+    // Only evaluate an unannotated single-signature implementation body on demand.
+    if sites.len() == 1 && impl_site is .Some(isite) && fn_ty != BAD && type_at(c, fn_ty).form == .Function &&
+        !type_flag(type_at(c, fn_ty), TF_ANNOTATED_RETURN) && !is_decl_checked(c, isite.file, isite.node) &&
+        !resolution_active(c, sym, .FunctionReturn) {
+        if (isite.flags & DS_NESTED) != 0 && isite.file.to_u64() == current_file_index(c) {
+            check_body(mut c, isite.node, fn_ty)
+        } else {
+            let saved = enter_file_context(mut c, isite.file.to_u64(), (isite.flags & DS_AMBIENT) != 0)
+            check_body(mut c, isite.node, fn_ty)
+            exit_file_context(mut c, move saved)
+        }
+        mark_decl_checked(mut c, isite.file, isite.node)
+    }
+}
+
+// Demand-driven pull for a symbol's value type (const/let/var, function, class ctor, enum, namespace).
+priv fn get_type_of_symbol(mut c: Checker, sym: u64) -> u32 {
+    if sym == 0 { return BAD }
+    if value_type_state_of(c, sym) == RES_RESOLVED {
+        return value_at(c, sym) ?? BAD
+    }
+    let (target, cyclic_alias) = follow_alias_chain(c, sym)
+    if cyclic_alias { return ANY }
+    if target != sym { return get_type_of_symbol(mut c, target) }
+    // Fast path when already resolved and not an omitted library value.
+    if !linked_prog(c).omitted_values.contains(sym) && value_at(c, sym) is .Some(v) && v != BAD {
+        let vt = type_at(c, v)
+        let pending_fn = vt.form == .Function && !type_flag(vt, TF_ANNOTATED_RETURN) &&
+            value_type_state_of(c, sym) == RES_UNRESOLVED && !c.overlay.leaf_worker
+        let pending_ns = vt.form == .Namespace && linked_prog(c).omitted_namespaces.contains(v)
+        if !pending_fn && !pending_ns {
+            return v
+        }
+    }
+    if resolution_active(c, sym, .FunctionReturn) {
+        return ANY
+    }
+    if value_type_state_of(c, sym) == RES_IN_PROGRESS || resolution_active(c, sym, .ValueType) {
+        if !c.overlay.leaf_worker { set_decl_circular(mut c, sym, true) }
+        return ANY
+    }
+    if c.overlay.leaf_worker {
+        if linked_prog(c).omitted_values.contains(sym) {
+            set_demand_miss(c, true)
+            return BAD
+        }
+        return value_at(c, sym) ?? BAD
+    }
+    if linked_prog(c).libraries_ready { let _ = c.prog.omitted_values.remove(sym) }
+    let sites = collect_decl_sites(c, sym)
+    if sites.is_empty() { return value_at(c, sym) ?? BAD }
+    if !push_resolution(mut c, sym, .ValueType) {
+        set_decl_circular(mut c, sym, true)
+        return ANY
+    }
+    set_value_type_state(mut c, sym, RES_IN_PROGRESS)
+    let fn_sites: Vec<DeclSite> = []
+    let has_ns = false
+    let skipped_omitted = false
+    for site in sites {
+        if (site.flags & DS_OMITTED) != 0 && !linked_prog(c).libraries_ready {
+            skipped_omitted = true
+            continue
+        }
+        let fidx = site.file.to_u64()
+        let kind = node_kind(c.prog.files[fidx].tree, site.node)
+        match kind {
+            .ClassDeclaration | .EnumDeclaration => {
+                let _ = get_declared_type_of_symbol(mut c, sym)
+            },
+            .FunctionDeclaration => {
+                fn_sites.push(site)
+            },
+            .VariableDeclaration => {
+                pull_variable_site(mut c, site, sym)
+            },
+            .ImportEqualsDeclaration => {
+                pull_import_equals(mut c, site, sym)
+            },
+            .ModuleDeclaration => {
+                has_ns = true
+            },
+            .ExportAssignment => {
+                if !is_decl_checked(c, site.file, site.node) {
+                    let saved = enter_file_context(mut c, fidx, (site.flags & DS_AMBIENT) != 0)
+                    let n = site.node
+                    let idx = c_name_index(c, n)
+                    if idx < c_child_count(c, n) {
+                        let key = c_child(c, n, idx)
+                        c.body.eval.type_only_allowed = c_kind(c, key) == .Identifier
+                        let v = infer(mut c, key, BAD, true)
+                        c.body.eval.type_only_allowed = false
+                        set_value(mut c, sym, v)
+                    }
+                    mark_decl_checked(mut c, site.file, site.node)
+                    exit_file_context(mut c, move saved)
+                }
+            },
+            _ => (),
+        }
+    }
+    if !fn_sites.is_empty() {
+        pull_function_sites(mut c, sym, fn_sites.view_of())
+    }
+    if has_ns {
+        let ns = resolve_namespace_of_symbol(mut c, sym)
+        if value_at(c, sym).is_none() && ns != BAD {
+            set_value(mut c, sym, ns)
+        } else if value_at(c, sym) is .Some(v) && v > OBJECT && ns != BAD {
+            c.prog.merged_namespaces.insert(v, ns)
+        }
+    }
+    pop_resolution(mut c)
+    let result = value_at(c, sym) ?? BAD
+    if !skipped_omitted && result != BAD {
+        set_value_type_state(mut c, sym, RES_RESOLVED)
+    } else {
+        set_value_type_state(mut c, sym, RES_UNRESOLVED)
+    }
+    result
+}
+
+// Demand-driven pull for namespace / ambient module export tables and augmentations.
+priv fn resolve_namespace_of_symbol(mut c: Checker, sym: u64) -> u32 {
+    if sym == 0 { return BAD }
+    let (target, cyclic_alias) = follow_alias_chain(c, sym)
+    if cyclic_alias { return BAD }
+    if target != sym { return resolve_namespace_of_symbol(mut c, target) }
+    if ns_state_of(c, sym) == RES_RESOLVED {
+        return lookup_namespace_type(c, sym) ?? value_at(c, sym) ?? BAD
+    }
+    if ns_state_of(c, sym) == RES_IN_PROGRESS || resolution_active(c, sym, .NamespaceMembers) {
+        return lookup_namespace_type(c, sym) ?? value_at(c, sym) ?? BAD
+    }
+    if c.overlay.leaf_worker {
+        if lookup_namespace_type(c, sym) is .Some(ns) && linked_prog(c).omitted_namespaces.contains(ns) {
+            set_demand_miss(c, true)
+            return BAD
+        }
+        return lookup_namespace_type(c, sym) ?? value_at(c, sym) ?? BAD
+    }
+    let all_sites = collect_decl_sites(c, sym)
+    let mod_sites: Vec<DeclSite> = []
+    let skipped_omitted = false
+    for s in all_sites {
+        let fidx = s.file.to_u64()
+        if fidx < c.prog.files.len() && node_kind(c.prog.files[fidx].tree, s.node) == .ModuleDeclaration {
+            if (s.flags & DS_OMITTED) != 0 && !linked_prog(c).libraries_ready {
+                skipped_omitted = true
+                continue
+            }
+            mod_sites.push(s)
+        }
+    }
+    if mod_sites.is_empty() {
+        return lookup_namespace_type(c, sym) ?? value_at(c, sym) ?? BAD
+    }
+    if !push_resolution(mut c, sym, .NamespaceMembers) {
+        return lookup_namespace_type(c, sym) ?? value_at(c, sym) ?? BAD
+    }
+    set_ns_state(mut c, sym, RES_IN_PROGRESS)
+    if linked_prog(c).libraries_ready && lookup_namespace_type(c, sym) is .Some(ns_id) {
+        let _ = c.prog.omitted_namespaces.remove(ns_id)
+    }
+    for site in mod_sites {
+        let fidx = site.file.to_u64()
+        if linked_prog(c).libraries_ready && ((site.flags & DS_OMITTED) != 0 || !c.prog.files[fidx].omitted.is_empty()) {
+            let st_start = node_start(c.prog.files[fidx].tree, site.node)
+            if ensure_omitted_site_indexed(mut c, fidx, st_start) {
+                let lf = std.mem.replace(mut c.prog.files[fidx], LinkedFile {})
+                index_module_body(mut c.prog.decl_index, site.file, lf, site.node, site.flags & (DS_AMBIENT | DS_IN_GLOBAL | DS_NESTED | DS_EXPORTED))
+                c.prog.files[fidx] = move lf
+            }
+        }
+        if is_decl_checked(c, site.file, site.node) { continue }
+        let saved = enter_file_context(mut c, fidx, (site.flags & DS_AMBIENT) != 0)
+        if lookup_type(c, sym).is_none() { declare_type(mut c, site.node) }
+        complete_type(mut c, site.node)
+        mark_decl_checked(mut c, site.file, site.node)
+        exit_file_context(mut c, move saved)
+    }
+    pop_resolution(mut c)
+    if skipped_omitted {
+        set_ns_state(mut c, sym, RES_UNRESOLVED)
+    } else {
+        set_ns_state(mut c, sym, RES_RESOLVED)
+    }
+    lookup_namespace_type(c, sym) ?? value_at(c, sym) ?? BAD
+}
+
+// Materialize an omitted library namespace type ID on demand without whole-program replay.
+priv fn resolve_namespace_by_type(mut c: Checker, ns: u32) -> u32 {
+    if ns == BAD || !linked_prog(c).libraries_ready || !linked_prog(c).omitted_namespaces.contains(ns) { return ns }
+    if c.overlay.leaf_worker {
+        set_demand_miss(c, true)
+        return BAD
+    }
+    let _ = c.prog.omitted_namespaces.remove(ns)
+    if c.prog.namespace_owners.lookup(ns) is .Some(owners) {
+        let list = owners.clone()
+        for owner in list {
+            let _ = resolve_namespace_of_symbol(mut c, owner)
+        }
+    }
+    ns
+}
