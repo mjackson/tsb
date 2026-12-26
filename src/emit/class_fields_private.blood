@@ -1,0 +1,715 @@
+namespace tsb
+
+priv fn private_get_call(mut plan: Transform, receiver: str, info: PrivateMemberInfo, pos: u64) -> str {
+    request_private_get(mut plan.helpers, pos)
+    match info.kind {
+        .Field => if info.is_static {
+            "__classPrivateFieldGet($receiver, ${info.brand_var}, \"f\", ${info.field_var})"
+        } else {
+            "__classPrivateFieldGet($receiver, ${info.brand_var}, \"f\")"
+        },
+        .Method => "__classPrivateFieldGet($receiver, ${info.brand_var}, \"m\", ${info.method_var})",
+        .Accessor => if info.getter_var.is_empty() {
+            "__classPrivateFieldGet($receiver, ${info.brand_var}, \"a\")"
+        } else {
+            "__classPrivateFieldGet($receiver, ${info.brand_var}, \"a\", ${info.getter_var})"
+        },
+    }
+}
+
+priv fn private_set_call(mut plan: Transform, receiver: str, value: str, info: PrivateMemberInfo, pos: u64) -> str {
+    request_private_set(mut plan.helpers, pos)
+    match info.kind {
+        .Field => if info.is_static {
+            "__classPrivateFieldSet($receiver, ${info.brand_var}, $value, \"f\", ${info.field_var})"
+        } else {
+            "__classPrivateFieldSet($receiver, ${info.brand_var}, $value, \"f\")"
+        },
+        .Method => "__classPrivateFieldSet($receiver, ${info.brand_var}, $value, \"m\")",
+        .Accessor => if info.setter_var.is_empty() {
+            "__classPrivateFieldSet($receiver, ${info.brand_var}, $value, \"a\")"
+        } else {
+            "__classPrivateFieldSet($receiver, ${info.brand_var}, $value, \"a\", ${info.setter_var})"
+        },
+    }
+}
+
+priv fn is_simple_inlineable_expr(n: Node) -> bool {
+    let cur = unwrap_parens_and_casts(n)
+    match cur.kind {
+        .StringLiteral | .NoSubstitutionTemplateLiteral | .NumericLiteral | .BigIntLiteral |
+        .ThisKeyword | .TrueKeyword | .FalseKeyword | .NullKeyword => true,
+        _ => false,
+    }
+}
+
+priv fn should_capture_call_receiver(n: Node) -> bool {
+    let cur = unwrap_parens_only(n)
+    match cur.kind {
+        .Identifier | .ThisKeyword | .NumericLiteral | .BigIntLiteral | .StringLiteral => false,
+        _ => true,
+    }
+}
+
+priv fn unwrap_parens_only(n: Node) -> view Node from { n } {
+    let cur: view Node = n
+    while cur.kind == .ParenthesizedExpression && !cur.children.is_empty() {
+        cur = cur.children[0]
+    }
+    cur
+}
+
+priv fn unwrap_casts(n: Node) -> view Node from { n } {
+    let cur: view Node = n
+    loop {
+        match cur.kind {
+            .NonNullExpression | .AsExpression | .SatisfiesExpression if !cur.children.is_empty() => {
+                cur = cur.children[0]
+            },
+            .TypeAssertionExpression if cur.children.len() >= 2 => {
+                cur = cur.children[1]
+            },
+            _ => return cur,
+        }
+    }
+}
+
+priv fn count_outer_parens(n: Node) -> u64 {
+    let count: u64 = 0
+    let cur: view Node = n
+    loop {
+        cur = unwrap_casts(cur)
+        if cur.kind == .ParenthesizedExpression && !cur.children.is_empty() {
+            count += 1
+            cur = cur.children[0]
+        } else {
+            return count
+        }
+    }
+}
+
+priv fn unwrap_parens_and_casts(n: Node) -> view Node from { n } {
+    let cur: view Node = n
+    loop {
+        cur = unwrap_casts(cur)
+        if cur.kind == .ParenthesizedExpression && !cur.children.is_empty() {
+            cur = cur.children[0]
+        } else {
+            return cur
+        }
+    }
+}
+
+priv fn wrap_parens(s: str, count: u64) -> str {
+    if count == 0 { return s.clone() }
+    let out = ""
+    for _ in 0..count { out.push("(") }
+    out.push(s)
+    for _ in 0..count { out.push(")") }
+    move out
+}
+
+priv fn compound_op_symbol(op: Syntax) -> Option<str> {
+    match op {
+        .PlusEqualsToken => .Some("+"),
+        .MinusEqualsToken => .Some("-"),
+        .AsteriskEqualsToken => .Some("*"),
+        .SlashEqualsToken => .Some("/"),
+        .PercentEqualsToken => .Some("%"),
+        .AsteriskAsteriskEqualsToken => .Some("**"),
+        .LessThanLessThanEqualsToken => .Some("<<"),
+        .GreaterThanGreaterThanEqualsToken => .Some(">>"),
+        .GreaterThanGreaterThanGreaterThanEqualsToken => .Some(">>>"),
+        .AmpersandEqualsToken => .Some("&"),
+        .BarEqualsToken => .Some("|"),
+        .CaretEqualsToken => .Some("^"),
+        _ => .None,
+    }
+}
+
+priv fn logical_assign_symbol(op: Syntax) -> Option<str> {
+    match op {
+        .AmpersandAmpersandEqualsToken => .Some("&&"),
+        .BarBarEqualsToken => .Some("||"),
+        .QuestionQuestionEqualsToken => .Some("??"),
+        _ => .None,
+    }
+}
+
+priv fn is_private_prop_access(n: Node) -> bool {
+    n.kind == .PropertyAccessExpression && n.children.len() >= 2 &&
+        n.children[n.children.len() - 1].kind == .PrivateIdentifier
+}
+
+priv fn is_super_prop_or_elem(n: Node) -> bool {
+    (n.kind == .PropertyAccessExpression || n.kind == .ElementAccessExpression) &&
+        !n.children.is_empty() && n.children[0].kind == .SuperKeyword
+}
+
+// Rewrites private-field expressions (read, assign, call, tagged template, new,
+// unary ++/--, `in`, and undeclared private identifiers) as well as lexical
+// `this` / `super` inside static field initializers and static blocks.
+// Returns true if the node was completely replaced (caller should not recurse).
+priv fn rewrite_cf_expr(mut plan: Transform, source: str, n: Node, jsx: JsxEmit, mut cf: ClassFieldsState) -> bool fails { Unsupported } {
+    let sctx = current_static_ctx(cf)
+    let in_async = plan.downlevel_async && current_in_async(cf)
+
+    // 1. Lexical `this` inside static field initializers / static blocks.
+    if n.kind == .ThisKeyword && !sctx.this_alias.is_empty() {
+        plan.edits.push(Edit { start: n.start, end: n.span.end, replacement: sctx.this_alias.clone() })
+        plan.erased_nodes.insert((n.start, n.span.end))
+        return true
+    }
+
+    // 2. Lexical `super` inside static field initializers / static blocks.
+    if !sctx.super_alias.is_empty() && !sctx.this_alias.is_empty() {
+        if sctx.super_alias == "(void 0)" {
+            if n.kind == .SuperKeyword {
+                plan.edits.push(Edit { start: n.start, end: n.span.end, replacement: "(void 0)" })
+                plan.erased_nodes.insert((n.start, n.span.end))
+                return true
+            }
+        } else if rewrite_static_super_expr(mut plan, source, n, jsx, sctx, mut cf, in_async)? {
+            return true
+        }
+    }
+
+    // 2b. Destructuring assignment targeting private fields or static `super`.
+    if n.kind == .BinaryExpression && n.children.len() == 3 && n.children[1].kind == .EqualsToken &&
+        (n.children[0].kind is .ObjectLiteralExpression | .ArrayLiteralExpression) &&
+        (cf.downlevel.downlevel_private || (!sctx.super_alias.is_empty() && sctx.super_alias != "(void 0)")) &&
+        destructuring_lhs_has_cf_target(source, n.children[0], cf, sctx) {
+        let pending_recvs: Vec<str> = []
+        let lhs_js = render_destructuring_target_cf(mut plan, source, n.children[0], jsx, sctx, mut cf, in_async, mut pending_recvs)?
+        let rhs_js = render_erased_cf(mut plan, source, n.children[2], jsx, mut cf, false, in_async)?
+        let assign_js = "$lhs_js = $rhs_js"
+        let repl = if !pending_recvs.is_empty() {
+            let pre = std.text.join(pending_recvs, ", ")
+            let need_parens = !cf.discarded_exprs.contains(n.start) && !cf.no_paren_exprs.contains(n.start) && !cf.paren_exprs.contains(n.start)
+            if need_parens { "($pre, $assign_js)" } else { "$pre, $assign_js" }
+        } else {
+            move assign_js
+        }
+        plan.edits.push(Edit { start: n.start, end: n.span.end, replacement: move repl })
+        plan.erased_nodes.insert((n.start, n.span.end))
+        return true
+    }
+
+    if !cf.downlevel.downlevel_private { return false }
+
+    // 3. Binary expressions: private assignment & `#x in obj`.
+    if n.kind == .BinaryExpression && n.children.len() == 3 {
+        let op = n.children[1].kind
+        if op == .InKeyword && n.children[0].kind == .PrivateIdentifier {
+            let pname = spelling(source, n.children[0])
+            if lookup_private(cf, pname) is .Some(info) {
+                let rhs = render_erased_cf(mut plan, source, n.children[2], jsx, mut cf, false, in_async)?
+                request_private_in(mut plan.helpers, n.start)
+                let repl = "__classPrivateFieldIn(${info.brand_var}, $rhs)"
+                plan.edits.push(Edit { start: n.start, end: n.span.end, replacement: move repl })
+                plan.erased_nodes.insert((n.start, n.span.end))
+                return true
+            }
+            return false
+        }
+        let lhs = unwrap_exp_lhs(n.children[0])
+        if is_private_prop_access(lhs) {
+            let pname = spelling(source, lhs.children[lhs.children.len() - 1])
+            if lookup_private(cf, pname) is .Some(info) {
+                let recv_node = lhs.children[0]
+                let rhs_node = n.children[2]
+                if op == .EqualsToken {
+                    let recv = render_erased_cf(mut plan, source, recv_node, jsx, mut cf, false, in_async)?
+                    let rhs = render_erased_cf(mut plan, source, rhs_node, jsx, mut cf, false, in_async)?
+                    let repl = private_set_call(mut plan, recv, rhs, info, n.start)
+                    plan.edits.push(Edit { start: n.start, end: n.span.end, replacement: move repl })
+                    plan.erased_nodes.insert((n.start, n.span.end))
+                    return true
+                }
+                if compound_op_symbol(op) is .Some(sym) {
+                    let (read_recv, init_recv) = capture_private_receiver(mut plan, source, recv_node, jsx, mut cf, in_async)?
+                    let rhs = render_erased_cf(mut plan, source, rhs_node, jsx, mut cf, false, in_async)?
+                    let get_expr = private_get_call(mut plan, read_recv, info, n.start)
+                    let val_expr = if op == .AsteriskAsteriskEqualsToken && plan.downlevel_exponentiation {
+                        "Math.pow($get_expr, $rhs)"
+                    } else if needs_rhs_parens_for_compound(rhs_node, op) {
+                        "$get_expr $sym ($rhs)"
+                    } else {
+                        "$get_expr $sym $rhs"
+                    }
+                    let repl = private_set_call(mut plan, init_recv, val_expr, info, n.start)
+                    plan.edits.push(Edit { start: n.start, end: n.span.end, replacement: move repl })
+                    plan.erased_nodes.insert((n.start, n.span.end))
+                    return true
+                }
+                if logical_assign_symbol(op) is .Some(sym) {
+                    let (read_recv, init_recv) = capture_private_receiver(mut plan, source, recv_node, jsx, mut cf, in_async)?
+                    let rhs = render_erased_cf(mut plan, source, rhs_node, jsx, mut cf, false, in_async)?
+                    let get_expr = private_get_call(mut plan, init_recv, info, n.start)
+                    let set_expr = private_set_call(mut plan, read_recv, rhs, info, n.start)
+                    let repl = "$get_expr $sym $set_expr"
+                    plan.edits.push(Edit { start: n.start, end: n.span.end, replacement: move repl })
+                    plan.erased_nodes.insert((n.start, n.span.end))
+                    return true
+                }
+            }
+        }
+    }
+
+    // 4. Unary ++ / -- on private property access.
+    if (n.kind is .PrefixUnaryExpression | .PostfixUnaryExpression) &&
+        (n.operator is .Increment | .Decrement) && !n.children.is_empty() {
+        let operand = unwrap_parens_only(n.children[0])
+        if is_private_prop_access(operand) {
+            let pname = spelling(source, operand.children[operand.children.len() - 1])
+            if lookup_private(cf, pname) is .Some(info) {
+                let is_prefix = n.kind == .PrefixUnaryExpression
+                let discarded = cf.discarded_exprs.contains(n.start)
+                let op_str = if n.operator == .Increment { "++" } else { "--" }
+                let recv_node = operand.children[0]
+                let (read_recv, init_recv) = capture_private_receiver(mut plan, source, recv_node, jsx, mut cf, in_async)?
+                let get_expr = private_get_call(mut plan, read_recv, info, n.start)
+                let result_tmp = if !is_prefix && !discarded { alloc_scope_temp(mut plan, source, mut cf) } else { "" }
+                let val_tmp = alloc_scope_temp(mut plan, source, mut cf)
+                let update_expr = if is_prefix {
+                    "($val_tmp = $get_expr, $op_str$val_tmp)"
+                } else if !result_tmp.is_empty() {
+                    "($val_tmp = $get_expr, $result_tmp = $val_tmp$op_str, $val_tmp)"
+                } else {
+                    "($val_tmp = $get_expr, $val_tmp$op_str, $val_tmp)"
+                }
+                let set_expr = private_set_call(mut plan, init_recv, update_expr, info, n.start)
+                let repl = if !result_tmp.is_empty() { "($set_expr, $result_tmp)" } else { move set_expr }
+                plan.edits.push(Edit { start: n.start, end: n.span.end, replacement: move repl })
+                plan.erased_nodes.insert((n.start, n.span.end))
+                return true
+            }
+        }
+    }
+
+    // 5. CallExpression: `obj.#member(args)` (field, method, or accessor).
+    if n.kind == .CallExpression && !n.children.is_empty() {
+        if render_private_callee(mut plan, source, n.children[0], jsx, mut cf, in_async, n.start)? is .Some((get_js, this_arg)) {
+            let optional_call = n.children.len() >= 2 && n.children[1].kind == .QuestionDotToken
+            let args_js = render_call_args_cf(mut plan, source, n, this_arg, jsx, mut cf, in_async)?
+            let dot = if optional_call { "?." } else { "." }
+            let repl = "$get_js${dot}call($args_js)"
+            plan.edits.push(Edit { start: n.start, end: n.span.end, replacement: move repl })
+            plan.erased_nodes.insert((n.start, n.span.end))
+            return true
+        }
+    }
+
+    // 6. TaggedTemplateExpression: `obj.#member`...``
+    if n.kind == .TaggedTemplateExpression && n.children.len() >= 2 {
+        if render_private_callee(mut plan, source, n.children[0], jsx, mut cf, in_async, n.start)? is .Some((get_js, this_arg)) {
+            let tmpl = render_erased_cf(mut plan, source, n.children[n.children.len() - 1], jsx, mut cf, false, in_async)?
+            let repl = "$get_js.bind($this_arg) $tmpl"
+            plan.edits.push(Edit { start: n.start, end: n.span.end, replacement: move repl })
+            plan.erased_nodes.insert((n.start, n.span.end))
+            return true
+        }
+    }
+
+    // 7. NewExpression: `new obj.#member(args)` -> `new (__classPrivateFieldGet(...))(args)`
+    if n.kind == .NewExpression && !n.children.is_empty() && is_private_prop_access(n.children[0]) {
+        let callee = n.children[0]
+        let pname = spelling(source, callee.children[callee.children.len() - 1])
+        if lookup_private(cf, pname) is .Some(info) {
+            let recv_js = render_erased_cf(mut plan, source, callee.children[0], jsx, mut cf, false, in_async)?
+            let get_js = private_get_call(mut plan, recv_js, info, n.start)
+            plan.edits.push(Edit { start: callee.start, end: callee.span.end, replacement: "($get_js)" })
+            plan.erased_nodes.insert((callee.start, callee.span.end))
+            return false
+        }
+    }
+
+    // 8. PropertyAccessExpression: `obj.#member` read (or undeclared private name -> `obj.`).
+    if is_private_prop_access(n) {
+        let id_node = n.children[n.children.len() - 1]
+        let pname = spelling(source, id_node)
+        if lookup_private(cf, pname) is .Some(info) {
+            let recv_js = render_erased_cf(mut plan, source, n.children[0], jsx, mut cf, false, in_async)?
+            let repl = private_get_call(mut plan, recv_js, info, n.start)
+            plan.edits.push(Edit { start: n.start, end: n.span.end, replacement: move repl })
+            plan.erased_nodes.insert((n.start, n.span.end))
+            return true
+        }
+        // Undeclared private identifier: replace `#name` with empty identifier.
+        plan.edits.push(Edit { start: id_node.start, end: id_node.span.end, replacement: "" })
+        plan.erased_nodes.insert((id_node.start, id_node.span.end))
+        return false
+    }
+
+    false
+}
+
+priv fn needs_rhs_parens_for_compound(rhs: Node, op: Syntax) -> bool {
+    let inner = unwrap_casts(rhs)
+    if inner.kind is .ConditionalExpression | .ArrowFunction | .YieldExpression { return true }
+    if inner.kind != .BinaryExpression || inner.children.len() != 3 { return false }
+    let rhs_op = inner.children[1].kind
+    if rhs_op == .CommaToken { return true }
+    let lhs_prec = match op {
+        .AsteriskAsteriskEqualsToken => 14,
+        .AsteriskEqualsToken | .SlashEqualsToken | .PercentEqualsToken => 13,
+        .PlusEqualsToken | .MinusEqualsToken => 12,
+        .LessThanLessThanEqualsToken | .GreaterThanGreaterThanEqualsToken | .GreaterThanGreaterThanGreaterThanEqualsToken => 11,
+        .AmpersandEqualsToken => 8,
+        .CaretEqualsToken => 7,
+        .BarEqualsToken => 6,
+        _ => 1,
+    }
+    let rhs_prec = binary_op_prec(rhs_op)
+    rhs_prec <= lhs_prec
+}
+
+priv fn needs_rhs_parens_for_logical(rhs: Node) -> bool {
+    let inner = unwrap_casts(rhs)
+    if inner.kind is .ConditionalExpression | .ArrowFunction | .YieldExpression { return true }
+    if inner.kind == .BinaryExpression && inner.children.len() == 3 {
+        let rhs_op = inner.children[1].kind
+        if rhs_op == .CommaToken || binary_op_prec(rhs_op) <= 5 { return true }
+    }
+    false
+}
+
+priv fn binary_op_prec(op: Syntax) -> u64 {
+    match op {
+        .AsteriskAsteriskToken => 14,
+        .AsteriskToken | .SlashToken | .PercentToken => 13,
+        .PlusToken | .MinusToken => 12,
+        .LessThanLessThanToken | .GreaterThanGreaterThanToken | .GreaterThanGreaterThanGreaterThanToken => 11,
+        .LessThanToken | .LessThanEqualsToken | .GreaterThanToken | .GreaterThanEqualsToken | .InKeyword | .InstanceOfKeyword => 10,
+        .EqualsEqualsToken | .ExclamationEqualsToken | .EqualsEqualsEqualsToken | .ExclamationEqualsEqualsToken => 9,
+        .AmpersandToken => 8,
+        .CaretToken => 7,
+        .BarToken => 6,
+        .AmpersandAmpersandToken => 5,
+        .BarBarToken | .QuestionQuestionToken => 4,
+        _ => 2,
+    }
+}
+
+priv fn static_super_key_js(mut plan: Transform, source: str, access: Node, jsx: JsxEmit, mut cf: ClassFieldsState, in_async: bool) -> str fails { Unsupported } {
+    if access.kind == .PropertyAccessExpression && access.children.len() >= 2 {
+        std.json.encode(spelling(source, access.children[access.children.len() - 1]))
+    } else if access.kind == .ElementAccessExpression && access.children.len() >= 2 {
+        render_erased_cf(mut plan, source, access.children[access.children.len() - 1], jsx, mut cf, false, in_async)?
+    } else {
+        fail Unsupported { at: access.start }
+    }
+}
+
+priv fn capture_private_receiver(
+    mut plan: Transform,
+    source: str,
+    recv_node: Node,
+    jsx: JsxEmit,
+    mut cf: ClassFieldsState,
+    in_async: bool,
+) -> (str, str) fails { Unsupported } {
+    let recv = render_erased_cf(mut plan, source, recv_node, jsx, mut cf, false, in_async)?
+    if is_simple_inlineable_expr(recv_node) {
+        (recv.clone(), recv)
+    } else {
+        let tmp = alloc_scope_temp(mut plan, source, mut cf)
+        (tmp.clone(), "$tmp = $recv")
+    }
+}
+
+priv fn render_private_callee(
+    mut plan: Transform,
+    source: str,
+    callee_expr: Node,
+    jsx: JsxEmit,
+    mut cf: ClassFieldsState,
+    in_async: bool,
+    at: u64,
+) -> Option<(str, str)> fails { Unsupported } {
+    let paren_count = count_outer_parens(callee_expr)
+    let callee = unwrap_parens_and_casts(callee_expr)
+    if !is_private_prop_access(callee) { return .None }
+    let pname = spelling(source, callee.children[callee.children.len() - 1])
+    let info = lookup_private(cf, pname) ?? { return .None }
+    let recv_node = callee.children[0]
+    let recv_js = render_erased_cf(mut plan, source, recv_node, jsx, mut cf, false, in_async)?
+    let (this_arg, target_recv) = if should_capture_call_receiver(recv_node) {
+        let tmp = alloc_scope_temp(mut plan, source, mut cf)
+        (tmp.clone(), "($tmp = $recv_js)")
+    } else {
+        (recv_js.clone(), recv_js)
+    }
+    let get_js = wrap_parens(private_get_call(mut plan, target_recv, info, at), paren_count)
+    .Some((move get_js, move this_arg))
+}
+
+priv fn render_call_args_cf(
+    mut plan: Transform,
+    source: str,
+    call_node: Node,
+    this_arg: str,
+    jsx: JsxEmit,
+    mut cf: ClassFieldsState,
+    in_async: bool,
+) -> str fails { Unsupported } {
+    let args: Vec<str> = [this_arg.clone()]
+    for k in 1..call_node.children.len() {
+        let c = call_node.children[k]
+        if c.kind == .QuestionDotToken || annotation_node(c.kind) { continue }
+        args.push(render_erased_cf(mut plan, source, c, jsx, mut cf, false, in_async)?)
+    }
+    std.text.join(args, ", ")
+}
+
+priv fn capture_static_super_key(
+    mut plan: Transform,
+    source: str,
+    access: Node,
+    jsx: JsxEmit,
+    mut cf: ClassFieldsState,
+    in_async: bool,
+) -> (str, str) fails { Unsupported } {
+    if access.kind == .PropertyAccessExpression && access.children.len() >= 2 {
+        let key = std.json.encode(spelling(source, access.children[access.children.len() - 1]))
+        (key.clone(), key)
+    } else if access.kind == .ElementAccessExpression && access.children.len() >= 2 {
+        let knode = access.children[access.children.len() - 1]
+        let kjs = render_erased_cf(mut plan, source, knode, jsx, mut cf, false, in_async)?
+        if is_simple_inlineable_expr(knode) {
+            (kjs.clone(), kjs)
+        } else {
+            let tmp = alloc_scope_temp(mut plan, source, mut cf)
+            ("$tmp = $kjs", tmp)
+        }
+    } else {
+        fail Unsupported { at: access.start }
+    }
+}
+
+priv fn destructuring_lhs_has_cf_target(source: str, lhs: Node, cf: ClassFieldsState, sctx: StaticThisSuper) -> bool {
+    let check_priv = cf.downlevel.downlevel_private
+    let check_super = !sctx.super_alias.is_empty() && sctx.super_alias != "(void 0)"
+    let stack: Vec<view Node> = []
+    let first: view Node = lhs
+    stack.push(first)
+    while !stack.is_empty() {
+        let popped = stack.pop() ?? { break }
+        let cur = unwrap_parens_only(popped)
+        if check_priv && is_private_prop_access(cur) {
+            let pname = spelling(source, cur.children[cur.children.len() - 1])
+            if lookup_private(cf, pname) is .Some(_) { return true }
+        }
+        if check_super && is_super_prop_or_elem(cur) { return true }
+        match cur.kind {
+            .ObjectLiteralExpression => {
+                for i in 0..cur.children.len() {
+                    let prop: view Node = cur.children[i]
+                    if prop.kind == .PropertyAssignment && prop.children.len() >= 2 {
+                        let t: view Node = prop.children[prop.children.len() - 1]
+                        stack.push(t)
+                    } else if prop.kind == .SpreadAssignment && !prop.children.is_empty() {
+                        let t: view Node = prop.children[0]
+                        stack.push(t)
+                    }
+                }
+            },
+            .ArrayLiteralExpression => {
+                for i in 0..cur.children.len() {
+                    let elem: view Node = cur.children[i]
+                    if elem.kind == .SpreadElement && !elem.children.is_empty() {
+                        let t: view Node = elem.children[0]
+                        stack.push(t)
+                    } else if elem.kind != .OmittedExpression {
+                        stack.push(elem)
+                    }
+                }
+            },
+            .BinaryExpression if cur.children.len() == 3 && cur.children[1].kind == .EqualsToken => {
+                let t: view Node = cur.children[0]
+                stack.push(t)
+            },
+            _ => {},
+        }
+    }
+    false
+}
+
+priv fn render_destructuring_target_cf(
+    mut plan: Transform,
+    source: str,
+    target: Node,
+    jsx: JsxEmit,
+    sctx: StaticThisSuper,
+    mut cf: ClassFieldsState,
+    in_async: bool,
+    mut pending_recvs: Vec<str>,
+) -> str fails { Unsupported } {
+    let cur = unwrap_parens_only(target)
+    if cur.kind == .BinaryExpression && cur.children.len() == 3 && cur.children[1].kind == .EqualsToken {
+        let lhs_js = render_destructuring_target_cf(mut plan, source, cur.children[0], jsx, sctx, mut cf, in_async, mut pending_recvs)?
+        let rhs_js = render_erased_cf(mut plan, source, cur.children[2], jsx, mut cf, false, in_async)?
+        return "$lhs_js = $rhs_js"
+    }
+    if cur.kind == .ObjectLiteralExpression {
+        let parts: Vec<str> = []
+        for i in 0..cur.children.len() {
+            let prop = cur.children[i]
+            if prop.kind == .PropertyAssignment && prop.children.len() >= 2 {
+                let kjs = render_erased_cf(mut plan, source, prop.children[0], jsx, mut cf, false, in_async)?
+                let vjs = render_destructuring_target_cf(mut plan, source, prop.children[prop.children.len() - 1], jsx, sctx, mut cf, in_async, mut pending_recvs)?
+                parts.push("$kjs: $vjs")
+            } else if prop.kind == .SpreadAssignment && !prop.children.is_empty() {
+                let vjs = render_destructuring_target_cf(mut plan, source, prop.children[0], jsx, sctx, mut cf, in_async, mut pending_recvs)?
+                parts.push("...$vjs")
+            } else {
+                parts.push(render_erased_cf(mut plan, source, prop, jsx, mut cf, false, in_async)?)
+            }
+        }
+        return "{ ${std.text.join(parts, ", ")} }"
+    }
+    if cur.kind == .ArrayLiteralExpression {
+        let parts: Vec<str> = []
+        let last_omitted = false
+        for i in 0..cur.children.len() {
+            let elem = cur.children[i]
+            if elem.kind == .OmittedExpression {
+                parts.push("")
+                last_omitted = true
+            } else if elem.kind == .SpreadElement && !elem.children.is_empty() {
+                let vjs = render_destructuring_target_cf(mut plan, source, elem.children[0], jsx, sctx, mut cf, in_async, mut pending_recvs)?
+                parts.push("...$vjs")
+                last_omitted = false
+            } else {
+                parts.push(render_destructuring_target_cf(mut plan, source, elem, jsx, sctx, mut cf, in_async, mut pending_recvs)?)
+                last_omitted = false
+            }
+        }
+        let body = std.text.join(parts, ", ")
+        return if last_omitted { "[$body,]" } else { "[$body]" }
+    }
+    if cf.downlevel.downlevel_private && is_private_prop_access(cur) {
+        let pname = spelling(source, cur.children[cur.children.len() - 1])
+        if lookup_private(cf, pname) is .Some(info) {
+            let recv_js = render_erased_cf(mut plan, source, cur.children[0], jsx, mut cf, false, in_async)?
+            let recv_tmp = alloc_scope_temp(mut plan, source, mut cf)
+            pending_recvs.push("$recv_tmp = $recv_js")
+            let val_param = alloc_scope_temp(mut plan, source, mut cf, false)
+            let set_js = private_set_call(mut plan, recv_tmp, val_param, info, cur.start)
+            return "({ set value($val_param) { $set_js; } }).value"
+        }
+    }
+    if !sctx.super_alias.is_empty() && sctx.super_alias != "(void 0)" && is_super_prop_or_elem(cur) {
+        let key = static_super_key_js(mut plan, source, cur, jsx, mut cf, in_async)?
+        let val_param = alloc_scope_temp(mut plan, source, mut cf, false)
+        return "({ set value($val_param) { Reflect.set(${sctx.super_alias}, $key, $val_param, ${sctx.this_alias}); } }).value"
+    }
+    render_erased_cf(mut plan, source, target, jsx, mut cf, false, in_async)?
+}
+
+priv fn emit_static_super_set(
+    mut plan: Transform,
+    source: str,
+    n: Node,
+    sctx: StaticThisSuper,
+    set_key: str,
+    val_expr: str,
+    mut cf: ClassFieldsState,
+) {
+    let repl = if cf.discarded_exprs.contains(n.start) {
+        "Reflect.set(${sctx.super_alias}, $set_key, $val_expr, ${sctx.this_alias})"
+    } else {
+        let tmp = alloc_scope_temp(mut plan, source, mut cf)
+        "(Reflect.set(${sctx.super_alias}, $set_key, $tmp = $val_expr, ${sctx.this_alias}), $tmp)"
+    }
+    plan.edits.push(Edit { start: n.start, end: n.span.end, replacement: move repl })
+    let _ = plan.erased_nodes.insert((n.start, n.span.end))
+}
+
+priv fn rewrite_static_super_expr(mut plan: Transform, source: str, n: Node, jsx: JsxEmit,
+    sctx: StaticThisSuper, mut cf: ClassFieldsState, in_async: bool) -> bool fails { Unsupported } {
+    if n.kind == .CallExpression && !n.children.is_empty() && is_super_prop_or_elem(n.children[0]) {
+        let key = static_super_key_js(mut plan, source, n.children[0], jsx, mut cf, in_async)?
+        let args_js = render_call_args_cf(mut plan, source, n, sctx.this_alias, jsx, mut cf, in_async)?
+        let repl = "Reflect.get(${sctx.super_alias}, $key, ${sctx.this_alias}).call($args_js)"
+        plan.edits.push(Edit { start: n.start, end: n.span.end, replacement: move repl })
+        plan.erased_nodes.insert((n.start, n.span.end))
+        return true
+    }
+    if n.kind == .TaggedTemplateExpression && n.children.len() >= 2 && is_super_prop_or_elem(n.children[0]) {
+        let key = static_super_key_js(mut plan, source, n.children[0], jsx, mut cf, in_async)?
+        let tmpl = render_erased_cf(mut plan, source, n.children[n.children.len() - 1], jsx, mut cf, false, in_async)?
+        let repl = "Reflect.get(${sctx.super_alias}, $key, ${sctx.this_alias}).bind(${sctx.this_alias}) $tmpl"
+        plan.edits.push(Edit { start: n.start, end: n.span.end, replacement: move repl })
+        plan.erased_nodes.insert((n.start, n.span.end))
+        return true
+    }
+    if n.kind == .BinaryExpression && n.children.len() == 3 && is_super_prop_or_elem(unwrap_exp_lhs(n.children[0])) {
+        let op = n.children[1].kind
+        let lhs = unwrap_exp_lhs(n.children[0])
+        let rhs_node = n.children[2]
+        if op == .EqualsToken {
+            let key = static_super_key_js(mut plan, source, lhs, jsx, mut cf, in_async)?
+            let rhs = render_erased_cf(mut plan, source, rhs_node, jsx, mut cf, false, in_async)?
+            emit_static_super_set(mut plan, source, n, sctx, key, rhs, mut cf)
+            return true
+        }
+        if compound_op_symbol(op) is .Some(sym) {
+            let (set_key, get_key) = capture_static_super_key(mut plan, source, lhs, jsx, mut cf, in_async)?
+            let rhs = render_erased_cf(mut plan, source, rhs_node, jsx, mut cf, false, in_async)?
+            let get_expr = "Reflect.get(${sctx.super_alias}, $get_key, ${sctx.this_alias})"
+            let val_expr = if op == .AsteriskAsteriskEqualsToken && plan.downlevel_exponentiation {
+                "Math.pow($get_expr, $rhs)"
+            } else if needs_rhs_parens_for_compound(rhs_node, op) {
+                "$get_expr $sym ($rhs)"
+            } else {
+                "$get_expr $sym $rhs"
+            }
+            emit_static_super_set(mut plan, source, n, sctx, set_key, val_expr, mut cf)
+            return true
+        }
+        if logical_assign_symbol(op) is .Some(sym) {
+            let (set_key, get_key) = capture_static_super_key(mut plan, source, lhs, jsx, mut cf, in_async)?
+            let rhs = render_erased_cf(mut plan, source, rhs_node, jsx, mut cf, false, in_async)?
+            let get_expr = "Reflect.get(${sctx.super_alias}, $get_key, ${sctx.this_alias})"
+            let rhs_wrapped = if needs_rhs_parens_for_logical(rhs_node) { "($rhs)" } else { move rhs }
+            let val_expr = "$get_expr $sym $rhs_wrapped"
+            emit_static_super_set(mut plan, source, n, sctx, set_key, val_expr, mut cf)
+            return true
+        }
+    }
+    if (n.kind is .PrefixUnaryExpression | .PostfixUnaryExpression) &&
+        (n.operator is .Increment | .Decrement) && !n.children.is_empty() {
+        let operand = unwrap_parens_only(n.children[0])
+        if is_super_prop_or_elem(operand) {
+            let is_prefix = n.kind == .PrefixUnaryExpression
+            let discarded = cf.discarded_exprs.contains(n.start)
+            let op_str = if n.operator == .Increment { "++" } else { "--" }
+            let (set_key, get_key) = capture_static_super_key(mut plan, source, operand, jsx, mut cf, in_async)?
+            let get_expr = "Reflect.get(${sctx.super_alias}, $get_key, ${sctx.this_alias})"
+            let result_tmp = if !discarded { alloc_scope_temp(mut plan, source, mut cf) } else { "" }
+            let val_tmp = alloc_scope_temp(mut plan, source, mut cf)
+            let update_expr = if is_prefix {
+                if !result_tmp.is_empty() { "($val_tmp = $get_expr, $result_tmp = $op_str$val_tmp)" }
+                else { "($val_tmp = $get_expr, $op_str$val_tmp)" }
+            } else if !result_tmp.is_empty() {
+                "($val_tmp = $get_expr, $result_tmp = $val_tmp$op_str, $val_tmp)"
+            } else {
+                "($val_tmp = $get_expr, $val_tmp$op_str, $val_tmp)"
+            }
+            let set_call = "Reflect.set(${sctx.super_alias}, $set_key, $update_expr, ${sctx.this_alias})"
+            let repl = if !result_tmp.is_empty() { "($set_call, $result_tmp)" } else { move set_call }
+            plan.edits.push(Edit { start: n.start, end: n.span.end, replacement: move repl })
+            plan.erased_nodes.insert((n.start, n.span.end))
+            return true
+        }
+    }
+    if is_super_prop_or_elem(n) {
+        let key = static_super_key_js(mut plan, source, n, jsx, mut cf, in_async)?
+        let repl = "Reflect.get(${sctx.super_alias}, $key, ${sctx.this_alias})"
+        plan.edits.push(Edit { start: n.start, end: n.span.end, replacement: move repl })
+        plan.erased_nodes.insert((n.start, n.span.end))
+        return true
+    }
+    false
+}
