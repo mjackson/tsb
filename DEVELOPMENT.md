@@ -97,8 +97,8 @@ All downloaded toolchains, fixtures, and build artifacts live under `.cache/`
 | --- | --- |
 | `package.blood` | Blood package manifest, pinned toolchain version, and declared host capabilities |
 | `blood-lint.json` | Blood linter configuration (`lexicon: true`) |
-| `src/` | Compiler source (`main.blood`, `driver.blood`, `compiler.blood`, `semantic.blood`, plus `syntax/`, `binder/`, `program/`, `checker/`, `emit/`, `project/`) |
-| `tests/` | Differential test runners (`.mjs` + `.go` adapters), regression manifests (`*-pending.json`, `checker-passing.txt`), fuzzing, and real-world repo manifest |
+| `src/` | Compiler source (`main.blood`, `driver.blood`, `compiler.blood`, `semantic.blood`, `session.blood`, `binder.blood`, `program.blood`, `checker.blood`, `diagnostics.blood`, `diagnostic_format.blood`, plus `driver/`, `syntax/`, `binder/`, `program/`, `checker/`, `emit/`, `project/`) |
+| `tests/` | Differential test runners (`.mjs` + `.go` adapters), regression manifests (`*-pending.json`), fuzzing, and real-world repo manifest |
 | `tools/` | Verification (`verify.mjs`), PGO (`pgo.mjs`), packaging (`package.mjs`), real-world runner (`realworld.mjs`), and Unicode table generator (`unicode.mjs`) |
 | `bench/` | In-memory (`run.mjs`) and native CLI (`build.mjs`) benchmark harnesses |
 | `docs/` | End-user and architecture documentation ([`docs/README.md`](docs/README.md)) |
@@ -109,10 +109,24 @@ All downloaded toolchains, fixtures, and build artifacts live under `.cache/`
 | `.github/workflows/` | CI verification (`ci.yml`), Release PR (`release-pr.yml`), and release/npm publish (`publish.yml`) workflows |
 
 For a walkthrough of the six-stage compiler pipeline and module responsibilities,
-see [How `tsb` Works](docs/06_design.md). Keep host I/O confined to
-`src/main.blood` and `src/driver.blood`; the compiler core (`src/syntax/`,
-`src/binder/`, `src/program/`, `src/checker/`, `src/emit/`) is pure and must
-operate on in-memory inputs.
+see [How `tsb` Works](docs/06_design.md). Keep host I/O confined to the CLI and
+project driver boundary (`src/main.blood`, `src/driver.blood`, `src/driver/` —
+`libraries.blood`, `loader.blood`, `selective.blood`, `report.blood` — and
+`src/project/`), plus atomic disk publishing (`src/emit/project.blood`) and
+opt-in disk module resolution (`src/program/resolution.blood`,
+`src/program/path_mappings.blood`). The in-memory compiler core
+(`src/compiler.blood`, `src/semantic.blood`, `src/session.blood`,
+`src/diagnostics.blood`, `src/diagnostic_format.blood`, `src/syntax/`,
+`src/binder.blood`, `src/binder/`, `src/program.blood`, `src/checker.blood`,
+`src/checker/`, and in-memory `src/emit/` passes) is pure.
+
+### Code hygiene
+
+Keep new and refactored `.blood` modules under `<1,200` lines (aiming for
+300–900 lines), splitting cohesive domains into focused files under
+`namespace tsb` rather than growing multi-thousand-line monoliths. Put new unit
+and regression tests in dedicated `*_tests.blood` files, and keep `make bandage`
+at zero findings.
 
 ## Common Workflows
 
@@ -157,10 +171,10 @@ targets for the area you are changing:
 
 | Target | What it tests |
 | --- | --- |
-| `make verify-blood` | 14 Tape property tests × 1,024 seeds + 379 `--release --guard` native tests (override with `VERIFY_SEEDS=64`) |
-| `make scanner`, `make parser`, `make binder` | Focused lexical, TS/TSX syntax, and local symbol/scope parity |
+| `make verify-blood` | Tape property tests × 1,024 seeds + `--release --guard` native tests (override with `VERIFY_SEEDS=64`) |
+| `make scanner` | Focused lexical, keyword, and Unicode identifier parity |
 | `make corpus` | Front-end parse + bind across all 13,213 upstream fixtures |
-| `make checker`, `make semantics`, `make diagnostics` | Type checking, semantic feature suites, and exact diagnostic wording/spans |
+| `make diagnostics` | Exact diagnostic codes, spans, ordering, wording, and `relatedInformation` chains |
 | `make corpus-semantics` | Full-corpus differential semantic diagnostics and variable types |
 | `make emit`, `make declarations`, `make sourcemaps` | JS emit + Node runtime parity, `.d.ts` + `tsgo` consumer checks, source map round-trips |
 | `make libraries` | All 116 bundled `lib.*.d.ts` files, `.tsb-index` parity, and full-library checks |
@@ -171,18 +185,18 @@ targets for the area you are changing:
 
 #### Inspecting mismatches and updating regression manifests
 
-Large differential suites track remaining known gaps in checked-in manifests
-(`tests/corpus-pending.json`, `tests/semantics-pending.json`,
-`tests/corpus-semantics-pending.json`, `tests/checker-passing.txt`,
-`tests/emit-pending.json`, `tests/declarations-pending.json`). Any regression
-of a previously passing case fails the suite.
+Large differential suites track remaining known gaps in checked-in ledgers
+(`tests/corpus-pending.json`, `tests/corpus-semantics-pending.json`,
+`tests/emit-pending.json`, `tests/declarations-pending.json`, and
+`tests/realworld-pending.json`). Any regression of a previously passing case
+fails the suite.
 
 Use `--details` to inspect individual mismatches and `--record` after fixing
 cases to lock in new passes (recording refuses to drop existing passes):
 
 ```sh
-node tests/checker.mjs --details
-node tests/checker.mjs --record
+node tests/corpus-semantics.mjs --details
+node tests/corpus-semantics.mjs --record
 ```
 
 See [Verification & Compatibility](docs/10_testing.md) for detailed coverage
@@ -247,10 +261,13 @@ TypeScript 7.1.2 `lib.*.d.ts` files and `.tsb-index` files, normalizes tar
 metadata for byte-for-byte reproducibility, and runs an isolated relocation
 smoke test.
 
-Pushing a `v*` tag triggers `.github/workflows/release.yml`, which builds
-archives for all three platforms, verifies byte-for-byte reproducibility,
-generates `SHA256SUMS.txt` and a CycloneDX SBOM, attaches SLSA build
-provenance attestations, and publishes a GitHub Release.
+Pushes to `main` with pending `.changes/` files trigger
+`.github/workflows/release-pr.yml` to open or update the automated Release PR.
+Merging the Release PR triggers `.github/workflows/publish.yml`, which builds
+PGO release archives for all three platforms, verifies byte-for-byte
+reproducibility, generates `SHA256SUMS.txt` and a CycloneDX SBOM, attaches
+SLSA build provenance attestations, publishes the GitHub Release, and publishes
+`@mjackson/tsb` to npm.
 
 ### Maintenance tasks
 
