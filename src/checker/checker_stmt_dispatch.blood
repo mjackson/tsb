@@ -1,0 +1,523 @@
+namespace tsb
+
+priv fn predicate_subject(expr: Node, argument: u64) -> Option<view Node> from { expr } {
+    if argument >= expr.children.len() { return .None }
+    let key: view Node = expr.children[argument]
+    if argument == 0 {
+        if !(key.kind is .PropertyAccessExpression | .ElementAccessExpression) { return .None }
+        return .Some(key.children[0])
+    }
+    .Some(key)
+}
+
+priv fn check_return_statement(mut c: Checker, n: Node) {
+    if c.await_context == .StaticBlock {
+        grammar_error(mut c, begin_return(n), 18041, "A 'return' statement cannot be used inside a class static block.")
+        if !n.children.is_empty() { let _ = infer(mut c, n.children[0], BAD) }
+        return
+    }
+    let expected = c.expected_return
+    let actual = if n.children.is_empty() { UNDEFINED } else { return_value(mut c, n.children[0]) }
+    record_constructor_exit(mut c)
+    if expected != BAD && !(n.children.is_empty() && c.super_context.in_constructor) {
+        let anchor = begin_return(n)
+        if !n.children.is_empty() && n.children[0].kind is .ArrayLiteralExpression | .ObjectLiteralExpression {
+            check_initializer(mut c, expected, actual, anchor, n.children[0])
+        } else { assignment(mut c, expected, actual, anchor) }
+    } else if expected == BAD {
+        // Direct recursion contributes no new result candidate. The
+        // call itself was still checked for argument diagnostics.
+        if n.children.is_empty() { c.bare_return = true }
+        else if !tail_recursion(c, n.children[0]) { c.returns.push(actual) }
+    }
+}
+
+priv fn check_statement_type(mut c: Checker, n: Node) {
+    if is_omitted_node(c, n) { return }
+    if n.kind == .ModuleDeclaration || expression_base(n, .Some(c)) { complete_type(mut c, n) }
+    if n.kind == .ClassDeclaration && !c.skip_declaration_checks {
+        if anonymous_class(n) && !has_child(n, .DefaultKeyword) {
+            grammar_error(mut c, first_class_token(n), 1211, "A class declaration without the 'default' modifier must have a name.")
+        }
+        check_stage3_decorators(mut c, n)
+        for part in n.children {
+            if !part.children.is_empty() && is_modifier(part.children[0].kind) {
+                check_stage3_decorators(mut c, part)
+            }
+        }
+        check_abstract_members(mut c, n)
+        if !c.standard {
+            let sym = symbol_at(c, declared_name(n))
+            if sym != 0 && lookup_type(c, sym) is .Some(cid) {
+                check_duplicate_index_signatures(mut c, n, cid)
+            }
+        }
+        if c.javascript || !c.deferred_members.is_empty() { check_class_bodies(mut c, n) }
+    }
+    if n.kind == .InterfaceDeclaration && !c.standard && !c.skip_declaration_checks {
+        check_interface_heritage(mut c, n)
+    }
+    if is_named_type(n.kind) { return }
+    match n.kind {
+        .NamespaceExportDeclaration | .EmptyStatement | .EndOfFile | .DebuggerStatement => {},
+        .BreakStatement => {
+            if !n.children.is_empty() && n.children[0].kind == .Identifier {
+                check_jump_label(mut c, n)
+            } else if c.await_context == .StaticBlock && c.loop_depth == 0 && c.switch_depth == 0 && c.outer_loop_depth > 0 {
+                grammar_error(mut c, n, 1107, "Jump target cannot cross function boundary.")
+            }
+            record_loop_break(mut c)
+            record_break(mut c, if n.children.is_empty() { "" } else { spelling(c.text, n.children[0]) })
+        },
+        .ContinueStatement => {
+            if !n.children.is_empty() && n.children[0].kind == .Identifier {
+                check_jump_label(mut c, n)
+            } else if c.await_context == .StaticBlock && c.loop_depth == 0 && c.outer_loop_depth > 0 {
+                grammar_error(mut c, n, 1107, "Jump target cannot cross function boundary.")
+            }
+            record_loop_continue(mut c)
+            // The values can leave the labeled loop once its condition fails.
+            if !n.children.is_empty() { record_break(mut c, spelling(c.text, n.children[0])) }
+        },
+        .VariableStatement => {
+            let exported = has_child(n, .ExportKeyword)
+            for list in n.children {
+                if list.kind == .VariableDeclarationList {
+                    if !c.syntax_errors { check_declaration_list(c.text, list, mut c.errors) }
+                    check_variables(mut c, list, c.ambient || has_child(n, .DeclareKeyword), exported)
+                }
+            }
+        },
+        .VariableDeclarationList => check_variables(mut c, n, false),
+        .FunctionDeclaration => {
+            let ty = resolve_function_signature(mut c, n)
+            if !c.ambient && has_child(n, .Block) { check_body(mut c, n, ty) }
+        },
+        .Block | .ModuleBlock => check_block(mut c, n),
+        .ExportAssignment => {
+            let idx = name_index(n)
+            if idx < n.children.len() {
+                let key = n.children[idx]
+                if key.kind == .Identifier && c.type_only.contains(key.start) { return }
+                // An exported name is itself an alias, not a value use.
+                c.type_only_allowed = key.kind == .Identifier
+                let value = infer(mut c, key, BAD, true)
+                c.type_only_allowed = false
+                set_value(mut c, c.export_value, value)
+                let sym = symbol_at(c, n)
+                if sym != 0 {
+                    set_value(mut c, sym, value)
+                    if type_at(c, value).form == .Namespace { c.namespace_types.insert(sym, value) }
+                }
+            }
+        },
+        .ExpressionStatement => {
+            for expr in n.children {
+                if is_modifier(expr.kind) { continue }
+                let _ = discard_expression(mut c, expr)
+                if expr.kind == .CallExpression && c.predicates.lookup(expr.start) is .Some(guard_info) && guard_info.asserts {
+                    if predicate_subject(expr, guard_info.argument) is .Some(key) {
+                        if guard_info.ty == BAD { narrow(mut c, key, true) }
+                        else if key.kind == .ThisKeyword { refine(mut c, key, guard_info.ty) }
+                        else { filter_value(mut c, key, guard_info.ty, true) }
+                    }
+                }
+            }
+        },
+        .ThrowStatement => {
+            for expr in n.children {
+                if is_modifier(expr.kind) { continue }
+                infer(mut c, expr, BAD)
+            }
+        },
+        .ReturnStatement => check_return_statement(mut c, n),
+        .LabeledStatement => {
+            if n.children.len() > 1 {
+                let label = spelling(c.text, n.children[0])
+                c.labels.push((move label, c.function_depth + c.static_block_depth))
+                c.label_used.push(false)
+                enter_break_target(mut c, n, spelling(c.text, n.children[0]))
+                check_statement_type(mut c,n.children[1])
+                leave_break_target(mut c, !exits(n.children[1]))
+                let _ = c.labels.pop() ?? { return }
+                let was_used = c.label_used.pop() ?? true
+                if !was_used && c.options.allow_unused_labels == .Some(false) {
+                    problem(mut c, n.children[0], 7028, "Unused label.")
+                }
+            }
+        },
+        .TryStatement => check_try(mut c, n),
+        .SwitchStatement => check_switch(mut c, n),
+        .IfStatement => check_if(mut c, n),
+        .ForInStatement | .ForOfStatement => check_iteration(mut c, n),
+        .ForStatement => check_for(mut c, n),
+        .WhileStatement => check_while(mut c, n),
+        .DoStatement => check_do(mut c, n),
+        .WithStatement => {
+            let keyword = Span { start: n.start, end: std.num.min(n.start + 4, n.span.end) }
+            grammar_error_at(mut c, keyword, 2410,
+                "The 'with' statement is not supported. All symbols in a 'with' block will have type 'any'.")
+            if !n.children.is_empty() { let _ = infer(mut c, n.children[0], BAD) }
+            if n.children.len() > 1 {
+                let old_with = c.in_with
+                let err_mark = c.errors.len()
+                c.in_with = true
+                check_statement_type(mut c, n.children[1])
+                c.in_with = old_with
+                truncate_errors(mut c, err_mark)
+            }
+        },
+        .ImportEqualsDeclaration => check_internal_alias(mut c, n),
+        .ImportDeclaration | .ExportDeclaration | .JSImportDeclaration => {
+            if !c.skip_declaration_checks { check_import_attributes(mut c, n) }
+            if !c.linked && has_child(n, .StringLiteral) { unsupported(mut c, n) }
+        },
+        _ => unsupported(mut c, n),
+    }
+}
+
+priv fn check_jump_label(mut c: Checker, n: Node) {
+    let target = spelling(c.text, n.children[0])
+    let cur_depth = c.function_depth + c.static_block_depth
+    let i = c.labels.len()
+    while i > 0 {
+        i -= 1
+        if c.labels[i].0 == target {
+            if i < c.label_used.len() { c.label_used[i] = true }
+            if c.labels[i].1 != cur_depth {
+                grammar_error(mut c, n, 1107, "Jump target cannot cross function boundary.")
+            }
+            break
+        }
+    }
+}
+
+priv fn check_definite_assignment_assertion(mut c: Checker, decl: Node, ambient: bool, constant: bool, annotated: bool) {
+    for ch in decl.children {
+        if ch.kind != .ExclamationToken { continue }
+        if ambient || c.ambient || constant {
+            grammar_error(mut c, ch, 1255, "A definite assignment assertion '!' is not permitted in this context.")
+        } else if decl.operator == .Equals {
+            grammar_error(mut c, ch, 1263, "Declarations with initializers cannot also have definite assignment assertions.")
+        } else if !annotated {
+            grammar_error(mut c, ch, 1264, "Declarations with definite assignment assertions must also have type annotations.")
+        }
+        return
+    }
+}
+
+priv fn record_variable_narrowing_hints(mut c: Checker, sym: u64, rhs: Node, constant: bool, annotated: bool) {
+    if sym == 0 { return }
+    if rhs.kind == .TrueKeyword { c.truthy.insert(sym) }
+    if !constant || annotated { return }
+    if typeof_guard(c, rhs) is .Some(guard) { c.guards.insert(sym, guard) }
+    let urhs = unwrap_target(rhs)
+    if urhs.kind != .PropertyAccessExpression || urhs.children.len() < 2 { return }
+    let recv = unwrap_target(urhs.children[0])
+    let prop = spelling(c.text, urhs.children[urhs.children.len() - 1])
+    if recv.kind == .Identifier {
+        let owner_sym = symbol_at(c, recv)
+        if owner_sym != 0 && !decl_at(c, owner_sym).assigned && type_at(c, identity_type(c, value_at(c, owner_sym) ?? BAD)).form == .Union {
+            c.discriminant_aliases.insert(sym, (owner_sym, move prop))
+        }
+    } else if recv.kind == .PropertyAccessExpression {
+        if current_access_type(mut c, recv) is .Some((slot, recv_ty)) && type_at(c, identity_type(c, recv_ty)).form == .Union {
+            set_value(mut c, slot, recv_ty)
+            c.discriminant_aliases.insert(sym, (slot, move prop))
+        }
+    }
+}
+
+priv fn infer_variable_initializer(mut c: Checker, key: Node, sym: u64, rhs: Node, ty: u64, annotated: bool) -> (u64, bool, bool) {
+    let checked = annotated && rhs.kind == .ObjectLiteralExpression && check_record_values(mut c, ty, rhs)
+    if !annotated && sym != 0 { set_decl_initializing(mut c, sym, true) }
+    // Reuse only the same declaration's precomputed simple literal or
+    // explicit arrow/function signature.
+    let actual = if checked { ty } else if !annotated && lookup_forward(c, sym) is .Some(future) && future.declaration == key.start {
+        if future.fn_sig {
+            let signature = future.ty
+            set_value(mut c, sym, signature)
+            check_body(mut c, rhs, signature)
+            signature
+        } else if type_at(c, future.ty).form == .Literal && type_at(c, future.ty).base == SYMBOL {
+            let _ = infer(mut c, rhs, ty)
+            future.ty
+        } else { future.ty }
+    } else if !annotated && rhs.kind is .ArrowFunction | .FunctionExpression && annotated_member(rhs) {
+        // An explicit return type already fixes the signature. A
+        // reference in the function body can use that signature.
+        let signature = signature_type(mut c, rhs, BAD, true)
+        set_value(mut c, sym, signature)
+        check_body(mut c, rhs, signature)
+        signature
+    } else if !annotated && rhs.kind == .ClassExpression {
+        class_expression_type(mut c, rhs, ty, sym, spelling(c.text, key))
+    } else if !annotated && rhs.kind == .ObjectLiteralExpression && sym != 0 {
+        object_type(mut c, rhs, ty, sym)
+    } else { infer(mut c, rhs, ty) }
+    if rhs.kind == .ClassExpression && type_at(c, actual).form == .ClassValue &&
+        (type_at(c, actual).name.is_empty() || type_at(c, actual).name == "typeof (Anonymous class)") {
+        let class_name = spelling(c.text, key)
+        set_type_name(mut c, actual, "typeof $class_name")
+        let base_id = type_at(c, actual).base
+        if base_id != BAD && (type_at(c, base_id).name.is_empty() || type_at(c, base_id).name == "(Anonymous class)") {
+            set_type_name(mut c, base_id, move class_name)
+        }
+    }
+    set_decl_initializing(mut c, sym, false)
+    let circular = decl_at(c, sym).circular
+    set_decl_circular(mut c, sym, false)
+    if circular {
+        if c.options.implicit_any {
+            problem(mut c, key, 7022, "Variable implicitly has type 'any' because it is referenced in its own initializer.")
+        }
+        if type_at(c, actual).form != .Record { actual = ANY }
+    }
+    if !annotated && implicit_tuple(c, actual) && c.options.implicit_any {
+        problem(mut c, key, 7005, "Variable implicitly has an 'any' type in its tuple elements.")
+    }
+    (actual, checked, circular)
+}
+
+priv fn resolve_pending_var_queries(mut c: Checker, sym: u64, ty: u64, circular: bool) {
+    if c.pending_var_queries.is_empty() || sym == 0 { return }
+    let keep: Vec<(u64,u64)> = []
+    let pending = std.mem.take(mut c.pending_var_queries)
+    let resolved_any = false
+    for q in pending {
+        if q.1 == sym {
+            with_type_mut(mut c, q.0) { mut _t => _t.base = if circular || ty == q.0 || ty == BAD { ANY } else { ty } }
+            resolved_any = true
+        } else { keep.push(q) }
+    }
+    c.pending_var_queries = move keep
+    if resolved_any { flush_deferred_var_types(mut c) }
+}
+
+priv fn check_variables(mut c: Checker, list: Node, ambient: bool, exported: bool = false) {
+    let is_using = list.operator is .Using | .AwaitUsing
+    let constant = list.operator == .Const || is_using
+    for decl in list.children {
+        let key = decl.children[0]
+        if key.kind is .ObjectBindingPattern | .ArrayBindingPattern {
+            pattern_initializer(mut c, decl, constant)
+            continue
+        }
+        if !(key.kind is .Identifier | .PrivateIdentifier) {
+            continue
+        }
+        let sym = symbol_at(c, key)
+        let previous = declared_type_of(c, sym)
+        let circular = false
+        let has_excl = has_child(decl, .ExclamationToken)
+        let index: u64 = if has_excl { 2 } else { 1 }
+        let annotated = decl.children.len() > index && annotation_node(decl.children[index].kind)
+        if has_excl { check_definite_assignment_assertion(mut c, decl, ambient, constant, annotated) }
+        let has_init = decl.operator == .Equals
+        let reuse_ambient = annotated && !has_init && (ambient || c.ambient) && !c.record_observations &&
+            lookup_forward(c, sym) is .Some(afv) && afv.declaration == key.start && afv.ambient && (c.skip_declaration_checks || afv.clean)
+        let ty = if reuse_ambient {
+            (lookup_forward(c, sym) ?? ForwardValue { declaration: 0, ty: BAD, depth: 0 }).ty
+        } else if annotated {
+            if sym != 0 { set_decl_initializing(mut c, sym, true) }
+            let read = read_type(mut c, decl.children[index])
+            if sym != 0 {
+                set_decl_initializing(mut c, sym, false)
+                set_decl_circular(mut c, sym, false)
+            }
+            read
+        } else { BAD }
+        if annotated { set_value(mut c, sym, ty) }
+        let actual = BAD
+        let flow_ty = ty
+        let evolving = false
+        if has_init {
+            let rhs = decl.children[decl.children.len() - 1]
+            let (inferred_actual, checked, was_circular) = infer_variable_initializer(mut c, key, sym, rhs, ty, annotated)
+            actual = inferred_actual
+            circular = was_circular
+            record_variable_narrowing_hints(mut c, sym, rhs, constant, annotated)
+            if annotated {
+                if !checked { check_initializer(mut c, ty, actual, key, rhs) }
+            } else if (!constant || !c.options.strict_nulls) && nullable(actual) && rhs.kind is .NullKeyword | .Identifier { ty = ANY }
+            else if rhs.kind == .ArrayLiteralExpression && rhs.children.is_empty() && c.options.implicit_any {
+                ty = array_of(mut c, ANY)
+            } else if constant || rhs.kind is .AsExpression | .TypeAssertionExpression {
+                if constant && !(rhs.kind is .AsExpression | .TypeAssertionExpression) &&
+                    type_at(c, actual).form == .Literal && type_at(c, actual).base == SYMBOL {
+                    ty = SYMBOL
+                } else { ty = actual }
+            } else { ty = inferred_value(mut c, actual) }
+            if is_using && !ambient {
+                check_disposable_initializer(mut c, list.operator == .AwaitUsing, ty, rhs)
+            }
+            c.unassigned.remove(sym)
+            flow_ty = if annotated && !circular { narrow_by_assignment(mut c, ty, actual) } else { ty }
+        } else {
+            if !annotated { ty = ANY }
+            if constant && !ambient {
+                let kw = if list.operator == .AwaitUsing { "await using" } else if is_using { "using" } else { "const" }
+                grammar_error(mut c, key, 1155, "'$kw' declarations must be initialized.")
+            }
+            if c.options.strict_nulls && !ambient && !accepts(c, ty, UNDEFINED) && !has_excl {
+                c.unassigned.insert(sym)
+            }
+            if !annotated && !constant && !ambient && !c.ambient && !exported && previous == BAD &&
+                c.options.implicit_any && c.options.strict_nulls {
+                evolving = true
+                flow_ty = UNDEFINED
+            } else {
+                flow_ty = ty
+            }
+        }
+        if constant && ty == SYMBOL && (unique_annotation(decl) || (!annotated && creates_symbol(c, decl))) {
+            if type_at(c, previous).form == .Literal && type_at(c, previous).base == SYMBOL { ty = previous }
+            else if lookup_forward(c, sym) is .Some(fv) && fv.declaration == key.start &&
+                type_at(c, fv.ty).form == .Literal && type_at(c, fv.ty).base == SYMBOL { ty = fv.ty }
+            else { ty = unique_symbol(mut c, sym, spelling(c.text, key)) }
+            flow_ty = ty
+        }
+        if previous != BAD && list.operator == .Var && (decl_at(c, sym).flags & (VALUES | ALIAS)) == VAR && decl_at(c, sym).merged {
+            let shape = if type_at(c, ty).form == .Namespace && type_at(c, previous).form == .Record {
+                module_object(mut c, ty)
+            } else { ty }
+            if ty != BAD && !same_type(c, previous, ty) && type_name(c, previous) != type_name(c, ty) &&
+                (!equivalent_types_demand(mut c, previous, shape) || (previous != ANY && shape != ANY &&
+                    !{ let vis: Vec<(u64,u64)> = []; any_consistent(c, previous, shape, mut vis, 0) })) {
+                problem(mut c, key, 2403, "Subsequent variable declarations must have the same type. Variable '${spelling(c.text, key)}' must be of type '${type_name(c, previous)}', but here has type '${type_name(c, ty)}'.")
+            }
+            ty = previous
+            flow_ty = if has_init { narrow_by_assignment(mut c, previous, actual) } else { previous }
+        }
+        if constant && sym != 0 { set_decl_constant(mut c, sym, true) }
+        if sym != 0 && sym < decl_len(c) {
+            set_decl_declared_type(mut c, sym, ty)
+            if !annotated { set_decl_inferred(mut c, sym, true) }
+            if evolving { set_decl_evolving(mut c, sym, true) }
+        }
+        // The initializer may still have a printable shape when resolving
+        // the variable itself encountered a cycle and fell back to any.
+        set_value(mut c, sym, if circular { ANY } else { flow_ty })
+        resolve_pending_var_queries(mut c, sym, ty, circular)
+        record_observation(mut c, name_span(key), !annotated, ty)
+    }
+}
+
+priv fn any_consistent(c: Checker, a: u64, b: u64, mut visited: Vec<(u64,u64)>, depth: u64) -> bool {
+    let lhs = underlying(c, a)
+    let rhs = underlying(c, b)
+    if lhs == rhs || lhs == BAD || rhs == BAD { return true }
+    if (lhs == ANY) != (rhs == ANY) { return false }
+    if depth >= 6 || visited.contains((lhs, rhs)) { return true }
+    visited.push((lhs, rhs))
+    let ta = type_at(c, lhs)
+    let tb = type_at(c, rhs)
+    if ta.form == .Function && tb.form == .Function {
+        let ga = extra_of(c, lhs).generics
+        let gb = extra_of(c, rhs).generics
+        if ga.len() == gb.len() {
+            for i in 0..ga.len() {
+                let ba = type_at(c, ga[i]).base
+                let bb = type_at(c, gb[i]).base
+                if (ba == BAD) != (bb == BAD) { return false }
+                if ba != BAD && !equivalent_types(c, ba, bb) { return false }
+            }
+        }
+        for i in 0..std.num.min(ta.parameters.len(), tb.parameters.len()) {
+            if !any_consistent(c, ta.parameters[i].ty, tb.parameters[i].ty, mut visited, depth + 1) { return false }
+        }
+        return any_consistent(c, ta.base, tb.base, mut visited, depth + 1)
+    }
+    if ta.form == .Record && tb.form == .Record {
+        let aa = extra_of(c, lhs).arguments
+        let ab = extra_of(c, rhs).arguments
+        if !aa.is_empty() && aa.len() == ab.len() {
+            for i in 0..aa.len() {
+                if !any_consistent(c, aa[i], ab[i], mut visited, depth + 1) { return false }
+            }
+        }
+        for f in ta.fields {
+            if f.name.is_empty() { continue }
+            if field_of(c, rhs, f.name) is .Some(bf) {
+                if !any_consistent(c, f.ty, bf.ty, mut visited, depth + 1) { return false }
+            }
+        }
+    }
+    true
+}
+
+priv fn annotation_has_uncompleted(c: Checker, n: Node, in_type_arg: bool = false) -> bool {
+    if n.kind == .Identifier {
+        let sym = symbol_at(c, n)
+        if sym != 0 && lookup_type(c, sym) is .Some(id) {
+            let form = type_at(c, id).form
+            if in_type_arg && ((form == .Alias && type_at(c, id).base == BAD) ||
+                (form == .Record && type_at(c, id).fields.is_empty())) {
+                return true
+            }
+        }
+        return false
+    }
+    let next_arg = in_type_arg || (n.kind == .TypeReference && n.children.len() > 1)
+    for i in 0..n.children.len() {
+        let arg_flag = if n.kind == .TypeReference && i == 0 { in_type_arg } else { next_arg }
+        if annotation_has_uncompleted(c, n.children[i], arg_flag) { return true }
+    }
+    false
+}
+
+// Keep simple declaration types available to earlier uses without evaluating
+// initializers twice or treating a function body as an immediate read.
+priv fn register_forward_values(mut c: Checker, stmt: Node, has_named: bool) {
+    for list in stmt.children {
+        if list.kind != .VariableDeclarationList { continue }
+        for decl in list.children {
+            if decl.children.len() < 2 || decl.children[0].kind != .Identifier { continue }
+            let sym = symbol_at(c, decl.children[0])
+            if sym == 0 || has_forward(c, sym) { continue }
+            let ann_idx: u64 = if has_child(decl, .ExclamationToken) { 2 } else { 1 }
+            if decl.children.len() <= ann_idx { continue }
+            let value = decl.children[ann_idx]
+            let ty = primitive_keyword(value.kind)
+            if ty == BAD && value.kind is .NumericLiteral | .StringLiteral | .TrueKeyword | .FalseKeyword {
+                ty = if list.operator == .Const { infer(mut c, value, BAD) }
+                    else if value.kind == .NumericLiteral { NUMBER }
+                    else if value.kind == .StringLiteral { STRING } else { BOOLEAN }
+            } else if ty == BAD && value.kind == .RegularExpressionLiteral {
+                ty = c.intrinsic.lookup("RegExp") ?? (if lookup_global(c, "RegExp") is .Some(gb) { lookup_type(c, gb.id) ?? BAD } else { BAD })
+            }
+            let has_ann = (decl.operator == .Equals && decl.children.len() > ann_idx + 1) ||
+                (decl.operator != .Equals && decl.children.len() > ann_idx)
+            if ty == BAD && has_ann && value.kind is .TypeLiteral | .TypeReference | .ArrayType | .UnionType | .IntersectionType | .TupleType | .FunctionType &&
+                (!has_named || !annotation_has_uncompleted(c, value)) {
+                let (read, clean) = speculative_read_type(mut c, value, false)
+                if clean && read != BAD { ty = read }
+            }
+            if list.operator == .Const && (ty == SYMBOL && unique_annotation(decl) ||
+                ty == BAD && decl.operator == .Equals && !has_ann && creates_symbol(c, decl)) {
+                ty = unique_symbol(mut c, sym, spelling(c.text, decl.children[0]))
+            }
+            if ty == BAD && list.operator == .Const && decl.operator == .Equals && !has_ann &&
+                value.kind is .AsExpression | .TypeAssertionExpression && value.children.len() == 2 {
+                let ty_idx: u64 = if value.kind == .TypeAssertionExpression { 0 } else { 1 }
+                if value.children[ty_idx].kind == .TypeReference && spelling(c.text, value.children[ty_idx]) == "const" {
+                    let before_err = c.errors.len()
+                    let before_miss = demand_missed(c)
+                    let before_unsupported = c.unsupported
+                    let inferred = infer(mut c, value, BAD)
+                    let clean = c.errors.len() == before_err && c.unsupported.is_none()
+                    truncate_errors(mut c, before_err)
+                    if clean && inferred != BAD {
+                        ty = inferred
+                    } else {
+                        set_demand_miss(c, before_miss)
+                        c.unsupported = before_unsupported
+                    }
+                }
+            }
+            if ty != BAD {
+                c.forward.insert(sym, ForwardValue { ty, declaration: decl.children[0].start, depth: c.function_depth, file: c.file_index })
+            }
+        }
+    }
+}

@@ -1,0 +1,985 @@
+namespace tsb
+
+// Access rights follow lexical classes, even when a static member or a
+// nested function uses a different receiver.
+priv fn class_access(c: Checker, owner: u64, protected: bool) -> bool {
+    for enclosing in c.enclosing_classes {
+        if enclosing == owner || (protected && derived_from(c,enclosing,owner,0)) { return true }
+    }
+    false
+}
+
+priv fn protected_this_access(c: Checker, base: u64, owner: u64) -> bool {
+    let cur = base
+    for i in 0..24 {
+        let t = type_at(c, cur)
+        if t.form == .SelfType { cur = t.base; continue }
+        if t.form == .Parameter && t.base != BAD { cur = underlying(c, t.base); continue }
+        break
+    }
+    let origin = extra_of(c, cur).generic_origin
+    if cur == owner || origin == owner || derived_from(c, cur, owner, 0) { return true }
+    origin != BAD && derived_from(c, origin, owner, 0)
+}
+
+priv fn narrowed_access_slot(c: Checker, n: Node, writing: bool) -> u64 {
+    if writing || c.property_slots.is_empty() { return BAD }
+    if access_slot_key(c, n) is .Some(slot_key) && c.property_slots.lookup(slot_key) is .Some(slot) {
+        if value_at(c, slot) is .Some(known) && known != BAD { return known }
+    }
+    BAD
+}
+
+priv fn key_spelling(text: str, n: Node) -> str {
+    if n.kind == .ParenthesizedExpression && !n.children.is_empty() {
+        return key_spelling(text, n.children[0])
+    }
+    spelling(text, n)
+}
+
+priv fn substitute_array_interface_member(mut c: Checker, array: u64, elem: u64, base: u64, id: u64, optional: bool, ty: u64) -> u64 {
+    let env: Map<u64,u64> = Map.new()
+    env.insert(extra_of(c, array).generics[0], elem)
+    let self_id = extra_of(c, array).self_id
+    if self_id != BAD { env.insert(self_id, base) }
+    c.call_receiver = if optional { base } else { id }
+    substitute(mut c, ty, env, 0)
+}
+
+priv fn access_array_or_tuple(mut c: Checker, n: Node, key: Node, id: u64, base: u64, idx: u64,
+    name: str, indexed: bool, optional: bool, writing: bool) -> Option<u64> {
+    let is_readonly = type_flag(type_at(c, base), TF_READONLY_COLLECTION)
+    if c.real_lib && type_at(c, base).form is .Array | .Tuple && name != "length" && !indexed {
+        let array = if is_readonly && c.readonly_array_interface != BAD { c.readonly_array_interface } else { c.array_interface }
+        if array != BAD && extra_of(c, array).generics.len() == 1 && member_type(mut c, array, name) is .Some(field) {
+            let elem = if type_at(c, base).form == .Array { type_at(c, base).base } else {
+                let parts: Vec<u64> = []
+                for i in 0..type_at(c, base).parts.len() { parts.push(tuple_part(c, type_at(c, base), i)) }
+                if parts.is_empty() { NEVER } else { union_of(mut c, parts) }
+            }
+            return .Some(substitute_array_interface_member(mut c, array, elem, base, id, optional, field.ty))
+        }
+    }
+    if name == "slice" || name == "map" || name == "filter" || name == "forEach" || (name == "push" && !is_readonly) {
+        c.call_receiver = if optional { base } else { id }
+        return .Some(array_method(mut c, base, name))
+    }
+    if name == "length" { return .Some(tuple_length(mut c, base)) }
+    if indexed && (numeric_index(c, idx) || numeric_key(name)) {
+        if writing && type_flag(type_at(c, base), TF_READONLY_COLLECTION) {
+            if numeric_key(name) && type_at(c, base).form == .Tuple &&
+                tuple_index(mut c, base, idx, name) != BAD {
+                problem(mut c, key, 2540, "Cannot assign to '$name' because it is a read-only property.")
+            } else {
+                problem(mut c, n, 2542, "Index signature in type '${type_name(c, base)}' only permits reading.")
+            }
+            return .Some(BAD)
+        }
+        if !writing {
+            let narrowed = narrowed_access_slot(c, n, writing)
+            if narrowed != BAD { return .Some(narrowed) }
+        }
+        if type_at(c, base).form == .Array {
+            let elem = type_at(c, base).base
+            if !writing && c.options.unchecked_indexed_access && c.options.strict_nulls {
+                return .Some(union_of(mut c, [elem, UNDEFINED]))
+            }
+            return .Some(elem)
+        }
+        let include_undef = !writing && c.options.unchecked_indexed_access && c.options.strict_nulls
+        let element = tuple_index(mut c, base, idx, name, include_undef)
+        if element != BAD { return .Some(element) }
+        if name.starts_with("-") { problem(mut c, key, 2514, "A tuple type cannot be indexed with a negative value.") }
+        else { problem(mut c, key, 2493, "Tuple type has no element at index '$name'.") }
+        return .Some(UNDEFINED)
+    }
+    .None
+}
+
+priv fn access_deferred_index(mut c: Checker, n: Node, id: u64, base: u64, idx: u64, writing: bool) -> Option<u64> {
+    if writing && deferred_index_hits_index_sig(c, base, idx, 0) {
+        if field_of(c, base, "[string]") is .Some(sf) && sf.readonly { return .None }
+    }
+    let narrowed = narrowed_access_slot(c, n, writing)
+    if narrowed != BAD { return .Some(narrowed) }
+    let u_idx = underlying(c, idx)
+    if writing && type_at(c, u_idx).form == .Union {
+        let parts = type_at(c, u_idx).parts.clone()
+        let targets: Vec<u64> = []
+        for part in parts {
+            let item = index_type(mut c, base, part, 0)
+            if item == BAD { targets = []; break }
+            targets.push(item)
+        }
+        if !targets.is_empty() { return .Some(intersection_of(mut c, move targets)) }
+    }
+    let include_undef = !writing && c.options.unchecked_indexed_access && c.options.strict_nulls
+    let indexed_ty = index_type(mut c, base, idx, 0, include_undef)
+    if indexed_ty != BAD { return .Some(indexed_ty) }
+    .None
+}
+
+priv fn check_member_visibility(mut c: Checker, obj: Node, key: Node, base: u64,
+    name: str, indexed: bool, f: Field) -> bool {
+    if !indexed && f.private_owner != 0 && !class_access(c, f.private_owner.to_u64(), false) {
+        if key.kind == .PrivateIdentifier {
+            let label = node_text(c.text, key)
+            problem(mut c, key, 18013, "Property '$label' is not accessible outside class '${type_name(c, f.private_owner.to_u64())}' because it has a private identifier.")
+            return false
+        }
+        problem(mut c, key, 2341, "Property '$name' is private and only accessible within class '${type_name(c, f.private_owner.to_u64())}'.")
+    }
+    if key.kind == .PrivateIdentifier && f.private_owner != 0 &&
+        lexical_private(c, key) is .Some(slot) && slot.owner != f.private_owner.to_u64() {
+        let label = node_text(c.text, key)
+        problem(mut c, key, 18014, "The property '$label' cannot be accessed on type '${type_name(c, base)}' within this class because it is shadowed by another private identifier with the same spelling.")
+        return false
+    }
+    if !indexed && f.protected_owner != 0 {
+        let this_ok = obj.kind == .ThisKeyword && protected_this_access(c, base, f.protected_owner.to_u64())
+        if !class_access(c, f.protected_owner.to_u64(), true) && !this_ok {
+            problem(mut c, key, 2445, "Property '$name' is protected and only accessible within class '${type_name(c, f.protected_owner.to_u64())}' and its subclasses.")
+        } else if !this_ok && obj.kind != .SuperKeyword && type_at(c, base).form != .ClassValue {
+            let receiver_class = if type_at(c, base).form == .SelfType { type_at(c, base).base } else { base }
+            let ok = for enclosing in c.enclosing_classes {
+                if derived_from(c, enclosing, f.protected_owner.to_u64(), 0) &&
+                    (receiver_class == enclosing || derived_from(c, receiver_class, enclosing, 0)) {
+                    break true
+                }
+            } else { false }
+            if !ok && receiver_class != ANY && receiver_class != BAD && !c.enclosing_classes.is_empty() {
+                let enclosing = c.enclosing_classes[c.enclosing_classes.len() - 1]
+                problem(mut c, key, 2446, "Property '$name' is protected and only accessible through an instance of class '${type_name(c, enclosing)}'. This is an instance of class '${type_name(c, receiver_class)}'.")
+            }
+        }
+    }
+    true
+}
+
+priv fn check_readonly_write(mut c: Checker, n: Node, obj: Node, key: Node, base: u64,
+    name: str, from_index_sig: bool, f: Field) -> bool {
+    if from_index_sig {
+        problem(mut c, n, 2542, "Index signature in type '${type_name(c, base)}' only permits reading.")
+        return true
+    }
+    let ctor_own = !f.prototype && c.super_context.in_constructor && obj.kind == .ThisKeyword &&
+        !c.enclosing_classes.is_empty() && {
+        let enc = c.enclosing_classes[c.enclosing_classes.len() - 1]
+        for ef in type_at(c, enc).fields {
+            if ef.name == name && !ef.inherited { break true }
+        } else { false }
+    }
+    if !ctor_own {
+        problem(mut c, key, 2540, "Cannot assign to '$name' because it is a read-only property.")
+        return false
+    }
+    true
+}
+
+priv fn is_same_enum_index(c: Checker, base: u64, key: u64) -> bool {
+    if key == BAD || type_at(c, base).form != .ClassValue { return false }
+    let owner = type_at(c, base).base
+    if type_at(c, owner).form != .Enum { return false }
+    let ku = identity_type(c, key)
+    ku == owner || extra_of(c, ku).enum_owner == owner
+}
+
+priv fn check_field_access_rules(mut c: Checker, n: Node, obj: Node, key: Node, id: u64, base: u64,
+    idx: u64, name: str, indexed: bool, optional: bool, chain_short: bool, writing: bool, from_index_sig: bool, f: Field) -> u64 {
+    if from_index_sig && !indexed && c.options.no_property_access_from_index && !name.is_empty() {
+        problem(mut c, key, 4111, "Property '$name' comes from an index signature, so it must be accessed with ['$name'].")
+    }
+    if obj.kind == .SuperKeyword && f.class_member && c.static_owner == BAD {
+        let parent = type_name(c, base)
+        if f.abstract_member {
+            problem(mut c, key, 2513, "Abstract method or accessor '$name' in class '$parent' cannot be accessed via super.")
+        } else if !f.prototype {
+            problem(mut c, key, 2855, "Class field '$name' defined by the parent class is not accessible in the child class via super.")
+        }
+    }
+    if !check_member_visibility(mut c, obj, key, base, name, indexed, f) { return BAD }
+    if !writing && f.setter_only && key.kind == .PrivateIdentifier {
+        problem(mut c, n, 2806, "Private accessor was defined without a getter.")
+    }
+    if writing && f.write_type != 0 { return specialize_this(mut c, f.write_type.to_u64(), id) }
+    if writing && f.readonly && !check_readonly_write(mut c, n, obj, key, base, name, from_index_sig, f) {
+        return BAD
+    }
+    let narrowed = narrowed_access_slot(c, n, writing)
+    if narrowed != BAD { return narrowed }
+    c.call_receiver = if optional { base } else { id }
+    c.last_access_getter = f.getter
+    let unchecked_idx = from_index_sig && !writing && c.options.unchecked_indexed_access &&
+        !is_same_enum_index(c, base, idx)
+    c.last_access_optional_chain = chain_short && !f.optional && !unchecked_idx && !contains_nullable(c, f.ty)
+    if c.options.strict_nulls && ((f.optional && (!writing || !c.options.exact_optional)) ||
+        unchecked_idx || chain_short) { return union_of(mut c, [f.ty, UNDEFINED]) }
+    if extra_of(c, f.ty).enum_owner != BAD {
+        let enum_literal = type_at(c, f.ty).to_owned()
+        set_type_flag(mut enum_literal, TF_FRESH, true)
+        return add_type(mut c, move enum_literal)
+    }
+    specialize_this(mut c, f.ty, id)
+}
+
+priv fn access_missing_member(mut c: Checker, n: Node, key: Node, base: u64, name: str, indexed: bool) -> u64 {
+    if base == c.global_object {
+        if !c.real_lib {
+            let builtin = builtin_value(mut c,name)
+            if builtin != BAD { return builtin }
+        }
+        let lexical = if lookup_global(c, name) is .Some(binding) {
+            (decl_at(c, binding.id).flags & (CLASS | BLOCK_VAR)) != 0
+        } else { false }
+        if lexical {
+            problem(mut c,if indexed { n } else { key },2339,"Property '$name' does not exist on type 'typeof globalThis'.")
+            return ANY
+        }
+        if !indexed {
+            if c.options.implicit_any {
+                problem(mut c,key,7017,"Element implicitly has an 'any' type because type 'typeof globalThis' has no index signature.")
+            }
+            return ANY
+        }
+    }
+    if indexed && type_at(c, base).constant_enum {
+        problem(mut c,key,2339,"Property '$name' does not exist on type '${type_name(c,base)}'.")
+        return BAD
+    }
+    if indexed {
+        if c.options.implicit_any { problem(mut c, n, 7053, "Element implicitly has an 'any' type.") }
+        return ANY
+    }
+    if c.javascript && !c.options.implicit_any && type_at(c, base).form == .Record &&
+        type_at(c, base).name.is_empty() { return ANY }
+    if key.kind == .PrivateIdentifier {
+        let label = node_text(c.text, key)
+        problem(mut c,key,2339,"Property '$label' does not exist on type '${type_name(c,base)}'.")
+        return BAD
+    }
+    if type_flag(type_at(c, base), TF_LAZY_MEMBERS) { load_all_members(mut c, base) }
+    let suggestion = similar_member(c, base, name)
+    if !suggestion.is_empty() {
+        problem(mut c, key, 2551, "Property '$name' does not exist on type '${type_name(c, base)}'. Did you mean '$suggestion'?")
+        return BAD
+    }
+    problem(mut c, key, 2339, "Property '$name' does not exist on type '${type_name(c, widen(c, base))}'.")
+    BAD
+}
+
+priv fn deferred_index_hits_index_sig(c: Checker, base: u64, idx: u64, depth: u64) -> bool {
+    let has_str = field_of(c, base, "[string]").is_some()
+    let has_num = field_of(c, base, "[number]").is_some()
+    let has_sym = field_of(c, base, "[symbol]").is_some()
+    if !has_str && !has_num && !has_sym { return false }
+    if depth > 6 { return true }
+    let k = base_constraint_ro(c, idx, 0)
+    if k == STRING { return has_str }
+    if k == NUMBER { return has_num || has_str }
+    if k == SYMBOL { return has_sym }
+    let kt = type_at(c, k)
+    if kt.form == .Literal {
+        let kname = literal_key_name(c, kt)
+        return field_of(c, base, kname).is_none()
+    }
+    if kt.form == .Union {
+        for kp in kt.parts {
+            if deferred_index_hits_index_sig(c, base, kp, depth + 1) { return true }
+        }
+        return false
+    }
+    if kt.form == .KeySet {
+        let key_obj = identity_type(c, kt.base)
+        if type_at(c, key_obj).form == .Record {
+            if field_of(c, key_obj, "[string]").is_some() || field_of(c, key_obj, "[number]").is_some() ||
+                field_of(c, key_obj, "[symbol]").is_some() { return true }
+            for kf in type_at(c, key_obj).fields {
+                if kf.name.is_empty() || kf.private_owner != 0 { continue }
+                if field_of(c, base, kf.name).is_none() { return true }
+            }
+            return false
+        }
+        return true
+    }
+    kt.form == .Parameter || k == ANY || k == UNKNOWN
+}
+
+priv fn access_type(mut c: Checker, n: Node, writing: bool) -> u64 {
+    let obj = n.children[0]
+    let prev_opt_chain = c.last_access_optional_chain
+    c.last_access_optional_chain = false
+    let id = infer(mut c, obj, BAD, true)
+    let obj_opt_chain = c.last_access_optional_chain
+    c.last_access_optional_chain = prev_opt_chain
+    let direct_optional = has_child(n, .QuestionDotToken)
+    let optional = direct_optional || (obj_opt_chain && (obj.kind is .PropertyAccessExpression | .ElementAccessExpression | .CallExpression))
+    let key = n.children[n.children.len() - 1]
+    let indexed = n.kind == .ElementAccessExpression
+    if !indexed && key.start >= key.span.end { return ANY }
+    let name = if indexed { key_spelling(c.text, key) } else { spelling(c.text, key) }
+    let static_key = !indexed || (key.kind is .StringLiteral | .NoSubstitutionTemplateLiteral | .NumericLiteral)
+    if indexed && !(key.kind is .StringLiteral | .NoSubstitutionTemplateLiteral) {
+        load_all_members(mut c, id)
+    } else {
+        request_member(mut c, id, name)
+    }
+    let stripped = if optional { without_null(mut c, id) } else { id }
+    let chain_short = optional && stripped != id
+    let base = underlying(c, stripped)
+    let idx = if indexed { infer(mut c, key, BAD) } else { BAD }
+    c.last_access_owner = id
+    if indexed && key.kind == .PropertyAccessExpression && key.children.len() >= 2 &&
+        key.children[0].kind == .Identifier && spelling(c.text, key.children[0]) == "Symbol" {
+        name = "[Symbol.${spelling(c.text, key.children[1])}]"
+        static_key = true
+    } else if indexed && idx != BAD && !(key.kind is .StringLiteral | .NoSubstitutionTemplateLiteral | .NumericLiteral) {
+        let idx_u = underlying(c, idx)
+        if type_at(c, idx_u).form == .Literal {
+            if type_at(c, idx_u).base == SYMBOL {
+                name = literal_text(c, idx_u)
+                static_key = true
+            } else if type_at(c, idx_u).base == STRING {
+                let raw = type_at(c, idx_u).name
+                if raw.len() >= 2 && raw.byte(0) == 34 && raw.byte(raw.len() - 1) == 34 && !raw.contains("\\") {
+                    name = raw[1..raw.len() - 1].clone()
+                    static_key = true
+                } else if (try std.json.decode<str>(raw)) is .Ok(decoded) {
+                    name = move decoded
+                    static_key = true
+                }
+            } else if type_at(c, idx_u).base == NUMBER {
+                name = type_at(c, idx_u).name.clone()
+                static_key = true
+            }
+        }
+    }
+    if type_at(c, base).constant_enum && indexed && !(key.kind is .StringLiteral | .NoSubstitutionTemplateLiteral) {
+        problem(mut c,key,2476,"A const enum member can only be accessed using a string literal.")
+        return BAD
+    }
+    if key.kind == .PrivateIdentifier {
+        if writing { private_write(mut c,key) }
+        if (base == ANY || base == UNKNOWN || base == BAD) && lexical_private(c,key).is_none() {
+            if c.enclosing_classes.is_empty() { private_outside(mut c,key) }
+            else {
+                let label = node_text(c.text, key)
+                problem(mut c,key,2339,"Property '$label' does not exist on type '${type_name(c,base)}'.")
+            }
+        }
+    }
+    if base == ANY || base == BAD { return base }
+    if base == UNKNOWN && c.options.strict_nulls {
+        unknown_operand(mut c, obj)
+        return BAD
+    }
+    if !optional && c.options.strict_nulls && (nullable(base) || type_at(c, base).form == .Union) {
+        base = check_present(mut c,obj,base)
+        if base == BAD { return BAD }
+    }
+    if type_at(c, base).form == .Record && !type_flag(type_at(c, base), TF_IS_SHELL) && extra_of(c, base).generic_origin != BAD {
+        base = current_record(mut c, base)
+    }
+    if base == NEVER {
+        problem(mut c,key,2339,"Property '$name' does not exist on type 'never'.")
+        return BAD
+    }
+    if type_at(c, base).form == .Mapped {
+        let app = resolve_mapped_apparent(mut c, base, 0)
+        if app != base { base = app }
+    }
+    let array_or_tuple_base = if type_at(c, base).form is .Array | .Tuple {
+        base
+    } else if indexed && idx != BAD && !deferred(c, idx) && type_at(c, base).form == .Parameter && type_at(c, base).base != BAD {
+        let cb = identity_type(c, type_at(c, base).base)
+        let steps: u64 = 0
+        while type_at(c, cb).form == .Parameter && type_at(c, cb).base != BAD && steps < 8 {
+            cb = identity_type(c, type_at(c, cb).base)
+            steps += 1
+        }
+        if type_at(c, cb).form is .Array | .Tuple { cb } else { BAD }
+    } else { BAD }
+    if array_or_tuple_base != BAD {
+        if access_array_or_tuple(mut c, n, key, id, array_or_tuple_base, idx, name, indexed, optional, writing) is .Some(res) {
+            return res
+        }
+    }
+    if indexed && widen(c, idx) == NUMBER && widen(c, base) == STRING {
+        let narrowed = narrowed_access_slot(c, n, writing)
+        if narrowed != BAD { return narrowed }
+        if !writing && c.options.unchecked_indexed_access && c.options.strict_nulls {
+            return union_of(mut c, [STRING, UNDEFINED])
+        }
+        return STRING
+    }
+    if !c.real_lib && (name == "then" || name == "catch" || name == "finally") &&
+        promise_payload(c,base,true) is .Some(element) {
+        c.call_receiver = if optional { base } else { id }
+        return promise_method(mut c,element,name)
+    }
+    if !c.real_lib && (name == "next" || name == "return" || name == "throw") &&
+        iterator_parts(mut c,base,true) is .Some(info) {
+        c.call_receiver = if optional { base } else { id }
+        return iterator_method(mut c,info,name)
+    }
+    let field: Option<Field> = if static_key { member_type(mut c, base, name) } else { .None }
+    if static_key && key.kind == .PrivateIdentifier && lexical_private(c,key) is .Some(slot) &&
+        !slot.is_static && base != slot.owner && derived_from(c,base,slot.owner,0) {
+        // Both slots exist on a subclass instance. A method defined on
+        // the base must continue to use the base class's private slot.
+        field = member_type(mut c,slot.owner,name)
+    }
+    if static_key && c.initializing_field.owner != BAD && early_access(mut c,obj,base,key,name) is .Some(order) &&
+        field.is_none() {
+        if order.optional && c.options.strict_nulls { return union_of(mut c,[order.hint,UNDEFINED]) }
+        return order.hint
+    }
+    let callable = type_at(c, base).form == .Function || (type_at(c, base).base != 0 && type_at(c, base).form == .Record)
+    if static_key && field.is_none() && callable {
+        if name == "length" { return NUMBER }
+        if name == "name" { return STRING }
+        if name == "call" || name == "apply" || name == "bind" {
+            c.call_receiver = if optional { base } else { id }
+            return function_member(mut c,base,name)
+        }
+        if name == "arguments" || name == "prototype" { return ANY }
+        let fn_id = if lookup_global(c, "Function") is .Some(gb) { lookup_type(c, gb.id) ?? BAD }
+            else { c.intrinsic.lookup("Function") ?? BAD }
+        if fn_id != BAD { field = field_of(c, fn_id, name) }
+    }
+    if field.is_none() && extra_of(c, base).array_element != BAD && !indexed {
+        let elem = extra_of(c, base).array_element
+        if c.real_lib {
+            let array = c.array_interface
+            if array != BAD && extra_of(c, array).generics.len() == 1 && member_type(mut c, array, name) is .Some(af) {
+                let substituted = substitute_array_interface_member(mut c, array, elem, base, id, optional, af.ty)
+                c.last_access_optional_chain = chain_short && !af.optional && !contains_nullable(c, substituted)
+                if c.options.strict_nulls && chain_short { return union_of(mut c, [substituted, UNDEFINED]) }
+                return substituted
+            }
+        } else if name == "slice" || name == "map" || name == "filter" || name == "forEach" || name == "push" {
+            c.call_receiver = if optional { base } else { id }
+            let arr_ty = array_of(mut c, elem)
+            let method_ty = array_method(mut c, arr_ty, name)
+            c.last_access_optional_chain = chain_short
+            if c.options.strict_nulls && chain_short { return union_of(mut c, [method_ty, UNDEFINED]) }
+            return method_ty
+        }
+    }
+    if static_key && field.is_none() {
+        let object_id = c.object_interface
+        if object_id != BAD { field = field_of(c, object_id, name) }
+    }
+    let from_index_sig = false
+    if field.is_none() && indexed && (numeric_index(c, idx) || numeric_key(name) ||
+        (type_at(c, idx).form == .Enum && type_at(c, idx).base == NUMBER)) {
+        if type_at(c, base).form == .ClassValue && !own_field(c, base, "[number]") && own_field(c, base, "[string]") {
+            field = member_type(mut c, base, "[string]")
+        } else {
+            field = member_type(mut c, base, "[number]")
+            if field.is_none() && extra_of(c, base).array_element != BAD {
+                field = .Some(Field { name: "[number]", ty: extra_of(c, base).array_element })
+            }
+        }
+        if field.is_some() { from_index_sig = true }
+    }
+    let is_sym_idx = indexed && idx != BAD && widen(c, identity_type(c, idx)) == SYMBOL
+    if field.is_none() && is_sym_idx {
+        field = symbol_index_member(mut c, base)
+        if field.is_some() { from_index_sig = true }
+    }
+    if field.is_none() && type_flag(type_at(c, base), TF_LAZY_MEMBERS) { load_all_members(mut c, base) }
+    if field.is_none() && indexed && idx != BAD && deferred(c, idx) && deferred(c, id) {
+        let narrowed = narrowed_access_slot(c, n, writing)
+        if narrowed != BAD { return narrowed }
+        let include_undef = !writing && c.options.unchecked_indexed_access && c.options.strict_nulls
+        let indexed_ty = index_type(mut c, id, idx, 0, include_undef)
+        if indexed_ty != BAD {
+            c.last_access_optional_chain = chain_short && !contains_nullable(c, indexed_ty)
+            if c.options.strict_nulls && chain_short { return union_of(mut c, [indexed_ty, UNDEFINED]) }
+            return indexed_ty
+        }
+    }
+    if field.is_none() && indexed && idx != BAD && (deferred(c, idx) || type_at(c, underlying(c, idx)).form == .Union) {
+        if access_deferred_index(mut c, n, id, base, idx, writing) is .Some(res) {
+            c.last_access_optional_chain = chain_short && !contains_nullable(c, res)
+            if c.options.strict_nulls && chain_short { return union_of(mut c, [res, UNDEFINED]) }
+            return res
+        }
+    }
+    if field.is_none() && !is_sym_idx {
+        field = member_type(mut c, base, "[string]")
+        if field.is_some() { from_index_sig = true }
+    }
+    if static_key && field.is_none() && type_at(c, base).form == .Union {
+        let union_parts = type_at(c, base).parts.clone()
+        let types: Vec<u64> = []
+        let readonly = false
+        let optional_field = false
+        let any_from_idx = false
+        let all_ok = !union_parts.is_empty()
+        for part in union_parts {
+            if underlying(c, part) == ANY {
+                types.push(ANY)
+                continue
+            }
+            let hit = member_type(mut c, part, name)
+            if hit.is_none() {
+                hit = if is_sym_idx { symbol_index_member(mut c, part) } else { member_type(mut c, part, "[string]") }
+                if hit.is_some() { any_from_idx = true }
+            }
+            let .Some(f) = hit else { all_ok = false; break }
+            if f.private_owner != 0 || f.protected_owner != 0 { all_ok = false; break }
+            types.push(f.ty)
+            readonly = readonly || f.readonly
+            optional_field = optional_field || f.optional
+        }
+        if all_ok {
+            let ty = union_of(mut c, types)
+            field = .Some(Field { name: name.clone(), ty, readonly, optional: optional_field })
+            from_index_sig = any_from_idx
+        }
+    }
+    if field is .Some(f) {
+        return check_field_access_rules(mut c, n, obj, key, id, base, idx, name, indexed, optional, chain_short, writing, from_index_sig, f)
+    }
+    access_missing_member(mut c, n, key, base, name, indexed)
+}
+
+// An optional parameter consumes the undefined alternative itself. Infer
+// and validate its declared type against every remaining alternative. In
+// particular null is still a meaningful input under strictNullChecks.
+priv fn optional_argument(mut c: Checker, actual: u64) -> u64 {
+    if !c.options.strict_nulls { return actual }
+    let id = identity_type(c,actual)
+    if type_at(c, id).form != .Union || !type_at(c, id).parts.contains(UNDEFINED) { return actual }
+    let rest = [p for p in type_at(c, id).parts if p != UNDEFINED]
+    union_of(mut c,rest)
+}
+
+priv fn call_type(mut c: Checker, n: Node, expected: u64) -> u64 {
+    if n.children[0].kind == .SuperKeyword {
+        // Arguments execute before the derived instance becomes available.
+        check_call(mut c,n,true,BAD)
+        if c.super_context.in_constructor { c.super_context.before_call = false }
+        return VOID
+    }
+    let callee: view Node = n.children[0]
+    while callee.kind == .ParenthesizedExpression && !callee.children.is_empty() { callee = callee.children[0] }
+    if !(callee.kind is .FunctionExpression | .ArrowFunction) { return check_call(mut c,n,false,expected) }
+    c.invoked_functions.insert(callee.start)
+    let result = check_call(mut c,n,false,expected)
+    c.invoked_functions.remove(callee.start)
+    result
+}
+
+priv fn check_sync_iife_call(mut c: Checker, n: Node, callee: Node, iife_fn: Node, mut context: u64) -> u64 {
+    let children = n.children.view_of()
+    let child_count = children.len()
+    let param_annots: Vec<u64> = []
+    for ch in iife_fn.children {
+        if ch.kind == .Parameter { param_annots.push(annotation_id(mut c, ch)) }
+    }
+    let arg_vals: Vec<u64> = []
+    let arg_params: Vec<Field> = []
+    for i in 1..child_count {
+        let exp_arg = if i - 1 < param_annots.len() { param_annots[i - 1] } else { BAD }
+        let val = infer(mut c, children[i], exp_arg)
+        arg_vals.push(val)
+        arg_params.push(Field { name: "", ty: widen(c, val) })
+    }
+    if context == BAD && !arg_params.is_empty() {
+        context = add_type(mut c, Type { form: .Function, parameters: move arg_params })
+    }
+    c.inline_iife = true
+    let raw_sig = infer(mut c, callee, context)
+    let sig_id = underlying(c, raw_sig)
+    c.inline_iife = false
+    if type_at(c, sig_id).form != .Function { return BAD }
+    let params = type_at(c, sig_id).parameters.clone()
+    let rest_p = type_at(c, sig_id).rest
+    for i in 0..arg_vals.len() {
+        let p_ty = if i < params.len() { params[i].ty }
+            else if rest_p && !params.is_empty() { type_at(c, params[params.len() - 1].ty).base }
+            else { BAD }
+        if p_ty != BAD { assignment(mut c, p_ty, arg_vals[i], children[1 + i], 2345) }
+    }
+    type_at(c, sig_id).base
+}
+
+priv fn check_array_ctor_call(mut c: Checker, n: Node, first: u64, explicit: Vec<u64>) -> u64 {
+    let elements: Vec<u64> = []
+    for i in first..n.children.len() {
+        let element = infer(mut c, n.children[i], BAD)
+        elements.push(widen(c, element))
+    }
+    let length = elements.len() == 1 && elements[0] == NUMBER
+    let item = if !explicit.is_empty() { explicit[0] } else if elements.is_empty() || length { ANY }
+        else { union_of(mut c, elements) }
+    if !explicit.is_empty() && !length {
+        for i in 0..elements.len() { assignment(mut c, item, elements[i], n.children[first + i], 2345) }
+    }
+    array_of(mut c, item)
+}
+
+priv fn collect_intersection_callables(
+    mut c: Checker,
+    part: u64,
+    construct: bool,
+    mut callables: Vec<u64>,
+    mut ctor_returns: Vec<u64>,
+    mut all_abstract: bool,
+    mut concrete_ctors: Vec<u64>,
+    depth: u64,
+) {
+    if depth > 8 || part <= OBJECT { return }
+    let p = underlying(c, part)
+    if p <= OBJECT { return }
+    let form = type_at(c, p).form
+    if form == .Intersection {
+        let sub_parts = type_at(c, p).parts.clone()
+        for sub in sub_parts {
+            collect_intersection_callables(mut c, sub, construct, mut callables, mut ctor_returns, mut all_abstract, mut concrete_ctors, depth + 1)
+        }
+        return
+    }
+    if construct && form == .ClassValue {
+        ctor_returns.push(type_at(c, p).base)
+        let is_abs = type_flag(type_at(c, p), TF_ABSTRACT_CONSTRUCTOR)
+        if !is_abs { all_abstract = false }
+        if !type_at(c, p).parts.is_empty() {
+            for sig in type_at(c, p).parts {
+                callables.push(sig)
+                if !is_abs { concrete_ctors.push(sig) }
+            }
+        } else {
+            let def_ctor = add_type(mut c, Type { form: .Function, construct: true, base: type_at(c, p).base, flags: type_flag_or(is_abs, TF_ABSTRACT_CONSTRUCTOR) })
+            callables.push(def_ctor)
+            if !is_abs { concrete_ctors.push(def_ctor) }
+        }
+    } else if form == .Function {
+        if construct && type_at(c, p).construct {
+            ctor_returns.push(type_at(c, p).base)
+            if !type_flag(type_at(c, p), TF_ABSTRACT_CONSTRUCTOR) { all_abstract = false }
+        }
+        callables.push(p)
+    } else if form == .Record {
+        if type_flag(type_at(c, p), TF_IS_SHELL) { materialize_shell(mut c, p) }
+        else if c.libraries_ready && (type_flag(type_at(c, p), TF_LAZY_MEMBERS) || type_flag(type_at(c, p), TF_DEFERRED_SHAPE)) {
+            load_all_members(mut c, p)
+        }
+        if type_at(c, p).base != 0 {
+            if construct && type_at(c, type_at(c, p).base).construct {
+                ctor_returns.push(type_at(c, type_at(c, p).base).base)
+                if !type_flag(type_at(c, type_at(c, p).base), TF_ABSTRACT_CONSTRUCTOR) { all_abstract = false }
+            }
+            if !type_at(c, p).parts.is_empty() {
+                for sig in type_at(c, p).parts { callables.push(sig) }
+            } else {
+                let added = false
+                for f in type_at(c, p).fields {
+                    if f.name.is_empty() && type_at(c, f.ty).form == .Function {
+                        callables.push(f.ty)
+                        added = true
+                    }
+                }
+                if !added { callables.push(type_at(c, p).base) }
+            }
+        }
+    }
+}
+
+priv fn resolve_intersection_callee(mut c: Checker, n: Node, mut id: u64, construct: bool, super_call: bool, first: u64, mut mixin_result: u64) -> Option<u64> {
+    let callables: Vec<u64> = []
+    let ctor_returns: Vec<u64> = []
+    let all_abstract = true
+    let concrete_ctors: Vec<u64> = []
+    for part in type_at(c, id).parts.clone() {
+        collect_intersection_callables(mut c, part, construct, mut callables, mut ctor_returns, mut all_abstract, mut concrete_ctors, 0)
+    }
+    if construct && !ctor_returns.is_empty() && all_abstract && !super_call {
+        problem(mut c, n, 2511, "Cannot create an instance of an abstract class.")
+        for i in first..n.children.len() { infer(mut c, n.children[i], BAD) }
+        return .Some(intersection_of(mut c, ctor_returns))
+    }
+    if construct && ctor_returns.len() > 1 { mixin_result = intersection_of(mut c, ctor_returns) }
+    if construct && !concrete_ctors.is_empty() { id = callable_set(mut c, concrete_ctors) }
+    else if !callables.is_empty() { id = callable_set(mut c, callables) }
+    .None
+}
+
+priv fn resolve_class_callee(mut c: Checker, n: Node, callee: Node, mut id: u64, construct: bool, super_call: bool, mut result: u64) -> Option<u64> {
+    result = type_at(c, id).base
+    if construct && !super_call && (type_flag(type_at(c, id), TF_PRIVATE_CONSTRUCTOR) || type_flag(type_at(c, id), TF_PROTECTED_CONSTRUCTOR)) &&
+        !class_access(c, lookup_constructor_owner(c, result) ?? result, type_flag(type_at(c, id), TF_PROTECTED_CONSTRUCTOR)) {
+        let private_ctor = type_flag(type_at(c, id), TF_PRIVATE_CONSTRUCTOR)
+        let code: u64 = if private_ctor { 2673 } else { 2674 }
+        let access = if private_ctor { "private" } else { "protected" }
+        let owner = lookup_constructor_owner(c, result) ?? result
+        problem(mut c, n, code, "Constructor of class '${type_name(c, owner)}' is $access and only accessible within the class declaration.")
+        return .Some(if !extra_of(c, result).generics.is_empty() { ANY } else { result })
+    }
+    if !construct {
+        let name = spelling(c.text, callee)
+        let primitive: u64 = match name {
+            "String" => STRING, "Number" => NUMBER, "Boolean" => BOOLEAN,
+            "Symbol" => SYMBOL, "BigInt" => BIGINT, _ => 0,
+        }
+        if primitive != 0 { result = primitive }
+    }
+    if !type_at(c, id).parts.is_empty() {
+        let constructors = type_at(c, id).parts.clone()
+        id = callable_set(mut c, constructors)
+    }
+    else if !super_call && symbol_at(c, callee) == 0 { id = ANY }
+    else { id = add_type(mut c, Type { form: .Function, construct: true }) }
+    .None
+}
+
+priv fn check_non_callable(mut c: Checker, n: Node, callee: Node, mut id: u64, first: u64, explicit: Vec<u64>, construct: bool, was_getter: bool, result: u64) -> u64 {
+    if id != BAD && c.intrinsic.lookup("Function") == .Some(id) { id = ANY }
+    infer_call_args(mut c, n, first)
+    if result != BAD { return result }
+    if id == ANY && !explicit.is_empty() {
+        problem(mut c, n, 2347, "Untyped function calls may not accept type arguments.")
+    } else if id != BAD && id != ANY {
+        if construct { problem(mut c, callee, 2351, "This expression is not constructable.") }
+        else if was_getter && callee.kind == .PropertyAccessExpression && callee.children.len() >= 2 {
+            problem(mut c, callee.children[1], 6234, "This expression is not callable because it is a 'get' accessor. Did you mean to use it without '()'?")
+        } else { problem(mut c, callee, 2349, "This expression is not callable.") }
+    }
+    if id == ANY { ANY } else { BAD }
+}
+
+priv fn check_tuple_spread_call(mut c: Checker, n: Node, callee: Node, id: u64, tuple: u64, rest_parameter: bool, parameters: u64, output: u64) -> u64 {
+    let spread = n.children[1]
+    infer(mut c, spread.children[0], BAD)
+    let size = type_at(c, tuple).parts.len()
+    let tuple_rest = type_at(c, tuple).rest
+    if (!tuple_rest && size < min_arguments(c, type_at(c, id))) || (!rest_parameter && !tuple_rest && size > parameters) {
+        problem(mut c, callee, 2554, "Tuple length does not match the function's arity.")
+    }
+    for i in 0..size {
+        let .Some(slot) = argument_slot(c, type_at(c, id), i) else { continue }
+        let element = tuple_element(mut c, tuple, i)
+        if slot.optional && element == UNDEFINED { continue }
+        let value = if slot.optional { optional_argument(mut c, element) } else { element }
+        if !accepts_demand(mut c, slot.ty, value) {
+            assignment(mut c, slot.ty, value, spread, 2345)
+            break
+        }
+    }
+    output
+}
+
+priv fn call_parameter_want(mut c: Checker, id: u64, pos: u64, parameters: u64,
+    rest_parameter: bool, env: Map<u64, u64>) -> u64 {
+    if rest_parameter && parameters > 0 && pos + 1 >= parameters {
+        let rest = type_at(c, id).parameters[parameters - 1].ty
+        let inferred = inferred_rest(mut c, rest, env)
+        let rty = resolve_constraint(c, inferred)
+        return if type_at(c, rty).form == .Tuple { tuple_element(mut c, rty, pos + 1 - parameters) }
+            else if type_at(c, rty).form == .Array { type_at(c, rty).base }
+            else { BAD }
+    }
+    if pos < parameters { type_at(c, id).parameters[pos].ty } else { BAD }
+}
+
+priv fn call_arg_context(mut c: Checker, arg: Node, want: u64, explicit_empty: bool, env: Map<u64,u64>) -> u64 {
+    let unwrapped: view Node = arg
+    while unwrapped.kind == .ParenthesizedExpression && !unwrapped.children.is_empty() {
+        unwrapped = unwrapped.children[0]
+    }
+    if !env.is_empty() && (!explicit_empty || unwrapped.kind is .ArrowFunction | .FunctionExpression |
+        .ObjectLiteralExpression | .ArrayLiteralExpression | .StringLiteral | .NumericLiteral |
+        .NoSubstitutionTemplateLiteral | .TemplateExpression | .TrueKeyword | .FalseKeyword ||
+        is_context_sensitive_arg(unwrapped)) {
+        // An empty array infers never, which a later argument still replaces.
+        let known = env.clone()
+        if explicit_empty && unwrapped.kind == .ArrayLiteralExpression {
+            for k in env.keys_view() { if env.lookup(k) == .Some(NEVER) { known.remove(k) } }
+        }
+        substitute(mut c, want, known, 0)
+    } else { want }
+}
+
+priv fn check_spread_call(mut c: Checker, n: Node, callee: Node, id: u64, owner: u64, first: u64, explicit: Vec<u64>,
+    generic_count: u64, parameters: u64, rest_parameter: bool, promise: bool, construct: bool, constructor: bool,
+    is_class: bool, wrong_arity: bool, result: u64, output: u64, mut env: Map<u64,u64>) -> u64 {
+    let expanded: Vec<(u64, u64, bool)> = []
+    let has_open_spread = false
+    for i in first..n.children.len() {
+        let arg = n.children[i]
+        if arg.kind == .SpreadElement && !arg.children.is_empty() {
+            let spread_ty = infer(mut c, arg.children[0], BAD)
+            let st = underlying(c, spread_ty)
+            if type_at(c, st).form == .Tuple {
+                let count_t = type_at(c, st).parts.len()
+                for j in 0..count_t {
+                    let is_rest = j < extra_of(c, st).tuple_slots.len() && extra_of(c, st).tuple_slots[j].rest
+                    if is_rest {
+                        has_open_spread = true
+                        expanded.push((type_at(c, st).parts[j], i, true))
+                    } else {
+                        expanded.push((tuple_element(mut c, st, j), i, false))
+                    }
+                }
+            } else if type_at(c, st).form == .Array || st == ANY || st == BAD || type_at(c, st).form == .Parameter {
+                has_open_spread = true
+                expanded.push((st, i, true))
+            } else {
+                if !rest_parameter {
+                    problem(mut c, arg, 2556, "A spread argument must either have a tuple type or be passed to a rest parameter.")
+                }
+                has_open_spread = true
+                expanded.push((ANY, i, true))
+            }
+        } else {
+            let want = call_parameter_want(mut c, id, expanded.len(), parameters, rest_parameter, env)
+            let context = call_arg_context(mut c, arg, want, explicit.is_empty(), env)
+            let got = infer(mut c, arg, context)
+            expanded.push((got, i, false))
+        }
+    }
+    let required = min_arguments(c, type_at(c, id))
+    if !has_open_spread && expanded.len() < required {
+        problem(mut c, callee, 2554, "Expected $required arguments, but got ${expanded.len()}.")
+    }
+    if !has_open_spread && expanded.len() > parameters && !rest_parameter {
+        problem(mut c, callee, 2554, "Expected $parameters arguments, but got ${expanded.len()}.")
+    }
+    let argument_error = wrong_arity
+    let rest_param_pos = if rest_parameter && parameters > 0 { parameters - 1 } else { parameters }
+    let rest_ty_id = if rest_parameter && parameters > 0 { type_at(c, id).parameters[rest_param_pos].ty } else { BAD }
+    if !promise && explicit.is_empty() && generic_count > 0 && rest_parameter &&
+        extra_of(c, owner).generics.contains(rest_ty_id) && !env.contains(rest_ty_id) {
+        let tuple_parts: Vec<u64> = []
+        let tuple_slots: Vec<TupleSlot> = []
+        let any_rest = false
+        for idx in rest_param_pos..expanded.len() {
+            let entry = expanded[idx]
+            tuple_parts.push(entry.0)
+            tuple_slots.push(TupleSlot { label: "", optional: false, rest: entry.2 })
+            if entry.2 { any_rest = true }
+        }
+        let inferred_rest = add_type_extra(mut c, Type { form: .Tuple, parts: move tuple_parts, rest: any_rest }, TypeExtra { tuple_slots: move tuple_slots })
+        env.insert(rest_ty_id, inferred_rest)
+    }
+    for idx in 0..expanded.len() {
+        let (got, arg_idx, is_open) = expanded[idx]
+        let arg = n.children[arg_idx]
+        if is_open {
+            let elem_got = if type_at(c, underlying(c, got)).form == .Array { type_at(c, underlying(c, got)).base } else { got }
+            if !promise && explicit.is_empty() && generic_count > 0 && idx < parameters {
+                let want = type_at(c, id).parameters[idx].ty
+                if !rest_parameter || idx + 1 < parameters {
+                    infer_arguments_demand(mut c, want, elem_got, extra_of(c, owner).generics.clone(), mut env, is_class || output != want)
+                }
+            }
+            continue
+        }
+        let want = call_parameter_want(mut c, id, idx, parameters, rest_parameter, env)
+        let optional = idx < parameters && type_at(c, id).parameters[idx].optional
+        if optional { got = optional_argument(mut c, got) }
+        if !promise && explicit.is_empty() && generic_count > 0 {
+            infer_call_argument(mut c, want, got, extra_of(c, owner).generics.clone(), mut env, is_class || output != want)
+        }
+        let param = substitute(mut c, want, env, 0)
+        if !(optional && got == UNDEFINED) && !argument_error && param != BAD {
+            check_call_arg_relation(mut c, arg, param, got, mut argument_error)
+        }
+    }
+    fill_default_generics(mut c, owner, generic_count, mut env)
+    if result != BAD { return substitute(mut c, result, env, 0) }
+    if construct && !constructor {
+        if output != VOID && output != ANY { problem(mut c, n, 2350, "Only a void function can be called with the 'new' keyword.") }
+        return ANY
+    }
+    let ret = substitute(mut c, output, env, 0)
+    record_never_call(mut c, n, id, ret)
+    ret
+}
+
+priv fn missing_argument_anchor(n: Node, callee: Node, construct: bool) -> Node {
+    let anchor = if construct { n } else if callee.kind == .PropertyAccessExpression {
+        callee.children[callee.children.len() - 1]
+    } else { callee }
+    anchor.clone()
+}
+
+priv fn report_call_arity_errors(mut c: Checker, n: Node, callee: Node, id: u64, first: u64, count: u64,
+    required: u64, parameters: u64, rest_parameter: bool, construct: bool) {
+    if count < required {
+        let anchor = missing_argument_anchor(n, callee, construct)
+        if type_flag(type_at(c, id), TF_PROMISE_RESOLVER) {
+            problem(mut c, anchor, 2794, "Expected 1 arguments, but got 0. Did you forget to include 'void' in your type argument to 'Promise'?")
+        } else {
+            let unbounded_rest = rest_parameter && parameters > 0 && {
+                let rty = identity_type(c, type_at(c, id).parameters[parameters - 1].ty)
+                type_at(c, rty).form != .Tuple || type_at(c, rty).rest
+            }
+            let code: u64 = if unbounded_rest { 2555 } else { 2554 }
+            let related: Vec<RelatedInformation> = []
+            if count < parameters && lookup_param_span(c, (id, count)) is .Some(pspan) {
+                let pname = type_at(c, id).parameters[count].name
+                related.push(RelatedInformation { span: pspan, message: "An argument for '$pname' was not provided." })
+            }
+            c.errors.push(Diagnostic { code, span: Span { start: anchor.start, end: anchor.span.end },
+                message: "Expected $required arguments, but got $count.", related: move related })
+        }
+    }
+    if count > parameters && !rest_parameter {
+        let extra = Node { kind: .Identifier, start: n.children[first + parameters].start, span: n.children[n.children.len() - 1].span }
+        problem(mut c, extra, 2554, "Expected ${parameters} arguments, but got $count.")
+    }
+}
+
+priv fn infer_call_generic_arg(mut c: Checker, id: u64, owner: u64, want: u64, mut got: u64, arg: Node,
+    predicate: u64, count: u64, parameters: u64, rest_parameter: bool, construct: bool, is_class: bool, output: u64,
+    mut env: Map<u64,u64>, mut argument_type: u64) -> Option<u64> {
+    // The signature and the argument type determine inference for a
+    // unary generic call. Always check the argument expression first
+    // so reads, effects and diagnostics still occur at every site.
+    if predicate == BAD && count == 1 && parameters == 1 && !rest_parameter && !construct && !is_class &&
+        type_flag(type_at(c, id), TF_ANNOTATED_RETURN) && extra_of(c, got).generic_origin != BAD &&
+        type_at(c, got).form == .Record && arg.kind != .ObjectLiteralExpression {
+        if c.inferred_calls.lookup((id, got)) is .Some(prior) { return .Some(prior) }
+        argument_type = got
+    }
+    if extra_of(c, owner).generics.contains(want) && string_context(c, type_at(c, want).base) {
+        if type_at(c, got).form == .Union {
+            let parts = type_at(c, got).parts.clone()
+            for part in mut parts { part = regular_literal(mut c, part) }
+            got = union_of(mut c, parts)
+        } else { got = regular_literal(mut c, got) }
+    }
+    let shape = type_at(c, underlying(c, want)).form
+    let inferred_from = got
+    if shape is .Function | .Tuple && type_at(c, underlying(c, want)).rest {
+        let generics = extra_of(c, owner).generics.clone()
+        // Arguments for the rest parameter need a list without the callback's type parameters.
+        let callback = if rest_parameter && count >= parameters { base_signature(mut c, got) } else { got }
+        infer_rest_tuple(mut c, want, callback, generics, mut env)
+        // Without a rest parameter the callback's own type parameters stay, so that a call
+        // like compose(f, g) can still return a generic function.
+        if shape == .Function && type_at(c, underlying(c, got)).rest { inferred_from = base_signature(mut c, got) }
+    } else if shape == .Template {
+        let generics = extra_of(c, owner).generics.clone()
+        infer_template(mut c, want, got, generics, mut env)
+    }
+    if extra_of(c, owner).generics.contains(want) && env.lookup(want) is .Some(before) &&
+        type_at(c, before).form is .Literal | .Union && type_at(c, got).form == .Literal && operand_base(c, before) == widen(c, got) {
+        let combined = union_of(mut c, [before, got])
+        env.insert(want, combined)
+    }
+    infer_call_argument(mut c, want, inferred_from, extra_of(c, owner).generics.clone(), mut env, is_class || output != want)
+    .None
+}
+
+priv fn check_call_arg_relation(mut c: Checker, arg: Node, param: u64, got: u64, mut argument_error: bool) {
+    if c.libraries_ready { request_for_relation(mut c, param, got) }
+    materialize_for_relation(mut c, param, got)
+    if !accepts_demand(mut c, param, got) {
+        assignment(mut c, param, got, arg, 2345)
+        argument_error = true
+    }
+}
