@@ -1,0 +1,1 @@
+Avoid exponential type-checking slowdowns on projects with large, mutually recursive interfaces such as `@types/node` or tRPC routers by tracking visited types when checking whether a type depends on a forward value declaration.
