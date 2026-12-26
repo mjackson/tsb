@@ -20,10 +20,12 @@ simplicity, and developer workflow:
 3. **Sub-10ms warm checks everywhere:** Content-addressed module interface
    summaries make repeat CLI checks (`tsb --noEmit`), watch mode, git hooks, CI
    caches, and coding-agent loops check only changed bodies in milliseconds.
-4. **One ~4 MB binary instead of four tools:** Type-checking, zero-IPC
-   type-aware linting (`tsb lint` / `--lint`), formatting (`tsb fmt`), and
-   single-pass `.js` + rolled-up `.d.ts` bundling (`tsb bundle --dts`) share one
-   pure in-memory `Program` and `Type` arena.
+4. **One ~4 MB binary for type-powered CLI & agent workflows:** Type-checking,
+   zero-IPC type-aware linting (`tsb lint` / `--lint`), and single-pass `.js` +
+   rolled-up `.d.ts` bundling (`tsb bundle --dts`) share one pure in-memory
+   `Program` and `Type` arena — built first for CLI, CI, and coding-agent loops
+   (with `tsb fmt` deferred behind the type-powered tools and LSP intentionally
+   out of scope until demand warrants it).
 
 ---
 
@@ -275,18 +277,27 @@ simpler.
   and `make realworld-ci` pass with zero regressions, and circular/out-of-order
   cross-file cases resolve in a single pass.
 
-### 1.4 Two-tier parallel checking (shared exports + disposable body workers)
+### 1.4 Two-tier parallel checking (frozen shared exports + disposable body workers)
 - [ ] **Goal:** Scale checking across all CPU cores on unannotated real-world
   TypeScript **without** `FrozenChecker` hash-map overlays and **without**
   `tsgo`'s 4–8× duplicated type instantiation across isolated checkers.
 - **Scope:**
-  - Resolve cross-module exported symbol signatures and `.tsb-index` library
-    types into a **shared sharded/concurrent module-type layer** so shared
+  - **Tier 1 (shared, frozen before body checking):** Resolve cross-module
+    exported symbol signatures, shared heritage/aliases, and reachable
+    `.tsb-index` library types into a **read-only `SharedTypeArena`** so shared
     schemas (`zod`, `react`, shared models) are computed once rather than
     re-instantiated per thread.
-  - Check all source files in parallel across worker threads using lightweight
-    **thread-local `BodyCheckCtx` + local expression arenas** that reset after
+  - **Tier 2 (disposable per-worker bump overlay):** Check all source files in
+    parallel across worker threads using lightweight **thread-local
+    `BodyCheckCtx` + local `BodyArena`s** whose `TypeId`s start at
+    `shared.len()`. Lookups below `shared.len()` read lock-free from
+    `SharedTypeArena`; body-only generic instantiations, expression types, and
+    local relation caches allocate in `BodyArena` and reset immediately after
     each file, bounding peak memory by worker count rather than file count.
+  - **Guardrail (no concurrent shared-arena writes):** Do **not** add mutexes or
+    sharded locks to mutate `SharedTypeArena` from body workers — locking on
+    interning/subtype hot paths kills scaling and risks non-deterministic
+    `TypeId` ordering across worker counts.
   - Delete `FrozenChecker`, `arena_overlay*` / `values_overlay*` /
     `decls_overlay*`, and `find_parallel_files` settled-export heuristics.
 - **Starting points:** [src/program.blood](src/program.blood),
@@ -294,8 +305,8 @@ simpler.
   [src/program/interface_bodies.blood](src/program/interface_bodies.blood).
 - **Done when:** `large-2048` and unannotated multi-file benchmarks beat both
   `tsgo` and `tsrs` on wall time and peak RSS, `FrozenChecker` is deleted,
-  diagnostics remain 100% deterministic across worker counts, and `make verify`
-  passes.
+  diagnostics are verified 100% identical between single-threaded and multi-core
+  runs, and `make verify` passes.
 
 ---
 
@@ -314,17 +325,25 @@ Exploit `tsb`'s pure architecture to skip orders of magnitude of work that
     `node_modules` when `skipLibCheck` is active.
   - Automatically generate and mmap/cache content-addressed package indexes
     (keyed by package manifest + `.d.ts` tree digest) recording exported symbol
-    tables, barrel re-export edges, and declaration byte spans.
-  - Lazily parse and materialize only the exported declarations and interface
-    members transitively reached from user code, skipping untouched `.d.ts`
-    files and unreferenced declarations completely.
+    tables, `export *` / `export * as` barrel re-export edges (handling cycles),
+    and declaration byte spans.
+  - **Guardrail (never skip augmentations or side-effect directives):** Package
+    indexes **must** scan and record every `declare global { ... }`,
+    `declare module "..." { ... }` module augmentation, `/// <reference ... />`
+    directive, and side-effect-only `import "./..."` across the package's
+    `.d.ts` tree, and eagerly activate them whenever any file in that package is
+    reached (critical for `@types/*`, `vite/client`, `hono`, `vitest`,
+    `express`, and `zustand`).
+  - Lazily parse and materialize only the exported declarations, interface
+    members, and active augmentations transitively reached from user code,
+    skipping untouched `.d.ts` files and unreferenced declarations completely.
 - **Starting points:** [src/program/library_index.blood](src/program/library_index.blood),
   [src/program/interface_bodies.blood](src/program/interface_bodies.blood),
   [src/driver/loader.blood](src/driver/loader.blood).
-- **Done when:** Cold `tsb --noEmit` on `node_modules`-heavy repos (`hono`,
-  `vite`, `zod`, `tanstack-query-core`) skips >80% of unreferenced `.d.ts`
-  parsing with exact diagnostic parity against unindexed runs, and `make verify`
-  passes.
+- **Done when:** Cold `tsb --noEmit` on `node_modules`-heavy, augmentation-heavy,
+  and deep-barrel repos (`hono`, `vite`, `zustand`, `date-fns-core`, `zod`,
+  `tanstack-query-core`) skips >80% of unreferenced `.d.ts` parsing with **zero**
+  diagnostic differences against unindexed runs, and `make verify` passes.
 
 ### 2.2 Zero-config sub-10ms warm checks for `tsb --noEmit`
 - [ ] **Goal:** Deliver persistent-`Session` incremental speed (<10 ms) on
@@ -333,8 +352,22 @@ Exploit `tsb`'s pure architecture to skip orders of magnitude of work that
 - **Scope:**
   - Persist compact, content-addressed module interface summaries (`api_hash`,
     resolved dependency digests, and pre-indexed `.d.ts` stubs) in an automatic
-    project cache (with `--noCache` / `TSB_NO_CACHE=1` opt-out and strict
-    compiler-version + config-fingerprint invalidation).
+    out-of-tree cache (with `--noCache` / `TSB_NO_CACHE=1` opt-out).
+  - **Guardrail (never pollute project trees):** Store automatic caches outside
+    the repository in the platform user cache directory (e.g.
+    `$XDG_CACHE_HOME/tsb` / `~/Library/Caches/tsb`, overridable via
+    `TSB_CACHE_DIR`), keyed by canonical project + config path — never write
+    untracked cache files into the user's working tree by default.
+  - **Guardrail (fail closed on any invalidation ambiguity):** Key cache entries
+    on compiler version + cache schema, the **full resolved `tsconfig.json`
+    `extends` chain** (including preset configs inside `node_modules`), CLI flag
+    fingerprint, and canonical realpath + `mtime`/size/content hash (resolving
+    symlinks and pnpm store links safely). Any mismatch must fall back cleanly
+    to a full cold check.
+  - **Guardrail (concurrent-run safe):** Write cache files via temp file +
+    atomic rename and perform lock-free reads so simultaneous invocations
+    (coding agent + pre-commit hook + watch mode) never corrupt or block each
+    other.
   - On `tsb --noEmit`, short-circuit unchanged clean builds in single-digit
     milliseconds and use selective single-file checking whenever edits are
     confined to function/method bodies, falling back transparently to full
@@ -344,7 +377,9 @@ Exploit `tsb`'s pure architecture to skip orders of magnitude of work that
   [src/project/incremental.blood](src/project/incremental.blood).
 - **Done when:** Unchanged repeat `tsb --noEmit` and body-only CLI edits on
   `app-512` and `large-2048` finish in <10 ms with verified diagnostic
-  equivalence to cold `--noCache` checks.
+  equivalence to cold `--noCache` checks, and integration tests cover
+  `tsconfig` `extends` edits, symlink/package updates, and concurrent
+  invocations.
 
 ### 2.3 Automated upstream TypeScript diff radar (`tools/upstream-diff.mjs`)
 - [ ] **Goal:** Make keeping up with future TypeScript `7.x+` releases fast,
@@ -373,17 +408,24 @@ ledgers.
 
 ### 3.1 Real-world zero-discrepancy gate (`make realworld`: 17/17 repos)
 - [ ] **Goal:** Reach **0 diagnostic discrepancies** against `tsgo` 7.1.2 across
-  all 17 pinned open-source packages in
+  all pinned open-source packages in
   [tests/realworld-repos.json](tests/realworld-repos.json) (tracked in
-  [tests/realworld-pending.json](tests/realworld-pending.json)).
-- **Priority order:**
-  1. Close remaining Tier 1 & near-zero packages (`marked`, `vitest-utils`,
-     `hono`, `date-fns-core`, `zustand`, `vite`).
-  2. Close generic-builder, router, and ORM packages (`kysely`,
-     `react-hook-form`, `trpc-server`, `tanstack-query-core`, `valibot`, `zod`).
-  3. Burn down `type-fest` type-operator edge cases.
-- **Done when:** All 17/17 repositories match `tsgo` 7.1.2 diagnostics, pass
-  injected `TS2322` fault detection, and pass `tsgo` `.d.ts` consumer checks.
+  [tests/realworld-pending.json](tests/realworld-pending.json)) while tracking
+  head-to-head wall time and peak RSS against `tsgo`.
+- **Priority order & shipping gate:**
+  1. **Tier 1 & near-zero packages:** `marked`, `vitest-utils`, `hono`,
+     `date-fns-core`, `zustand`, `vite`.
+  2. **Generic-builder, router & ORM packages:** `kysely`, `react-hook-form`,
+     `trpc-server`, `tanstack-query-core`, `valibot`, `zod`.
+     *(Reaching parity across Priorities 1–2 — all 16 real application/library
+     repos — is the trust gate that unblocks Phase 4.)*
+  3. **Type-level stress suite (`type-fest`):** Burn down remaining pure
+     type-operator edge cases continuously, **without** letting `type-fest`
+     block Phase 4 (`tsb lint` / `tsb bundle --dts`).
+- **Done when:** Priorities 1–2 (16/17 real-world libraries) match `tsgo` 7.1.2
+  diagnostics, pass injected `TS2322` fault detection, pass `tsgo` `.d.ts`
+  consumer checks, and report tracked wall-time + RSS numbers vs. `tsgo` (with
+  `type-fest` tracked to zero as Priority 3).
 
 ### 3.2 Upstream corpus syntax & semantic parity (`make corpus`, `make corpus-semantics`)
 - [ ] **Goal:** Drive `make corpus` (278 pending in
@@ -418,11 +460,13 @@ ledgers.
 
 ---
 
-## Phase 4: Unified Single-Binary Toolchain *(One Pass Instead of Four Tools)*
+## Phase 4: Unified Single-Binary Toolchain *(Type-Powered Tools First)*
 
 `tsgo` is scoped strictly to `tsc`, forcing TypeScript teams to run separate
-processes for checking, type-aware linting, formatting, JS bundling, and `.d.ts`
-rollups. `tsb` unifies all four in one ~4 MB executable and pure Blood library.
+processes for checking, type-aware linting, JS bundling, and `.d.ts` rollups.
+`tsb` prioritizes the workflows that directly leverage its in-memory type
+checker (`4.1` and `4.2`) and pure Blood embedding (`4.3`) before tackling
+non-type-aware syntax tooling (`4.4`).
 
 ### 4.1 Zero-IPC type-aware linter (`tsb lint` & `tsb --lint`)
 - [ ] **Goal:** Deliver instant **type-aware linting** directly over `tsb`'s
@@ -445,21 +489,7 @@ rollups. `tsb` unifies all four in one ~4 MB executable and pure Blood library.
 - **Done when:** Every rule has positive, negative, suppression, and autofix
   tests, runs both in-memory and via CLI, and passes `make test && make bandage`.
 
-### 4.2 Deterministic code formatter (`tsb fmt` & Blood API)
-- [ ] **Goal:** Provide a fast, idempotent, Prettier-style formatter for
-  JS/TS/JSX/TSX in the same binary and pure Blood API.
-- **User-facing API & CLI:**
-  - Pure Blood API: `FormatOptions` (`print_width`, `tab_width`, `use_tabs`,
-    `semi`, `single_quote`, `trailing_comma`) and `format_source(source, options)`
-    built on a Wadler-Lindig Doc IR in `src/format/`.
-  - CLI: `tsb fmt [--check] [--write] [paths...]`.
-- **Starting points:** [src/syntax/ast.blood](src/syntax/ast.blood),
-  [src/syntax/scanner.blood](src/syntax/scanner.blood) (`Parsed.comments`).
-- **Done when:** Formatting is strictly idempotent (`format(format(x)) == format(x)`),
-  preserves comments and AST semantics (`parse` equivalence), and passes
-  property tests plus `make test && make bandage`.
-
-### 4.3 Single-pass type-checked bundler & `.d.ts` rollup (`tsb bundle`)
+### 4.2 Single-pass type-checked bundler & `.d.ts` rollup (`tsb bundle`)
 - [ ] **Goal:** Replace multi-tool `tsc` + `esbuild`/`rolldown` +
   `rollup-plugin-dts` build pipelines with a single-pass bundler that checks
   types, tree-shakes JS, and emits rolled-up `.d.ts` declarations from one
@@ -487,8 +517,8 @@ rollups. `tsb` unifies all four in one ~4 MB executable and pure Blood library.
   esbuild bundler scenarios, Node runtime equivalence across `realworld` repos,
   and head-to-head wall-time/size benchmarks vs. `esbuild` and `rolldown`.
 
-### 4.4 Capability-free `tsb_core` Blood library package split
-- [ ] **Goal:** Separate the pure, capability-free compiler/linter/formatter/bundler
+### 4.3 Capability-free `tsb_core` Blood library package split
+- [ ] **Goal:** Separate the pure, capability-free compiler/linter/bundler
   library (`caps: []`) from the CLI/OS driver (`src/main.blood`, `src/driver*`,
   `src/project/*`) so downstream Blood applications can embed `tsb_core` without
   declaring host filesystem/process capabilities.
@@ -496,6 +526,33 @@ rollups. `tsb` unifies all four in one ~4 MB executable and pure Blood library.
   [docs/09_api_stability.md](docs/09_api_stability.md).
 - **Done when:** A downstream Blood package with `caps: []` compiles and runs
   against `tsb_core`, and `make build`, `make verify`, and `make package` pass.
+
+### 4.4 Deterministic code formatter (`tsb fmt` & Blood API) *(Lower priority — after 4.1–4.3)*
+- [ ] **Goal:** Provide a fast, idempotent, Prettier-style formatter for
+  JS/TS/JSX/TSX in the same binary and pure Blood API once the type-powered
+  tools (`4.1`–`4.3`) have shipped.
+- **Priority guardrail:** Formatting does not leverage `tsb`'s type checker and
+  carries high aesthetic edge-case churn; do **not** start `4.4` ahead of `4.1`
+  (`tsb lint`) or `4.2` (`tsb bundle --dts`).
+- **User-facing API & CLI:**
+  - Pure Blood API: `FormatOptions` (`print_width`, `tab_width`, `use_tabs`,
+    `semi`, `single_quote`, `trailing_comma`) and `format_source(source, options)`
+    built on a Wadler-Lindig Doc IR in `src/format/`.
+  - CLI: `tsb fmt [--check] [--write] [paths...]`.
+- **Starting points:** [src/syntax/ast.blood](src/syntax/ast.blood),
+  [src/syntax/scanner.blood](src/syntax/scanner.blood) (`Parsed.comments`).
+- **Done when:** Formatting is strictly idempotent (`format(format(x)) == format(x)`),
+  preserves comments and AST semantics (`parse` equivalence), and passes
+  property tests plus `make test && make bandage`.
+
+---
+
+## Explicit Non-Goals (For Now)
+
+- **LSP server (`tsb --lsp`):** Intentionally deferred. `tsb` targets CLI, CI,
+  build pipelines, and coding-agent verification loops first; `Session`,
+  `NodeId(u32)`, and demand-driven checking keep adding an LSP straightforward
+  later if real demand emerges. Do not start LSP work unprompted.
 
 ---
 
