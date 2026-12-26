@@ -1,0 +1,1137 @@
+namespace tsb
+
+priv struct AsyncSuperCtx {
+    active: bool = false
+    props: Vec<str> = []
+    props_set: Set<str> = Set.new()
+    has_elem: bool = false
+    has_assign: bool = false
+    super_name: str = ""
+    super_index_name: str = ""
+}
+
+priv fn clone_super_ctx(ctx: AsyncSuperCtx) -> AsyncSuperCtx {
+    AsyncSuperCtx {
+        active: ctx.active,
+        props: ctx.props.clone(),
+        props_set: ctx.props_set.clone(),
+        has_elem: ctx.has_elem,
+        has_assign: ctx.has_assign,
+        super_name: ctx.super_name.clone(),
+        super_index_name: ctx.super_index_name.clone(),
+    }
+}
+
+priv struct AsyncState {
+    non_top_level: bool = false
+    has_lexical_this: bool = false
+    in_async_body: bool = false
+    in_super_sub: bool = false
+    lexical_args: str = ""
+    lexical_args_used: bool = false
+    capture_args_owner: bool = false
+    param_names: Set<str> = Set.new()
+    hoisted_vars: Vec<str> = []
+    hoisted_vars_set: Set<str> = Set.new()
+    exp_temp_idx: u64 = 0
+    super_ctx: AsyncSuperCtx = AsyncSuperCtx {}
+    pm: PrivateMap = PrivateMap {}
+}
+
+priv fn node_contains_async(n: Node) -> bool {
+    if n.kind == .AsyncKeyword { return true }
+    for child in n.children {
+        if node_contains_async(child) { return true }
+    }
+    false
+}
+
+priv fn is_downlevel_async_fn(n: Node) -> bool {
+    n.kind is .FunctionDeclaration | .FunctionExpression | .MethodDeclaration | .ArrowFunction &&
+        has_child(n, .AsyncKeyword) && !has_child(n, .AsteriskToken)
+}
+
+priv fn async_fn_body(n: Node) -> Option<view Node> from { n } {
+    if n.children.is_empty() { return .None }
+    let last: view Node = n.children[n.children.len() - 1]
+    if n.kind == .ArrowFunction {
+        if last.kind == .EqualsGreaterThanToken { return .None }
+        return .Some(last)
+    }
+    if last.kind == .Block { .Some(last) } else { .None }
+}
+
+priv fn async_params(source: str, n: Node) -> Vec<view Node> from { n } {
+    let out: Vec<view Node> = []
+    for i in 0..n.children.len() {
+        let ch: view Node = n.children[i]
+        if ch.kind == .Parameter && !this_parameter(source, ch) { out.push(ch) }
+    }
+    move out
+}
+
+priv fn is_simple_async_params(params: Vec<view Node>) -> bool {
+    for p in params {
+        if p.operator == .Equals { return false }
+        let idx = name_index(p)
+        if idx >= p.children.len() || p.children[idx].kind != .Identifier { return false }
+    }
+    true
+}
+
+priv fn next_async_numbered(mut plan: Transform, source: str, base: str) -> str {
+    let count = plan.async_name_counts.lookup(base) ?? 0
+    loop {
+        count += 1
+        let name = "${base}_${count}"
+        if !names_word(source, name) && !plan.generated_names.contains(name) {
+            plan.async_name_counts.insert(base.clone(), count)
+            plan.generated_names.insert(name.clone())
+            return move name
+        }
+    }
+}
+
+priv fn next_async_opt_unique(mut plan: Transform, source: str, base: str) -> str {
+    if !names_word(source, base) && !plan.generated_names.contains(base) {
+        return base.clone()
+    }
+    let idx: u64 = 1
+    loop {
+        let name = "${base}_${idx}"
+        if !names_word(source, name) && !plan.generated_names.contains(name) {
+            return move name
+        }
+        idx += 1
+    }
+}
+
+priv fn erase_async_modifier(mut plan: Transform, source: str, n: Node) {
+    for ch in n.children {
+        if ch.kind != .AsyncKeyword { continue }
+        let end = ch.span.end
+        while end < n.span.end && (source.byte(end) == ' ' || source.byte(end) == '\t') { end += 1 }
+        erase(mut plan, ch.start, end)
+        break
+    }
+}
+
+priv fn record_async_binding_names(source: str, target: Node, mut out: Vec<str>, mut seen: Set<str>) {
+    match target.kind {
+        .Identifier => {
+            let name = spelling(source, target)
+            if !seen.contains(name) {
+                seen.insert(name.clone())
+                out.push(move name)
+            }
+        },
+        .ObjectBindingPattern | .ArrayBindingPattern => {
+            for item in target.children {
+                if item.kind != .BindingElement || item.children.is_empty() { continue }
+                let idx = name_index(item)
+                if idx < item.children.len() { record_async_binding_names(source, item.children[idx], mut out, mut seen) }
+            }
+        },
+        _ => {},
+    }
+}
+
+priv fn record_async_param_names(source: str, params: Vec<view Node>) -> Set<str> {
+    let names: Set<str> = Set.new()
+    let dummy: Vec<str> = []
+    for p in params {
+        let idx = name_index(p)
+        if idx < p.children.len() { record_async_binding_names(source, p.children[idx], mut dummy, mut names) }
+    }
+    move names
+}
+
+priv fn binding_collides(source: str, target: Node, param_names: Set<str>) -> bool {
+    match target.kind {
+        .Identifier => param_names.contains(spelling(source, target)),
+        .ObjectBindingPattern | .ArrayBindingPattern => {
+            for item in target.children {
+                if item.kind != .BindingElement || item.children.is_empty() { continue }
+                let idx = name_index(item)
+                if idx < item.children.len() && binding_collides(source, item.children[idx], param_names) { return true }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn var_list_collides(source: str, list: Node, param_names: Set<str>) -> bool {
+    if list.kind != .VariableDeclarationList || list.operator != .Var || param_names.is_empty() { return false }
+    for decl in list.children {
+        if decl.kind == .VariableDeclaration && !decl.children.is_empty() &&
+            binding_collides(source, decl.children[0], param_names) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_assign_op(k: Syntax) -> bool {
+    k is .EqualsToken | .PlusEqualsToken | .MinusEqualsToken | .AsteriskEqualsToken |
+        .SlashEqualsToken | .PercentEqualsToken | .AsteriskAsteriskEqualsToken |
+        .LessThanLessThanEqualsToken | .GreaterThanGreaterThanEqualsToken |
+        .GreaterThanGreaterThanGreaterThanEqualsToken | .AmpersandEqualsToken |
+        .BarEqualsToken | .CaretEqualsToken | .AmpersandAmpersandEqualsToken |
+        .BarBarEqualsToken | .QuestionQuestionEqualsToken
+}
+
+priv fn target_has_super_prop(n: Node) -> bool {
+    match n.kind {
+        .PropertyAccessExpression | .ElementAccessExpression =>
+            !n.children.is_empty() && n.children[0].kind == .SuperKeyword,
+        .ParenthesizedExpression if !n.children.is_empty() => target_has_super_prop(n.children[0]),
+        .ArrayLiteralExpression => {
+            for el in n.children { if target_has_super_prop(el) { return true } }
+            false
+        },
+        .ObjectLiteralExpression => {
+            for prop in n.children {
+                match prop.kind {
+                    .PropertyAssignment if prop.children.len() >= 2 => {
+                        if target_has_super_prop(prop.children[prop.children.len() - 1]) { return true }
+                    },
+                    .ShorthandPropertyAssignment | .SpreadAssignment if !prop.children.is_empty() => {
+                        if target_has_super_prop(prop.children[0]) { return true }
+                    },
+                    _ => {},
+                }
+            }
+            false
+        },
+        .SpreadElement if !n.children.is_empty() => target_has_super_prop(n.children[0]),
+        _ => false,
+    }
+}
+
+priv fn scan_super_accesses(source: str, n: Node, in_async: bool, mut ctx: AsyncSuperCtx) {
+    match n.kind {
+        .FunctionDeclaration | .FunctionExpression | .MethodDeclaration |
+        .GetAccessor | .SetAccessor | .Constructor | .ClassDeclaration | .ClassExpression => return,
+        .ArrowFunction => {
+            let next_async = in_async || is_downlevel_async_fn(n)
+            for ch in n.children { scan_super_accesses(source, ch, next_async, mut ctx) }
+            return
+        },
+        _ => {},
+    }
+    if in_async {
+        match n.kind {
+            .PropertyAccessExpression if n.children.len() >= 2 && n.children[0].kind == .SuperKeyword => {
+                let prop = spelling(source, n.children[n.children.len() - 1])
+                if !ctx.props_set.contains(prop) {
+                    ctx.props_set.insert(prop.clone())
+                    ctx.props.push(move prop)
+                }
+            },
+            .ElementAccessExpression if n.children.len() >= 2 && n.children[0].kind == .SuperKeyword => {
+                ctx.has_elem = true
+            },
+            .BinaryExpression if n.children.len() == 3 && is_assign_op(n.children[1].kind) => {
+                if target_has_super_prop(n.children[0]) { ctx.has_assign = true }
+            },
+            .PrefixUnaryExpression | .PostfixUnaryExpression if !n.children.is_empty() => {
+                if n.operator is .Increment | .Decrement && target_has_super_prop(n.children[0]) {
+                    ctx.has_assign = true
+                }
+            },
+            _ => {},
+        }
+    }
+    for ch in n.children { scan_super_accesses(source, ch, in_async, mut ctx) }
+}
+
+priv fn build_super_prologue(ctx: AsyncSuperCtx) -> str {
+    let out = ""
+    if ctx.has_elem {
+        if ctx.has_assign {
+            out.push("const ${ctx.super_index_name} = (function (geti, seti) { const cache = Object.create(null); return name => cache[name] || (cache[name] = { get value() { return geti(name); }, set value(v) { seti(name, v); } }); })(name => super[name], (name, value) => super[name] = value); ")
+        } else {
+            out.push("const ${ctx.super_index_name} = name => super[name]; ")
+        }
+    }
+    if !ctx.props.is_empty() {
+        let entries: Vec<str> = []
+        for prop in ctx.props {
+            if ctx.has_assign {
+                entries.push("$prop: { get: () => super.$prop, set: v => super.$prop = v }")
+            } else {
+                entries.push("$prop: { get: () => super.$prop }")
+            }
+        }
+        let body = std.text.join(entries, ", ")
+        out.push("const ${ctx.super_name} = Object.create(null, { $body }); ")
+    }
+    move out
+}
+
+priv fn expr_has_super_elem(n: Node) -> bool {
+    match n.kind {
+        .ElementAccessExpression if !n.children.is_empty() && n.children[0].kind == .SuperKeyword => true,
+        .PropertyAccessExpression | .ElementAccessExpression | .NonNullExpression |
+        .AsExpression | .SatisfiesExpression if !n.children.is_empty() => expr_has_super_elem(n.children[0]),
+        .TypeAssertionExpression if n.children.len() >= 2 => expr_has_super_elem(n.children[1]),
+        _ => false,
+    }
+}
+
+priv fn is_erased_type_wrapper(parent: Node, child_start: u64) -> bool {
+    match parent.kind {
+        .AsExpression | .SatisfiesExpression | .NonNullExpression =>
+            !parent.children.is_empty() && parent.children[0].start == child_start,
+        .TypeAssertionExpression =>
+            parent.children.len() >= 2 && parent.children[1].start == child_start,
+        _ => false,
+    }
+}
+
+priv fn needs_yield_parens(ancestors: Vec<view Node>, await_node: Node, downlevel_exp: bool) -> bool {
+    let cur_start = await_node.start
+    let idx = ancestors.len()
+    while idx > 0 {
+        idx -= 1
+        let p = ancestors[idx]
+        if is_erased_type_wrapper(p, cur_start) {
+            cur_start = p.start
+            continue
+        }
+        return match p.kind {
+            .ParenthesizedExpression | .AwaitExpression | .YieldExpression => false,
+            .PrefixUnaryExpression | .PostfixUnaryExpression | .TypeOfExpression |
+            .VoidExpression | .DeleteExpression | .ExpressionWithTypeArguments => true,
+            .PropertyAccessExpression | .ElementAccessExpression | .CallExpression |
+            .NewExpression | .TaggedTemplateExpression | .ConditionalExpression =>
+                !p.children.is_empty() && p.children[0].start == cur_start,
+            .BinaryExpression if p.children.len() == 3 => {
+                let op = p.children[1].kind
+                if op == .CommaToken { false }
+                else if is_assign_op(op) {
+                    if op == .AsteriskAsteriskEqualsToken && downlevel_exp { false }
+                    else { p.children[2].start != cur_start }
+                } else if op == .AsteriskAsteriskToken && downlevel_exp {
+                    false
+                } else {
+                    true
+                }
+            },
+            _ => false,
+        }
+    }
+    false
+}
+
+priv fn is_arguments_value_ref(ancestors: Vec<view Node>, ident: Node) -> bool {
+    if ancestors.is_empty() { return true }
+    let p = ancestors[ancestors.len() - 1]
+    if annotation_node(p.kind) { return false }
+    match p.kind {
+        .PropertyAccessExpression => !p.children.is_empty() && p.children[0].start == ident.start,
+        .PropertyAssignment => p.children.is_empty() || p.children[0].start != ident.start,
+        .MethodDeclaration | .GetAccessor | .SetAccessor | .PropertyDeclaration |
+        .ClassDeclaration | .ClassExpression | .FunctionDeclaration | .FunctionExpression |
+        .LabeledStatement | .BreakStatement | .ContinueStatement |
+        .ImportSpecifier | .ExportSpecifier | .NamespaceImport | .ImportClause => false,
+        .Parameter | .VariableDeclaration => {
+            let idx = name_index(p)
+            idx >= p.children.len() || p.children[idx].start != ident.start
+        },
+        .BindingElement => {
+            p.operator == .Equals && !p.children.is_empty() && p.children[p.children.len() - 1].start == ident.start
+        },
+        _ => true,
+    }
+}
+
+priv fn find_open_paren(source: str, from: u64, limit: u64) -> Option<u64> {
+    let s = Scanner { pos: from }
+    while s.pos < limit {
+        let tok = scan(mut s, source)
+        if tok.value == "(" { return .Some(tok.span.start) }
+        if tok.kind == .EndOfFile { break }
+    }
+    .None
+}
+
+priv fn find_close_paren(source: str, from: u64, limit: u64) -> Option<u64> {
+    let s = Scanner { pos: from }
+    while s.pos < limit {
+        let tok = scan(mut s, source)
+        if tok.value == ")" { return .Some(tok.span.start) }
+        if tok.kind == .EndOfFile { break }
+    }
+    .None
+}
+
+priv fn remove_edits_in_range(mut edits: Vec<Edit>, start: u64, end: u64) {
+    let kept: Vec<Edit> = []
+    for edit in move std.mem.take(mut edits) {
+        if edit.start >= start && edit.end <= end { continue }
+        kept.push(move edit)
+    }
+    edits = move kept
+}
+
+priv fn pop_ancestor(mut ancestors: Vec<view Node>) {
+    let _ = ancestors.pop() ?? { return }
+}
+
+priv fn finalize_super_ctx(mut plan: Transform, source: str, move local_super: AsyncSuperCtx, mut state: AsyncState) -> bool {
+    if local_super.props.is_empty() && !local_super.has_elem { return false }
+    if !local_super.props.is_empty() {
+        local_super.super_name = next_async_opt_unique(mut plan, source, "_super")
+    }
+    if local_super.has_elem {
+        local_super.super_index_name = next_async_opt_unique(mut plan, source, "_superIndex")
+    }
+    state.super_ctx = move local_super
+    true
+}
+
+priv fn visit_async_children(
+    mut plan: Transform,
+    source: str,
+    n: Node,
+    jsx: JsxEmit,
+    existing: Vec<Edit>,
+    mut ancestors: Vec<view Node>,
+    mut state: AsyncState,
+) fails { Unsupported } {
+    let n_view: view Node = n
+    ancestors.push(n_view)
+    for i in 0..n.children.len() {
+        visit_async_node(mut plan, source, n.children[i], jsx, existing, mut ancestors, mut state)?
+    }
+    pop_ancestor(mut ancestors)
+}
+
+priv fn has_line_terminator(source: str, start: u64, end: u64) -> bool {
+    let k = start
+    while k < end {
+        let b = source.byte(k)
+        if b == 10 || b == 13 { return true }
+        if b == 0xE2 && k + 2 < end && source.byte(k + 1) == 0x80 &&
+            (source.byte(k + 2) == 0xA8 || source.byte(k + 2) == 0xA9) {
+            return true
+        }
+        k += 1
+    }
+    false
+}
+
+priv fn emit_await_as_yield(mut plan: Transform, source: str, n: Node, ancestors: Vec<view Node>) {
+    let parens = needs_yield_parens(ancestors, n, plan.downlevel_exponentiation)
+    let kw_end = n.start + 5
+    let repl_end = kw_end
+    let has_nl = false
+    if !n.children.is_empty() {
+        let op_start = n.children[0].start
+        if op_start > kw_end && has_line_terminator(source, kw_end, op_start) {
+            has_nl = true
+            repl_end = op_start
+            remove_edits_in_range(mut plan.edits, n.start, op_start)
+        }
+    }
+    let yield_str = if has_nl { "yield " } else { "yield" }
+    if parens {
+        insert_at(mut plan, n.start, "(", OPEN_POW)
+        plan.edits.push(Edit { start: n.start, end: repl_end, replacement: move yield_str })
+        insert_at(mut plan, n.span.end, ")", CLOSE_POW)
+    } else {
+        plan.edits.push(Edit { start: n.start, end: repl_end, replacement: move yield_str })
+    }
+}
+
+priv fn is_embedded_stmt(ancestors: Vec<view Node>) -> bool {
+    if ancestors.is_empty() { return false }
+    ancestors[ancestors.len() - 1].kind is .IfStatement | .WhileStatement | .DoStatement |
+        .ForStatement | .ForInStatement | .ForOfStatement | .WithStatement | .LabeledStatement
+}
+
+priv fn emit_colliding_var_list(
+    mut plan: Transform,
+    source: str,
+    list: Node,
+    stmt_start: u64,
+    stmt_end: u64,
+    is_var_stmt: bool,
+    embedded: bool,
+    has_receiver: bool,
+    mut state: AsyncState,
+) -> Vec<u64> {
+    for decl in list.children {
+        if decl.kind == .VariableDeclaration && !decl.children.is_empty() {
+            record_async_binding_names(source, decl.children[0], mut state.hoisted_vars, mut state.hoisted_vars_set)
+        }
+    }
+    let init_decls: Vec<u64> = []
+    for i in 0..list.children.len() {
+        let d = list.children[i]
+        if d.kind == .VariableDeclaration && d.operator == .Equals { init_decls.push(i) }
+    }
+    if init_decls.is_empty() {
+        if has_receiver && !list.children.is_empty() {
+            remove_edits_in_range(mut plan.edits, list.start, list.children[0].start)
+            erase(mut plan, list.start, list.children[0].start)
+            return [0]
+        }
+        if is_var_stmt {
+            remove_edits_in_range(mut plan.edits, stmt_start, stmt_end)
+            if embedded {
+                plan.edits.push(Edit { start: stmt_start, end: stmt_end, replacement: ";" })
+            } else {
+                erase(mut plan, stmt_start, stmt_end)
+            }
+        } else {
+            remove_edits_in_range(mut plan.edits, list.start, list.span.end)
+            erase(mut plan, list.start, list.span.end)
+        }
+        return []
+    }
+    let first_idx = init_decls[0]
+    let first_decl = list.children[first_idx]
+    let need_obj_parens = is_var_stmt && !first_decl.children.is_empty() &&
+        first_decl.children[0].kind == .ObjectBindingPattern
+    remove_edits_in_range(mut plan.edits, list.start, first_decl.start)
+    if need_obj_parens {
+        plan.edits.push(Edit { start: list.start, end: first_decl.start, replacement: "(" })
+    } else {
+        erase(mut plan, list.start, first_decl.start)
+    }
+    let prev_end = first_decl.span.end
+    for k in 1..init_decls.len() {
+        let d = list.children[init_decls[k]]
+        if init_decls[k] > init_decls[k - 1] + 1 {
+            remove_edits_in_range(mut plan.edits, prev_end, d.start)
+            plan.edits.push(Edit { start: prev_end, end: d.start, replacement: ", " })
+        }
+        prev_end = d.span.end
+    }
+    if need_obj_parens {
+        if prev_end < list.span.end {
+            remove_edits_in_range(mut plan.edits, prev_end, list.span.end)
+            plan.edits.push(Edit { start: prev_end, end: list.span.end, replacement: ")" })
+        } else {
+            insert_at(mut plan, prev_end, ")", CLOSE_POW)
+        }
+    } else if prev_end < list.span.end {
+        remove_edits_in_range(mut plan.edits, prev_end, list.span.end)
+        erase(mut plan, prev_end, list.span.end)
+    }
+    move init_decls
+}
+
+priv fn next_async_exp_temp(mut plan: Transform, source: str, mut state: AsyncState) -> str {
+    let scope = ExpScope { count: state.exp_temp_idx }
+    let t = next_exp_temp(source, plan.generated_names, mut scope)
+    state.exp_temp_idx = scope.count
+    plan.generated_names.insert(t.clone())
+    if !state.hoisted_vars_set.contains(t) {
+        state.hoisted_vars_set.insert(t.clone())
+        state.hoisted_vars.push(t.clone())
+    }
+    move t
+}
+
+priv fn visit_super_exp_assign(
+    mut plan: Transform,
+    source: str,
+    n: Node,
+    jsx: JsxEmit,
+    existing: Vec<Edit>,
+    mut ancestors: Vec<view Node>,
+    mut state: AsyncState,
+) -> bool fails { Unsupported } {
+    let lhs = unwrap_exp_lhs(n.children[0])
+    if !(lhs.kind is .PropertyAccessExpression | .ElementAccessExpression) ||
+        lhs.children.len() < 2 || lhs.children[0].kind != .SuperKeyword {
+        return false
+    }
+    let right_start = n.children[2].start
+    let right_end = n.children[2].span.end
+    let lead_space = if n.start > 0 && is_word_byte(source.byte(n.start - 1)) { " " } else { "" }
+    let t = next_async_exp_temp(mut plan, source, mut state)
+    plan.handled_exp_assigns.insert(n.start)
+
+    if lhs.kind == .PropertyAccessExpression {
+        let prop = spelling(source, lhs.children[lhs.children.len() - 1])
+        let n_view: view Node = n
+        ancestors.push(n_view)
+        visit_async_node(mut plan, source, n.children[2], jsx, existing, mut ancestors, mut state)?
+        pop_ancestor(mut ancestors)
+        unwrap_paren_assertion(mut plan, n.children[2])
+        remove_edits_in_range(mut plan.edits, n.start, right_start)
+        plan.edits.push(Edit {
+            start: n.start,
+            end: right_start,
+            replacement: "${lead_space}($t = ${state.super_ctx.super_name}).$prop = Math.pow($t.$prop, ",
+        })
+        insert_at(mut plan, right_end, ")", CLOSE_POW)
+    } else {
+        let arg_idx = lhs.children.len() - 1
+        let arg_start = lhs.children[arg_idx].start
+        let arg_end = lhs.children[arg_idx].span.end
+        let n_view: view Node = n
+        ancestors.push(n_view)
+        visit_async_node(mut plan, source, n.children[2], jsx, existing, mut ancestors, mut state)?
+        pop_ancestor(mut ancestors)
+        let idx_anc: Vec<view Node> = []
+        visit_async_node(mut plan, source, lhs.children[arg_idx], jsx, existing, mut idx_anc, mut state)?
+        unwrap_paren_assertion(mut plan, n.children[2])
+        remove_edits_in_range(mut plan.edits, n.start, arg_start)
+        remove_edits_in_range(mut plan.edits, arg_end, right_start)
+        plan.edits.push(Edit {
+            start: n.start,
+            end: arg_start,
+            replacement: "${lead_space}($t = ${state.super_ctx.super_index_name}(",
+        })
+        plan.edits.push(Edit {
+            start: arg_end,
+            end: right_start,
+            replacement: ")).value = Math.pow($t.value, ",
+        })
+        insert_at(mut plan, right_end, ")", CLOSE_POW)
+    }
+    true
+}
+
+priv fn transform_async_fn(
+    mut plan: Transform,
+    source: str,
+    n: Node,
+    jsx: JsxEmit,
+    existing: Vec<Edit>,
+    mut ancestors: Vec<view Node>,
+    mut state: AsyncState,
+) fails { Unsupported } {
+    let .Some(body) = async_fn_body(n) else {
+        erase_async_modifier(mut plan, source, n)
+        return
+    }
+    plan.helpers.awaiter = true
+    let is_arrow = n.kind == .ArrowFunction
+    erase_async_modifier(mut plan, source, n)
+
+    let params = async_params(source, n)
+    let simple = is_simple_async_params(params)
+
+    // For unparenthesized single-param arrow `async i => ...`, wrap param in `(i)`.
+    if is_arrow && params.len() == 1 {
+        let async_end = n.start
+        for ch in n.children {
+            if ch.kind == .AsyncKeyword { async_end = ch.span.end; break }
+        }
+        if find_open_paren(source, async_end, params[0].start).is_none() {
+            insert_at(mut plan, params[0].start, "(", OPEN_POW)
+            insert_at(mut plan, params[0].span.end, ")", CLOSE_POW)
+        }
+    }
+
+    // Prepare super tracking for non-arrow async methods/functions.
+    let saved_super = AsyncSuperCtx {}
+    let emit_super_here = false
+    if !is_arrow {
+        saved_super = std.mem.replace(mut state.super_ctx, AsyncSuperCtx {})
+        let local_super = AsyncSuperCtx { active: true }
+        if !simple {
+            for p in params { scan_super_accesses(source, p, true, mut local_super) }
+        }
+        scan_super_accesses(source, body, true, mut local_super)
+        emit_super_here = finalize_super_ctx(mut plan, source, move local_super, mut state)
+    }
+
+    // Handle non-simple parameter lists by moving them to `function* (...)`.
+    let args_expr = "void 0"
+    let inner_params_str = ""
+    if !simple && !params.is_empty() {
+        let scan_from = n.start
+        for ch in n.children {
+            if ch.kind == .Parameter { break }
+            if ch.span.end > scan_from { scan_from = ch.span.end }
+        }
+        let open_pos = find_open_paren(source, scan_from, params[0].start) ?? params[0].start
+        let close_pos = find_close_paren(source, params[params.len() - 1].span.end, body.start) ?? params[params.len() - 1].span.end
+        let params_start = open_pos + 1
+        let params_end = close_pos
+
+        let outer_parts: Vec<str> = []
+        let arrow_args: Vec<str> = []
+        let temp_scope = ExpScope {}
+        for p in params {
+            if p.operator == .Equals || has_child(p, .DotDotDotToken) {
+                if is_arrow {
+                    let rest = next_async_numbered(mut plan, source, "args")
+                    outer_parts.push("...$rest")
+                    arrow_args.push("...$rest")
+                }
+                break
+            }
+            let idx = name_index(p)
+            let ph = if idx < p.children.len() && p.children[idx].kind == .Identifier {
+                next_async_numbered(mut plan, source, spelling(source, p.children[idx]))
+            } else {
+                next_exp_temp(source, plan.generated_names, mut temp_scope)
+            }
+            outer_parts.push(ph.clone())
+            if is_arrow { arrow_args.push(move ph) }
+        }
+        let rendered_inner: Vec<str> = []
+        let param_super = clone_super_ctx(state.super_ctx)
+        for p in params {
+            rendered_inner.push(render_erased(mut plan, source, p, jsx, state.pm, !is_arrow || state.has_lexical_this, false, clone_super_ctx(param_super), param_super.active)?)
+        }
+        inner_params_str = std.text.join(rendered_inner, ", ")
+        args_expr = if is_arrow { "[${std.text.join(arrow_args, ", ")}]" } else { "arguments" }
+
+        remove_edits_in_range(mut plan.edits, params_start, params_end)
+        plan.edits.push(Edit { start: params_start, end: params_end, replacement: std.text.join(outer_parts, ", ") })
+    }
+
+    // Save/set lexical context for body traversal.
+    let saved_non_top = state.non_top_level
+    let saved_lex_this = state.has_lexical_this
+    let saved_in_async = state.in_async_body
+    let saved_in_super_sub = state.in_super_sub
+    let saved_args = state.lexical_args.clone()
+    let saved_args_used = state.lexical_args_used
+    let saved_owner = state.capture_args_owner
+    let saved_params = std.mem.replace(mut state.param_names, record_async_param_names(source, params))
+    let saved_hoisted = std.mem.take(mut state.hoisted_vars)
+    let saved_hoisted_set = std.mem.take(mut state.hoisted_vars_set)
+    let saved_exp_idx = state.exp_temp_idx
+    state.exp_temp_idx = 0
+
+    state.non_top_level = true
+    if !is_arrow { state.has_lexical_this = true }
+    state.in_async_body = true
+    state.in_super_sub = state.super_ctx.active
+
+    let owns_args = !is_arrow || (!state.capture_args_owner && state.lexical_args.is_empty())
+    if owns_args {
+        state.lexical_args = ""
+        state.lexical_args_used = false
+        state.capture_args_owner = true
+    }
+
+    let this_arg = if state.has_lexical_this { "this" } else { "void 0" }
+
+    // Visit body (and simple params if not replaced).
+    let n_view: view Node = n
+    ancestors.push(n_view)
+    if simple {
+        for p in params { visit_async_node(mut plan, source, p, jsx, existing, mut ancestors, mut state)? }
+    }
+    visit_async_node(mut plan, source, body, jsx, existing, mut ancestors, mut state)?
+    pop_ancestor(mut ancestors)
+
+    let super_prologue = if emit_super_here { build_super_prologue(state.super_ctx) } else { "" }
+    let args_prologue = if owns_args && state.lexical_args_used {
+        "var ${state.lexical_args} = arguments; "
+    } else { "" }
+
+    // Hoist any `var` colliding with parameter names (or super **= temps) into `function* () { var ...; ... }`.
+    let concise_vars = ""
+    if !state.hoisted_vars.is_empty() {
+        if body.kind == .Block {
+            hoist_vars_into_block(mut plan, source, body, state.hoisted_vars)
+        } else {
+            concise_vars = "var ${std.text.join(state.hoisted_vars, ", ")}; "
+        }
+    }
+
+    let awaiter_open = "__awaiter($this_arg, $args_expr, void 0, function* ($inner_params_str) "
+    if !is_arrow {
+        insert_at(mut plan, body.start, "{ ${super_prologue}${args_prologue}return $awaiter_open", OPEN_STMT)
+        insert_at(mut plan, body.span.end, "); }", CLOSE_EXPR)
+    } else if body.kind == .Block {
+        if !args_prologue.is_empty() {
+            insert_at(mut plan, body.start, "{ ${args_prologue}return $awaiter_open", OPEN_STMT)
+            insert_at(mut plan, body.span.end, "); }", CLOSE_EXPR)
+        } else {
+            insert_at(mut plan, body.start, move awaiter_open, OPEN_STMT)
+            insert_at(mut plan, body.span.end, ")", CLOSE_EXPR)
+        }
+    } else {
+        if !args_prologue.is_empty() {
+            insert_at(mut plan, body.start, "{ ${args_prologue}return $awaiter_open{ ${concise_vars}return ", OPEN_STMT)
+            insert_at(mut plan, body.span.end, "; }); }", CLOSE_EXPR)
+        } else {
+            insert_at(mut plan, body.start, "$awaiter_open{ ${concise_vars}return ", OPEN_STMT)
+            insert_at(mut plan, body.span.end, "; })", CLOSE_EXPR)
+        }
+    }
+
+    // Restore state.
+    state.non_top_level = saved_non_top
+    state.has_lexical_this = saved_lex_this
+    state.in_async_body = saved_in_async
+    state.in_super_sub = saved_in_super_sub
+    state.param_names = move saved_params
+    state.hoisted_vars = move saved_hoisted
+    state.hoisted_vars_set = move saved_hoisted_set
+    state.exp_temp_idx = saved_exp_idx
+    if !is_arrow {
+        state.super_ctx = move saved_super
+        state.lexical_args = move saved_args
+        state.lexical_args_used = saved_args_used
+        state.capture_args_owner = saved_owner
+    } else if owns_args {
+        state.lexical_args = move saved_args
+        state.lexical_args_used = saved_args_used
+        state.capture_args_owner = saved_owner
+    }
+}
+
+priv fn visit_non_async_method_like(
+    mut plan: Transform,
+    source: str,
+    n: Node,
+    jsx: JsxEmit,
+    existing: Vec<Edit>,
+    mut ancestors: Vec<view Node>,
+    mut state: AsyncState,
+) fails { Unsupported } {
+    if n.kind is .GetAccessor | .SetAccessor | .Constructor && has_child(n, .AsyncKeyword) {
+        erase_async_modifier(mut plan, source, n)
+    }
+    let saved_non_top = state.non_top_level
+    let saved_lex_this = state.has_lexical_this
+    let saved_in_async = state.in_async_body
+    let saved_in_super_sub = state.in_super_sub
+    let saved_args = state.lexical_args.clone()
+    let saved_args_used = state.lexical_args_used
+    let saved_owner = state.capture_args_owner
+    let saved_super = std.mem.replace(mut state.super_ctx, AsyncSuperCtx {})
+    let saved_params = std.mem.take(mut state.param_names)
+
+    state.non_top_level = true
+    state.has_lexical_this = true
+    state.in_async_body = false
+    state.in_super_sub = false
+    state.lexical_args = ""
+    state.lexical_args_used = false
+    state.capture_args_owner = false
+
+    let emit_super_here = false
+    let body_opt = async_fn_body(n)
+    if n.kind == .Constructor && plan.ctor_supers.lookup(n.start) is .Some(pre_super) {
+        state.super_ctx = clone_super_ctx(pre_super)
+    } else if body_opt is .Some(body) && n.kind is .MethodDeclaration | .GetAccessor | .SetAccessor | .Constructor &&
+        !has_child(n, .AsteriskToken) && node_contains_async(body) {
+        let local_super = AsyncSuperCtx { active: true }
+        scan_super_accesses(source, body, false, mut local_super)
+        emit_super_here = finalize_super_ctx(mut plan, source, move local_super, mut state)
+    }
+
+    visit_async_children(mut plan, source, n, jsx, existing, mut ancestors, mut state)?
+
+    if emit_super_here && body_opt is .Some(body) && body.kind == .Block &&
+        body.start < body.span.end && source.byte(body.start) == '{' {
+        let at = directive_prologue_end(body) ?? (body.start + 1)
+        let pro = build_super_prologue(state.super_ctx)
+        insert_at(mut plan, at, " $pro", OPEN_BODY)
+    }
+
+    state.non_top_level = saved_non_top
+    state.has_lexical_this = saved_lex_this
+    state.in_async_body = saved_in_async
+    state.in_super_sub = saved_in_super_sub
+    state.lexical_args = move saved_args
+    state.lexical_args_used = saved_args_used
+    state.capture_args_owner = saved_owner
+    state.super_ctx = move saved_super
+    state.param_names = move saved_params
+}
+
+priv fn visit_super_call(
+    mut plan: Transform,
+    source: str,
+    call: Node,
+    jsx: JsxEmit,
+    existing: Vec<Edit>,
+    mut ancestors: Vec<view Node>,
+    mut state: AsyncState,
+) fails { Unsupported } {
+    let callee = call.children[0]
+    let last_type_end: u64 = 0
+    for i in 1..call.children.len() {
+        if annotation_node(call.children[i].kind) { last_type_end = call.children[i].span.end }
+        else { break }
+    }
+    let scan_from = if last_type_end > 0 {
+        let s = Scanner { pos: last_type_end }
+        let tok = scan(mut s, source)
+        if tok.value == "," { tok = scan(mut s, source) }
+        if tok.value == ">" { tok.span.end } else { last_type_end }
+    } else {
+        callee.span.end
+    }
+    let open_paren = find_open_paren(source, scan_from, call.span.end)
+    let has_args = for i in 1..call.children.len() {
+        if !annotation_node(call.children[i].kind) { break true }
+    } else { false }
+    if callee.kind == .PropertyAccessExpression && callee.children.len() >= 2 {
+        let prop = spelling(source, callee.children[callee.children.len() - 1])
+        plan.edits.push(Edit { start: callee.start, end: callee.span.end, replacement: "${state.super_ctx.super_name}.$prop.call" })
+    } else if call.children[0].kind == .ElementAccessExpression && call.children[0].children.len() >= 2 {
+        let arg_idx = call.children[0].children.len() - 1
+        let arg_start = call.children[0].children[arg_idx].start
+        let arg_end = call.children[0].children[arg_idx].span.end
+        let callee_start = call.children[0].start
+        let callee_end = call.children[0].span.end
+        let call_view: view Node = call
+        let callee_view: view Node = call.children[0]
+        ancestors.push(call_view)
+        ancestors.push(callee_view)
+        visit_async_node(mut plan, source, call.children[0].children[arg_idx], jsx, existing, mut ancestors, mut state)?
+        pop_ancestor(mut ancestors)
+        pop_ancestor(mut ancestors)
+        let suffix = if state.super_ctx.has_assign { ").value.call" } else { ").call" }
+        plan.edits.push(Edit { start: callee_start, end: arg_start, replacement: "${state.super_ctx.super_index_name}(" })
+        plan.edits.push(Edit { start: arg_end, end: callee_end, replacement: move suffix })
+    }
+    if open_paren is .Some(lp) {
+        insert_at(mut plan, lp + 1, if has_args { "this, " } else { "this" }, OPEN_BODY)
+    }
+    let call_view: view Node = call
+    ancestors.push(call_view)
+    for i in 1..call.children.len() {
+        visit_async_node(mut plan, source, call.children[i], jsx, existing, mut ancestors, mut state)?
+    }
+    pop_ancestor(mut ancestors)
+}
+
+priv fn visit_async_node(
+    mut plan: Transform,
+    source: str,
+    n: Node,
+    jsx: JsxEmit,
+    existing: Vec<Edit>,
+    mut ancestors: Vec<view Node>,
+    mut state: AsyncState,
+) fails { Unsupported } {
+    if skip_downlevel_expr(plan, n, existing) { return }
+
+    // Async function / method / arrow downleveling
+    if is_downlevel_async_fn(n) {
+        transform_async_fn(mut plan, source, n, jsx, existing, mut ancestors, mut state)?
+        return
+    }
+
+    // Non-async functions / methods / accessors / constructors
+    if n.kind is .FunctionDeclaration | .FunctionExpression | .MethodDeclaration |
+        .GetAccessor | .SetAccessor | .Constructor {
+        visit_non_async_method_like(mut plan, source, n, jsx, existing, mut ancestors, mut state)?
+        return
+    }
+
+    // Non-async arrow function: preserves lexical `this`, `arguments`, and `super`!
+    if n.kind == .ArrowFunction {
+        let saved_non_top = state.non_top_level
+        let saved_in_async = state.in_async_body
+        let saved_params = std.mem.take(mut state.param_names)
+        state.non_top_level = true
+        state.in_async_body = false
+        visit_async_children(mut plan, source, n, jsx, existing, mut ancestors, mut state)?
+        state.non_top_level = saved_non_top
+        state.in_async_body = saved_in_async
+        state.param_names = move saved_params
+        return
+    }
+
+    // Class declaration / expression: sets lexical `this`, resets `super` & `in_async_body`
+    if n.kind is .ClassDeclaration | .ClassExpression {
+        if has_child(n, .AsyncKeyword) { erase_async_modifier(mut plan, source, n) }
+        let saved_non_top = state.non_top_level
+        let saved_lex_this = state.has_lexical_this
+        let saved_in_async = state.in_async_body
+        let saved_in_super_sub = state.in_super_sub
+        let saved_super = std.mem.replace(mut state.super_ctx, AsyncSuperCtx {})
+        let saved_params = std.mem.take(mut state.param_names)
+        state.non_top_level = true
+        state.has_lexical_this = true
+        state.in_super_sub = false
+        let n_view: view Node = n
+        ancestors.push(n_view)
+        for i in 0..n.children.len() {
+            // `extends` heritage expression is evaluated in the ENCLOSING async body!
+            state.in_async_body = if n.children[i].kind == .HeritageClause { saved_in_async } else { false }
+            visit_async_node(mut plan, source, n.children[i], jsx, existing, mut ancestors, mut state)?
+        }
+        pop_ancestor(mut ancestors)
+        state.non_top_level = saved_non_top
+        state.has_lexical_this = saved_lex_this
+        state.in_async_body = saved_in_async
+        state.in_super_sub = saved_in_super_sub
+        state.super_ctx = move saved_super
+        state.param_names = move saved_params
+        return
+    }
+
+    // AwaitExpression -> YieldExpression inside downleveled async bodies
+    if n.kind == .AwaitExpression && state.in_async_body {
+        emit_await_as_yield(mut plan, source, n, ancestors)
+        visit_async_children(mut plan, source, n, jsx, existing, mut ancestors, mut state)?
+        return
+    }
+
+    // Lexical `arguments` capture inside async function/arrow bodies
+    if n.kind == .Identifier && state.capture_args_owner &&
+        spelling(source, n) == "arguments" && is_arguments_value_ref(ancestors, n) {
+        if state.lexical_args.is_empty() {
+            state.lexical_args = next_async_numbered(mut plan, source, "arguments")
+        }
+        state.lexical_args_used = true
+        let is_shorthand = !ancestors.is_empty() && ancestors[ancestors.len() - 1].kind == .ShorthandPropertyAssignment &&
+            !ancestors[ancestors.len() - 1].children.is_empty() && ancestors[ancestors.len() - 1].children[0].start == n.start
+        let repl = if is_shorthand { "arguments: ${state.lexical_args}" } else { state.lexical_args.clone() }
+        plan.edits.push(Edit { start: n.start, end: n.span.end, replacement: move repl })
+        return
+    }
+
+    // Super property/element substitution inside async bodies (and arrows within them)
+    if state.super_ctx.active && state.in_super_sub {
+        if plan.downlevel_exponentiation && is_exp_assign(n) {
+            if visit_super_exp_assign(mut plan, source, n, jsx, existing, mut ancestors, mut state)? {
+                return
+            }
+        }
+        if n.kind == .CallExpression && !n.children.is_empty() {
+            let callee = n.children[0]
+            if callee.kind is .PropertyAccessExpression | .ElementAccessExpression &&
+                !callee.children.is_empty() && callee.children[0].kind == .SuperKeyword {
+                visit_super_call(mut plan, source, n, jsx, existing, mut ancestors, mut state)?
+                return
+            }
+        }
+        if n.kind == .NewExpression && !n.children.is_empty() && expr_has_super_elem(n.children[0]) {
+            let callee = n.children[0]
+            insert_at(mut plan, callee.start, "(", OPEN_POW)
+            insert_at(mut plan, callee.span.end, ")", CLOSE_POW)
+        }
+        if n.kind == .PropertyAccessExpression && n.children.len() >= 2 && n.children[0].kind == .SuperKeyword {
+            let sup = n.children[0]
+            plan.edits.push(Edit { start: sup.start, end: sup.span.end, replacement: state.super_ctx.super_name.clone() })
+            return
+        }
+        if n.kind == .ElementAccessExpression && n.children.len() >= 2 && n.children[0].kind == .SuperKeyword {
+            let arg_idx = n.children.len() - 1
+            let arg_start = n.children[arg_idx].start
+            let arg_end = n.children[arg_idx].span.end
+            let n_view: view Node = n
+            ancestors.push(n_view)
+            visit_async_node(mut plan, source, n.children[arg_idx], jsx, existing, mut ancestors, mut state)?
+            pop_ancestor(mut ancestors)
+            let close = if state.super_ctx.has_assign { ").value" } else { ")" }
+            plan.edits.push(Edit { start: n.start, end: arg_start, replacement: "${state.super_ctx.super_index_name}(" })
+            plan.edits.push(Edit { start: arg_end, end: n.span.end, replacement: move close })
+            return
+        }
+    }
+
+    // Colliding `var` declarations inside async bodies
+    if state.in_async_body && !state.param_names.is_empty() {
+        match n.kind {
+            .VariableStatement if !n.children.is_empty() => {
+                for ci in 0..n.children.len() {
+                    if var_list_collides(source, n.children[ci], state.param_names) {
+                        let embedded = is_embedded_stmt(ancestors)
+                        let kept = emit_colliding_var_list(mut plan, source, n.children[ci], n.start, n.span.end, true, embedded, false, mut state)
+                        if !kept.is_empty() {
+                            let n_view: view Node = n
+                            let list_view: view Node = n.children[ci]
+                            ancestors.push(n_view)
+                            ancestors.push(list_view)
+                            for di in kept {
+                                visit_async_node(mut plan, source, n.children[ci].children[di], jsx, existing, mut ancestors, mut state)?
+                            }
+                            pop_ancestor(mut ancestors)
+                            pop_ancestor(mut ancestors)
+                        }
+                        return
+                    }
+                }
+            },
+            .ForStatement if !n.children.is_empty() && var_list_collides(source, n.children[0], state.param_names) => {
+                let kept = emit_colliding_var_list(mut plan, source, n.children[0], n.children[0].start, n.children[0].span.end, false, false, false, mut state)
+                let n_view: view Node = n
+                ancestors.push(n_view)
+                if !kept.is_empty() {
+                    let list_view: view Node = n.children[0]
+                    ancestors.push(list_view)
+                    for di in kept {
+                        visit_async_node(mut plan, source, n.children[0].children[di], jsx, existing, mut ancestors, mut state)?
+                    }
+                    pop_ancestor(mut ancestors)
+                }
+                for i in 1..n.children.len() {
+                    visit_async_node(mut plan, source, n.children[i], jsx, existing, mut ancestors, mut state)?
+                }
+                pop_ancestor(mut ancestors)
+                return
+            },
+            .ForInStatement | .ForOfStatement if !n.children.is_empty() => {
+                let head = if n.children[0].kind == .AwaitKeyword { 1 } else { 0 }
+                if head < n.children.len() && var_list_collides(source, n.children[head], state.param_names) {
+                    let _ = emit_colliding_var_list(mut plan, source, n.children[head], n.children[head].start, n.children[head].span.end, false, false, true, mut state)
+                }
+            },
+            .CatchClause if !n.children.is_empty() && n.children[0].kind == .VariableDeclaration => {
+                let catch_decl = n.children[0]
+                if !catch_decl.children.is_empty() {
+                    let catch_names: Vec<str> = []
+                    let catch_seen: Set<str> = Set.new()
+                    record_async_binding_names(source, catch_decl.children[0], mut catch_names, mut catch_seen)
+                    let shadowed = for nm in catch_names {
+                        if state.param_names.contains(nm) { break true }
+                    } else { false }
+                    if shadowed {
+                        let saved = state.param_names.clone()
+                        for nm in catch_names { let _ = state.param_names.remove(nm) }
+                        visit_async_children(mut plan, source, n, jsx, existing, mut ancestors, mut state)?
+                        state.param_names = move saved
+                        return
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+
+    visit_async_children(mut plan, source, n, jsx, existing, mut ancestors, mut state)?
+}
+
+priv fn async_await_edits(
+    mut plan: Transform,
+    source: str,
+    root: Node,
+    jsx: JsxEmit,
+    lexical_this: bool = false,
+    in_async_body: bool = false,
+    move super_ctx: AsyncSuperCtx = AsyncSuperCtx {},
+    in_super_sub: bool = false,
+    pm: PrivateMap = PrivateMap {},
+) fails { Unsupported } {
+    if !in_async_body && !super_ctx.active && !node_contains_async(root) { return }
+    let existing = plan.edits.clone()
+    let ancestors: Vec<view Node> = []
+    let state = AsyncState {
+        non_top_level: lexical_this || in_async_body,
+        has_lexical_this: lexical_this,
+        in_async_body,
+        in_super_sub,
+        super_ctx: move super_ctx,
+        pm: PrivateMap {
+            fields: pm.fields.clone(),
+            static_fields: pm.static_fields.clone(),
+            methods: pm.methods.clone(),
+            instances_var: pm.instances_var.clone(),
+            class_name: pm.class_name.clone(),
+        },
+    }
+    visit_async_node(mut plan, source, root, jsx, existing, mut ancestors, mut state)?
+}
