@@ -519,7 +519,7 @@ checker data-structure shifts once Track 2 churn settles.
   pass.
 
 #### 5. Persistent solution watch mode (`tsb -b -w`)
-- [ ] **Goal:** Eliminate redundant disk I/O and library reparsing across
+- [x] **Goal:** Eliminate redundant disk I/O and library reparsing across
   monorepo watch rebuilds.
 - **Scope:**
   - Share a single `SharedLibEntry` standard library cache across all packages in

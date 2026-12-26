@@ -1891,6 +1891,72 @@ test('solution watch rechecks consumers on public changes and recovers from cycl
   })
 })
 
+test('persistent solution watch shares state across packages for leaf edits, upstream API changes, config reloads, and reference updates', {timeout:45000}, async t => {
+  const compilerOptions = {composite:true,rootDir:'src',outDir:'dist',lib:['es5'],skipLibCheck:true,
+    strict:true,noEmitOnError:true}
+  const baseCfg = {compilerOptions,include:['src/**/*.ts']}
+  const midCfg = {compilerOptions,include:['src/**/*.ts'],references:[{path:'../base'}]}
+  const appCfg = {compilerOptions,include:['src/**/*.ts'],references:[{path:'../mid'}]}
+  const p = project(t,{
+    'tsconfig.json':{files:[],references:[{path:'base'},{path:'mid'},{path:'app'}]},
+    'base/tsconfig.json':baseCfg,
+    'mid/tsconfig.json':midCfg,
+    'app/tsconfig.json':appCfg,
+    'base/src/base.ts':'export function scale(n: number): number { return n * 2; }\n',
+    'mid/src/mid.ts':"import { scale } from '../../base/src/base.js';\nexport function compute(n: number) { return scale(n); }\n",
+    'app/src/app.ts':"import { compute } from '../../mid/dist/mid.js';\nexport const total: number = compute(21);\n"
+  })
+  await withWatcher(p,['-b','-w'],async next => {
+    await next(0)
+    const baseInfo = join(p.cwd,'base/dist/tsconfig.tsbbuildinfo')
+    const midInfo = join(p.cwd,'mid/dist/tsconfig.tsbbuildinfo')
+    const appInfo = join(p.cwd,'app/dist/tsconfig.tsbbuildinfo')
+
+    // Leaf body-only edit in app leaves upstream base and mid untouched.
+    utimesSync(baseInfo,1,1)
+    utimesSync(midInfo,1,1)
+    p.write('app/src/app.ts',"import { compute } from '../../mid/dist/mid.js';\nexport const total: number = compute(21) + 1;\n")
+    await next(0)
+    assert.match(p.read('app/dist/app.js'),/\+ 1/)
+    assert.equal(statSync(baseInfo).mtimeMs,1000)
+    assert.equal(statSync(midInfo).mtimeMs,1000)
+
+    // Upstream body-only edit in base leaves mid and app buildinfo untouched.
+    utimesSync(midInfo,1,1)
+    utimesSync(appInfo,1,1)
+    p.write('base/src/base.ts','export function scale(n: number): number { return n * 3; }\n')
+    await next(0)
+    assert.match(p.read('base/dist/base.js'),/\* 3/)
+    assert.equal(statSync(midInfo).mtimeMs,1000)
+    assert.equal(statSync(appInfo).mtimeMs,1000)
+
+    // Upstream exported-API edit propagates transitively through mid into app and recovers when fixed.
+    p.write('base/src/base.ts','export function scale(n: number): string { return String(n); }\n')
+    assert.match(await next(2),/app\/src\/app\.ts.*TS2322/)
+    p.write('base/src/base.ts','export function scale(n: number): number { return n * 4; }\n')
+    await next(0)
+    assert.match(p.read('base/dist/base.js'),/\* 4/)
+    assert.notEqual(statSync(appInfo).mtimeMs,1000)
+
+    // Config reload inside mid toggles compiler options cleanly without losing solution state.
+    p.write('mid/src/mid.ts',"import { scale } from '../../base/src/base.js';\nexport function compute(n: number) { const unused = 1; return scale(n); }\n")
+    await next(0)
+    p.write('mid/tsconfig.json',{...midCfg,compilerOptions:{...compilerOptions,noUnusedLocals:true}})
+    assert.match(await next(2),/mid\/src\/mid\.ts.*TS6133/)
+    p.write('mid/tsconfig.json',midCfg)
+    await next(0)
+
+    // Removing and re-adding a project reference in root tsconfig.json updates the active solution.
+    p.write('tsconfig.json',{files:[],references:[{path:'base'},{path:'mid'}]})
+    await next(0)
+    p.write('tsconfig.json',{files:[],references:[{path:'base'},{path:'mid'},{path:'app'}]})
+    await next(0)
+    p.write('app/src/app.ts',"import { compute } from '../../mid/dist/mid.js';\nexport const total: number = compute(21) + 9;\n")
+    await next(0)
+    assert.match(p.read('app/dist/app.js'),/\+ 9/)
+  })
+})
+
 test('exactOptionalPropertyTypes distinguishes omission from explicit undefined', t => {
   const compilerOptions = { strict:true, noEmit:true, lib:['es5'], exactOptionalPropertyTypes:true }
   const p = project(t, {

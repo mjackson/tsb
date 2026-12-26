@@ -1,0 +1,233 @@
+namespace tsb
+
+priv struct SolutionWatchState {
+    roots: Vec<str> = []
+    verbose: bool = false
+    default_lib_dir: str = ""
+    exe_key: str = ""
+    no_color: bool = false
+    shared_libs: Map<str,SharedLibEntry> = Map.new()
+    shared_lib_dir: str = ""
+    sessions: Map<str,WatchSession> = Map.new()
+    last_ok: Map<str,bool> = Map.new()
+    known_configs: Set<str> = Set.new()
+    last_key: str = ""
+    last_states: Map<str,WatchState> = Map.new()
+    last_redirects: Map<str,Vec<(str,str)>> = Map.new()
+    fatal: bool = false
+}
+
+priv fn new_solution_watch_state_with_env(
+    move roots: Vec<str>,
+    verbose: bool,
+    move default_lib_dir: str,
+    move exe_key: str,
+    no_color: bool,
+) -> SolutionWatchState {
+    SolutionWatchState {
+        roots: move roots,
+        verbose,
+        default_lib_dir: move default_lib_dir,
+        exe_key: move exe_key,
+        no_color,
+    }
+}
+
+priv fn new_solution_watch_state(move roots: Vec<str>, verbose: bool) -> SolutionWatchState
+    needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let default_lib_dir = library_directory()?
+    let exe_key = resolve_exe_key()
+    let no_color = !(std.os.env("NO_COLOR") ?? "").is_empty()
+    new_solution_watch_state_with_env(move roots, verbose, move default_lib_dir, move exe_key, no_color)
+}
+
+priv fn preload_solution_watch_libs(
+    projects: Vec<ProjectConfig>,
+    default_lib_dir: str,
+    mut shared_libs: Map<str,SharedLibEntry>,
+    mut shared_lib_dir: str,
+    now_ns: i64,
+) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let names = collect_solution_lib_names(projects, default_lib_dir)
+    ensure_watch_shared_libs_for_names(mut shared_libs, mut shared_lib_dir, default_lib_dir, names, now_ns)
+}
+
+priv fn record_solution_known_configs(projects: Vec<ProjectConfig>, mut known_configs: Set<str>) needs { std.sys.Fs } {
+    known_configs = Set.new()
+    for config in projects {
+        if !config.file.is_empty() { known_configs.insert(config.file.clone()) }
+        for cfg in config.config_files { known_configs.insert(cfg.clone()) }
+        for ref_path in config.references {
+            let target = if is_dir(ref_path) { std.path.join(ref_path, "tsconfig.json") } else { ref_path.clone() }
+            known_configs.insert(std.path.normalize(target))
+        }
+    }
+}
+
+priv fn prune_removed_sessions(mut sw: SolutionWatchState, active_canons: Set<str>) {
+    let stale: Vec<str> = []
+    for id in sw.sessions.keys_view() {
+        if !active_canons.contains(id) { stale.push(id.clone()) }
+    }
+    for id in move stale {
+        let _ = sw.sessions.remove(id)
+        let _ = sw.last_ok.remove(id)
+    }
+}
+
+priv fn solution_watched_paths(sw: SolutionWatchState) -> Vec<str> needs { std.sys.Fs } {
+    let seen: Set<str> = Set.new()
+    let watched: Vec<str> = []
+    for r in sw.roots {
+        if seen.insert(r.clone()) { watched.push(r.clone()) }
+        if is_dir(r) {
+            let cfg = std.path.normalize(std.path.join(r, "tsconfig.json"))
+            if seen.insert(cfg.clone()) { watched.push(move cfg) }
+        }
+    }
+    for cfg in sw.known_configs.items_view() {
+        if seen.insert(cfg.clone()) { watched.push(cfg.clone()) }
+    }
+    for id in sw.sessions.keys_view() {
+        if sw.sessions.get_view(id) is .Some(ws) {
+            for p in ws.watch_state.paths.keys_view() {
+                if seen.insert(p.clone()) { watched.push(p.clone()) }
+            }
+        }
+    }
+    move watched
+}
+
+priv fn solution_watch_can_skip(
+    sw: SolutionWatchState,
+    id: str,
+    args: Vec<str>,
+    redirects: Map<str,Vec<(str,str)>>,
+    shared_dts: Map<str,SharedDtsEntry>,
+) -> Option<WatchState> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let prev_ok = sw.last_ok.lookup(id) ?? false
+    if !prev_ok { return .None }
+    let .Some(existing) = sw.sessions.get_view(id) else { return .None }
+    if !existing.active || existing.build_args != args || existing.watch_state.request.is_empty() {
+        return .None
+    }
+    let canon_dts = if !shared_dts.is_empty() { build_canon_dts(shared_dts) } else { Map.new() }
+    if session_has_stale_shared_dts(existing, shared_dts, canon_dts) { return .None }
+    if watch_changed(existing.build_args, existing.watch_state, redirects)? { return .None }
+    .Some(existing.watch_state.clone())
+}
+
+priv fn solution_watch_run_project(
+    mut sw: SolutionWatchState,
+    config: ProjectConfig,
+    id: str,
+    args: Vec<str>,
+    redirects: Map<str,Vec<(str,str)>>,
+    mut libs: Map<str,SharedLibEntry>,
+    mut lib_dir: str,
+    mut shared_dts: Map<str,SharedDtsEntry>,
+    collect_dts: bool,
+    mut states: Map<str,WatchState>,
+) -> (u8, bool) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let ws = sw.sessions.remove(id) ?? new_watch_session_with_env(
+        args.clone(), sw.default_lib_dir.clone(), sw.exe_key.clone(), sw.no_color,
+    )
+    if ws.build_args != args { ws.build_args = args.clone() }
+    if sw.verbose { std.sys.Stdio.write_out("${config.file}\n")? }
+    let res = watch_session_tick_with_libs(mut ws, mut libs, mut lib_dir, redirects, shared_dts, collect_dts)?
+    let is_fatal = ws.watch_state.request.is_empty()
+    let next_state = ws.watch_state.clone()
+    sw.sessions.insert(id.clone(), move ws)
+    if is_fatal {
+        sw.fatal = true
+        return (res.status, true)
+    }
+    states.insert(config.file.clone(), move next_state)
+    if res.status == 0 {
+        sw.last_ok.insert(id.clone(), true)
+        for pair in move res.emitted_dts {
+            shared_dts.insert(pair.0, pair.1)
+        }
+    } else {
+        sw.last_ok.insert(id.clone(), false)
+    }
+    (res.status, false)
+}
+
+priv fn solution_watch_tick(mut sw: SolutionWatchState) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    sw.fatal = false
+    let solution = build_order_parallel(sw.roots)?
+    let key = solution_key(solution)
+    let states: Map<str,WatchState> = Map.new()
+    if !solution.error.is_empty() {
+        std.sys.Stdio.eprintln("tsb: ${solution.error}")
+        sw.last_ok = Map.new()
+        sw.last_key = move key
+        sw.last_states = move states
+        sw.last_redirects = Map.new()
+        return 1
+    }
+    record_solution_known_configs(solution.projects, mut sw.known_configs)
+    let (redirects, _, canons) = precompute_solution_meta(solution.projects)?
+    let n = solution.projects.len()
+    let active_canons: Set<str> = Set.with_capacity(n)
+    for i in 0..n {
+        if !solution_only(solution.projects[i]) {
+            active_canons.insert(canons[i].clone())
+        }
+    }
+    prune_removed_sessions(mut sw, active_canons)
+
+    let deps_of = compute_solution_deps(solution.projects, canons)
+    let has_dependents: Vec<bool> = Vec.filled(n, false)
+    for i in 0..n {
+        if solution_only(solution.projects[i]) { continue }
+        for dep in deps_of[i] { has_dependents[dep] = true }
+    }
+
+    let libs = std.mem.take(mut sw.shared_libs)
+    let lib_dir = std.mem.take(mut sw.shared_lib_dir)
+    let now_ns = std.sys.Clock.wall().ns
+    preload_solution_watch_libs(solution.projects, sw.default_lib_dir, mut libs, mut lib_dir, now_ns)
+
+    let status: u8 = 0
+    let failed: Set<str> = Set.new()
+    let shared_dts: Map<str,SharedDtsEntry> = Map.new()
+    for i in 0..n {
+        let config = solution.projects[i]
+        let id = canons[i]
+        if solution_only(config) {
+            if has_failed_reference(config, failed) { failed.insert(id.clone()) }
+            continue
+        }
+        if has_failed_reference(config, failed) {
+            failed.insert(id.clone())
+            sw.last_ok.insert(id.clone(), false)
+            continue
+        }
+        let args = watched_arguments(config.file)
+        if solution_watch_can_skip(sw, id, args, redirects, shared_dts)? is .Some(skip_state) {
+            states.insert(config.file.clone(), move skip_state)
+            continue
+        }
+        let (project_status, fatal) = solution_watch_run_project(
+            mut sw, config, id, args, redirects, mut libs, mut lib_dir,
+            mut shared_dts, has_dependents[i], mut states,
+        )?
+        if fatal {
+            status = project_status
+            break
+        }
+        if project_status != 0 {
+            if status == 0 { status = project_status }
+            failed.insert(id.clone())
+        }
+    }
+    sw.shared_libs = move libs
+    sw.shared_lib_dir = move lib_dir
+    sw.last_key = move key
+    sw.last_states = move states
+    sw.last_redirects = move redirects
+    status
+}
