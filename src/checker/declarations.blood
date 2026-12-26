@@ -2152,7 +2152,7 @@ priv fn declare_type(mut c: Checker, n: Node) {
         let ns = lookup_namespace_type(c, symbol) ?? id
         if type_at(c, ns).form != .Namespace { return }
         if key.kind != .StringLiteral { set_type_name(mut c, ns, "typeof $name") }
-        if value_at(c, symbol).is_none() { set_value(mut c, symbol, ns) }
+        if (decl_at(c, symbol).flags & MODULE) != 0 && value_at(c, symbol).is_none() { set_value(mut c, symbol, ns) }
     }
 }
 
@@ -2804,16 +2804,52 @@ priv fn complete_plain_namespace_interfaces(mut c: Checker, block_node: Node) {
     }
 }
 
-priv fn precomplete_module_body(mut c: Checker, n: Node, is_ambient: bool, recurse_namespaces: bool, prepopulate_vars: bool = false) {
+priv fn resolve_qualified_symbol(c: Checker, n: Node) -> u64 {
+    if n.kind == .Identifier { return symbol_at(c, n) }
+    if n.kind != .QualifiedName || n.children.len() < 2 { return 0 }
+    let left = resolve_qualified_symbol(c, n.children[0])
+    if left == 0 {
+        if n.children[0].kind == .Identifier && spelling(c.text, n.children[0]) == "globalThis" {
+            if lookup_global(c, spelling(c.text, n.children[1])) is .Some(b) { return b.id }
+        }
+        return 0
+    }
+    let ns = lookup_namespace_type(c, left) ?? value_at(c, left) ?? BAD
+    if ns == BAD { return 0 }
+    if module_members_view(c, ns) is .Some(exports) {
+        let name = spelling(c.text, n.children[1])
+        if exports.lookup(name) is .Some(member) {
+            return member_type_symbol(c, ns, name, member)
+        }
+    }
+    0
+}
+
+priv fn references_uncompleted_alias(c: Checker, n: Node) -> bool {
+    if n.kind is .Identifier | .QualifiedName {
+        let s = if n.kind == .QualifiedName { resolve_qualified_symbol(c, n) } else { symbol_at(c, n) }
+        if s != 0 && lookup_type(c, s) is .Some(tid) && type_at(c, tid).form == .Alias && type_at(c, tid).base == BAD {
+            return true
+        }
+        if n.kind == .QualifiedName { return false }
+    }
+    for ch in n.children {
+        if references_uncompleted_alias(c, ch) { return true }
+    }
+    false
+}
+
+priv fn precomplete_module_body(mut c: Checker, n: Node, is_ambient: bool, recurse_namespaces: bool, prepopulate_vars: bool = false, defer_uncompleted_aliases: bool = false) {
     for child in n.children {
         if recurse_namespaces && child.kind == .ModuleDeclaration && child.operator != .Global {
-            precomplete_module_body(mut c, child, is_ambient || has_child(child, .DeclareKeyword), true, prepopulate_vars)
+            precomplete_module_body(mut c, child, is_ambient || has_child(child, .DeclareKeyword), true, prepopulate_vars, defer_uncompleted_aliases)
             continue
         }
         if child.kind != .ModuleBlock { continue }
         for stmt in child.children {
             if is_omitted_decl(c, stmt) { continue }
             if stmt.kind == .InterfaceDeclaration {
+                if defer_uncompleted_aliases && references_uncompleted_alias(c, stmt) { continue }
                 c.ambient = is_ambient
                 complete_interface_once(mut c, stmt)
             } else if prepopulate_vars && is_ambient && stmt.kind == .VariableStatement {
@@ -2826,18 +2862,43 @@ priv fn precomplete_module_body(mut c: Checker, n: Node, is_ambient: bool, recur
                         if sym == 0 || value_at(c, sym).is_some() { continue }
                         let idx: u64 = if has_child(decl, .ExclamationToken) { 2 } else { 1 }
                         if decl.children.len() > idx && annotation_node(decl.children[idx].kind) {
+                            if defer_uncompleted_aliases && references_uncompleted_alias(c, decl.children[idx]) { continue }
                             let (ty, _) = speculative_read_type(mut c, decl.children[idx], true)
                             if ty == SYMBOL && list.operator == .Const && unique_annotation(decl) {
                                 ty = unique_symbol(mut c, sym, spelling(c.text, decl.children[0]))
                             }
-                            if ty != BAD { set_value(mut c, sym, ty) }
+                            if ty != BAD {
+                                set_value(mut c, sym, ty)
+                                resolve_pending_var_queries(mut c, sym, ty, false)
+                            }
                         }
                     }
                 }
             } else if recurse_namespaces && stmt.kind == .ModuleDeclaration && stmt.operator != .Global {
-                precomplete_module_body(mut c, stmt, is_ambient || has_child(stmt, .DeclareKeyword), true, prepopulate_vars)
+                precomplete_module_body(mut c, stmt, is_ambient || has_child(stmt, .DeclareKeyword), true, prepopulate_vars, defer_uncompleted_aliases)
             }
         }
+    }
+}
+
+priv fn precomplete_ambient_globals(mut c: Checker, block_node: Node) {
+    if c.standard { return }
+    for n in block_node.children {
+        if n.kind != .ModuleDeclaration || n.operator == .Global || is_omitted_decl(c, n) { continue }
+        let idx = name_index(n)
+        if idx >= n.children.len() || n.children[idx].kind != .StringLiteral { continue }
+        if skip_ambient_module(c, n, idx) { continue }
+        let prior_ambient = c.ambient
+        let is_ambient = prior_ambient || has_child(n, .DeclareKeyword)
+        for child in n.children {
+            if child.kind != .ModuleBlock { continue }
+            for stmt in child.children {
+                if stmt.kind == .ModuleDeclaration && stmt.operator == .Global && !is_omitted_decl(c, stmt) {
+                    precomplete_module_body(mut c, stmt, is_ambient || has_child(stmt, .DeclareKeyword), true, true, true)
+                }
+            }
+        }
+        c.ambient = prior_ambient
     }
 }
 
@@ -2866,7 +2927,7 @@ priv fn precomplete_namespace_interfaces(mut c: Checker, block_node: Node, modul
         if !is_aug { continue }
         let prior_ambient = c.ambient
         let is_ambient = prior_ambient || has_child(n, .DeclareKeyword)
-        precomplete_module_body(mut c, n, is_ambient, n.operator == .Global || module_augmentations, module_augmentations)
+        precomplete_module_body(mut c, n, is_ambient, n.operator == .Global || module_augmentations, module_augmentations, n.operator == .Global)
         c.ambient = prior_ambient
     }
 }
