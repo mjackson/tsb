@@ -1,0 +1,586 @@
+namespace tsb
+
+priv fn run_watch_tick_captured(mut ws: WatchSession) -> (u8, str, str)
+    needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    provide { std.sys.Stdio.Capture } {
+        let code = watch_session_tick(mut ws)?
+        let out = std.sys.Stdio.Capture.stdout_text() ?? ""
+        let err = std.sys.Stdio.Capture.stderr_text() ?? ""
+        (code, move out, move err)
+    }
+}
+
+priv fn write_stub_es5_lib(lib_dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(lib_dir)?
+    let es5 = """
+        interface Object {}
+        interface Function {}
+        interface Array<T> { length: number; }
+        interface String { length: number; }
+        interface Number {}
+        interface Boolean {}
+        interface RegExp {}
+        interface IArguments {}
+        interface CallableFunction extends Function {}
+        interface NewableFunction extends Function {}
+        interface Date { getTime(): number; }
+        interface DateConstructor { new(): Date; now(): number; }
+        declare var Date: DateConstructor;
+        interface Math { abs(x: number): number; }
+        declare var Math: Math;
+    """
+    std.sys.write_text(std.path.join(lib_dir, "lib.es5.d.ts"), es5)?
+}
+
+test "WatchSession uses selective fast path under --noEmit with stdlib and falls back on API edits" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.Tasks.Deterministic } {
+        write_stub_es5_lib("/libs")?
+        std.sys.Fs.make_dir_all("/app/src")?
+        std.sys.write_text("/app/tsconfig.json", r#"{
+            "compilerOptions": { "lib": ["es5"], "strict": true, "noEmit": true },
+            "include": ["src/**/*.ts"]
+        }"#)?
+        std.sys.write_text("/app/src/math.ts", "export function add(a: number, b: number): number { return a + b; }\n")?
+        std.sys.write_text("/app/src/app.ts", "import { add } from './math.js';\nexport const total: number = add(1, 2);\n")?
+
+        let ws = new_watch_session_with_env(["-p", "/app"], "/libs", "test-exe", true)
+        let (code1, _, err1) = run_watch_tick_captured(mut ws)?
+        assert code1 == 0 && err1.is_empty()
+        assert ws.active
+        assert !session_used_selective(ws.session)
+        assert session_snapshot_count(ws.session) == 0
+        assert ws.shared_libs.contains("/libs/lib.es5.d.ts")
+
+        // Body-only edit under --noEmit takes the selective fast path and retains zero Checker snapshots.
+        std.sys.write_text("/app/src/math.ts", "export function add(a: number, b: number): number { const sum = a + b + 1; return sum; }\n")?
+        let (code2, _, err2) = run_watch_tick_captured(mut ws)?
+        assert code2 == 0 && err2.is_empty()
+        assert session_used_selective(ws.session)
+        assert session_snapshot_count(ws.session) == 0
+
+        // Body-only edit introducing an internal type error still takes the selective fast path.
+        std.sys.write_text("/app/src/math.ts", "export function add(a: number, b: number): number { return \"oops\"; }\n")?
+        let (code3, _, err3) = run_watch_tick_captured(mut ws)?
+        assert code3 == 2 && err3.contains("TS2322")
+        assert session_used_selective(ws.session)
+
+        // Fixing the body and referencing previously unused stdlib globals (Date, Math) succeeds selectively.
+        std.sys.write_text("/app/src/math.ts", "export function add(a: number, b: number): number { return Math.abs(a + b) + Date.now(); }\n")?
+        let (code4, _, err4) = run_watch_tick_captured(mut ws)?
+        assert code4 == 0 && err4.is_empty()
+        assert session_used_selective(ws.session)
+
+        // Changing exported API falls back to cached-AST full re-check and flags downstream app.ts.
+        std.sys.write_text("/app/src/math.ts", "export function add(a: string, b: string): string { return a + b; }\n")?
+        let (code5, _, err5) = run_watch_tick_captured(mut ws)?
+        assert code5 == 2 && err5.contains("app.ts") && err5.contains("TS2345")
+        assert !session_used_selective(ws.session)
+
+        // Restoring the API clears the downstream error and re-enables selective edits.
+        std.sys.write_text("/app/src/math.ts", "export function add(a: number, b: number): number { return a + b; }\n")?
+        let (code6, _, err6) = run_watch_tick_captured(mut ws)?
+        assert code6 == 0 && err6.is_empty()
+        assert !session_used_selective(ws.session)
+
+        std.sys.write_text("/app/src/math.ts", "export function add(a: number, b: number): number { return a + b + 42; }\n")?
+        let (code7, _, err7) = run_watch_tick_captured(mut ws)?
+        assert code7 == 0 && err7.is_empty()
+        assert session_used_selective(ws.session)
+    }
+}
+
+test "WatchSession selective emit updates JS and source maps and honors noEmitOnError" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.Tasks.Deterministic } {
+        write_stub_es5_lib("/libs")?
+        std.sys.Fs.make_dir_all("/app/src")?
+        std.sys.write_text("/app/tsconfig.json", r#"{
+            "compilerOptions": {
+                "lib": ["es5"], "strict": true, "rootDir": "src", "outDir": "dist",
+                "sourceMap": true, "noEmitOnError": true, "incremental": true
+            },
+            "include": ["src/**/*.ts"]
+        }"#)?
+        std.sys.write_text("/app/src/math.ts", "export function add(a: number, b: number): number { return a + b; }\n")?
+        std.sys.write_text("/app/src/app.ts", "import { add } from './math.js';\nexport const total: number = add(1, 2);\n")?
+
+        let ws = new_watch_session_with_env(["-p", "/app"], "/libs", "test-exe", true)
+        let (code1, _, err1) = run_watch_tick_captured(mut ws)?
+        assert code1 == 0 && err1.is_empty()
+        assert std.sys.Fs.exists("/app/dist/math.js")?
+        assert std.sys.Fs.exists("/app/dist/math.js.map")?
+        assert std.sys.Fs.exists("/app/dist/app.js")?
+        assert std.sys.Fs.exists("/app/dist/tsconfig.tsbbuildinfo")?
+
+        // Body-only edit takes selective path and updates dist/math.js.
+        std.sys.write_text("/app/src/math.ts", "export function add(a: number, b: number): number { return a + b + 99; }\n")?
+        let (code2, _, err2) = run_watch_tick_captured(mut ws)?
+        assert code2 == 0 && err2.is_empty()
+        assert session_used_selective(ws.session)
+        let good_math = std.sys.Fs.read_text("/app/dist/math.js")?
+        assert good_math.contains("99")
+
+        // Introducing a type error under noEmitOnError preserves prior good output.
+        std.sys.write_text("/app/src/math.ts", "export function add(a: number, b: number): number { return \"bad-output\"; }\n")?
+        let (code3, _, err3) = run_watch_tick_captured(mut ws)?
+        assert code3 == 2 && err3.contains("TS2322")
+        assert std.sys.Fs.read_text("/app/dist/math.js")? == good_math
+
+        // Fixing the error re-emits the updated output cleanly.
+        std.sys.write_text("/app/src/math.ts", "export function add(a: number, b: number): number { return a + b + 123; }\n")?
+        let (code4, _, err4) = run_watch_tick_captured(mut ws)?
+        assert code4 == 0 && err4.is_empty()
+        assert std.sys.Fs.read_text("/app/dist/math.js")?.contains("123")
+    }
+}
+
+test "WatchSession preserves shared_libs across config, package.json, and node_modules hard resets" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.Tasks.Deterministic } {
+        write_stub_es5_lib("/libs")?
+        std.sys.Fs.make_dir_all("/app/src")?
+        std.sys.Fs.make_dir_all("/app/node_modules/pkg")?
+        std.sys.write_text("/app/base.json", r#"{"compilerOptions":{"lib":["es5"],"strict":true,"noEmit":true}}"#)?
+        std.sys.write_text("/app/tsconfig.json", r#"{"extends":"./base.json","include":["src/**/*.ts"]}"#)?
+        std.sys.write_text("/app/package.json", r#"{"type":"commonjs"}"#)?
+        std.sys.write_text("/app/node_modules/pkg/package.json", r#"{"name":"pkg","types":"index.d.ts"}"#)?
+        std.sys.write_text("/app/node_modules/pkg/index.d.ts", "export declare const token: number;\n")?
+        std.sys.write_text("/app/src/app.ts", "import { token } from 'pkg';\nexport const v: number = token;\n")?
+
+        let ws = new_watch_session_with_env(["-p", "/app"], "/libs", "test-exe", true)
+        let (code1, _, err1) = run_watch_tick_captured(mut ws)?
+        assert code1 == 0 && err1.is_empty()
+        assert ws.shared_libs.contains("/libs/lib.es5.d.ts")
+
+        // Editing node_modules triggers a hard reset while preserving shared_libs.
+        std.sys.write_text("/app/node_modules/pkg/index.d.ts", "export declare const token: string;\n")?
+        let (code2, _, err2) = run_watch_tick_captured(mut ws)?
+        assert code2 == 2 && err2.contains("TS2322")
+        assert ws.shared_libs.contains("/libs/lib.es5.d.ts")
+
+        // Restoring node_modules recovers cleanly.
+        std.sys.write_text("/app/node_modules/pkg/index.d.ts", "export declare const token: number;\n")?
+        let (code3, _, err3) = run_watch_tick_captured(mut ws)?
+        assert code3 == 0 && err3.is_empty()
+        assert ws.shared_libs.contains("/libs/lib.es5.d.ts")
+
+        // Breaking extended base.json reports exit 1 and keeps shared_libs + watches base.json.
+        std.sys.write_text("/app/base.json", "{")?
+        let (code4, _, _) = run_watch_tick_captured(mut ws)?
+        assert code4 == 1
+        assert !ws.active
+        assert ws.watch_state.paths.contains("/app/base.json")
+        assert ws.shared_libs.contains("/libs/lib.es5.d.ts")
+
+        // Fixing base.json recovers cleanly and keeps shared_libs.
+        std.sys.write_text("/app/base.json", r#"{"compilerOptions":{"lib":["es5"],"strict":true,"strictNullChecks":false,"noEmit":true}}"#)?
+        let (code5, _, err5) = run_watch_tick_captured(mut ws)?
+        assert code5 == 0 && err5.is_empty()
+        assert ws.active
+        assert ws.shared_libs.contains("/libs/lib.es5.d.ts")
+
+        // Editing package.json triggers hard reset and keeps shared_libs.
+        std.sys.write_text("/app/package.json", r#"{"type":"module"}"#)?
+        let (code6, _, err6) = run_watch_tick_captured(mut ws)?
+        assert code6 == 0 && err6.is_empty()
+        assert ws.shared_libs.contains("/libs/lib.es5.d.ts")
+    }
+}
+
+test "WatchSession handles non-root file deletion, recreation, and newly introduced disk dependencies" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.Tasks.Deterministic } {
+        write_stub_es5_lib("/libs")?
+        std.sys.Fs.make_dir_all("/app/src")?
+        std.sys.Fs.make_dir_all("/app/lib")?
+        std.sys.write_text("/app/tsconfig.json", r#"{
+            "compilerOptions": { "lib": ["es5"], "strict": true, "noEmit": true },
+            "include": ["src/*"]
+        }"#)?
+        std.sys.write_text("/app/lib/value.ts", "export const value: number = 42;\n")?
+        std.sys.write_text("/app/lib/extra.ts", "export const extra: number = 7;\n")?
+        std.sys.write_text("/app/src/app.ts", "import { value } from '../lib/value.js';\nexport const answer: number = value;\n")?
+
+        let ws = new_watch_session_with_env(["-p", "/app"], "/libs", "test-exe", true)
+        let (code1, _, err1) = run_watch_tick_captured(mut ws)?
+        assert code1 == 0 && err1.is_empty()
+
+        // Deleting non-root imported file removes it in-place and immediately reports TS2307.
+        std.sys.Fs.remove("/app/lib/value.ts")?
+        let (code2, _, err2) = run_watch_tick_captured(mut ws)?
+        assert code2 == 2
+        assert err2.contains("TS2307")
+        assert ws.watch_state.paths.contains("/app/lib/value.ts")
+        let stamp = ws.watch_state.paths.lookup("/app/lib/value.ts") ?? WatchStamp { present: true }
+        assert !stamp.present
+
+        // Recreating the deleted non-root file wakes watch and recovers via hard reset.
+        std.sys.write_text("/app/lib/value.ts", "export const value: number = 100;\n")?
+        let (code3, _, err3) = run_watch_tick_captured(mut ws)?
+        assert code3 == 0 && err3.is_empty()
+        assert ws.shared_libs.contains("/libs/lib.es5.d.ts")
+
+        // Editing app.ts to introduce a brand new disk dependency triggers hard reset and loads it.
+        std.sys.write_text("/app/src/app.ts", "import { value } from '../lib/value.js';\nimport { extra } from '../lib/extra.js';\nexport const answer: number = value + extra;\n")?
+        let (code4, _, err4) = run_watch_tick_captured(mut ws)?
+        assert code4 == 0 && err4.is_empty()
+        assert session_file_id(ws.session, "/app/lib/extra.ts").is_some()
+
+        // Dropping the import of an out-of-root file with an error prunes it cleanly on hard reset.
+        std.sys.write_text("/app/lib/extra.ts", "export const extra: number = \"broken\";\n")?
+        std.sys.write_text("/app/src/app.ts", "import { value } from '../lib/value.js';\nexport const answer: number = value + 1;\n")?
+        let (code5, _, err5) = run_watch_tick_captured(mut ws)?
+        assert code5 == 0 && err5.is_empty()
+        assert session_file_id(ws.session, "/app/lib/extra.ts").is_none()
+    }
+}
+
+test "WatchSession emits declarations, maps, and prunes stale incremental outputs on root removal" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.Tasks.Deterministic } {
+        write_stub_es5_lib("/libs")?
+        std.sys.Fs.make_dir_all("/app/src")?
+        std.sys.write_text("/app/tsconfig.json", r#"{
+            "compilerOptions": {
+                "lib": ["es5"], "strict": true, "rootDir": "src", "outDir": "dist",
+                "declaration": true, "declarationMap": true, "sourceMap": true,
+                "incremental": true, "noEmitOnError": true
+            },
+            "include": ["src/**/*.ts"]
+        }"#)?
+        std.sys.write_text("/app/src/a.ts", "export function greet(name: string): string { return name; }\n")?
+        std.sys.write_text("/app/src/b.ts", "export const flag: boolean = true;\n")?
+
+        let ws = new_watch_session_with_env(["-p", "/app"], "/libs", "test-exe", true)
+        let (code1, _, err1) = run_watch_tick_captured(mut ws)?
+        assert code1 == 0 && err1.is_empty()
+        assert std.sys.Fs.exists("/app/dist/a.js")?
+        assert std.sys.Fs.exists("/app/dist/a.d.ts")?
+        assert std.sys.Fs.exists("/app/dist/a.d.ts.map")?
+        assert std.sys.Fs.exists("/app/dist/b.js")?
+        assert std.sys.Fs.exists("/app/dist/b.d.ts")?
+
+        // Updating API updates both JS and .d.ts.
+        std.sys.write_text("/app/src/a.ts", "export function greet(name: string, loud: boolean): string { return loud ? name : name; }\n")?
+        let (code2, _, err2) = run_watch_tick_captured(mut ws)?
+        assert code2 == 0 && err2.is_empty()
+        assert std.sys.Fs.read_text("/app/dist/a.d.ts")?.contains("loud: boolean")
+
+        // Deleting root file src/b.ts triggers hard reset (retaining shared_libs) and prunes stale outputs.
+        std.sys.Fs.remove("/app/src/b.ts")?
+        let (code3, _, err3) = run_watch_tick_captured(mut ws)?
+        assert code3 == 0 && err3.is_empty()
+        assert ws.shared_libs.contains("/libs/lib.es5.d.ts")
+        assert !std.sys.Fs.exists("/app/dist/b.js")?
+        assert !std.sys.Fs.exists("/app/dist/b.d.ts")?
+    }
+}
+
+test "WatchSession preserves prior_outputs across failing emits under noEmitOnError false and prunes on recovery" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.Tasks.Deterministic } {
+        write_stub_es5_lib("/libs")?
+        std.sys.Fs.make_dir_all("/app/src")?
+        std.sys.Fs.make_dir_all("/app/lib")?
+        std.sys.write_text("/app/tsconfig.json", r#"{
+            "compilerOptions": {
+                "lib": ["es5"], "strict": true, "rootDir": ".", "outDir": "dist",
+                "incremental": true, "noEmitOnError": false
+            },
+            "include": ["src/*"]
+        }"#)?
+        std.sys.write_text("/app/lib/value.ts", "export const value: number = 42;\n")?
+        std.sys.write_text("/app/src/app.ts", "import { value } from '../lib/value.js';\nexport const answer: number = value;\n")?
+
+        let ws = new_watch_session_with_env(["-p", "/app"], "/libs", "test-exe", true)
+        let (code1, _, err1) = run_watch_tick_captured(mut ws)?
+        assert code1 == 0 && err1.is_empty()
+        assert std.sys.Fs.exists("/app/dist/src/app.js")?
+        assert std.sys.Fs.exists("/app/dist/lib/value.js")?
+
+        // Deleting non-root lib/value.ts triggers a failing emit (noEmitOnError: false);
+        // stale dist/lib/value.js remains on disk and must stay tracked in ws.prior_outputs.
+        std.sys.Fs.remove("/app/lib/value.ts")?
+        let (code2, _, err2) = run_watch_tick_captured(mut ws)?
+        assert code2 == 2
+        assert err2.contains("TS2307")
+        assert std.sys.Fs.exists("/app/dist/lib/value.js")?
+
+        // Removing the broken import makes the build clean and prunes dist/lib/value.js.
+        std.sys.write_text("/app/src/app.ts", "export const answer: number = 7;\n")?
+        let (code3, _, err3) = run_watch_tick_captured(mut ws)?
+        assert code3 == 0 && err3.is_empty()
+        assert std.sys.Fs.exists("/app/dist/src/app.js")?
+        assert !std.sys.Fs.exists("/app/dist/lib/value.js")?
+    }
+}
+
+test "WatchSession hard resets when path reference targets a previously skipped JSX file" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.Tasks.Deterministic } {
+        write_stub_es5_lib("/libs")?
+        std.sys.Fs.make_dir_all("/app/src")?
+        std.sys.write_text("/app/tsconfig.json", r#"{
+            "compilerOptions": { "lib": ["es5"], "strict": true, "noEmit": true },
+            "include": ["src/app.ts"]
+        }"#)?
+        std.sys.write_text("/app/src/view.tsx", "export const label: number = \"not-a-number\";\n")?
+        std.sys.write_text("/app/src/app.ts", "import { label } from './view';\nexport const x = label;\n")?
+
+        let ws = new_watch_session_with_env(["-p", "/app"], "/libs", "test-exe", true)
+        let (code1, _, err1) = run_watch_tick_captured(mut ws)?
+        assert code1 == 2 && err1.contains("TS6142")
+        assert ws.session.program.skipped.contains("/app/src/view.tsx")
+        assert session_file_id(ws.session, "/app/src/view.tsx").is_none()
+
+        // Adding a path reference directive targeting the skipped .tsx file forces a hard reset
+        // and loads view.tsx just like a cold build.
+        std.sys.write_text("/app/src/app.ts", "/// <reference path=\"./view.tsx\" />\nexport const x: number = 1;\n")?
+        let (code2, _, err2) = run_watch_tick_captured(mut ws)?
+        assert code2 == 2 && err2.contains("view.tsx") && err2.contains("TS2322")
+        assert session_file_id(ws.session, "/app/src/view.tsx").is_some()
+    }
+}
+
+test "WatchSession invalidates shared_libs for relative --libDir and edits while inactive" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.Tasks.Deterministic } {
+        write_stub_es5_lib("libs")?
+        std.sys.Fs.make_dir_all("app/src")?
+        std.sys.write_text("app/tsconfig.json", r#"{
+            "compilerOptions": { "lib": ["es5"], "strict": true, "noEmit": true },
+            "include": ["src/**/*.ts"]
+        }"#)?
+        std.sys.write_text("app/src/app.ts", "export const x: number = CUSTOM_LIB_VAL;\n")?
+
+        let ws = new_watch_session_with_env(["-p", "app", "--libDir", "./libs"], "libs", "test-exe", true)
+        let (code1, _, err1) = run_watch_tick_captured(mut ws)?
+        assert code1 == 2 && err1.contains("TS2304")
+        assert ws.shared_libs.contains("libs/lib.es5.d.ts")
+
+        // Editing the library under relative --libDir ./libs invalidates the cached SharedLibEntry.
+        let base_es5 = std.sys.Fs.read_text("libs/lib.es5.d.ts")?
+        std.sys.write_text("libs/lib.es5.d.ts", "$base_es5\ndeclare const CUSTOM_LIB_VAL: number;\n")?
+        let (code2, _, err2) = run_watch_tick_captured(mut ws)?
+        assert code2 == 0 && err2.is_empty()
+
+        // Break tsconfig so ws.active becomes false, then modify the library while inactive.
+        std.sys.write_text("app/tsconfig.json", "{")?
+        let (code3, _, _) = run_watch_tick_captured(mut ws)?
+        assert code3 == 1 && !ws.active
+
+        std.sys.write_text("libs/lib.es5.d.ts", "$base_es5\ndeclare const CUSTOM_LIB_VAL: string;\n")?
+        std.sys.write_text("app/tsconfig.json", r#"{
+            "compilerOptions": { "lib": ["es5"], "strict": true, "noEmit": true },
+            "include": ["src/**/*.ts"]
+        }"#)?
+        let (code4, _, err4) = run_watch_tick_captured(mut ws)?
+        assert code4 == 2 && err4.contains("TS2322")
+    }
+}
+
+test "WatchSession watches missing node_modules ancestors and package roots for unresolved bare imports" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.Tasks.Deterministic } {
+        write_stub_es5_lib("/libs")?
+        std.sys.Fs.make_dir_all("/app/src")?
+        std.sys.write_text("/app/tsconfig.json", r#"{
+            "compilerOptions": { "lib": ["es5"], "strict": true, "noEmit": true },
+            "include": ["src/**/*.ts"]
+        }"#)?
+        std.sys.write_text("/app/src/app.ts", "import { sub } from 'added-pkg/sub';\nexport const x: number = sub;\n")?
+
+        let ws = new_watch_session_with_env(["-p", "/app"], "/libs", "test-exe", true)
+        let (code1, _, err1) = run_watch_tick_captured(mut ws)?
+        assert code1 == 2 && err1.contains("TS2307")
+        assert ws.watch_state.paths.contains("/app/node_modules")
+
+        // Creating node_modules from scratch with a subpath file (no package.json) recovers cleanly.
+        std.sys.Fs.make_dir_all("/app/node_modules/added-pkg")?
+        std.sys.write_text("/app/node_modules/added-pkg/sub.d.ts", "export declare const sub: number;\n")?
+        let (code2, _, err2) = run_watch_tick_captured(mut ws)?
+        assert code2 == 0 && err2.is_empty()
+
+        // Warm-edit TS2307 for a second subpath package watches its package directory when node_modules exists.
+        std.sys.write_text("/app/src/app.ts", "import { sub } from 'added-pkg/sub';\nimport { two } from 'second-pkg/deep';\nexport const x: number = sub + two;\n")?
+        let (code3, _, err3) = run_watch_tick_captured(mut ws)?
+        assert code3 == 2 && err3.contains("TS2307")
+        assert ws.watch_state.paths.contains("/app/node_modules/second-pkg")
+
+        std.sys.Fs.make_dir_all("/app/node_modules/second-pkg")?
+        std.sys.write_text("/app/node_modules/second-pkg/deep.d.ts", "export declare const two: number;\n")?
+        let (code4, _, err4) = run_watch_tick_captured(mut ws)?
+        assert code4 == 0 && err4.is_empty()
+    }
+}
+
+test "WatchSession falls back to full emit when outDir is deleted before a selective edit" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.Tasks.Deterministic } {
+        write_stub_es5_lib("/libs")?
+        std.sys.Fs.make_dir_all("/app/src")?
+        std.sys.write_text("/app/tsconfig.json", r#"{
+            "compilerOptions": {
+                "lib": ["es5"], "strict": true, "rootDir": "src", "outDir": "dist",
+                "sourceMap": true, "incremental": true, "noEmitOnError": true
+            },
+            "include": ["src/**/*.ts"]
+        }"#)?
+        std.sys.write_text("/app/src/math.ts", "export function add(a: number, b: number): number { return a + b; }\n")?
+        std.sys.write_text("/app/src/app.ts", "import { add } from './math.js';\nexport const total: number = add(1, 2);\n")?
+
+        let ws = new_watch_session_with_env(["-p", "/app"], "/libs", "test-exe", true)
+        let (code1, _, err1) = run_watch_tick_captured(mut ws)?
+        assert code1 == 0 && err1.is_empty()
+        assert std.sys.Fs.exists("/app/dist/app.js")?
+        assert std.sys.Fs.exists("/app/dist/math.js")?
+
+        // Delete the entire dist directory externally, then make a body-only edit to math.ts.
+        std.sys.Fs.remove("/app/dist/math.js")?
+        std.sys.Fs.remove("/app/dist/math.js.map")?
+        std.sys.Fs.remove("/app/dist/app.js")?
+        std.sys.Fs.remove("/app/dist/app.js.map")?
+        std.sys.Fs.remove("/app/dist/tsconfig.tsbbuildinfo")?
+        std.sys.Fs.remove("/app/dist")?
+        std.sys.write_text("/app/src/math.ts", "export function add(a: number, b: number): number { return a + b + 11; }\n")?
+        let (code2, _, err2) = run_watch_tick_captured(mut ws)?
+        assert code2 == 0 && err2.is_empty()
+        assert session_used_selective(ws.session)
+        assert std.sys.Fs.exists("/app/dist/math.js")?
+        assert std.sys.Fs.exists("/app/dist/app.js")?
+        assert std.sys.Fs.exists("/app/dist/tsconfig.tsbbuildinfo")?
+        assert std.sys.Fs.read_text("/app/dist/math.js")?.contains("11")
+    }
+}
+
+test "WatchSession prunes root output modified on a failing emit under noEmitOnError false before deletion" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.Tasks.Deterministic } {
+        write_stub_es5_lib("/libs")?
+        std.sys.Fs.make_dir_all("/app/src")?
+        std.sys.write_text("/app/tsconfig.json", r#"{
+            "compilerOptions": {
+                "lib": ["es5"], "strict": true, "rootDir": "src", "outDir": "dist",
+                "incremental": true, "noEmitOnError": false
+            },
+            "include": ["src/**/*.ts"]
+        }"#)?
+        std.sys.write_text("/app/src/a.ts", "export const a: number = 1;\n")?
+        std.sys.write_text("/app/src/b.ts", "export const b: number = 2;\n")?
+
+        let ws = new_watch_session_with_env(["-p", "/app"], "/libs", "test-exe", true)
+        let (code1, _, err1) = run_watch_tick_captured(mut ws)?
+        assert code1 == 0 && err1.is_empty()
+        assert std.sys.Fs.exists("/app/dist/b.js")?
+
+        // Edit src/b.ts with a type error under noEmitOnError: false so dist/b.js changes on disk
+        // while .tsbbuildinfo keeps Tick 1's older digest.
+        std.sys.write_text("/app/src/b.ts", "export const b: number = \"changed-failing-output\";\n")?
+        let (code2, _, err2) = run_watch_tick_captured(mut ws)?
+        assert code2 == 2 && err2.contains("TS2322")
+        assert std.sys.Fs.read_text("/app/dist/b.js")?.contains("changed-failing-output")
+
+        // Delete src/b.ts (hard reset): fresher prev_prior digest must win over stale .tsbbuildinfo
+        // so dist/b.js is pruned on the clean rebuild.
+        std.sys.Fs.remove("/app/src/b.ts")?
+        let (code3, _, err3) = run_watch_tick_captured(mut ws)?
+        assert code3 == 0 && err3.is_empty()
+        assert std.sys.Fs.exists("/app/dist/a.js")?
+        assert !std.sys.Fs.exists("/app/dist/b.js")?
+    }
+}
+
+test "WatchSession hard resets when a deleted non-root file was resolved via paths to fall back to node_modules" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.Tasks.Deterministic } {
+        write_stub_es5_lib("/libs")?
+        std.sys.Fs.make_dir_all("/app/src")?
+        std.sys.Fs.make_dir_all("/app/overrides")?
+        std.sys.Fs.make_dir_all("/app/node_modules/pkg")?
+        std.sys.write_text("/app/tsconfig.json", r#"{
+            "compilerOptions": {
+                "lib": ["es5"], "strict": true, "noEmit": true,
+                "paths": { "pkg": ["./overrides/preferred.ts"] }
+            },
+            "include": ["src/**/*.ts"]
+        }"#)?
+        std.sys.write_text("/app/overrides/preferred.ts", "export const val: number = 10;\n")?
+        std.sys.write_text("/app/node_modules/pkg/package.json", r#"{"name":"pkg","types":"index.d.ts"}"#)?
+        std.sys.write_text("/app/node_modules/pkg/index.d.ts", "export declare const val: number;\n")?
+        std.sys.write_text("/app/src/app.ts", "import { val } from 'pkg';\nexport const x: number = val;\n")?
+
+        let ws = new_watch_session_with_env(["-p", "/app"], "/libs", "test-exe", true)
+        let (code1, _, err1) = run_watch_tick_captured(mut ws)?
+        assert code1 == 0 && err1.is_empty()
+        assert session_file_id(ws.session, "/app/overrides/preferred.ts").is_some()
+
+        // Deleting the paths-mapped preferred file hard-resets and falls back cleanly to node_modules/pkg.
+        std.sys.Fs.remove("/app/overrides/preferred.ts")?
+        let (code2, _, err2) = run_watch_tick_captured(mut ws)?
+        assert code2 == 0 && err2.is_empty()
+        assert session_file_id(ws.session, "/app/node_modules/pkg/index.d.ts").is_some()
+    }
+}
+
+test "WatchSession watches trailing extension fallbacks after warm deletion of a non-root relative import" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.Tasks.Deterministic } {
+        write_stub_es5_lib("/libs")?
+        std.sys.Fs.make_dir_all("/app/src")?
+        std.sys.Fs.make_dir_all("/app/lib")?
+        std.sys.write_text("/app/tsconfig.json", r#"{
+            "compilerOptions": { "lib": ["es5"], "strict": true, "noEmit": true },
+            "include": ["src/*"]
+        }"#)?
+        std.sys.write_text("/app/lib/value.ts", "export const value: number = 42;\n")?
+        std.sys.write_text("/app/src/app.ts", "import { value } from '../lib/value.js';\nexport const answer: number = value;\n")?
+
+        let ws = new_watch_session_with_env(["-p", "/app"], "/libs", "test-exe", true)
+        let (code1, _, err1) = run_watch_tick_captured(mut ws)?
+        assert code1 == 0 && err1.is_empty()
+
+        // Warmly deleting lib/value.ts reports TS2307 and starts watching trailing fallback lib/value.d.ts.
+        std.sys.Fs.remove("/app/lib/value.ts")?
+        let (code2, _, err2) = run_watch_tick_captured(mut ws)?
+        assert code2 == 2 && err2.contains("TS2307")
+        assert ws.watch_state.paths.contains("/app/lib/value.d.ts")
+
+        // Creating lib/value.d.ts wakes watch mode and recovers cleanly to exit 0.
+        std.sys.write_text("/app/lib/value.d.ts", "export declare const value: number;\n")?
+        let (code3, _, err3) = run_watch_tick_captured(mut ws)?
+        assert code3 == 0 && err3.is_empty()
+        assert session_file_id(ws.session, "/app/lib/value.d.ts").is_some()
+    }
+}
+
+test "WatchSession hard resets and reports TS2688 when deleting typeRoots or reference-types declarations" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.Tasks.Deterministic } {
+        write_stub_es5_lib("/libs")?
+        std.sys.Fs.make_dir_all("/app/src")?
+        std.sys.Fs.make_dir_all("/app/ambient/globals")?
+        std.sys.write_text("/app/tsconfig.json", r#"{
+            "compilerOptions": {
+                "lib": ["es5"], "strict": true, "noEmit": true,
+                "typeRoots": ["./ambient"], "types": ["globals"]
+            },
+            "include": ["src/*"]
+        }"#)?
+        std.sys.write_text("/app/ambient/globals/index.d.ts", "declare const GLOBAL_NUM: number;\n")?
+        std.sys.write_text("/app/src/app.ts", "export const n: number = 1;\n")?
+
+        let ws = new_watch_session_with_env(["-p", "/app"], "/libs", "test-exe", true)
+        let (code1, _, err1) = run_watch_tick_captured(mut ws)?
+        assert code1 == 0 && err1.is_empty()
+
+        // Deleting an explicit typeRoots/types package must hard-reset and emit TS2688 (not exit 0).
+        std.sys.Fs.remove("/app/ambient/globals/index.d.ts")?
+        let (code2, _, err2) = run_watch_tick_captured(mut ws)?
+        assert code2 == 2 && err2.contains("TS2688")
+
+        // Same check for `/// <reference types="..." />` directives.
+        std.sys.Fs.make_dir_all("/app/ambient/refpkg")?
+        std.sys.write_text("/app/ambient/refpkg/index.d.ts", "declare const REF_VAL: number;\n")?
+        std.sys.write_text("/app/tsconfig.json", r#"{
+            "compilerOptions": {
+                "lib": ["es5"], "strict": true, "noEmit": true,
+                "typeRoots": ["./ambient"]
+            },
+            "include": ["src/*"]
+        }"#)?
+        std.sys.write_text("/app/src/app.ts", "/// <reference types=\"refpkg\" />\nexport const n: number = 1;\n")?
+        let (code3, _, err3) = run_watch_tick_captured(mut ws)?
+        assert code3 == 0 && err3.is_empty()
+
+        std.sys.Fs.remove("/app/ambient/refpkg/index.d.ts")?
+        let (code4, _, err4) = run_watch_tick_captured(mut ws)?
+        assert code4 == 2 && err4.contains("TS2688")
+    }
+}

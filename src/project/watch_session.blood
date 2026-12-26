@@ -1,0 +1,792 @@
+namespace tsb
+
+priv struct WatchSession {
+    build_args: Vec<str> = []
+    default_lib_dir: str = ""
+    exe_key: str = ""
+    no_color: bool = false
+    shared_libs: Map<str,SharedLibEntry> = Map.new()
+    shared_lib_dir: str = ""
+    active: bool = false
+    session: Session
+    base_config: ProjectConfig = ProjectConfig {}
+    roots: Vec<str> = []
+    root_set: Set<str> = Set.new()
+    config_files: Set<str> = Set.new()
+    request: str = ""
+    key: str = ""
+    info: str = ""
+    want_summaries: bool = false
+    check_missing_globals: bool = false
+    watch_state: WatchState = WatchState { enabled: true }
+    prior_outputs: Vec<(str,str)> = []
+    saved_sources: Map<str,str> = Map.new()
+    saved_outputs: Map<str,str> = Map.new()
+    emitted_once: bool = false
+}
+
+priv fn new_watch_session_with_env(move build_args: Vec<str>, move default_lib_dir: str, move exe_key: str, no_color: bool) -> WatchSession {
+    WatchSession {
+        build_args: move build_args,
+        default_lib_dir: move default_lib_dir,
+        exe_key: move exe_key,
+        no_color,
+        session: new_session(),
+    }
+}
+
+priv fn new_watch_session(move build_args: Vec<str>) -> WatchSession needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let default_lib_dir = library_directory()?
+    let exe_key = resolve_exe_key()
+    let no_color = !(std.os.env("NO_COLOR") ?? "").is_empty()
+    new_watch_session_with_env(move build_args, move default_lib_dir, move exe_key, no_color)
+}
+
+priv fn is_package_json_path(path: str) -> bool {
+    path == "package.json" || path.ends_with("/package.json") || path.ends_with("\\package.json")
+}
+
+priv fn is_node_modules_watch_path(path: str) -> bool {
+    in_node_modules_path(path) ||
+        path == "node_modules" ||
+        path.ends_with("/node_modules") ||
+        path.ends_with("\\node_modules") ||
+        path.starts_with("node_modules\\") ||
+        path.contains("\\node_modules\\")
+}
+
+priv fn watch_config_and_manifest_paths(config: ProjectConfig, mut config_files: Set<str>, mut state: WatchState) needs { std.sys.Fs } {
+    if !config.file.is_empty() {
+        config_files.insert(config.file.clone())
+        watch_path(mut state, config.file)
+    }
+    for cfg in config.config_files {
+        config_files.insert(cfg.clone())
+        watch_path(mut state, cfg)
+    }
+    for ref_path in config.references {
+        let target = if is_dir(ref_path) { std.path.join(ref_path, "tsconfig.json") } else { ref_path.clone() }
+        let norm = std.path.normalize(target)
+        config_files.insert(norm.clone())
+        watch_path(mut state, norm)
+    }
+    let root_pkg = std.path.join(config.directory, "package.json")
+    watch_path(mut state, root_pkg)
+}
+
+// Preload standard libraries in full (use_indexes = false) once per watch
+// process so later edits that reference previously unused globals (e.g. Date,
+// Map, HTMLElement) never miss declarations while demand selection still
+// prunes unused library symbols on every check.
+priv fn ensure_watch_shared_libs(
+    mut shared_libs: Map<str,SharedLibEntry>,
+    mut shared_lib_dir: str,
+    lib_dir: str,
+    config: ProjectConfig,
+    now_ns: i64,
+) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    if config.no_lib || lib_dir.is_empty() || config.libs.is_empty() { return }
+    let norm_dir = std.path.normalize(lib_dir)
+    if !shared_lib_dir.is_empty() && shared_lib_dir != norm_dir {
+        shared_libs = Map.new()
+        shared_lib_dir = norm_dir.clone()
+    } else if shared_lib_dir.is_empty() {
+        shared_lib_dir = norm_dir.clone()
+    }
+    // Validate cached library disk stamps on every reset so edits made while
+    // ws.active == false or via custom --libDir paths are always invalidated.
+    let stale: Vec<str> = []
+    for k in shared_libs.keys_view() {
+        if shared_libs.get_view(k) is .Some(entry) {
+            if watch_stamp(k) != entry.stamp { stale.push(k.clone()) }
+        }
+    }
+    for k in move stale {
+        let _ = shared_libs.remove(k)
+    }
+    if all_libraries_cached(norm_dir, config.libs.view_of(), shared_libs, true) == .Some(true) {
+        return
+    }
+    let loaded = preload_library_cache(norm_dir, config.libs, false, now_ns)
+    let keys: Vec<str> = [k.clone() for k in loaded.keys_view()]
+    for k in move keys {
+        if loaded.remove(k) is .Some(entry) {
+            entry.stamp = watch_stamp(k)
+            shared_libs.insert(move k, move entry)
+        }
+    }
+}
+
+priv fn regular_file_exists_cached(path: str, mut probes: ProbeCache) -> bool needs { std.sys.Fs } {
+    if probes.files.lookup(path) is .Some(ok) { return ok }
+    let ok = (try std.sys.Fs.stat(path)) is .Ok(info) && info.kind != .Dir
+    probes.files.insert(path.clone(), ok)
+    ok
+}
+
+priv fn is_watch_hard_reset_path(ws: WatchSession, path: str, old_stamp: WatchStamp, new_stamp: WatchStamp) -> bool needs { std.sys.Fs } {
+    if ws.base_config.trace_types { return true }
+    if ws.config_files.contains(path) || is_package_json_path(path) || is_node_modules_watch_path(path) { return true }
+    if !old_stamp.present { return true }
+    if ws.session.program.absent.contains(path) || ws.session.program.skipped.contains(path) { return true }
+    let .Some(idx) = session_file_id(ws.session, path) else { return true }
+    if ws.session.program.files[idx].library { return true }
+    if !new_stamp.present && ws.root_set.contains(std.path.normalize(path)) { return true }
+    if new_stamp.present && is_dir(path) { return true }
+    false
+}
+
+priv fn deleted_file_trailing_candidates(ws: WatchSession, path: str, idx: u64, mut probes: ProbeCache) -> (bool, Vec<str>) needs { std.sys.Fs } {
+    let deleted_deps = file_resolved_deps(ws.session.program.files[idx], ws.session.program)
+    for dep in deleted_deps {
+        if !ws.root_set.contains(dep) { return (true, []) }
+    }
+    let norm = std.path.normalize(path)
+    if declaration_file(norm) {
+        if ws.base_config.types is .Some(names) && !names.is_empty() { return (true, []) }
+        for i in 0..ws.session.program.files.len() {
+            if i == idx || ws.session.program.files[i].library { continue }
+            for d in ws.session.program.files[i].directives {
+                if d.kind == .Types { return (true, []) }
+            }
+        }
+    }
+    let trailing: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    let any_matched = false
+    for i in 0..ws.session.program.files.len() {
+        if i == idx || ws.session.program.files[i].library { continue }
+        for req in ws.session.program.files[i].requests {
+            let matched = false
+            for raw in req.candidates {
+                let cand = norm_fast(raw)
+                if cand == norm {
+                    if !req.path_reference && !relative_specifier(req.name) { return (true, []) }
+                    any_matched = true
+                    matched = true
+                    continue
+                }
+                if matched && !ws.session.program.paths.contains(cand) {
+                    if regular_file_exists_cached(cand, mut probes) { return (true, []) }
+                    if seen.insert(cand.clone()) { trailing.push(move cand) }
+                }
+            }
+        }
+    }
+    if !any_matched { return (true, []) }
+    (false, move trailing)
+}
+
+priv fn sync_watch_probes(mut ws: WatchSession) needs { std.sys.Fs } {
+    let extra: Vec<str> = []
+    for sdir in ws.session.program.searched.items_view() {
+        let pkg = std.path.join(sdir, "package.json")
+        if !ws.watch_state.paths.contains(pkg) { extra.push(move pkg) }
+    }
+    for abs in ws.session.program.absent.items_view() {
+        if !ws.watch_state.paths.contains(abs) { extra.push(abs.clone()) }
+    }
+    for sk in ws.session.program.skipped.items_view() {
+        if !ws.watch_state.paths.contains(sk) { extra.push(sk.clone()) }
+    }
+    for p in move extra {
+        watch_path(mut ws.watch_state, p)
+    }
+}
+
+priv fn watch_unresolved_bare_manifests(mut state: WatchState, spec: str, file_dir: str, mut probes: ProbeCache) needs { std.sys.Fs } {
+    let .Some(pkg) = split_package(spec) else { return }
+    let cur = if file_dir.is_empty() { "." } else { file_dir.clone() }
+    loop {
+        if (std.path.file_name(cur) ?? "") != "node_modules" {
+            let nm = std.path.join(cur, "node_modules")
+            if dir_exists_cached(nm, mut probes) {
+                let pkg_dir = package_root(cur, pkg.name)
+                watch_path(mut state, pkg_dir)
+                watch_path(mut state, std.path.join(pkg_dir, "package.json"))
+                if !pkg.name.starts_with("@types/") {
+                    let types_dir = package_root(cur, "@types/${pkg.types}")
+                    watch_path(mut state, types_dir)
+                    watch_path(mut state, std.path.join(types_dir, "package.json"))
+                }
+            } else {
+                watch_path(mut state, nm)
+            }
+        }
+        let .Some(parent) = parent_dir(cur) else { break }
+        cur = move parent
+    }
+}
+
+priv fn watch_program_unresolved_bare_requests(mut state: WatchState, program: Program) needs { std.sys.Fs } {
+    let probes = ProbeCache {}
+    for file in program.files {
+        if file.library { continue }
+        let file_dir = std.path.parent(file.path) ?? "."
+        for req in file.requests {
+            if req.candidates.is_empty() && !req.path_reference {
+                watch_unresolved_bare_manifests(mut state, req.name, file_dir, mut probes)
+            }
+        }
+    }
+}
+
+priv fn updated_file_needs_hard_reset(
+    mut ws: WatchSession,
+    idx: u64,
+    path: str,
+    had_directives: bool,
+    prev_deps: Vec<str>,
+    mut cache: Map<str,str>,
+    mut probes: ProbeCache,
+) -> bool needs { std.sys.Fs } {
+    if had_directives || !ws.session.program.files[idx].directives.is_empty() {
+        return true
+    }
+    let dir = std.path.parent(path) ?? "."
+    let anchor = ""
+    let before_manifests = ws.session.program.manifests.len()
+    let req_count = ws.session.program.files[idx].requests.len()
+    let unresolved_specs: Vec<str> = []
+    for req_i in 0..req_count {
+        if ws.session.program.files[idx].requests[req_i].candidates.is_empty() {
+            if ws.session.program.files[idx].requests[req_i].path_reference { continue }
+            if anchor.is_empty() { anchor = resolution_anchor(dir, mut probes) }
+            let target = resolve_bare_request(mut ws.session.program, idx, req_i, path, anchor, mut cache, mut probes)
+            if ws.session.program.manifests.len() != before_manifests { return true }
+            if !target.is_empty() {
+                if !ws.session.program.paths.contains(target) ||
+                    (needs_jsx(ws.session.program, target) && !ws.root_set.contains(target)) {
+                    return true
+                }
+                ws.session.program.files[idx].requests[req_i].candidates.push(move target)
+            } else {
+                unresolved_specs.push(ws.session.program.files[idx].requests[req_i].name.clone())
+            }
+        } else {
+            let cands = ws.session.program.files[idx].requests[req_i].candidates.clone()
+            for raw in cands {
+                let cand = norm_fast(raw)
+                if ws.session.program.paths.contains(cand) {
+                    if needs_jsx(ws.session.program, cand) &&
+                        !ws.session.program.files[idx].requests[req_i].path_reference &&
+                        !ws.root_set.contains(cand) {
+                        return true
+                    }
+                    break
+                }
+                if ws.session.program.skipped.contains(cand) {
+                    if ws.session.program.files[idx].requests[req_i].path_reference { return true }
+                    break
+                }
+                if regular_file_exists_cached(cand, mut probes) { return true }
+                ws.session.program.absent.insert(cand.clone())
+                watch_path(mut ws.watch_state, cand)
+            }
+        }
+    }
+    sync_watch_probes(mut ws)
+    for spec in move unresolved_specs {
+        watch_unresolved_bare_manifests(mut ws.watch_state, spec, dir, mut probes)
+    }
+    let next_deps = file_resolved_deps(ws.session.program.files[idx], ws.session.program)
+    for dep in prev_deps {
+        if !next_deps.contains(dep) && !ws.root_set.contains(dep) { return true }
+    }
+    false
+}
+
+priv fn apply_watch_warm_updates(mut ws: WatchSession, changed: Vec<(str,WatchStamp,WatchStamp)>) -> (bool, Set<str>)
+    needs { std.sys.Fs } {
+    let dirty_paths: Set<str> = Set.new()
+    let cache: Map<str,str> = Map.new()
+    let probes = ProbeCache {}
+    for entry in changed {
+        let path = entry.0
+        let new_stamp = entry.2
+        if !new_stamp.present {
+            let .Some(idx) = session_file_id(ws.session, path) else { return (true, Set.new()) }
+            let (need_reset, trailing) = deleted_file_trailing_candidates(ws, path, idx, mut probes)
+            if need_reset { return (true, Set.new()) }
+            let _ = session_remove_file(mut ws.session, path)
+            ws.session.program.absent.insert(path.clone())
+            ws.watch_state.paths.insert(path.clone(), WatchStamp { present: false })
+            for cand in move trailing {
+                ws.session.program.absent.insert(cand.clone())
+                watch_path(mut ws.watch_state, cand)
+            }
+            continue
+        }
+        let .Some(idx) = session_file_id(ws.session, path) else { return (true, Set.new()) }
+        let had_directives = !ws.session.program.files[idx].directives.is_empty()
+        let prev_deps = file_resolved_deps(ws.session.program.files[idx], ws.session.program)
+        let text = try { read_source_text(path)? } catch {
+            std.sys.IoError { .. } => { return (true, Set.new()) },
+            std.Malformed { .. } => { return (true, Set.new()) },
+        }
+        let changed_text = ws.session.program.files[idx].text != text
+        let updated_id = try { session_update_file(mut ws.session, path, move text)? } catch {
+            Unsupported { .. } => { return (true, Set.new()) },
+        }
+        ws.watch_state.paths.insert(path.clone(), new_stamp)
+        if changed_text {
+            dirty_paths.insert(std.path.normalize(path))
+            if updated_file_needs_hard_reset(mut ws, updated_id, path, had_directives, prev_deps, mut cache, mut probes) {
+                return (true, Set.new())
+            }
+        }
+    }
+    (false, move dirty_paths)
+}
+
+priv fn collect_watch_saved_build(ws: WatchSession) -> SavedBuild needs { std.sys.Fs } {
+    let saved = SavedBuild {}
+    if ws.saved_outputs.is_empty() { return move saved }
+    for path in ws.saved_outputs.keys_view() {
+        let .Some(record) = ws.saved_outputs.get_view(path) else { continue }
+        if record.len() > 64 && std.text.is_char_boundary(record, 64) {
+            let stamp = output_stamp(path)
+            if !stamp.is_empty() && stamp == record[64..record.len()] {
+                saved.outputs.insert(path.clone(), record.to_owned())
+            }
+        }
+    }
+    if !saved.outputs.is_empty() {
+        saved.sources = ws.saved_sources.clone()
+    }
+    move saved
+}
+
+priv fn record_watch_emitted_state(
+    mut ws: WatchSession,
+    source_digests: [str],
+    outputs: Vec<Artifact>,
+    checked: u8,
+) needs { std.sys.Fs } {
+    let next_sources: Map<str,str> = Map.with_capacity(ws.session.program.files.len())
+    for i in 0..ws.session.program.files.len() {
+        let file = ws.session.program.files[i]
+        if skip_output(file) { continue }
+        let d = if i < source_digests.len() { source_digests[i].clone() } else { fingerprint(file.text) }
+        next_sources.insert(file.path.clone(), move d)
+    }
+    let next_outputs: Map<str,str> = Map.with_capacity(outputs.len())
+    let next_prior: Vec<(str,str)> = Vec.with_capacity(outputs.len())
+    for output in outputs {
+        let stamped = stamp_one_output(output)
+        next_prior.push((output.path.clone(), stamped.clone()))
+        next_outputs.insert(output.path.clone(), move stamped)
+    }
+    ws.saved_sources = move next_sources
+    ws.saved_outputs = move next_outputs
+    if checked == 0 {
+        ws.prior_outputs = move next_prior
+    } else {
+        // On failing emits (noEmitOnError: false), write_project_outputs skips
+        // save_build_record and prune_stale_outputs. Preserve prior entries
+        // alongside newly emitted outputs so the next clean tick can prune any
+        // stale files still on disk.
+        let merged: Vec<(str,str)> = Vec.with_capacity(ws.prior_outputs.len() + next_prior.len())
+        let seen: Set<str> = Set.new()
+        for entry in move next_prior {
+            if seen.insert(entry.0.clone()) { merged.push(move entry) }
+        }
+        for entry in ws.prior_outputs {
+            if seen.insert(entry.0.clone()) { merged.push((entry.0.clone(), entry.1.clone())) }
+        }
+        ws.prior_outputs = move merged
+    }
+    ws.emitted_once = checked == 0
+}
+
+priv fn build_watch_selective_build_record(
+    ws: WatchSession,
+    results: Vec<Checked>,
+    key: str,
+    info: str,
+    shared_libs: Map<str,SharedLibEntry>,
+) -> bool needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let program = ws.session.program
+    let source_digests: Vec<str> = Vec.with_capacity(program.files.len())
+    for file in program.files {
+        if ws.saved_sources.get_view(file.path) is .Some(d) {
+            source_digests.push(d.to_owned())
+        } else {
+            source_digests.push(source_file_digest(file, shared_libs, Map.new()))
+        }
+    }
+    let all_outputs: Vec<Artifact> = Vec.with_capacity(ws.prior_outputs.len())
+    for entry in ws.prior_outputs {
+        all_outputs.push(Artifact { path: entry.0.clone(), text: "", verified: entry.1.clone() })
+    }
+    let summaries: Vec<ModuleSummary> = if ws.want_summaries { build_summaries(program, results) } else { [] }
+    let now_ns = std.sys.Clock.wall().ns
+    try {
+        save_build_record(info, program, all_outputs, key, source_digests.view_of(), summaries, true, now_ns, shared_libs)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn try_watch_selective_emit(
+    mut ws: WatchSession,
+    config: ProjectConfig,
+    results: Vec<Checked>,
+    dirty_paths: Set<str>,
+    checked: u8,
+    key: str,
+    info: str,
+    shared_libs: Map<str,SharedLibEntry>,
+) -> Option<u8> needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
+    if !session_used_selective(ws.session) || config.no_emit || config.declaration ||
+        config.list_emitted_files || config.diagnostics || !config.generate_trace.is_empty() ||
+        !config.blocked_outputs.is_empty() || !ws.emitted_once || dirty_paths.is_empty() {
+        return .None
+    }
+    let destination = emit_destination(config)
+    if !destination.is_empty() && !is_dir(destination) { return .None }
+    let maps = config.source_map || config.inline_map
+    let jsx = project_jsx_emit(config)
+    let dirty_outputs: Vec<Artifact> = []
+    let dirty_out_set: Set<str> = Set.new()
+    let updated_sources: Vec<(str,str)> = []
+    for path in dirty_paths.items_view() {
+        let .Some(i) = session_file_id(ws.session, path) else { return .None }
+        let file = ws.session.program.files[i]
+        if skip_output(file) { continue }
+        if file.path.ends_with(".json") { return .None }
+        let out_path = output_path(config, file.path) ?? { return .None }
+        let facts = results[i].facts.clone()
+        facts.isolated = config.isolated_modules || config.verbatim_module_syntax
+        if facts.isolated { facts.values = Map.new() }
+        facts.preserve_enums = config.preserve_const_enums || facts.isolated
+        facts.keep_imports = config.verbatim_module_syntax
+        if config.verbatim_module_syntax { facts.type_exports = Set.new() }
+        let linked = !facts.values.is_empty() || !facts.erased_exports.is_empty() ||
+            !facts.type_exports.is_empty() || !facts.erased_aliases.is_empty() ||
+            !facts.passed_aliases.is_empty() || !facts.metadata.names.is_empty() ||
+            !facts.metadata.uses.is_empty() || !facts.enum_references.is_empty()
+        let commonjs = file_is_commonjs(file.path, config.module_kind, ws.session.program.manifests)
+        let job = EmitJob {
+            file_index: i, path: out_path.clone(), commonjs, linked,
+            has_map: config.source_map && !config.inline_map, slot_js: 0, slot_map: 0,
+        }
+        let pair = emit_one_artifact(file, facts, job, config, maps, jsx)
+        if pair.unsupported_at.is_some() { return .None }
+        if job.has_map {
+            let map_path = "$out_path.map"
+            dirty_out_set.insert(map_path.clone())
+            dirty_outputs.push(Artifact { path: move map_path, text: move pair.map_json })
+        }
+        dirty_out_set.insert(out_path.clone())
+        dirty_outputs.push(Artifact { path: move out_path, text: move pair.js, linked })
+        updated_sources.push((file.path.clone(), fingerprint(file.text)))
+    }
+    for entry in ws.prior_outputs {
+        if dirty_out_set.contains(entry.0) { continue }
+        if !((try std.sys.Fs.exists(entry.0)) is .Ok(true)) { return .None }
+    }
+    let write_ok = try {
+        write_artifacts(dirty_outputs, destination, true, 8)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !write_ok {
+        std.sys.Stdio.eprintln("tsb: could not write project output")
+        return .Some(1)
+    }
+    for pair in move updated_sources {
+        ws.saved_sources.insert(pair.0, pair.1)
+    }
+    let stamped_dirty: Map<str,str> = Map.with_capacity(dirty_outputs.len())
+    for output in dirty_outputs {
+        let stamped = stamp_one_output(output)
+        ws.saved_outputs.insert(output.path.clone(), stamped.clone())
+        stamped_dirty.insert(output.path.clone(), move stamped)
+    }
+    for i in 0..ws.prior_outputs.len() {
+        let p = ws.prior_outputs[i].0
+        if stamped_dirty.get_view(p) is .Some(s) {
+            ws.prior_outputs[i].1 = s.to_owned()
+        }
+    }
+    if checked == 0 && !key.is_empty() {
+        if !build_watch_selective_build_record(ws, results, key, info, shared_libs) {
+            std.sys.Stdio.eprintln("tsb: could not write project output")
+            return .Some(1)
+        }
+    } else if checked != 0 {
+        ws.emitted_once = false
+    }
+    .Some(checked)
+}
+
+priv fn watch_session_report_timings(config: ProjectConfig, program: Program, outputs: Vec<Artifact>, timings: ProjectTimings)
+    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if !config.generate_trace.is_empty() {
+        write_performance_trace(config.generate_trace, program, timings)?
+    }
+    if config.diagnostics {
+        print_diagnostics_report(program, outputs, config.extended_diagnostics, timings)?
+    }
+}
+
+priv fn watch_session_check_and_emit(
+    mut ws: WatchSession,
+    dirty_paths: Set<str>,
+    shared_libs: Map<str,SharedLibEntry>,
+    t0: u64,
+    t_cfg_end: u64,
+    t_load_end: u64,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let config = ws.base_config.clone()
+    let key = ws.key.clone()
+    let info = ws.info.clone()
+    if config.trace_resolution { trace_resolution(ws.session.program)? }
+    check_source_root(ws.session.program, mut config)
+    check_output_paths(ws.session.program, mut config)
+
+    let results: Vec<Checked> = if config.trace_types {
+        let options = config_options(config)
+        if ws.session.program.libraries > 0 && !config.no_lib { options.no_lib = false }
+        if ws.want_summaries { options.declaration = true }
+        check_program(mut ws.session.program, options, true)
+    } else {
+        session_check(mut ws.session)
+        let list: Vec<Checked> = Vec.with_capacity(ws.session.program.files.len())
+        for file in ws.session.program.files {
+            list.push(session_checked(ws.session, file.path) ?? Checked { diagnostics: [], trace: "", unsupported: .None })
+        }
+        move list
+    }
+    let syntax_errors = has_syntax_errors(ws.session.program)
+    let missing = if ws.check_missing_globals && !syntax_errors {
+        missing_global_types(ws.session.program, config.strict)
+    } else { Vec.new() }
+    let global = if syntax_errors { Vec.new() } else { project_errors(config, missing) }
+    if !global.is_empty() {
+        for result in mut results { result.diagnostics = [] }
+    }
+    let checked = report_checks(ws.session.program, results, config.trace_types, config.pretty, config.diagnostics_format, ws.no_color, global)?
+    let t_check_end = std.perf.now_ns()
+    report_project_file_lists(ws.session.program, config)?
+    let timings = ProjectTimings {
+        config: t_cfg_end - t0,
+        load: t_load_end - t_cfg_end,
+        check: t_check_end - t_load_end,
+    }
+    if checked == 3 || (checked != 0 && (config.no_emit || config.no_emit_on_error)) {
+        if checked != 0 && !config.no_emit { ws.emitted_once = false }
+        timings.total = std.perf.now_ns() - t0
+        watch_session_report_timings(config, ws.session.program, [], timings)?
+        return checked
+    }
+    if !key.is_empty() && (ws.session.program.paths.contains(info) || info == config.file) {
+        if !config.no_emit { ws.emitted_once = false }
+        std.sys.Stdio.eprintln("tsb: refusing to overwrite input '$info' with build metadata")
+        return 1
+    }
+    if try_watch_selective_emit(mut ws, config, results, dirty_paths, checked, key, info, shared_libs) is .Some(code) {
+        return code
+    }
+    let saved = if config.no_emit { SavedBuild {} } else { collect_watch_saved_build(ws) }
+    let source_digests: Vec<str> = if (!config.no_emit && !saved.outputs.is_empty()) || (checked == 0 && !key.is_empty()) {
+        compute_source_digests(ws.session.program, shared_libs, true)
+    } else { [] }
+    let summaries: Vec<ModuleSummary> = if checked == 0 && ws.want_summaries {
+        build_summaries(ws.session.program, results)
+    } else { [] }
+    let outputs: Vec<Artifact> = []
+    let emit_error = if config.no_emit { "" } else {
+        project_artifacts(ws.session.program, config, saved, source_digests.view_of(), mut results, mut outputs, true)
+    }
+    let t_emit_end = std.perf.now_ns()
+    if !emit_error.is_empty() {
+        if !config.no_emit { ws.emitted_once = false }
+        std.sys.Stdio.eprintln("tsb: $emit_error")
+        return 3
+    }
+    mark_verified_outputs(mut outputs, mut saved.outputs)
+    let destination = emit_destination(config)
+    let write_status = write_project_outputs(
+        config, ws.session.program, outputs, destination, true,
+        8, checked, key, info, source_digests.view_of(), summaries,
+        true, shared_libs, ws.prior_outputs,
+    )
+    if write_status != 0 {
+        if !config.no_emit { ws.emitted_once = false }
+        return write_status
+    }
+    if !config.no_emit {
+        record_watch_emitted_state(mut ws, source_digests.view_of(), outputs, checked)
+    }
+    if config.list_emitted_files {
+        for output in outputs { std.sys.Stdio.write_out("TSFILE: ${output.path}\n")? }
+    }
+    let t_end = std.perf.now_ns()
+    timings.emit = t_emit_end - t_check_end
+    timings.write = t_end - t_emit_end
+    timings.total = t_end - t0
+    watch_session_report_timings(config, ws.session.program, outputs, timings)?
+    checked
+}
+
+priv fn watch_session_hard_reset(
+    mut ws: WatchSession,
+    mut shared_libs: Map<str,SharedLibEntry>,
+    mut shared_lib_dir: str,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let t0 = std.perf.now_ns()
+    let prev_info = ws.info.clone()
+    let prev_prior = std.mem.take(mut ws.prior_outputs)
+    ws.active = false
+    ws.emitted_once = false
+    ws.saved_sources = Map.new()
+    ws.saved_outputs = Map.new()
+    ws.watch_state = WatchState { enabled: true }
+    ws.config_files = Set.new()
+    ws.roots = []
+    ws.root_set = Set.new()
+    ws.request = ""
+    ws.key = ""
+    ws.info = ""
+
+    let config = parse_project_args(ws.build_args)?
+    watch_config_and_manifest_paths(config, mut ws.config_files, mut ws.watch_state)
+    let (roots, early_status) = prepare_project_roots(mut config, .None, Map.new(), mut ws.watch_state)?
+    if early_status is .Some(code) {
+        ws.info = move prev_info
+        ws.prior_outputs = move prev_prior
+        if config.error.is_empty() && roots.is_empty() {
+            watch_path(mut ws.watch_state, config.directory)
+        }
+        return code
+    }
+    if !config.no_lib && !config.explicit_libs { config.libs.push(default_lib(config.target)) }
+    if config.library_dir.is_empty() && !config.no_lib { config.library_dir = ws.default_lib_dir.clone() }
+    let key = build_key_with_exe(config, roots, ws.exe_key)
+    let info = if key.is_empty() { "" } else { build_info_path(config) }
+    let norm_lib_dir = if config.library_dir.is_empty() { "" } else { std.path.normalize(config.library_dir) }
+    let now_ns = std.sys.Clock.wall().ns
+    ensure_watch_shared_libs(mut shared_libs, mut shared_lib_dir, norm_lib_dir, config, now_ns)
+
+    let program = new_program(config.lookup.clone())
+    if !config.lookup.jsx { program.directory = canonicalize_virtual_path(".") }
+    program.track_probes = true
+    program.track_reasons = config.explain_files
+    let pkg_error = explicit_type_packages(mut program, mut config)?
+    if !pkg_error.is_empty() {
+        ws.info = move prev_info
+        ws.prior_outputs = move prev_prior
+        watch_program(mut ws.watch_state, program)
+        std.sys.Stdio.eprintln("tsb: $pkg_error")
+        return 1
+    }
+    if !config.errors.is_empty() { key = ""; info = "" }
+    let t_cfg_end = std.perf.now_ns()
+    let override_anchor = if config.lib_replacement { project_path(config.directory, "tsconfig.json") } else { "" }
+    let (load_status, _) = load_program_dts(
+        mut program, roots, norm_lib_dir, config.libs,
+        false, config.no_lib, override_anchor, shared_libs,
+        true, Map.new(), shared_libs.is_empty(),
+    )?
+    let t_load_end = std.perf.now_ns()
+    watch_program(mut ws.watch_state, program)
+    if load_status != 0 {
+        ws.info = move prev_info
+        ws.prior_outputs = move prev_prior
+        return load_status
+    }
+    watch_program_unresolved_bare_requests(mut ws.watch_state, program)
+    let prior_outputs: Vec<(str,str)> = if !key.is_empty() && !config.no_emit {
+        let loaded_prior = read_prior_outputs(info)
+        if !prev_prior.is_empty() && info == prev_info {
+            let merged: Vec<(str,str)> = Vec.with_capacity(prev_prior.len() + loaded_prior.len())
+            let seen_prior: Set<str> = Set.new()
+            for entry in move prev_prior {
+                if seen_prior.insert(entry.0.clone()) { merged.push(move entry) }
+            }
+            for entry in move loaded_prior {
+                if seen_prior.insert(entry.0.clone()) { merged.push(move entry) }
+            }
+            move merged
+        } else {
+            move loaded_prior
+        }
+    } else { [] }
+
+    let (options, check_missing_globals, want_summaries) = project_check_options(config, program, key)
+
+    let root_set: Set<str> = Set.with_capacity(roots.len())
+    for r in roots { root_set.insert(std.path.normalize(r)) }
+    ws.base_config = config
+    ws.roots = move roots
+    ws.root_set = move root_set
+    ws.request = ws.watch_state.request.clone()
+    ws.key = move key
+    ws.info = move info
+    ws.want_summaries = want_summaries
+    ws.check_missing_globals = check_missing_globals
+    ws.prior_outputs = move prior_outputs
+    ws.session = session_from_program(move program, options)
+    ws.active = true
+    watch_session_check_and_emit(mut ws, Set.new(), shared_libs, t0, t_cfg_end, t_load_end)?
+}
+
+priv fn watch_session_tick_with_libs(
+    mut ws: WatchSession,
+    mut shared_libs: Map<str,SharedLibEntry>,
+    mut shared_lib_dir: str,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    if !ws.active {
+        return watch_session_hard_reset(mut ws, mut shared_libs, mut shared_lib_dir)?
+    }
+    let t0 = std.perf.now_ns()
+    let changed: Vec<(str,WatchStamp,WatchStamp)> = []
+    let hard_reset = false
+    for path in ws.watch_state.paths.keys_view() {
+        let before = ws.watch_state.paths.lookup(path) ?? { hard_reset = true; break }
+        let after = watch_stamp(path)
+        if before != after {
+            if shared_libs.contains(path) {
+                let _ = shared_libs.remove(path)
+                hard_reset = true
+            }
+            if !hard_reset && is_watch_hard_reset_path(ws, path, before, after) {
+                hard_reset = true
+            }
+            changed.push((path.clone(), before, after))
+        }
+    }
+    if hard_reset {
+        return watch_session_hard_reset(mut ws, mut shared_libs, mut shared_lib_dir)?
+    }
+    let next_config = parse_project_args(ws.build_args)?
+    if next_config.error.is_empty() { reference_redirects(mut next_config)? }
+    if !next_config.error.is_empty() {
+        return watch_session_hard_reset(mut ws, mut shared_libs, mut shared_lib_dir)?
+    }
+    let next_roots = project_roots_parallel(next_config)?
+    if watch_request(next_config, next_roots) != ws.request {
+        return watch_session_hard_reset(mut ws, mut shared_libs, mut shared_lib_dir)?
+    }
+    let t_cfg_end = std.perf.now_ns()
+    let (need_reset, dirty_paths) = apply_watch_warm_updates(mut ws, changed)
+    if need_reset {
+        return watch_session_hard_reset(mut ws, mut shared_libs, mut shared_lib_dir)?
+    }
+    let t_load_end = std.perf.now_ns()
+    watch_session_check_and_emit(mut ws, dirty_paths, shared_libs, t0, t_cfg_end, t_load_end)?
+}
+
+priv fn watch_session_tick(mut ws: WatchSession) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let libs = std.mem.take(mut ws.shared_libs)
+    let lib_dir = std.mem.take(mut ws.shared_lib_dir)
+    let status = watch_session_tick_with_libs(mut ws, mut libs, mut lib_dir)?
+    ws.shared_libs = move libs
+    ws.shared_lib_dir = move lib_dir
+    status
+}
