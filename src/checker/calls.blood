@@ -75,6 +75,8 @@ priv fn access_array_or_tuple(mut c: Checker, n: Node, key: Node, id: u64, base:
             }
             return .Some(BAD)
         }
+        let narrowed = narrowed_access_slot(c, n, writing)
+        if narrowed != BAD { return .Some(narrowed) }
         if type_at(c, base).form == .Array {
             let elem = type_at(c, base).base
             if !writing && c.options.unchecked_indexed_access && c.options.strict_nulls {
@@ -82,7 +84,8 @@ priv fn access_array_or_tuple(mut c: Checker, n: Node, key: Node, id: u64, base:
             }
             return .Some(elem)
         }
-        let element = tuple_index(mut c, base, idx, name)
+        let include_undef = !writing && c.options.unchecked_indexed_access && c.options.strict_nulls
+        let element = tuple_index(mut c, base, idx, name, include_undef)
         if element != BAD { return .Some(element) }
         if name.starts_with("-") { problem(mut c, key, 2514, "A tuple type cannot be indexed with a negative value.") }
         else { problem(mut c, key, 2493, "Tuple type has no element at index '$name'.") }
@@ -108,14 +111,9 @@ priv fn access_deferred_index(mut c: Checker, n: Node, id: u64, base: u64, idx: 
         }
         if !targets.is_empty() { return .Some(intersection_of(mut c, move targets)) }
     }
-    let indexed_ty = index_type(mut c, base, idx, 0)
-    if indexed_ty != BAD {
-        if !writing && type_at(c, indexed_ty).form != .Indexed && c.options.unchecked_indexed_access &&
-            c.options.strict_nulls && deferred_index_hits_index_sig(c, base, idx, 0) {
-            return .Some(union_of(mut c, [indexed_ty, UNDEFINED]))
-        }
-        return .Some(indexed_ty)
-    }
+    let include_undef = !writing && c.options.unchecked_indexed_access && c.options.strict_nulls
+    let indexed_ty = index_type(mut c, base, idx, 0, include_undef)
+    if indexed_ty != BAD { return .Some(indexed_ty) }
     .None
 }
 
@@ -176,14 +174,18 @@ priv fn check_readonly_write(mut c: Checker, n: Node, obj: Node, key: Node, base
     true
 }
 
+priv fn is_same_enum_index(c: Checker, base: u64, key: u64) -> bool {
+    if key == BAD || type_at(c, base).form != .ClassValue { return false }
+    let owner = type_at(c, base).base
+    if type_at(c, owner).form != .Enum { return false }
+    let ku = identity_type(c, key)
+    ku == owner || extra_of(c, ku).enum_owner == owner
+}
+
 priv fn check_field_access_rules(mut c: Checker, n: Node, obj: Node, key: Node, id: u64, base: u64,
-    name: str, indexed: bool, optional: bool, writing: bool, from_index_sig: bool, f: Field) -> u64 {
+    idx: u64, name: str, indexed: bool, optional: bool, writing: bool, from_index_sig: bool, f: Field) -> u64 {
     if from_index_sig && !indexed && c.options.no_property_access_from_index && !name.is_empty() {
         problem(mut c, key, 4111, "Property '$name' comes from an index signature, so it must be accessed with ['$name'].")
-    }
-    if from_index_sig && !writing && c.options.unchecked_indexed_access && c.options.strict_nulls &&
-        !(type_at(c, base).form == .ClassValue && type_at(c, type_at(c, base).base).form == .Enum) {
-        return union_of(mut c, [f.ty, UNDEFINED])
     }
     if obj.kind == .SuperKeyword && f.class_member && c.static_owner == BAD {
         let parent = type_name(c, base)
@@ -206,9 +208,11 @@ priv fn check_field_access_rules(mut c: Checker, n: Node, obj: Node, key: Node, 
     c.call_receiver = if optional { base } else { id }
     c.last_access_getter = f.getter
     let chain_short = optional && base != id
-    c.last_access_optional_chain = chain_short && !f.optional && !contains_nullable(c, f.ty)
+    let unchecked_idx = from_index_sig && !writing && c.options.unchecked_indexed_access &&
+        !is_same_enum_index(c, base, idx)
+    c.last_access_optional_chain = chain_short && !f.optional && !unchecked_idx && !contains_nullable(c, f.ty)
     if c.options.strict_nulls && ((f.optional && (!writing || !c.options.exact_optional)) ||
-        chain_short) { return union_of(mut c, [f.ty, UNDEFINED]) }
+        unchecked_idx || chain_short) { return union_of(mut c, [f.ty, UNDEFINED]) }
     if extra_of(c, f.ty).enum_owner != BAD {
         let enum_literal = type_at(c, f.ty).to_owned()
         set_type_flag(mut enum_literal, TF_FRESH, true)
@@ -379,12 +383,30 @@ priv fn access_type(mut c: Checker, n: Node, writing: bool) -> u64 {
         let app = resolve_mapped_apparent(mut c, base, 0)
         if app != base { base = app }
     }
-    if type_at(c, base).form is .Array | .Tuple {
-        if access_array_or_tuple(mut c, n, key, id, base, idx, name, indexed, optional, writing) is .Some(res) {
+    let array_or_tuple_base = if type_at(c, base).form is .Array | .Tuple {
+        base
+    } else if indexed && idx != BAD && !deferred(c, idx) && type_at(c, base).form == .Parameter && type_at(c, base).base != BAD {
+        let cb = identity_type(c, type_at(c, base).base)
+        let steps: u64 = 0
+        while type_at(c, cb).form == .Parameter && type_at(c, cb).base != BAD && steps < 8 {
+            cb = identity_type(c, type_at(c, cb).base)
+            steps += 1
+        }
+        if type_at(c, cb).form is .Array | .Tuple { cb } else { BAD }
+    } else { BAD }
+    if array_or_tuple_base != BAD {
+        if access_array_or_tuple(mut c, n, key, id, array_or_tuple_base, idx, name, indexed, optional, writing) is .Some(res) {
             return res
         }
     }
-    if indexed && widen(c, idx) == NUMBER && widen(c, base) == STRING { return STRING }
+    if indexed && widen(c, idx) == NUMBER && widen(c, base) == STRING {
+        let narrowed = narrowed_access_slot(c, n, writing)
+        if narrowed != BAD { return narrowed }
+        if !writing && c.options.unchecked_indexed_access && c.options.strict_nulls {
+            return union_of(mut c, [STRING, UNDEFINED])
+        }
+        return STRING
+    }
     if !c.real_lib && (name == "then" || name == "catch" || name == "finally") &&
         promise_payload(c,base,true) is .Some(element) {
         c.call_receiver = if optional { base } else { id }
@@ -467,16 +489,13 @@ priv fn access_type(mut c: Checker, n: Node, writing: bool) -> u64 {
     if field.is_none() && indexed && idx != BAD && deferred(c, idx) && deferred(c, id) {
         let narrowed = narrowed_access_slot(c, n, writing)
         if narrowed != BAD { return narrowed }
-        let indexed_ty = index_type(mut c, id, idx, 0)
+        let include_undef = !writing && c.options.unchecked_indexed_access && c.options.strict_nulls
+        let indexed_ty = index_type(mut c, id, idx, 0, include_undef)
         if indexed_ty != BAD {
-            let out = if !writing && type_at(c, indexed_ty).form != .Indexed && c.options.unchecked_indexed_access &&
-                c.options.strict_nulls && deferred_index_hits_index_sig(c, base, idx, 0) {
-                union_of(mut c, [indexed_ty, UNDEFINED])
-            } else { indexed_ty }
             let chain_short = optional && base != id
-            c.last_access_optional_chain = chain_short && !contains_nullable(c, out)
-            if c.options.strict_nulls && chain_short { return union_of(mut c, [out, UNDEFINED]) }
-            return out
+            c.last_access_optional_chain = chain_short && !contains_nullable(c, indexed_ty)
+            if c.options.strict_nulls && chain_short { return union_of(mut c, [indexed_ty, UNDEFINED]) }
+            return indexed_ty
         }
     }
     if field.is_none() && indexed && idx != BAD && (deferred(c, idx) || type_at(c, underlying(c, idx)).form == .Union) {
@@ -521,7 +540,7 @@ priv fn access_type(mut c: Checker, n: Node, writing: bool) -> u64 {
         }
     }
     if field is .Some(f) {
-        return check_field_access_rules(mut c, n, obj, key, id, base, name, indexed, optional, writing, from_index_sig, f)
+        return check_field_access_rules(mut c, n, obj, key, id, base, idx, name, indexed, optional, writing, from_index_sig, f)
     }
     access_missing_member(mut c, n, key, base, name, indexed)
 }
