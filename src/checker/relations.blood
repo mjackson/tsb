@@ -1472,6 +1472,18 @@ priv fn compare_template_or_mapping(c: Checker, mut path: Vec<(u64,u64)>, to: u6
         return .Some(compatible_swapped(c, mut path, b.base, a.base, next_depth))
     }
     if a.form == .Indexed && b.form == .Indexed {
+        let a_key = identity_type(c, a.parts[1])
+        if type_at(c, a_key).form == .Union && !type_at(c, a_key).parts.is_empty() {
+            if identical_types(c, mut path, a.parts[0], b.parts[0], next_depth) &&
+                identical_types(c, mut path, a.parts[1], b.parts[1], next_depth) {
+                return .Some(true)
+            }
+            if !compatible(c, mut path, a.parts[0], b.parts[0], next_depth) { return .Some(false) }
+            for kp in type_at(c, a_key).parts {
+                if !compatible(c, mut path, kp, b.parts[1], next_depth) { return .Some(false) }
+            }
+            return .Some(true)
+        }
         return .Some(compatible(c, mut path, a.parts[0], b.parts[0], next_depth) &&
             compatible(c, mut path, a.parts[1], b.parts[1], next_depth))
     }
@@ -1531,22 +1543,145 @@ priv fn compare_enum_or_class_value(c: Checker, mut path: Vec<(u64,u64)>, to: u6
     .None
 }
 
-priv fn compare_mapped_target(c: Checker, a: Type, ae: TypeExtra, from: u64, b: Type, be: TypeExtra) -> bool {
-    if a.optional_mode == 1 && b.form == .Record && b.fields.is_empty() { return true }
-    if ae.mapped_source == from && a.optional_mode != 2 && !a.parts.is_empty() {
-        // A conditional remap that only removes keys preserves assignability
-        // from the original object if the retained properties still read T[P].
-        let key = a.parts[0]
-        let body = type_at(c, a.parts[a.parts.len() - 1])
-        if body.form == .Indexed && body.parts[0] == from && body.parts[1] == key {
-            if a.parts.len() == 2 { return true }
-            let remap = type_at(c, a.parts[1])
-            if remap.form == .Conditional && (remap.parts[2] == key || remap.parts[2] == NEVER) &&
-                (remap.parts[3] == key || remap.parts[3] == NEVER) { return true }
-        }
+// Mirror tsgo's getCombinedMappedTypeOptionality: +1 for +?, -1 for -?, 0 otherwise,
+// following homomorphic mapped sources and intersections with uniform optionality.
+priv fn combined_mapped_optionality(c: Checker, id: u64, depth: u64 = 0) -> i64 {
+    if depth >= 12 || id == BAD { return 0 }
+    let u = identity_type(c, id)
+    let t = type_at(c, u)
+    if t.form == .Mapped {
+        if t.optional_mode == 1 { return 1 }
+        if t.optional_mode == 2 { return -1 }
+        let src = extra_of(c, u).mapped_source
+        if src != BAD { return combined_mapped_optionality(c, src, depth + 1) }
+        return 0
     }
-    b.form == .Mapped && ae.mapped_source != BAD && ae.mapped_source == be.mapped_source &&
-        (a.optional_mode == 1 || b.optional_mode != 1)
+    if t.form == .Intersection && !t.parts.is_empty() {
+        let first = combined_mapped_optionality(c, t.parts[0], depth + 1)
+        if first == 0 { return 0 }
+        for i in 1..t.parts.len() {
+            if combined_mapped_optionality(c, t.parts[i], depth + 1) != first { return 0 }
+        }
+        return first
+    }
+    0
+}
+
+// Mirror tsgo's getMappedTypeNameTypeKind != MappedTypeNameTypeKindRemapping:
+// no `as` clause, or an `as` clause whose name type is assignable to the key parameter.
+// Use a fresh empty path so outer parameter bindings cannot rewrite `t.parts[0]`.
+priv fn mapped_allows_indexed_substitution(c: Checker, t: Type, next_depth: u64) -> bool {
+    if t.parts.len() == 2 { return true }
+    if t.parts.len() != 3 { return false }
+    let fresh: Vec<(u64,u64)> = []
+    compatible(c, mut fresh, t.parts[0], t.parts[1], next_depth)
+}
+
+// Follow plain utility mapped wrappers (`Partial<X>`, `Readonly<X>`, `Required<X>`)
+// whose `parts` are empty to reach the underlying type (which may itself be an
+// explicit `.Mapped` type).
+priv fn unwrap_plain_mapped(c: Checker, id: u64, depth: u64 = 0) -> u64 {
+    if depth >= 12 || id == BAD { return id }
+    let u = identity_type(c, id)
+    let t = type_at(c, u)
+    if t.form == .Mapped && t.parts.is_empty() {
+        let src = extra_of(c, u).mapped_source
+        if src != BAD { return unwrap_plain_mapped(c, src, depth + 1) }
+    }
+    u
+}
+
+// Whether a mapped type or any inner plain-utility/mapped layer adds `?`
+// (`optional_mode == 1`). Under strictNullChecks, `Required<Partial<X>>` and
+// `Required<{ [P in keyof T]?: V }>` keep `| undefined` in their generic
+// property value types even though the outer modifier is `-?`.
+priv fn mapped_has_optional_layer(c: Checker, id: u64, depth: u64 = 0) -> bool {
+    if depth >= 12 || id == BAD { return false }
+    let u = identity_type(c, id)
+    let t = type_at(c, u)
+    if t.form != .Mapped { return false }
+    if t.optional_mode == 1 { return true }
+    let src = extra_of(c, u).mapped_source
+    if src != BAD && t.parts.is_empty() { return mapped_has_optional_layer(c, src, depth + 1) }
+    false
+}
+
+priv fn is_mapped_identity_projection(c: Checker, t: Type, te: TypeExtra) -> bool {
+    if te.mapped_source == BAD || t.parts.len() < 2 { return false }
+    let key = t.parts[0]
+    let body = type_at(c, t.parts[t.parts.len() - 1])
+    if !(body.form == .Indexed && body.parts.len() >= 2 &&
+        identity_type(c, body.parts[0]) == identity_type(c, te.mapped_source) &&
+        body.parts[1] == key) {
+        return false
+    }
+    if t.parts.len() == 2 { return true }
+    let remap = type_at(c, t.parts[1])
+    remap.form == .Conditional && remap.parts.len() == 4 &&
+        (remap.parts[2] == key || remap.parts[2] == NEVER) &&
+        (remap.parts[3] == key || remap.parts[3] == NEVER)
+}
+
+priv fn compare_mapped_target(c: Checker, mut path: Vec<(u64,u64)>, to: u64, a: Type, ae: TypeExtra, from: u64, b: Type, be: TypeExtra, next_depth: u64) -> bool {
+    if a.optional_mode == 1 && b.form == .Record && b.fields.is_empty() { return true }
+    if a.parts.is_empty() && ae.mapped_source != BAD && a.optional_mode != 2 &&
+        compatible(c, mut path, ae.mapped_source, from, next_depth) {
+        return true
+    }
+    if ae.mapped_source != BAD && a.optional_mode != 2 && is_mapped_identity_projection(c, a, ae) &&
+        (ae.mapped_source == from || compatible(c, mut path, ae.mapped_source, from, next_depth)) {
+        return true
+    }
+    if b.form != .Mapped { return false }
+    let target_opt = combined_mapped_optionality(c, to)
+    let source_opt = combined_mapped_optionality(c, from)
+    if source_opt > target_opt { return false }
+    let need_undef = c.options.strict_nulls && mapped_has_optional_layer(c, from) && !mapped_has_optional_layer(c, to)
+    let a_inner_id = unwrap_plain_mapped(c, to)
+    let b_inner_id = unwrap_plain_mapped(c, from)
+    let a_inner = type_at(c, a_inner_id)
+    let b_inner = type_at(c, b_inner_id)
+    let a_explicit = a_inner.form == .Mapped && a_inner.parts.len() >= 2
+    let b_explicit = b_inner.form == .Mapped && b_inner.parts.len() >= 2
+    if a_explicit && b_explicit {
+        if !compatible_swapped(c, mut path, b_inner.base, a_inner.base, next_depth) { return false }
+        let saved = path.len()
+        if b_inner.parts[0] != a_inner.parts[0] { path.push((PATH_BIND_SOURCE | b_inner.parts[0], a_inner.parts[0])) }
+        let name_ok = if a_inner.parts.len() == 2 && b_inner.parts.len() == 2 {
+            true
+        } else if a_inner.parts.len() == 3 && b_inner.parts.len() == 3 {
+            identical_types(c, mut path, a_inner.parts[1], b_inner.parts[1], next_depth)
+        } else { false }
+        let body_a = a_inner.parts[a_inner.parts.len() - 1]
+        let body_ok = name_ok &&
+            (!need_undef || compatible(c, mut path, body_a, UNDEFINED, next_depth)) &&
+            compatible(c, mut path, body_a, b_inner.parts[b_inner.parts.len() - 1], next_depth)
+        restore_path(mut path, saved)
+        return body_ok
+    }
+    if !a_explicit && !b_explicit {
+        if need_undef { return false }
+        return a_inner_id != BAD && b_inner_id != BAD &&
+            compatible(c, mut path, a_inner_id, b_inner_id, next_depth)
+    }
+    if !a_explicit && b_explicit {
+        if need_undef { return false }
+        let be_inner = extra_of(c, b_inner_id)
+        return a.base != BAD && b_inner.parts.len() == 2 && be_inner.mapped_source != BAD &&
+            compatible_swapped(c, mut path, b_inner.base, a.base, next_depth) &&
+            is_mapped_identity_projection(c, b_inner, be_inner) &&
+            compatible(c, mut path, a_inner_id, be_inner.mapped_source, next_depth)
+    }
+    if b.parts.is_empty() && be.mapped_source != BAD && b.optional_mode != 1 &&
+        compatible(c, mut path, to, be.mapped_source, next_depth) {
+        return true
+    }
+    let ae_inner = extra_of(c, a_inner_id)
+    b.base != BAD && a_inner.parts.len() == 2 && ae_inner.mapped_source != BAD &&
+        (!need_undef || compatible(c, mut path, a_inner.parts[a_inner.parts.len() - 1], UNDEFINED, next_depth)) &&
+        compatible_swapped(c, mut path, b.base, a_inner.base, next_depth) &&
+        is_mapped_identity_projection(c, a_inner, ae_inner) &&
+        compatible(c, mut path, ae_inner.mapped_source, b_inner_id, next_depth)
 }
 
 priv fn record_array_base_fits(c: Checker, mut path: Vec<(u64,u64)>, to_elem: u64, to_readonly: bool, from: u64, next_depth: u64) -> bool {
@@ -2635,6 +2770,33 @@ priv fn compare_indexed_pair(c: Checker, mut path: Vec<(u64,u64)>, to: u64, obj_
             return true
         }
     }
+    if ot.form == .Mapped {
+        let strip_undef_m = (strip_mask & 1) != 0
+        let is_opt = combined_mapped_optionality(c, obj) > 0
+        if mapped_allows_indexed_substitution(c, ot, next_depth) {
+            if !strip_undef_m && is_opt && c.options.strict_nulls &&
+                !compatible(c, mut path, to, UNDEFINED, next_depth) {
+                return false
+            }
+            let saved = path.len()
+            path.push((PATH_BIND_SOURCE | ot.parts[0], key_id))
+            let ok = indexed_leaf_compatible(c, mut path, to, ot.parts[ot.parts.len() - 1], next_depth, strip_mask)
+            restore_path(mut path, saved)
+            if ok { return true }
+        } else if ot.parts.is_empty() && extra_of(c, obj).mapped_source != BAD {
+            if !strip_undef_m && is_opt && c.options.strict_nulls &&
+                !compatible(c, mut path, to, UNDEFINED, next_depth) {
+                return false
+            }
+            let src = extra_of(c, obj).mapped_source
+            if indexed_target_matches_pair(c, mut path, to, src, key_id, next_depth, 0) {
+                return true
+            }
+            if compare_indexed_pair(c, mut path, to, src, key_id, next_depth, idx_depth + 1, non_null, include_undefined, strip_mask) {
+                return true
+            }
+        }
+    }
     let strip_undef = (strip_mask & 1) != 0
     let include_undef = include_undefined && !strip_undef
     let kt = type_at(c, key)
@@ -2754,6 +2916,36 @@ priv fn compare_indexed_pair(c: Checker, mut path: Vec<(u64,u64)>, to: u64, obj_
     false
 }
 
+// Match a synthetic indexed access `src[key_id]` against `to` without allocating
+// a new type ID (e.g. `Partial<T>[K]` assignable to `T[K] | undefined`).
+priv fn indexed_target_matches_pair(c: Checker, mut path: Vec<(u64,u64)>, to: u64, src: u64, key_id: u64, next_depth: u64, depth: u64) -> bool {
+    if depth >= 8 || to == BAD { return false }
+    let u = identity_type(c, to)
+    let t = type_at(c, u)
+    if t.form == .Indexed && t.parts.len() >= 2 {
+        if type_at(c, identity_type(c, t.parts[1])).form == .Union { return false }
+        return compatible(c, mut path, t.parts[0], src, next_depth) &&
+            compatible(c, mut path, t.parts[1], key_id, next_depth)
+    }
+    if t.form == .Union {
+        for part in t.parts {
+            if indexed_target_matches_pair(c, mut path, part, src, key_id, next_depth, depth + 1) {
+                return true
+            }
+        }
+        return false
+    }
+    if t.form == .Intersection && !t.parts.is_empty() {
+        for part in t.parts {
+            if !indexed_target_matches_pair(c, mut path, part, src, key_id, next_depth, depth + 1) {
+                return false
+            }
+        }
+        return true
+    }
+    false
+}
+
 priv fn compare_indexed_source(c: Checker, mut path: Vec<(u64,u64)>, to: u64, b: Type, next_depth: u64) -> bool {
     if b.parts.len() < 2 { return false }
     compare_indexed_pair(c, mut path, to, b.parts[0], b.parts[1], next_depth, 0, false, type_flag(b, TF_INDEX_INCLUDE_UNDEFINED))
@@ -2861,6 +3053,45 @@ priv fn field_accepts_source(c: Checker, mut path: Vec<(u64,u64)>, f: Field, fro
     false
 }
 
+priv fn compare_mapped_indexed_target(c: Checker, mut path: Vec<(u64,u64)>, obj: u64, key_arg: u64, from: u64, b: Type, next_depth: u64, depth: u64) -> bool {
+    if depth >= 8 || obj == BAD || key_arg == BAD { return false }
+    let ku = identity_type(c, key_arg)
+    if type_at(c, ku).form == .Union && !type_at(c, ku).parts.is_empty() {
+        // Writing to `M[K | L]` distributes into `M[K] & M[L]` (tsgo distributeObjectOverIndexType).
+        for kp in type_at(c, ku).parts {
+            if !compare_mapped_indexed_target(c, mut path, obj, kp, from, b, next_depth, depth + 1) {
+                return false
+            }
+        }
+        return true
+    }
+    let ot = type_at(c, obj)
+    let is_opt = combined_mapped_optionality(c, obj) > 0
+    if is_opt && c.options.strict_nulls && from == UNDEFINED { return true }
+    if mapped_allows_indexed_substitution(c, ot, next_depth) {
+        let saved = path.len()
+        path.push((PATH_BIND_TARGET | ot.parts[0], key_arg))
+        let ok = compatible(c, mut path, ot.parts[ot.parts.len() - 1], from, next_depth)
+        restore_path(mut path, saved)
+        return ok
+    }
+    if ot.parts.is_empty() && extra_of(c, obj).mapped_source != BAD {
+        let src = identity_type(c, extra_of(c, obj).mapped_source)
+        if b.form == .Indexed && b.parts.len() >= 2 && same_type(c, key_arg, b.parts[1]) &&
+            compatible(c, mut path, src, b.parts[0], next_depth) {
+            return true
+        }
+        if type_at(c, src).form == .Mapped {
+            return compare_mapped_indexed_target(c, mut path, src, key_arg, from, b, next_depth, depth + 1)
+        }
+        if type_at(c, src).form == .Record && !type_flag(type_at(c, src), TF_DEFERRED_SHAPE) {
+            let synthetic = Type { form: .Indexed, parts: [src, key_arg] }
+            return compare_indexed_target(c, mut path, synthetic, from, b, next_depth)
+        }
+    }
+    false
+}
+
 priv fn compare_indexed_target(c: Checker, mut path: Vec<(u64,u64)>, a: Type, from: u64, b: Type, next_depth: u64) -> bool {
     if a.parts.len() < 2 { return false }
     if b.form == .Indexed && b.parts.len() >= 2 && same_type(c, a.parts[1], b.parts[1]) &&
@@ -2869,7 +3100,12 @@ priv fn compare_indexed_target(c: Checker, mut path: Vec<(u64,u64)>, a: Type, fr
     }
     let obj = identity_type(c, a.parts[0])
     let key = base_constraint_ro(c, a.parts[1], 0)
-    if obj == BAD || key == BAD || type_at(c, obj).form != .Record || type_flag(type_at(c, obj), TF_DEFERRED_SHAPE) { return false }
+    if obj == BAD || key == BAD { return false }
+    let ot = type_at(c, obj)
+    if ot.form == .Mapped {
+        return compare_mapped_indexed_target(c, mut path, obj, a.parts[1], from, b, next_depth, 0)
+    }
+    if ot.form != .Record || type_flag(ot, TF_DEFERRED_SHAPE) { return false }
     if type_at(c, key).form == .Literal {
         let kname = literal_key_name(c, type_at(c, key))
         if field_of(c, obj, kname) is .Some(f) { return field_accepts_source(c, mut path, f, from, next_depth) }
@@ -2947,8 +3183,21 @@ priv fn compare_types(c: Checker, mut path: Vec<(u64,u64)>, target: u64, source:
     }
     if b.form == .Indexed && compare_indexed_source(c, mut path, to, b, next_depth) { return true }
     if deferred_source_fits(c, mut path, to, b, next_depth) { return true }
-    if b.form == .Mapped && a.form != .Mapped && be.mapped_apparent != BAD && be.mapped_apparent != from {
-        if compatible(c, mut path, to, be.mapped_apparent, next_depth) { return true }
+    if b.form == .Mapped && a.form != .Mapped {
+        if be.mapped_apparent != BAD && be.mapped_apparent != from &&
+            compatible(c, mut path, to, be.mapped_apparent, next_depth) {
+            return true
+        }
+        if b.parts.is_empty() && be.mapped_source != BAD && b.optional_mode != 1 {
+            let unwrap_src = if !c.options.strict_nulls && combined_mapped_optionality(c, from) <= 0 {
+                unwrap_plain_mapped(c, from)
+            } else {
+                be.mapped_source
+            }
+            if compatible(c, mut path, to, unwrap_src, next_depth) {
+                return true
+            }
+        }
     }
     if a.form == .Union { return compare_union_target(c, mut path, to, a, from, b, next_depth) }
     if a.form == .Intersection {
@@ -2986,7 +3235,7 @@ priv fn compare_types(c: Checker, mut path: Vec<(u64,u64)>, target: u64, source:
     require_shape(c, from)
     if same_type_in_path(c, path, to, from) { return true }
     if compare_enum_or_class_value(c, mut path, to, a, ae, from, b, be, next_depth) is .Some(result) { return result }
-    if a.form == .Mapped { return compare_mapped_target(c, a, ae, from, b, be) }
+    if a.form == .Mapped { return compare_mapped_target(c, mut path, to, a, ae, from, b, be, next_depth) }
     if a.form == .Array { return compare_array_target(c, mut path, to, a, from, b, be, next_depth) }
     if a.form == .Tuple { return compare_tuple_target(c, mut path, a, ae, b, next_depth) }
     if a.form == .Function { return compare_function_target(c, mut path, to, a, ae, from, b, be, next_depth, method_callback) }
