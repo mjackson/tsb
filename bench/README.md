@@ -3,7 +3,8 @@
 `tsb` ships with two benchmark harnesses:
 
 - **In-memory harness (`make bench`)** — Times individual compiler phases
-  (`scan`, `parse`, `bind`, `check`, `analyze`, `linked`, `project`) against
+  (`scan`, `parse`, `bind`, `check`, `analyze`, `linked`, `project`) and
+  persistent `Session` incremental edits (`edit-body`, `edit-api`) against
   TypeScript 7.1.2 (`tsgo`) without process startup or disk I/O.
 - **Native CLI harness (`make bench-all`)** — Times full process execution
   across `tsb`, `tsgo` (TypeScript 7.1.2 Go), `tsrs` (`tsrs@7.1.0`), and
@@ -32,10 +33,12 @@ in-memory timing entry point ([`main.blood.in`](main.blood.in)) and compares it
 against a single-threaded Go harness ([`tests/bench.go`](../tests/bench.go),
 `GOMAXPROCS=1`) calling TypeScript 7.1.2's internal APIs directly.
 
-Each row runs two alternating blocks (`tsb`, `tsgo`, `tsgo`, `tsb`) with 3
-discarded warmups and `BENCH_ROUNDS` measured passes (default `8`), reporting
-median wall time, `tsb`/`tsgo` ratio, speedup (`> 1` favors `tsb`), and heap
-allocation traffic sampled outside the timer.
+Each head-to-head phase row runs two alternating blocks (`tsb`, `tsgo`, `tsgo`,
+`tsb`) with 3 discarded warmups and `BENCH_ROUNDS` measured passes (default
+`8`), reporting median wall time, `tsb`/`tsgo` ratio, speedup (`> 1` favors
+`tsb`), and heap allocation traffic sampled outside the timer. Incremental
+`Session` edit rows (`edit-body` and `edit-api`) run two independent `tsb`
+blocks and compare against both `tsb` and `tsgo` cold `project` medians.
 
 | Phase | Timed work | Prepared before timer |
 | --- | --- | --- |
@@ -46,13 +49,22 @@ allocation traffic sampled outside the timer.
 | `analyze` | Parse, bind, and type-check a fresh single-file program | Source text, virtual FS, options |
 | `linked` | Link symbols and check all user files | Parsed and bound multi-file inputs |
 | `project` | Parse, bind, resolve, link, and check a full in-memory project | Input sources, virtual FS, options |
+| `edit-body` | Update one file with a body-only change and run `session_check` (selective fast path) | Warmed persistent `Session` with pre-parsed `.d.ts` stubs |
+| `edit-api` | Update one file's exported API and run `session_check` (cached-AST full re-check fallback) | Warmed persistent `Session` with cached parsed/bound ASTs |
 
 Workloads cover front-end stress inputs (`parserRealSource11.ts`, 10,000-update
 function), single-file checking (`1k-functions`, `5k-functions`, `records`,
-`generic-boxes`), and multi-file projects (`shared-128`, `chain-256`, plus the
-real-library controls `es5-128`, `dom-128`, and `dom-members` under
-`skipLibCheck`). Before timing any row, the runner checks that scanner, parser,
-binder, and checker traces match across both engines.
+`generic-boxes`), multi-file projects (`shared-128`, `shared-512`, `chain-256`,
+plus the real-library controls `es5-128`, `dom-128`, and `dom-members` under
+`skipLibCheck`), and in-memory incremental `Session` edits (`edit-body` and
+`edit-api` on `shared-128` and `shared-512` compared against both `tsb` and
+`tsgo` cold `project` checks). Before timing any row, the runner checks that
+scanner, parser, binder, and checker traces match across both engines; for
+`edit-body` and `edit-api`, every timed edit alternates between two distinct
+mutated states (introducing and resolving diagnostics), asserts the expected
+`session_used_selective` path, and verifies exact full-program diagnostic
+equivalence against a fresh `check_program` pass (and against `tsgo` before
+timing).
 
 ## Native CLI suite (`make bench-all`)
 

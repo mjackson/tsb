@@ -485,7 +485,7 @@ checker data-structure shifts once Track 2 churn settles.
   is updated; and `make test && make bandage && make verify` pass.
 
 #### 3. In-memory incremental edit benchmark
-- [ ] **Goal:** Measure and regression-lock single-file incremental edit latency
+- [x] **Goal:** Measure and regression-lock single-file incremental edit latency
   in memory across multi-file projects.
 - **Scope:**
   - Add benchmark workloads in `bench/` timing single-file **body-only edits**
