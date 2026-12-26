@@ -9,8 +9,11 @@ to look if you want to embed or contribute to it.
 `tsb` is a single Blood package (`package.blood`) compiled to a standalone
 native executable. All host effects — filesystem access, environment variables,
 clocks, processes, and terminal I/O — are declared explicitly in `package.blood`
-and isolated at the CLI boundary (`src/main.blood` and `src/driver.blood`). The
-compiler core itself is pure and operates on in-memory sources.
+and isolated at the CLI and project boundary (`src/main.blood`,
+`src/driver.blood`, `src/driver/`, and `src/project/`), along with atomic disk
+publishing (`src/emit/project.blood`) and opt-in disk module resolution
+(`src/program/resolution.blood`, `src/program/path_mappings.blood`). The
+in-memory compiler core itself is pure and operates on in-memory sources.
 
 ## The compilation pipeline
 
@@ -72,19 +75,26 @@ Several architectural choices keep both cold and incremental builds quick:
 - **Digest-verified incremental builds:** `tsb-build-3`
   (`src/project/incremental.blood`) combines fast filesystem stat checks with
   content hashes and cached declaration summaries to skip unchanged work safely.
+- **Persistent in-memory sessions & watch modes:** `Session`
+  (`src/session.blood`) keeps parsed sources, cached `.d.ts` module summaries,
+  and generation-evicted semantic snapshots warm across edits for selective
+  rechecking, powering both single-project watch
+  (`src/project/watch_session.blood`, `tsb -w`) and monorepo solution watch
+  (`src/project/solution_watch.blood`, `tsb -b -w`).
 
 ## Source layout
 
 | Directory / File | Responsibility |
 | --- | --- |
-| `src/main.blood`, `src/driver.blood` | CLI entry point, host I/O, and build orchestration. |
-| `src/compiler.blood`, `src/semantic.blood` | Pure single-file `compile()` entry point and read-only semantic query API. |
+| `src/main.blood`, `src/driver.blood`, `src/driver/` | CLI entry point, host I/O, and build orchestration (`libraries.blood`, `loader.blood`, `selective.blood`, `report.blood`). |
+| `src/compiler.blood`, `src/semantic.blood`, `src/session.blood` | Pure single-file `compile()` entry point, read-only semantic query API, and persistent `Session` API with cached `.d.ts` summaries and generation-evicted semantic snapshots. |
+| `src/diagnostics.blood`, `src/diagnostic_format.blood` | Diagnostic model, UTF-16 line/column indexing, and pretty/compact/JSON/SARIF formatters. |
 | `src/syntax/` | Scanner, Unicode 17.0 tables, AST, and TS/TSX/JSDoc parser. |
-| `src/binder/` | Lexical scopes, symbol merging, CommonJS bindings, and local references. |
-| `src/program/` | Multi-file program model, module/package resolution, libraries, and `.tsb-index`. |
-| `src/checker/` | Type arena, control-flow narrowing, generics, type operators, JSX, and relations. |
-| `src/emit/` | JS/JSX/CJS/downlevel transforms, `.d.ts` generation, source maps, and output publishing. |
-| `src/project/` | `tsconfig.json` parsing, `-b` DAG builds, OS watch mode, and incremental caching. |
+| `src/binder.blood`, `src/binder/` | Lexical scopes, symbol merging, CommonJS bindings, and local references. |
+| `src/program.blood`, `src/program/` | Multi-file program model, module/package resolution (pure in-memory plus opt-in disk `resolution.blood` and `path_mappings.blood`), libraries, and `.tsb-index`. |
+| `src/checker.blood`, `src/checker/` | Type arena, control-flow narrowing, generics, type operators, JSX, and relations. |
+| `src/emit/` | JS/JSX/CJS/downlevel transforms, `.d.ts` generation, source maps, and atomic disk output publishing (`project.blood`). |
+| `src/project/` | `tsconfig.json` parsing, `-b` DAG builds, incremental caching, and persistent `-w` / `-b -w` watch modes (`watch_session.blood`, `solution_watch.blood`). |
 
 ---
 

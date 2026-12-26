@@ -1,590 +1,505 @@
 # tsb Roadmap
 
-`tsb` is a native TypeScript 7.1.2 (`tsgo`) compiler and embeddable JS/TS
-toolchain written in [Blood](https://github.com/anomalyco/blood). It already
-ships a complete front end, type checker, JS/JSX/CJS/downlevel/declaration
-emitter, Source Map v3 generator, incremental & `-b` solution builder, native
-watch mode, and pure in-memory Blood APIs (see
-[docs/09_api_stability.md](docs/09_api_stability.md) and
-[docs/06_design.md](docs/06_design.md)).
+`tsb` is a tiny (~4 MB), zero-dependency native TypeScript 7.1.2 (`tsgo`)
+compiler and unified JS/TS toolchain written in
+[Blood](https://github.com/anomalyco/blood).
 
-This roadmap tracks **uncompleted, high-value user-facing features** and
-remaining compatibility/memory goals so contributors and coding agents can pick
-up any item directly.
+Our goal is **not** a marginally faster clone of `tsc` or `tsgo` — it is a
+**step-change improvement** in speed, memory footprint, architectural
+simplicity, and developer workflow:
+
+1. **O(used declarations), not O(installed code):** Pre-indexed `.tsb-index`
+   tables skip parsing unreferenced declarations — already proven on TypeScript's
+   116 bundled `lib.*.d.ts` files and extending to `node_modules` `.d.ts`
+   packages.
+2. **Two-tier demand-driven checking (zero N-way duplication):** Pull-based
+   `get_type_of_symbol` matches TypeScript's natural lazy semantics without
+   brittle multi-pass queues, while separating **shared cross-module export
+   types** from **disposable per-file body arenas** avoids both `FrozenChecker`
+   overlays and `tsgo`'s 4–8× duplicated type instantiation across workers.
+3. **Sub-10ms warm checks everywhere:** Content-addressed module interface
+   summaries make repeat CLI checks (`tsb --noEmit`), watch mode, git hooks, CI
+   caches, and coding-agent loops check only changed bodies in milliseconds.
+4. **One ~4 MB binary instead of four tools:** Type-checking, zero-IPC
+   type-aware linting (`tsb lint` / `--lint`), formatting (`tsb fmt`), and
+   single-pass `.js` + rolled-up `.d.ts` bundling (`tsb bundle --dts`) share one
+   pure in-memory `Program` and `Type` arena.
 
 ---
 
-## Agent implementation guide
+## What `tsb` Ships Today
 
-Before implementing an item from this roadmap:
+Already implemented, tested, and verified on `main` (see
+[docs/06_design.md](docs/06_design.md) and
+[docs/09_api_stability.md](docs/09_api_stability.md)):
 
-1. **Follow [AGENTS.md](AGENTS.md):** keep library APIs pure (`no needs { ... }`
-   effects) whenever possible, add unit tests (`src/*_tests.blood`), update
-   [docs/09_api_stability.md](docs/09_api_stability.md) for any public Blood API
-   additions (and [docs/08_reference.md](docs/08_reference.md) for CLI flags),
-   and add a release note under `.changes/` (see
+- **Front end & linker:** UTF-8 zero-copy scanner, TS/TSX/JSDoc parser, typed
+  AST query & visitor APIs (`src/syntax/query.blood`), read-only lexical binder,
+  standalone `FsResolver` & `extends`-aware `tsconfig` loader, and `.tsb-index`
+  lazy standard library indexing (`src/program/library_index.blood`).
+- **Type checker & persistent `Session`:** Generics, narrowing, mapped /
+  conditional / template literal types, pure `Session` API (`src/session.blood`)
+  with generation-evicted semantic snapshots, persistent single-project watch
+  (`tsb -w`), and persistent monorepo solution watch (`tsb -b -w`).
+- **Emit, minification & source maps:** JS/JSX/CJS/ES2017–ES2018 downlevel emit,
+  `.d.ts` declaration emit, AST printer (`print_ast` in `src/emit/codegen.blood`),
+  scope-safe mangler & minifier (`--minify`), Source Map v3 encoder/decoder/remapper,
+  and pretty/compact/JSON/SARIF diagnostic formatters.
+
+---
+
+## Agent & Contributor Guide
+
+Before picking up an item from this roadmap:
+
+1. **Respect phase sequencing:**
+   - **Phase 0 (Decomposition & Hygiene) splits monoliths by directory**
+     (`src/checker/`, `src/emit/`, `src/program/`, `src/syntax/`, `docs/`) so
+     Items 0.1–0.3 and 0.5 can run in parallel across disjoint directories,
+     followed by Item 0.4 (accessor seam hygiene) on `main`.
+   - **Phase 1 reshapes core AST and `Checker` types across `src/syntax/*`,
+     `src/program*`, and `src/checker/*`.** Execute Phase 1 items **strictly
+     sequentially (one PR at a time on `main`)** — do not run parallel feature
+     or compatibility waves touching `src/syntax/` or `src/checker/` while Phase
+     1 is active.
+   - **Phases 2, 3, and 4 are designed for parallel execution** across
+     independent module boundaries once Phase 1 lands.
+2. **Follow [AGENTS.md](AGENTS.md):** Keep core compiler APIs pure (no
+   `needs { ... }` host capabilities; isolate I/O in `src/main.blood`,
+   `src/driver*`, and `src/project/*`), add unit tests (`src/*_tests.blood`),
+   update [docs/09_api_stability.md](docs/09_api_stability.md) for public Blood
+   APIs (and [docs/08_reference.md](docs/08_reference.md) for CLI flags), and
+   add a `.changes/` entry for user-facing changes (see
    [.agents/skills/make-changes/SKILL.md](.agents/skills/make-changes/SKILL.md)).
-   Never include AI/agent attribution in commits, PRs, or `.changes/` entries.
-2. **Static analysis (`make bandage`):** `tsb` is a dual CLI + library package.
-   If a new `pub` library function or struct is only reached from unit tests and
-   not `src/main.blood`, annotate the line immediately above `pub` with:
+   Never include AI/agent attribution in commits, PRs, or `.changes/`.
+3. **Static analysis (`make bandage`):** If a new `pub` Blood library symbol is
+   only called from unit tests and not `src/main.blood`, place immediately above
+   `pub`:
    `// bandage-ignore-next-line test-only-definition -- public Blood API`
-   (or reuse the function internally when natural to avoid duplication).
-3. **Verify before finishing:**
+4. **Verify before finishing:**
    - Fast loop: `make test && make bandage && make changes-validate && make changes-preview`
-   - Full CI gate: `make verify` (plus `make realworld` for checker/emit changes)
+   - Full CI gate: `make verify` (plus `make realworld-ci` / `make realworld`
+     for checker and emit changes)
 
 ---
 
-## Track 1: OXC-class JS/TS tooling for Blood & CLI users
+## Phase 0: Codebase Decomposition & Pre-Arena Hygiene *(Prerequisite to Phase 1)*
 
-Items are ordered by user-facing impact and how cleanly each builds on existing
-`tsb` internals.
+Several core files have grown into 2,000–6,300 line monoliths, and non-test
+`src/` files currently contain ~5,500 direct `n.children[...]` accesses. Doing
+pure, zero-behavior-change file splits and accessor hygiene **first** keeps
+every module under ~1,000 lines, makes Phase 1 diffs small and reviewable, and
+prevents merge conflicts once parallel waves resume.
 
-### 1. Typed AST accessors, visitor & span lookup
-- [x] **Goal:** Make walking and inspecting `Node` trees ergonomic without
-  memorizing child indices (`n.children[0]` vs `name_index(n)`).
-- **User-facing API:**
-  - Typed query helpers over `Node` (e.g. `node_name`, `node_modifiers`,
-    `has_modifier`, `function_params`, `function_body`, `call_callee`,
-    `call_arguments`, `import_specifier`, `export_specifier`, `class_members`,
-    `is_exported`, `is_type_node`).
-  - Reusable traversal helpers: pre/post-order walker (`walk_ast`) with an
-    ancestor/parent stack, and `node_at_offset(root, offset)` /
-    `ancestors_at_offset(root, offset)` for LSP hover/definition/linting.
+*(Items 0.1, 0.2, 0.3, and 0.5 touch disjoint directories under `namespace tsb`
+and can be executed in parallel; run Item 0.4 afterward before starting Phase 1.)*
+
+### 0.1 Decompose `src/checker/` monoliths into focused modules
+- [ ] **Goal:** Break the seven largest checker files into cohesive,
+  single-responsibility modules (~300–900 lines each) with zero behavioral
+  changes.
+- **Scope:**
+  - [src/checker/relations.blood](src/checker/relations.blood) (6,333 lines) →
+    split out subtype/assignability core, signature & overload comparability,
+    mapped/conditional/template relations, variance computation, and excess
+    property / weak-type diagnostics.
+  - [src/checker/declarations.blood](src/checker/declarations.blood) (3,306
+    lines) → split block/statement declaration passes, class/interface member
+    declarations, and variable/destructuring declarations.
+  - [src/checker/model.blood](src/checker/model.blood) (3,135 lines) → split
+    `Type`/`Field` definitions & arena storage, interning/relation caches,
+    `Checker`/`FrozenChecker` lifecycle, and type stringification/describing.
+  - [src/checker/calls.blood](src/checker/calls.blood) (2,820 lines) → split
+    generic type-argument inference, contextual argument typing, and call/`new`
+    resolution.
+  - [src/checker.blood](src/checker.blood) (2,196 lines),
+    [src/checker/type_operators.blood](src/checker/type_operators.blood) (1,827
+    lines), and
+    [src/checker/advanced_tests.blood](src/checker/advanced_tests.blood) (1,830
+    lines) → extract statement/emit-fact passes, indexed/conditional/mapped
+    evaluators, and domain-grouped unit test files.
+- **Done when:** Pure file move/split with zero semantic changes; every new
+  `src/checker/` file is <1,200 lines and `make test && make bandage` pass.
+
+### 0.2 Decompose `src/emit/` monoliths
+- [ ] **Goal:** Split the three 2,300–2,850 line emitter files into focused
+  passes so two-path emit and bundler work have clean boundaries.
+- **Scope:**
+  - [src/emit/declarations.blood](src/emit/declarations.blood) (2,852 lines) →
+    split `.d.ts` statement/member printing, import pruning & cross-file
+    `import()` qualifier synthesis, and unique-symbol naming.
+  - [src/emit/class_fields.blood](src/emit/class_fields.blood) (2,670 lines) →
+    split ES2022 private fields/methods `WeakMap` lowering, static blocks &
+    field initializers, and ES5/downlevel class transforms.
+  - [src/emit/codegen.blood](src/emit/codegen.blood) (2,309 lines) → split
+    expression/operator precedence printing, statement/declaration printing, and
+    JSX printing.
+- **Done when:** Pure structural split; every new `src/emit/` file is <1,200
+  lines and `make test && make bandage && make emit && make declarations` pass.
+
+### 0.3 Decompose `src/program/` & `src/syntax/` monoliths
+- [ ] **Goal:** Break apart large program, test, and JSDoc files before Phase 1
+  rewires AST storage and program pass scheduling.
+- **Scope:**
+  - [src/program/program_tests.blood](src/program/program_tests.blood) (3,971
+    lines) → split by domain (`resolution_tests.blood`, `linking_tests.blood`,
+    `declaration_emit_tests.blood`, `library_pruning_tests.blood`).
+  - [src/program.blood](src/program.blood) (1,559 lines) &
+    [src/program/modules.blood](src/program/modules.blood) (1,468 lines) →
+    separate `Program`/`SourceFile` management, pass scheduling, parallel leaf
+    execution, and re-export/barrel linking.
+  - [src/syntax/jsdoc.blood](src/syntax/jsdoc.blood) (1,419 lines) → split JSDoc
+    tag scanning, JSDoc type-expression parsing, and host attachment/reparsing.
+- **Done when:** Pure structural split; `make test && make bandage && make corpus`
+  pass cleanly.
+
+### 0.4 Pre-arena AST & `Type` accessor seam hygiene
+- [ ] **Goal:** Encapsulate raw `Node.children` and `Type` slice-vector accesses
+  behind thin `@inline(always)` helpers so Phase 1.2 (`NodeId(u32)` + pooled
+  `Type` slices) becomes a small, localized arena change rather than a
+  5,500-call-site mega-diff.
+- **Scope:**
+  - Audit direct `n.children[...]` indexing across `src/checker/`, `src/emit/`,
+    and `src/program/` (~5,500 sites) and route common node shapes through
+    `@inline(always)` child-slice / typed query helpers in
+    [src/syntax/query.blood](src/syntax/query.blood) and
+    [src/syntax/ast.blood](src/syntax/ast.blood).
+  - Route direct reads/mutations of `Type.parts`, `Type.fields`, and
+    `Type.parameters` through `@inline(always)` arena view helpers so swapping
+    embedded `Vec`s for `(offset: u32, len: u32)` slice handles in Phase 1.2 is
+    confined to the arena module.
+- **Done when:** Zero benchmark regressions (`make verify-bench`) and
+  `make test && make bandage && make verify` pass.
+
+### 0.5 Documentation sync & repository hygiene
+- [x] **Goal:** Bring developer docs, architecture diagrams, and workspace state
+  fully in sync with `main` before starting Phase 1.
+- **Scope:**
+  - Update [DEVELOPMENT.md](DEVELOPMENT.md),
+    [docs/06_design.md](docs/06_design.md), and
+    [docs/10_testing.md](docs/10_testing.md) to remove stale references to
+    retired Make targets/manifests (`make parser`, `make binder`, `make checker`,
+    `make semantics`, `tests/checker-passing.txt`, `tests/semantics-pending.json`)
+    and document `Session`, `watch_session.blood`, and `solution_watch.blood`.
+  - Clean up stray root scratch files, prune merged/obsolete local `tmp/*`,
+    `backup/*`, `batch/*`, and `compat/*` branches/worktrees, and enforce a soft
+    <1,200-line guideline for new `.blood` source files in [DEVELOPMENT.md](DEVELOPMENT.md).
+- **Done when:** All documented `make` commands and file paths exist and pass
+  `make changes-validate`.
+
+---
+
+## Phase 1: Foundational Core Architecture *(Execute Sequentially)*
+
+Replace `tsb`'s remaining multi-pass push bottlenecks and heap-heavy AST/`Type`
+nodes with a compact, pull-based, two-tier parallel architecture. Landing Phase
+1 **before** grinding the remaining compatibility tail eliminates brittle
+deferral queues and makes downstream conformance and tooling work dramatically
+simpler.
+
+### 1.1 Three-tier `Checker` state decomposition
+- [ ] **Goal:** Break apart monolithic checker state so program data, shared
+  types, and per-file body checking have clean, explicit ownership boundaries
+  before changing arena layouts or symbol evaluation.
+- **Scope:**
+  - Separate `Checker` + `FileState` fields (in the newly modularized
+    `src/checker/` state modules from Item 0.1) into three explicit structs:
+    1. **`LinkedProgram` (immutable post-link):** parsed `SourceFile`s,
+       `Bindings`, cross-file import/export symbol links, and `.tsb-index`
+       descriptors — read-only with zero `exchange_file` mutability swaps.
+    2. **`TypeArena`:** `Type` storage, canonical structural interning tables
+       (`instances*`, unions/intersections, literals), variance cache, and
+       resolved symbol types.
+    3. **`BodyCheckCtx` (per-file transient):** forward control-flow value log
+       (`values`, `changes`, `loops`), active inference state, and per-file
+       diagnostics/`EmitFacts` — created per file and dropped immediately on
+       completion.
+  - Eliminate the 12 duplicated field-by-field constructor blocks (`new_checker`
+    / `new_leaf_checker` / `freeze_checker` `bandage-ignore` blocks in
+    [src/checker/model.blood](src/checker/model.blood)) via clean sub-struct
+    grouping.
+- **Starting points:** [src/checker/model.blood](src/checker/model.blood),
+  [src/checker/relations.blood](src/checker/relations.blood),
+  [src/program.blood](src/program.blood) (`FileState`, `exchange_file`).
+- **Done when:** Pure structural refactor with zero behavioral or benchmark
+  regressions; `make test && make bandage && make verify` pass cleanly.
+
+### 1.2 Flat `NodeId(u32)` AST & pooled `u32` `Type` arena
+- [ ] **Goal:** Cut AST and `Type` memory footprint by 2–3×, make tree/arena
+  teardown O(1), and drop `large-2048` and `zod`/`valibot` peak RSS below both
+  `tsgo` and `tsrs`.
+- **Scope:**
+  - Replace recursive `Node { children: Vec<Node> }` in
+    [src/syntax/ast.blood](src/syntax/ast.blood) with per-file contiguous pools:
+    `nodes: Vec<NodeData>` + `children: Vec<NodeId>` (`NodeId = u32`, `u32` byte
+    spans, ~16–20 bytes/node, two allocations per file instead of thousands).
+  - Update typed AST accessors/visitors in
+    [src/syntax/query.blood](src/syntax/query.blood) and `print_ast` in
+    [src/emit/codegen.blood](src/emit/codegen.blood) so callers keep ergonomic
+    traversal APIs.
+  - Narrow `TypeId` from `u64` to `u32` and replace the three per-`Type` heap
+    vectors (`parts`, `fields`, `parameters`) in `TypeArena` with pooled slice
+    handles `(offset: u32, len: u32)`, strengthening structural hash-consing for
+    generic instantiations and unions.
+  - Delete `clear_program_parallel`, `clear_states_parallel`,
+    `clear_checker_parallel`, and `DeferredCheckDrop` (`defer_drop`) workarounds
+    now that dropping arenas is O(1).
 - **Starting points:** [src/syntax/ast.blood](src/syntax/ast.blood),
-  [src/binder/names.blood](src/binder/names.blood) (`name_index`, `has_child`,
-  `module_specifier`, `is_modifier`), [src/api_tests.blood](src/api_tests.blood).
-- **Done when:** All helpers are pure, documented in
-  [docs/09_api_stability.md](docs/09_api_stability.md), covered by unit tests,
-  and pass `make test && make bandage`.
+  [src/syntax/query.blood](src/syntax/query.blood),
+  [src/checker/model.blood](src/checker/model.blood),
+  [src/driver.blood](src/driver.blood).
+- **Done when:** `large-2048` peak RSS drops to or below `tsrs` (~45 MB),
+  generic-heavy peak RSS drops substantially, parallel teardown workarounds are
+  deleted, and `make verify && make realworld-ci` pass with zero regressions.
 
-### 2. Diagnostic pretty-printer & structured output (`json` / `sarif`)
-- [x] **Goal:** Give Blood embedders a reusable diagnostic renderer and give CLI
-  users machine-readable error output for CI/editors.
-- **User-facing API & CLI:**
-  - Pure Blood API: `FormatDiagnosticOptions` (color, context lines, path) and
-    `format_diagnostic` / `format_diagnostics` rendering source snippets,
-    1-based UTF-16 line/column headers, caret underlines, and `related` chains,
-    plus `diagnostics_to_json` / `diagnostics_to_sarif`.
-  - CLI: `--format pretty|compact|json|sarif` (or `--diagnosticsFormat`).
-- **Starting points:** [src/diagnostics.blood](src/diagnostics.blood) (`LineIndex`,
-  `position_at`, `Diagnostic`, `RelatedInformation`),
-  [src/driver/report.blood](src/driver/report.blood) (`print_errors`).
-- **Done when:** CLI error printing reuses the public formatter where
-  applicable, JSON/SARIF schemas are tested on multi-file diagnostics with
-  `related` chains, and `make test && make bandage && make diagnostics` pass.
+### 1.3 Demand-driven symbol resolution (`get_type_of_symbol`)
+- [ ] **Goal:** Replace the 5 eager global passes (`Declare` → `Prepare` →
+  `AmbientGlobals` → `Publish` → `Check`) and ad-hoc fixup queues with lazy,
+  pull-based symbol resolution matching TypeScript's evaluation model.
+- **Scope:**
+  - Implement on-demand `get_declared_type_of_symbol(sym)` and
+    `get_type_of_symbol(sym)` resolving across imports/re-exports, type aliases,
+    class/interface heritage, `typeof` type queries, function overloads, merged
+    namespaces, and lazy `.tsb-index` interface bodies upon first read.
+  - Maintain an explicit `ResolutionStack` (`(SymbolId, ResolutionKind)`) for
+    deterministic circularity detection and exact `tsgo` cycle diagnostics.
+  - Delete `ProgramPass` (`Declare`, `Prepare`, `AmbientGlobals`, `Publish`),
+    `pending_fn_queries`, `fn_query_aliases`, `cross_file_retry_aliases`,
+    `pending_var_queries`, `forward` (`ForwardValue`), `TF_WAITING` /
+    `TF_UNSETTLED`, and whole-program `demand_miss` replay loops.
+- **Starting points:** [src/program.blood](src/program.blood),
+  [src/checker.blood](src/checker.blood),
+  [src/checker/declarations.blood](src/checker/declarations.blood),
+  [src/checker/annotations.blood](src/checker/annotations.blood).
+- **Done when:** Multi-pass scheduling and retry queues are deleted, `make verify`
+  and `make realworld-ci` pass with zero regressions, and circular/out-of-order
+  cross-file cases resolve in a single pass.
 
-### 3. Scope-safe identifier mangler & JS minifier
-- [x] **Goal:** Provide fast production JS size reduction both as a Blood API
-  and via CLI (`--minify`), leveraging `tsb`'s existing scope/symbol tables.
-- **Phase A — Mangler (`mangle`):**
-  - Compute frequency-ranked short identifier names per lexical scope from
-    `Bindings` (`scopes`, `symbols`, `references`, `semantic_resolve_reference`),
-    skipping reserved words (`is_reserved_word`), exports, property keys,
-    unresolved globals, and scopes tainted by direct `eval` or `with`.
-  - Apply renames via `apply_source_edits` with optional Source Map v3 output.
-- **Phase B — Minifier (`minify` / `--minify`):**
-  - Strip whitespace and non-license comments, fold constant expressions
-    (`1 + 2`, `!0`, `typeof "a"`), eliminate dead branches (`if (false)` /
-    unreachable statements after `return`/`throw`), and optionally run mangling.
-- **Starting points:** [src/binder/symbols.blood](src/binder/symbols.blood),
-  [src/binder.blood](src/binder.blood),
-  [src/emit/source_map.blood](src/emit/source_map.blood) (`SourceEdit`,
-  `apply_source_edits`), [src/syntax/names.blood](src/syntax/names.blood).
-- **Done when:** Mangled and minified outputs preserve runtime semantics on the
-  existing Node execution parity suite (`make emit`), produce valid source maps,
-  and include property tests verifying no symbol shadowing or identifier
-  collisions.
+### 1.4 Two-tier parallel checking (shared exports + disposable body workers)
+- [ ] **Goal:** Scale checking across all CPU cores on unannotated real-world
+  TypeScript **without** `FrozenChecker` hash-map overlays and **without**
+  `tsgo`'s 4–8× duplicated type instantiation across isolated checkers.
+- **Scope:**
+  - Resolve cross-module exported symbol signatures and `.tsb-index` library
+    types into a **shared sharded/concurrent module-type layer** so shared
+    schemas (`zod`, `react`, shared models) are computed once rather than
+    re-instantiated per thread.
+  - Check all source files in parallel across worker threads using lightweight
+    **thread-local `BodyCheckCtx` + local expression arenas** that reset after
+    each file, bounding peak memory by worker count rather than file count.
+  - Delete `FrozenChecker`, `arena_overlay*` / `values_overlay*` /
+    `decls_overlay*`, and `find_parallel_files` settled-export heuristics.
+- **Starting points:** [src/program.blood](src/program.blood),
+  [src/checker/model.blood](src/checker/model.blood),
+  [src/program/interface_bodies.blood](src/program/interface_bodies.blood).
+- **Done when:** `large-2048` and unannotated multi-file benchmarks beat both
+  `tsgo` and `tsrs` on wall time and peak RSS, `FrozenChecker` is deleted,
+  diagnostics remain 100% deterministic across worker counts, and `make verify`
+  passes.
 
-### 4. JS/TS AST codegen / printer
-- [x] **Goal:** Print constructed or mutated `Node` trees directly to JS/TS
-  (independent of original source byte offsets), unlocking AST-level
-  transforms, bundling, and full minification.
-- **User-facing API:**
-  - `CodegenOptions` (`compact: bool`, `indent: str`, `single_quote: bool`,
-    `source_map: bool`, `preserve_comments: bool`) and
-    `print_ast(source: str, root: Node, options: CodegenOptions) -> JavaScript`.
-  - Emit Source Map v3 VLQ mappings via `MappingWriter` for nodes that carry
-    valid original spans.
-- **Starting points:** [src/syntax/ast.blood](src/syntax/ast.blood),
-  [src/syntax/operators.blood](src/syntax/operators.blood),
-  [src/emit/source_map.blood](src/emit/source_map.blood).
-- **Done when:** Round-trip tests (`parse` → `print_ast` → `parse`) match AST
-  structure across JS/TS/JSX syntax categories, handle operator precedence and
-  ASI hazards (`return\n`, regex vs division, leading `{` / `function` in
-  expression statements), and pass `make test && make bandage`.
+---
 
-### 5. Type-aware linter engine (`tsb lint` & Blood API)
-- [ ] **Goal:** Leverage `tsb`'s native TypeScript 7.1.2 type checker to deliver
-  fast **type-aware linting** in a single binary and Blood API without needing
-  external type-checker IPC.
+## Phase 2: Algorithmic Speed Multipliers *(Beyond `tsgo` & `tsrs`)*
+
+Exploit `tsb`'s pure architecture to skip orders of magnitude of work that
+`tsgo` is forced to repeat on every build.
+
+### 2.1 Automatic `.tsb-index` lazy indexing for `node_modules`
+- [ ] **Goal:** Turn cold project checking from **O(all installed `node_modules`
+  `.d.ts` code)** into **O(declarations your project actually imports)**.
+- **Scope:**
+  - Generalize [src/program/library_index.blood](src/program/library_index.blood)
+    and [src/program/interface_bodies.blood](src/program/interface_bodies.blood)
+    from global `lib.*.d.ts` files to external module `.d.ts` packages in
+    `node_modules` when `skipLibCheck` is active.
+  - Automatically generate and mmap/cache content-addressed package indexes
+    (keyed by package manifest + `.d.ts` tree digest) recording exported symbol
+    tables, barrel re-export edges, and declaration byte spans.
+  - Lazily parse and materialize only the exported declarations and interface
+    members transitively reached from user code, skipping untouched `.d.ts`
+    files and unreferenced declarations completely.
+- **Starting points:** [src/program/library_index.blood](src/program/library_index.blood),
+  [src/program/interface_bodies.blood](src/program/interface_bodies.blood),
+  [src/driver/loader.blood](src/driver/loader.blood).
+- **Done when:** Cold `tsb --noEmit` on `node_modules`-heavy repos (`hono`,
+  `vite`, `zod`, `tanstack-query-core`) skips >80% of unreferenced `.d.ts`
+  parsing with exact diagnostic parity against unindexed runs, and `make verify`
+  passes.
+
+### 2.2 Zero-config sub-10ms warm checks for `tsb --noEmit`
+- [ ] **Goal:** Deliver persistent-`Session` incremental speed (<10 ms) on
+  ordinary stateless `tsb --noEmit` CLI runs, git hooks, CI caches, and coding
+  agent loops — with zero `tsconfig.json` changes required.
+- **Scope:**
+  - Persist compact, content-addressed module interface summaries (`api_hash`,
+    resolved dependency digests, and pre-indexed `.d.ts` stubs) in an automatic
+    project cache (with `--noCache` / `TSB_NO_CACHE=1` opt-out and strict
+    compiler-version + config-fingerprint invalidation).
+  - On `tsb --noEmit`, short-circuit unchanged clean builds in single-digit
+    milliseconds and use selective single-file checking whenever edits are
+    confined to function/method bodies, falling back transparently to full
+    checking when exported APIs, globals, or configs change.
+- **Starting points:** [src/session.blood](src/session.blood),
+  [src/driver/selective.blood](src/driver/selective.blood),
+  [src/project/incremental.blood](src/project/incremental.blood).
+- **Done when:** Unchanged repeat `tsb --noEmit` and body-only CLI edits on
+  `app-512` and `large-2048` finish in <10 ms with verified diagnostic
+  equivalence to cold `--noCache` checks.
+
+### 2.3 Automated upstream TypeScript diff radar (`tools/upstream-diff.mjs`)
+- [ ] **Goal:** Make keeping up with future TypeScript `7.x+` releases fast,
+  mechanical, and regression-locked.
+- **Scope:**
+  - Build `tools/upstream-diff.mjs` operating on `.cache/typescript.git` between
+    any two upstream tags/commits (e.g. `v7.1.2..v7.2.0`):
+    - Lists added/modified fixtures under `tsc/testdata/tests/cases/` and runs
+      `tsb` differentially on just those delta cases.
+    - Summarizes upstream changes under
+      `tsc/internal/{scanner,parser,binder,checker,transformers}` grouped by
+      subsystem so contributors and agents can port behavioral deltas directly.
+  - Document the upstream bump workflow in [DEVELOPMENT.md](DEVELOPMENT.md).
+- **Starting points:** [tests/upstream.mjs](tests/upstream.mjs),
+  [DEVELOPMENT.md](DEVELOPMENT.md).
+- **Done when:** `node tools/upstream-diff.mjs <old> <new>` produces a clean,
+  reproducible delta report and runs differential checks on changed fixtures.
+
+---
+
+## Phase 3: TypeScript 7.1.2 Compatibility & Two-Path Emit *(Parallelizable)*
+
+With Phase 1's pull-based checker in place, burn down remaining TypeScript 7.1.2
+conformance and real-world discrepancies cleanly under monotonic regression
+ledgers.
+
+### 3.1 Real-world zero-discrepancy gate (`make realworld`: 17/17 repos)
+- [ ] **Goal:** Reach **0 diagnostic discrepancies** against `tsgo` 7.1.2 across
+  all 17 pinned open-source packages in
+  [tests/realworld-repos.json](tests/realworld-repos.json) (tracked in
+  [tests/realworld-pending.json](tests/realworld-pending.json)).
+- **Priority order:**
+  1. Close remaining Tier 1 & near-zero packages (`marked`, `vitest-utils`,
+     `hono`, `date-fns-core`, `zustand`, `vite`).
+  2. Close generic-builder, router, and ORM packages (`kysely`,
+     `react-hook-form`, `trpc-server`, `tanstack-query-core`, `valibot`, `zod`).
+  3. Burn down `type-fest` type-operator edge cases.
+- **Done when:** All 17/17 repositories match `tsgo` 7.1.2 diagnostics, pass
+  injected `TS2322` fault detection, and pass `tsgo` `.d.ts` consumer checks.
+
+### 3.2 Upstream corpus syntax & semantic parity (`make corpus`, `make corpus-semantics`)
+- [ ] **Goal:** Drive `make corpus` (278 pending in
+  [tests/corpus-pending.json](tests/corpus-pending.json)) to ~100% and
+  `make corpus-semantics` (5,143 pending in
+  [tests/corpus-semantics-pending.json](tests/corpus-semantics-pending.json))
+  past **92%+** across upstream `conformance/` and `compiler/` suites.
+- **Focus areas:** Contextual typing & generic callback inference, conditional &
+  mapped type assignability, JSDoc/JavaScript (`salsa`) inference, control-flow
+  narrowing joins, and exact diagnostic codes/spans.
+
+### 3.3 Clean two-path JS emit & 100% `.d.ts` parity (`make emit`, `make declarations`)
+- [ ] **Goal:** Keep modern TS type erasure zero-copy fast while eliminating
+  overlapping byte-patch complexity for downlevel transforms, and drive `.d.ts`
+  emit to 100% `tsgo` consumer acceptance.
+- **Architectural rule for JS emit:**
+  - **Fast path (type erasure + simple local rewrites):** Keep zero-allocation
+    byte-span `Transform` edits in
+    [src/emit/transform.blood](src/emit/transform.blood) for the common modern-JS
+    case.
+  - **AST lowering path (structural transforms):** Route `?.`, `??`,
+    `??=`/`&&=`/`||=`, `--define` constant replacement, and compound downlevel
+    rewrites through clean AST-to-AST passes emitted via `print_ast`
+    ([src/emit/codegen.blood](src/emit/codegen.blood)) + Source Map v3
+    composition ([src/emit/source_map_decode.blood](src/emit/source_map_decode.blood))
+    rather than stacking overlapping byte-offset patches.
+- **Conformance targets:** Burn down remaining pending fixtures in
+  [tests/emit-pending.json](tests/emit-pending.json) (386 pending, verified by
+  Node runtime execution parity) and
+  [tests/declarations-pending.json](tests/declarations-pending.json) (446
+  pending, verified by `tsgo` consumer checks).
+
+---
+
+## Phase 4: Unified Single-Binary Toolchain *(One Pass Instead of Four Tools)*
+
+`tsgo` is scoped strictly to `tsc`, forcing TypeScript teams to run separate
+processes for checking, type-aware linting, formatting, JS bundling, and `.d.ts`
+rollups. `tsb` unifies all four in one ~4 MB executable and pure Blood library.
+
+### 4.1 Zero-IPC type-aware linter (`tsb lint` & `tsb --lint`)
+- [ ] **Goal:** Deliver instant **type-aware linting** directly over `tsb`'s
+  live `Program` and `TypeArena` — with zero external process spawning or JSON
+  IPC serialization.
 - **User-facing API & CLI:**
   - Pure Blood API: `LintOptions`, `LintRule`, `LintDiagnostic` (with optional
-    `fixes: Vec<SourceEdit>`), `lint_program(mut program, sem, options)`, and
-    `apply_lint_fixes(source, diagnostics)` built on `apply_source_edits`.
-  - Suppression comment support (`// tsb-disable-next-line <rule>`).
-  - Starter set of high-signal rules combining syntax, binder, and type-checker
-    queries: `no-floating-promises`, `await-thenable`, `no-unnecessary-condition`,
-    `no-unsafe-return`, `eqeqeq`, `no-debugger`, `no-unused-vars`, and
-    `prefer-const`.
-  - CLI subcommand: `tsb lint [--fix] [--format ...]`.
-- **Starting points:** [src/semantic.blood](src/semantic.blood)
-  (`check_program_semantic`, `semantic_type_at`, `semantic_is_assignable`,
-  `semantic_field_of`, `semantic_scope_locals`),
+    autofix `Vec<SourceEdit>`), `lint_program`, and `apply_lint_fixes`.
+  - Suppression comments (`// tsb-disable-next-line <rule>`).
+  - High-signal starter rule set combining syntax, scope, and type queries:
+    `no-floating-promises`, `await-thenable`, `no-misused-promises`,
+    `no-unnecessary-condition`, `no-unsafe-return`, `eqeqeq`, `no-debugger`,
+    `no-unused-vars`, and `prefer-const`.
+  - CLI: `tsb lint [--fix] [--format ...]` plus `--lint` flag to run rules in
+    the same pass as `tsb --noEmit` at near-zero extra wall time.
+- **Starting points:** [src/semantic.blood](src/semantic.blood),
+  [src/session.blood](src/session.blood),
   [src/checker/directives.blood](src/checker/directives.blood),
   [src/emit/source_map.blood](src/emit/source_map.blood).
-- **Done when:** Each rule has positive, negative, suppression, and autofix
-  unit tests, runs purely in memory via Blood API and end-to-end via `tsb lint`,
-  and passes `make test && make bandage`.
+- **Done when:** Every rule has positive, negative, suppression, and autofix
+  tests, runs both in-memory and via CLI, and passes `make test && make bandage`.
 
-### 6. Code formatter (`tsb fmt` & Blood API)
-- [ ] **Goal:** Provide a fast, deterministic, Prettier-style formatter for
-  JS/TS/JSX/TSX that preserves comments and directives.
+### 4.2 Deterministic code formatter (`tsb fmt` & Blood API)
+- [ ] **Goal:** Provide a fast, idempotent, Prettier-style formatter for
+  JS/TS/JSX/TSX in the same binary and pure Blood API.
 - **User-facing API & CLI:**
   - Pure Blood API: `FormatOptions` (`print_width`, `tab_width`, `use_tabs`,
-    `semi`, `single_quote`, `trailing_comma`), `format_source(source, options)`.
-  - CLI subcommand: `tsb fmt [--check] [--write]`.
+    `semi`, `single_quote`, `trailing_comma`) and `format_source(source, options)`
+    built on a Wadler-Lindig Doc IR in `src/format/`.
+  - CLI: `tsb fmt [--check] [--write] [paths...]`.
 - **Starting points:** [src/syntax/ast.blood](src/syntax/ast.blood),
-  [src/syntax/scanner.blood](src/syntax/scanner.blood) (`Parsed.comments`),
-  Wadler-Lindig Doc IR in a new `src/format/` module.
-- **Done when:** Formatting is idempotent (`format(format(x)) == format(x)`),
+  [src/syntax/scanner.blood](src/syntax/scanner.blood) (`Parsed.comments`).
+- **Done when:** Formatting is strictly idempotent (`format(format(x)) == format(x)`),
   preserves comments and AST semantics (`parse` equivalence), and passes
   property tests plus `make test && make bandage`.
 
-### 7. Standalone filesystem resolver & `tsconfig` loader
-- [x] **Goal:** Expose `tsb`'s cached disk module resolver and `extends`-aware
-  `tsconfig.json` loader as standalone Blood APIs (currently only in-memory
-  `resolve_module` and single-file `parse_tsconfig` are public).
-- **User-facing API:**
-  - `FsResolver` wrapping `ProbeCache`, `resolve_bare_request`, and symlink
-    deduplication (`new_fs_resolver`, `fs_resolve_module`, `fs_clear_cache`)
-    with explicit `needs { std.sys.Fs }`.
-  - `load_tsconfig(path: str) -> ParsedTsConfig needs { std.sys.Fs } fails { std.sys.IoError }`
-    resolving full `extends` chains (including npm package presets and
-    `${configDir}`) plus `discover_project_files(config)` wrapping
-    `project_roots`.
-- **Starting points:** [src/program/resolution.blood](src/program/resolution.blood),
-  [src/project/config.blood](src/project/config.blood) (`read_config`,
-  `config_extends`), [src/project/discovery.blood](src/project/discovery.blood).
-- **Done when:** Unit/integration tests cover `node_modules` `exports`,
-  symlinks, `paths`, and multi-level `extends`, and pure APIs remain unaffected.
+### 4.3 Single-pass type-checked bundler & `.d.ts` rollup (`tsb bundle`)
+- [ ] **Goal:** Replace multi-tool `tsc` + `esbuild`/`rolldown` +
+  `rollup-plugin-dts` build pipelines with a single-pass bundler that checks
+  types, tree-shakes JS, and emits rolled-up `.d.ts` declarations from one
+  in-memory graph.
+- **Step A — Core JS/TS Bundler (`tsb bundle` & `bundle_program`):**
+  - Type-checking enabled by default (`--no-check` escape hatch) with automatic
+    `tsconfig.json` discovery.
+  - Dual-edge resolution: type edges (`.d.ts` / `@types/*`) for checking and
+    runtime edges (`exports`/`imports` conditions, `browser`/`module`/`main`,
+    `require()`, dynamic `import()`) for bundling, plus `--external` and
+    `--packages=external`.
+  - Formats & transforms: `--format esm|cjs|iife`, `--platform browser|node|neutral`,
+    scope-hoisted ESM statement/export tree-shaking (`"sideEffects"` &
+    `/* @__PURE__ */`), safe `__commonJS` wrapping, JSON/text/binary loaders,
+    `--define K=V`, `--drop debugger|console`, `--minify`, remapped Source Map
+    v3 output, and `--metafile`.
+- **Step B — Bundled `.d.ts` Rollups, Code Splitting & Watch (`--dts`, `--splitting`, `-w`):**
+  - `--dts`: emit clean, self-contained `.d.ts` declaration bundles directly
+    from the linked symbol/type graph alongside JS outputs, verified by `tsgo`
+    consumer type-checking.
+  - `--splitting`: multi-entry shared chunks and dynamic `import()` chunking
+    with content-hashed filenames.
+  - `tsb bundle -w`: sub-20ms incremental watch rebundling powered by `Session`.
+- **Verification gates:** Rollup `test/function` & `test/chunking-form` suites,
+  esbuild bundler scenarios, Node runtime equivalence across `realworld` repos,
+  and head-to-head wall-time/size benchmarks vs. `esbuild` and `rolldown`.
 
-### 8. Source map decoding & remapping
-- [x] **Goal:** Allow Blood build tools and bundlers to consume, inspect, and
-  compose Source Map v3 files across multi-stage pipelines (e.g. transpile →
-  minify → bundle).
-- **User-facing API:**
-  - `DecodedSourceMap`, `SourceMapSegment`, `decode_source_map(json: str)`,
-    `lookup_original_position(map, gen_line, gen_column)`, and
-    `remap_source_maps(outer, inner)`.
-- **Starting points:** [src/emit/source_map.blood](src/emit/source_map.blood),
-  existing independent VLQ decoder in `src/emit/emit_tests.blood` /
-  `tests/sourcemaps.mjs`.
-- **Done when:** Round-trip property tests (`encode` → `decode` → `lookup`) and
-  chained-transform remapping tests pass `make test && make bandage`.
-
-### 9. Broader JS downlevel & bundler transforms
-- [ ] **Goal:** Expand `EmitOptions` / `DownlevelOptions` for older JS targets
-  and bundler workflows.
-- **User-facing API:**
-  - Target lowers for optional chaining (`?.`), nullish coalescing (`??`),
-    logical assignment (`??=`, `&&=`, `||=`), object rest/spread (`{ ...a }`),
-    and exponentiation (`**`).
-  - Compile-time `define: Map<str, str>` constant substitution (e.g.
-    `process.env.NODE_ENV` → `"production"`).
-- **Starting points:** [src/emit/downlevel.blood](src/emit/downlevel.blood),
-  [src/emit/transform.blood](src/emit/transform.blood),
-  [src/emit/modern.blood](src/emit/modern.blood).
-- **Done when:** Lowered outputs execute identically to native JS in Node
-  runtime parity tests (`make emit`) and preserve source map accuracy.
-
-### 10. Pure core library vs. CLI package split
-- [ ] **Goal:** Allow Blood libraries to embed `tsb` for pure in-memory
-  parsing, checking, transpiling, linting, or formatting **without** declaring
-  host `caps: [.Fs, .Env, .Stdio, .Clock, .Process, .Scheduler]` in their
-  `package.blood`.
-- **Scope:** Evaluate Blood workspace/multi-package layout to separate a
-  capability-free `tsb_core` (or library package) from the `tsb` CLI package
-  (`src/main.blood`, `src/driver.blood`, `src/driver/`, `src/project/`).
+### 4.4 Capability-free `tsb_core` Blood library package split
+- [ ] **Goal:** Separate the pure, capability-free compiler/linter/formatter/bundler
+  library (`caps: []`) from the CLI/OS driver (`src/main.blood`, `src/driver*`,
+  `src/project/*`) so downstream Blood applications can embed `tsb_core` without
+  declaring host filesystem/process capabilities.
 - **Starting points:** [package.blood](package.blood),
   [docs/09_api_stability.md](docs/09_api_stability.md).
-- **Done when:** A pure downstream Blood package can depend on the core package
-  with `caps: []`, and `make build`, `make verify`, and `make package` all pass.
+- **Done when:** A downstream Blood package with `caps: []` compiles and runs
+  against `tsb_core`, and `make build`, `make verify`, and `make package` pass.
 
 ---
 
-## Track 2: TypeScript 7.1.2 compatibility & memory footprint
-
-Ongoing conformance and scaling goals (all gated by regression-protected
-differential suites against `tsgo` 7.1.2):
-
-- [ ] **Close real-world diagnostic parity to 0 discrepancies (`make realworld`):**
-  Eliminate remaining false positives across the 17 pinned open-source repos in
-  [tests/realworld-repos.json](tests/realworld-repos.json) (prioritizing Tier 1
-  repos like `date-fns-tz`, `p-queue`, `ky`, `immer`, `marked`, `hono`,
-  `zustand`, then generic-heavy Tier 1–2 repos `valibot`, `zod`, `kysely`,
-  `trpc-server`, `type-fest`).
-  *(Progress: 4/17 repos at parity — `p-queue`, `ky`, `immer`, `date-fns-tz`; `marked` down to 14, `vitest-utils` 140, `hono` 213, `date-fns-core` 249, `type-fest` 20,256.)*
-- [ ] **Drive full corpus semantic parity from ~58% → 90%+ (`make corpus-semantics`):**
-  Burn down remaining pending fixtures in `compiler/`, `conformance/es6`,
-  `expressions`, `jsdoc`, `salsa`, and `jsx`, plus remaining `make checker`,
-  `make semantics`, and `make corpus` gaps.
-  *(Progress: `corpus-semantics` 9,085/13,997 matched, 5,173 pending; `corpus` 409 pending.)*
-- [ ] **Close remaining JS & `.d.ts` emit edge cases (`make emit`, `make declarations`):**
-  Eliminate remaining incomplete emit fixtures and drive `tsgo` `.d.ts`
-  consumer acceptance to 100%.
-  *(Progress: `emit` 497 pending; `declarations` 568 pending.)*
-- [ ] **Reduce peak RSS on heavy generic-builder repos:**
-  Lower peak memory on `zod` and `valibot` via deeper structural-identity
-  interning in [src/checker/model.blood](src/checker/model.blood).
-
----
-
-## Track 3: Whole-program bundler & type-directed optimizer
-
-Leverage `tsb`'s unified single-binary architecture — full TypeScript 7.1.2
-type checker, module linker, AST codegen, mangler, minifier, and Source Map v3
-remapper in one memory space — to deliver single-pass type-checked bundling and
-sound, zero-annotation type-directed JavaScript optimizations. All public Blood
-APIs remain general-purpose and 100% pure Blood (with opt-in
-`needs { std.sys.Fs }` wrappers for disk projects).
-
-### 1. Core whole-program bundler (`tsb bundle` & Blood API)
-- [ ] **Goal:** Ship a fast, single-pass type-checked bundler supporting ESM,
-  CJS, and IIFE outputs, scope-hoisted tree-shaking, minification, and remapped
-  source maps without running separate `tsc` + bundler passes.
-- **User-facing API & CLI:**
-  - CLI subcommand: `tsb bundle <entries...>` with type-checking **on by
-    default** (`--no-check` escape hatch) and automatic `tsconfig.json`
-    discovery (`paths`, `jsx`, `target`, strictness; overridable via
-    `--tsconfig <path>` / `--no-tsconfig`).
-  - Output formats & targets: `--format esm|cjs|iife` (`esm` default),
-    `--outfile` / `--outdir`, `--platform browser|node|neutral`, and custom
-    `package.json` `exports` `--conditions` (e.g. `worker`).
-  - Dual-edge resolution & externals: maintain separate type-resolution edges
-    (`.d.ts` / `@types/*` for checking) and runtime-resolution edges
-    (`exports`/`imports` runtime conditions, legacy `module`/`main`/`browser`,
-    CJS `require()`, and dynamic `import()`). Bundle all reachable modules
-    (including `node_modules`) by default, with `--external <pkg/glob>` and
-    `--packages=external`.
-  - Loaders: JS/TS/JSX/TSX, JSON, and raw text/binary loaders (CSS and HTML
-    bundling are out of scope).
-  - Linking & tree-shaking: scope-hoisted ESM statement/export tree-shaking
-    honoring `package.json` `"sideEffects"` and `/* @__PURE__ */` annotations,
-    with CommonJS modules wrapped safely in `__commonJS` thunks.
-  - Transforms, maps & metadata: `--define K=V`, `--drop debugger|console`,
-    `--minify`, `--sourcemap[=linked|inline|external]` with multi-stage Source
-    Map v3 remapping, `--banner` / `--footer`, and `--metafile <path>`
-    (esbuild-compatible JSON input/output graph).
-  - Blood API: pure in-memory `BundleOptions`, `BundleGraph`, `BundleOutput`,
-    and `bundle_program`, plus `needs { std.sys.Fs }` `bundle_project`.
-- **Starting points:** [src/program.blood](src/program.blood),
-  [src/program/resolution.blood](src/program/resolution.blood),
-  [src/project/config.blood](src/project/config.blood),
-  [src/emit/codegen.blood](src/emit/codegen.blood),
-  [src/emit/minify.blood](src/emit/minify.blood),
-  [src/emit/source_map_decode.blood](src/emit/source_map_decode.blood),
-  [src/main.blood](src/main.blood).
-- **Done when:** Bundled ESM/CJS/IIFE outputs pass Node runtime execution
-  parity tests across relative imports, `node_modules` (`exports`/CJS/ESM
-  interop), circular imports, JSON/raw loaders, `sideEffects`/`@__PURE__`
-  shaking, and multi-stage source maps; `--metafile` validates against schema;
-  and `make test && make bandage` pass.
-
-### 2. Code splitting, bundled `.d.ts` & incremental watch mode
-- [ ] **Goal:** Turn `tsb bundle` into a complete application and zero-dep
-  library bundler with chunk splitting, bundled declarations, and fast watch
-  rebuilds.
-- **User-facing API & CLI:**
-  - Code splitting (`--splitting`): multi-entry shared chunk extraction and
-    dynamic `import()` chunking with content-hashed filenames, rewritten chunk
-    imports, and **cross-chunk code & method motion** (pushing functions and
-    prototype methods down into the exact lazy chunk that uses them rather than
-    bloating entry chunks).
-  - Bundled declaration emit (`--dts`): generate single or chunked `.d.ts`
-    bundles alongside JS outputs for library authors.
-  - Watch mode (`tsb bundle -w`): incremental rebundling reusing `tsb`'s native
-    OS file watcher and cached parsed/checked module state.
-- **Starting points:** [src/emit/declarations.blood](src/emit/declarations.blood),
-  [src/project/watch.blood](src/project/watch.blood),
-  [src/project/incremental.blood](src/project/incremental.blood).
-- **Done when:** Multi-entry and dynamic-`import()` split chunks execute
-  identically under Node (including Rollup `test/chunking-form` fixtures),
-  emitted `--dts` bundles pass `tsgo` consumer checks, watch edits rebuild
-  incrementally without stale chunks, and `make test && make bandage` pass.
-
-### 3. Type-directed whole-program optimizations (`--optimize` & `analyze_program`)
-- [ ] **Goal:** Use `tsb`'s live TypeScript 7.1.2 type arena and whole-program
-  symbol graph to deliver Closure-class JS size and runtime wins with zero
-  custom annotations and conservative soundness by default.
-- **User-facing API & CLI:**
-  - Pure public Blood API (`analyze_program(program, sem)`): whole-program
-    fixpoint analysis computing conservative escape states (`NoEscape` /
-    `MayEscape`), closed-world object and class shapes, closure capture
-    tables, function/constructor purity, and devirtualizable call targets.
-  - CLI: opt-in `--optimize` flag (distinct from syntax-only `--minify`) plus
-    `--optimize-report` explaining which shapes and symbols were proven closed
-    vs. kept open and why.
-  - Conservative soundness lattice: automatically taint shapes as *open* when
-    they cross `any`/`unknown`, unsafe type assertions, dynamic `obj[k]`
-    indexing, reflection (`Object.keys`, `JSON.stringify`, `in`, `delete`,
-    `Proxy`), `eval`/`with`, external library boundaries, or public entry-point
-    exports.
-  - Type-directed optimization passes (intentionally skipping gzip-hostile
-    legacy Closure passes like `AliasStrings` and unsound global renaming):
-    - **Property disambiguation & ambiguation:** separate identically named
-      properties on unrelated closed types so unused ones shake independently,
-      then type-color disjoint closed shapes to reuse the same 1-char property
-      names (`.a`, `.b`, …) across the bundle.
-    - **Automatic purity & side-effect inference:** whole-program call-graph
-      fixpoint proving which functions and constructors have no observable side
-      effects, unlocking dead-call and unused-allocation elimination without
-      manual `/* @__PURE__ */` annotations.
-    - **Scalar replacement (object-literal flattening):** replace non-escaping
-      local object literals (`const opts = { a, b }`) with plain local
-      variables, eliminating heap allocations.
-    - **Namespace & static object collapsing:** flatten closed static objects,
-      `as const` config trees, static class fields, and `import * as ns`
-      namespace objects into top-level variables (`ns.math.clamp` → flat
-      mangled identifier).
-    - **Dead-branch, dead-member, write-only & signature pruning:** prune
-      unreachable narrowed union branches, unused class methods, read-never
-      (write-only) closed properties, unused parameters/return values, and
-      constant-argument parameters on internal functions.
-    - **Devirtualization, inlining & literal propagation:** devirtualize
-      monomorphic method calls, inline trivial getters/helpers, and propagate
-      cross-module literal/`as const` constants.
-- **Starting points:** [src/semantic.blood](src/semantic.blood),
-  [src/checker/flow.blood](src/checker/flow.blood),
-  [src/binder/symbols.blood](src/binder/symbols.blood),
-  [src/emit/mangle.blood](src/emit/mangle.blood),
-  [src/emit/minify.blood](src/emit/minify.blood).
-- **Done when:** All four verification layers below pass with zero runtime
-  divergences and zero regressions, `--optimize-report` accurately explains
-  closed/open classifications, and `make test && make bandage` pass.
-
-### Verification & benchmark suites for Track 3
-Agents implementing Track 3 verify both **soundness** (identical runtime
-behavior) and **effectiveness** (optimizations actually firing) using four
-automated layers mirroring `tsb`'s existing regression-locked corpus workflow:
-
-1. **Upstream bundler conformance corpora (`make bundle-corpus`):**
-   - Pin and run **Rollup's `test/function` and `test/chunking-form`** suites
-     (`rollup/rollup` — inline Node `assert` execution across circular imports,
-     live bindings, TDZ, re-exports, `sideEffects`, `@__PURE__`, and chunks)
-     plus **esbuild's bundler scenarios** (`evanw/esbuild`
-     `internal/bundler_tests/` — CJS/ESM interop, `exports`/`imports`,
-     `__commonJS`, `--define`, `--external`, loaders) tracked via a monotonic
-     `tests/bundle-pending.json` ledger (zero regressions allowed).
-2. **3-way Node runtime equivalence oracle (`make bundle-parity`):**
-   - Execute runnable fixtures from [tests/emit.mjs](tests/emit.mjs) and the
-     17 pinned open-source repos in
-     [tests/realworld-repos.json](tests/realworld-repos.json) (running each
-     library's upstream test suite — e.g. `p-queue`, `ky`, `immer`, `marked`,
-     `hono`, `zustand`, `valibot`, `zod`) across three modes and assert
-     identical stdout, return values, and thrown error types:
-     1. Unbundled baseline (`tsgo` / Node)
-     2. Standard bundle (`tsb bundle --minify`)
-     3. Type-optimized bundle (`tsb bundle --minify --optimize`)
-3. **Ported Closure Compiler pass suites (positive + adversarial tests):**
-   - Unit/integration fixtures modeled on `google/closure-compiler`'s pass
-     suites (`DisambiguatePropertiesTest`, `AmbiguatePropertiesTest`,
-     `InlineObjectLiteralsTest` including aliasing/self-reference escape edge
-     cases, `CollapsePropertiesTest`, `PureFunctionIdentifierTest`,
-     `OptimizeParametersTest`, `OptimizeReturnsTest`, and
-     `CrossChunkCodeMotionTest`), asserting both **effectiveness** (dead names
-     absent, disjoint closed properties sharing 1-char names, `--optimize-report`
-     reporting `Closed`) and **soundness** (`any`, `JSON.stringify`,
-     `Object.keys`, `in`, `delete`, `Proxy`, dynamic `obj[k]`, `eval`, and
-     exports forcing `Open`).
-4. **Differential fuzzing & size/speed benchmark gate (`make bench-bundle`):**
-   - Extend [tests/fuzz.mjs](tests/fuzz.mjs) with a differential optimizer
-     fuzzer generating typed TS programs mixing closed classes, object
-     literals, unions, closures, `any` casts, and reflection, asserting
-     `node(unoptimized) === node(tsb bundle --optimize)` across thousands of
-     seeds.
-   - Add a head-to-head benchmark comparing `tsb bundle --minify --optimize`
-     raw/gzipped bytes and wall time against `esbuild` and `rolldown` on real
-     apps (`marked`, `immer`, `hono`, `p-queue`, `zod`).
-
-### Future direction: Shared Typed SSA IR & native/WASM LLVM backends
-- The pure `BundleGraph` and `analyze_program` fixpoint passes above form the
-  foundation for a runtime-agnostic **Typed SSA IR** (including `async`/`await`
-  state-machine lowering and explicit dynamic boundary guards) that can feed
-  both type-optimized JS emit and a parameterized textual LLVM IR backend
-  (`--target native|wasm32` for standalone builds, or custom runtime ABI hooks
-  for downstream runtimes such as `jam`), keeping `tsb` 100% pure Blood.
-
----
-
-## Track 4: Core architecture — persistent sessions, modular internals & scaling
-
-Move `tsb` toward its long-term ideal architecture through small, self-contained
-changes. **Phase A** intentionally avoids hot Track 2 checker files
-(`src/checker/*`, `src/program.blood`) so it can land incrementally alongside
-Track 2 with minimal merge friction. **Phase B** sequences the deeper AST and
-checker data-structure shifts once Track 2 churn settles.
-
-### Phase A: Modular driver, unified persistent `Session` & fast watch mode (safe alongside Track 2)
-
-#### 1. Decompose `src/driver.blood` into focused modules
-- [x] **Goal:** Break the 2,039-line `src/driver.blood` monolith into small,
-  single-responsibility modules before layering persistent watch state onto it.
-- **Scope:**
-  - Extract `src/driver/libraries.blood` (`SharedLibEntry`, `preload_library_cache`,
-    parallel library loading & `.tsb-index` wiring).
-  - Extract `src/driver/loader.blood` (parallel source waves, relative-graph
-    preloading, `SharedDtsEntry` materialization).
-  - Extract `src/driver/selective.blood` (selective build eligibility, dependency
-    assembly, verification, and emit).
-  - Extract `src/driver/report.blood` (diagnostic formatting/reporting,
-    `--explainFiles`, and performance trace output).
-  - Keep `src/driver.blood` as a thin project orchestration entry point.
-- **Starting points:** [src/driver.blood](src/driver.blood).
-- **Done when:** Pure structural split with zero behavioral changes; `make test`,
-  `make bandage`, and `make verify` pass cleanly.
-
-#### 2. Mutable `Program`, zero-clone `SemanticProgram` & unified `Session` API
-- [x] **Goal:** Replace one-shot append-only `Program` usage with a single,
-  clean, pure Blood `Session` abstraction that supports incremental edits,
-  cached parsed `.d.ts` stubs, and bounded-memory semantic queries — with zero
-  edits to `src/program.blood` or `src/checker/*`.
-- **User-facing API (in new `src/session.blood` & `src/semantic.blood`):**
-  - `update_source(mut program, path, text)` and `remove_source(mut program, path)`
-    using dense compaction + `program.paths` rebuild (no tombstone slots).
-  - Remove the redundant `c.arena.clone()` in `check_semantic_pass` so
-    `SemanticProgram` reads directly from its owned `Checker` arena (cutting
-    semantic peak memory nearly in half).
-  - Unified `Session` (keyed by normalized `path: str`, never raw file index):
-    owns `Program`, cached library files, per-file `ModuleSummary` **with
-    pre-parsed/bound `.d.ts` stub `SourceFile`s** (eliminating stub re-parsing on
-    every edit), and optional generation-backed `SemanticSnapshot`s.
-  - Two explicit retention modes so CLI watch mode pays zero semantic RAM cost:
-    - `session_check` (diagnostics/emit mode): drops `Checker` immediately after
-      extracting `Checked` + `ModuleSummary` + parsed `.d.ts` stub.
-    - `session_check_semantic` (LSP/linter mode): retains `Checker` in a
-      generation-indexed `SemanticSnapshot` where each file points to the
-      generation that checked it, automatically evicting unreferenced generations.
-  - Path-keyed semantic queries: `session_update_file`, `session_remove_file`,
-    `session_diagnostics`, `session_type_at`, `session_type_of_node`,
-    `session_symbol_type`, `session_type_name`, `session_is_assignable`,
-    `session_same_type`, `session_field_of`.
-  - Unify selective re-checking inside `src/session.blood` (body-only edits
-    matching cached `.d.ts` API hash + deps re-check only dirty file(s) against
-    cached stub `SourceFile`s; API, dep, ambient/global, or script changes fall
-    back cleanly to full check on the already-parsed in-memory `Program`), and
-    reuse that engine from `src/driver/selective.blood`.
-- **Starting points:** [src/semantic.blood](src/semantic.blood),
-  [src/driver/selective.blood](src/driver/selective.blood),
-  [src/project/incremental.blood](src/project/incremental.blood),
-  [docs/09_api_stability.md](docs/09_api_stability.md).
-- **Done when:** Differential tests prove `session_check` and
-  `session_check_semantic` produce identical diagnostics and types to full
-  from-scratch checks across body edits, API edits, deletions, and fallbacks;
-  generation eviction is verified; [docs/09_api_stability.md](docs/09_api_stability.md)
-  is updated; and `make test && make bandage && make verify` pass.
-
-#### 3. In-memory incremental edit benchmark
-- [x] **Goal:** Measure and regression-lock single-file incremental edit latency
-  in memory across multi-file projects.
-- **Scope:**
-  - Add benchmark workloads in `bench/` timing single-file **body-only edits**
-    (selective fast path) and **exported-API edits** (cached-AST full re-check
-    path) on 128- and 512-file `Session`s vs. cold `project` checks.
-- **Starting points:** [bench/run.mjs](bench/run.mjs),
-  [bench/main.blood.in](bench/main.blood.in), [bench/README.md](bench/README.md).
-- **Done when:** Benchmark runs cleanly via `make bench` and verifies diagnostic
-  equivalence on every timed edit.
-
-#### 4. Persistent single-project watch mode (`tsb -w`)
-- [x] **Goal:** Keep libraries, parsed/bound `SourceFile`s, and in-memory
-  `ModuleSummary` stubs resident across `tsb -w` ticks — including under
-  `--noEmit` — instead of rebuilding from disk on every save.
-- **Scope:**
-  - Introduce `WatchSession` (in `src/project/watch_session.blood`) backed by
-    `Session` in diagnostics/emit mode (no retained `Checker` between ticks) plus
-    a persistent `SharedLibEntry` library cache.
-  - Diff `WatchStamp`s on wake to identify exact modified/added/deleted paths and
-    apply targeted `session_update_file` / `session_remove_file` updates.
-  - Collect in-memory `.d.ts` API summaries on initial watch startup even under
-    `--noEmit` so body-only edits stay fast.
-  - Hard-reset project state (while keeping `SharedLibEntry` stdlibs) whenever
-    `tsconfig.json`, `package.json`, or `node_modules` changes.
-- **Starting points:** [src/project/watch.blood](src/project/watch.blood),
-  [src/driver.blood](src/driver.blood), `src/session.blood` (from Item 2).
-- **Done when:** Watch integration tests cover body edits, API edits, `--noEmit`
-  watch, file creation/deletion, and `tsconfig.json`/`package.json` reloads with
-  output identical to cold builds, and `make test && make bandage && make verify`
-  pass.
-
-#### 5. Persistent solution watch mode (`tsb -b -w`)
-- [x] **Goal:** Eliminate redundant disk I/O and library reparsing across
-  monorepo watch rebuilds.
-- **Scope:**
-  - Share a single `SharedLibEntry` standard library cache across all packages in
-    `watch_solution`.
-  - Maintain a per-project `WatchSession` map keyed by canonical config path.
-  - Propagate emitted `SharedDtsEntry` directly in memory between upstream and
-    downstream projects on rebuild, falling back cleanly when a project reference
-    graph or config changes.
-- **Starting points:** [src/project/watch.blood](src/project/watch.blood),
-  [src/project/build.blood](src/project/build.blood),
-  `src/project/watch_session.blood` (from Item 4).
-- **Done when:** Multi-package `-b -w` tests verify leaf edits, upstream API
-  edits propagating downstream via `SharedDtsEntry`, and config reloads, and
-  `make test && make bandage && make verify` pass.
-
-### Phase B: Deep memory & parallelism architecture (sequenced after Track 2 settles)
-
-#### 6. Flat arena-backed AST (`NodeId(u32)`) & pooled `u32` `Type` storage
-- [ ] **Goal:** Close the large-project memory scaling gap (`large-2048` peak RSS
-  and heavy generic-builder repos like `zod`/`valibot`) and eliminate recursive
-  tree teardown overhead.
-- **Scope:**
-  - Store each file's AST in a flat contiguous `Vec<Node>` + flat `Vec<u32>`
-    child-index pool with `u32` byte spans (~16–20 bytes/node, 2 allocations per
-    file instead of per-node `Vec<Node>` heap allocations).
-  - Switch `TypeId` from `u64` to `u32` and move `Type.parts`/`fields`/`parameters`
-    into flat slice pools `(offset: u32, len: u32)` instead of embedding three
-    `Vec`s in every `Type`.
-  - Remove `clear_program_parallel`, `clear_states_parallel`,
-    `clear_checker_parallel`, and `defer_drop` workarounds once bulk arena drop
-    is O(1).
-- **Starting points:** [src/syntax/ast.blood](src/syntax/ast.blood),
-  [src/syntax/query.blood](src/syntax/query.blood),
-  [src/checker/model.blood](src/checker/model.blood).
-- **Done when:** `large-2048` peak RSS drops to parity with or below `tsrs`, and
-  all differential suites (`make verify`, `make realworld`) pass with zero
-  regressions.
-
-#### 7. Demand-driven symbol resolution & N-checker parallelism
-- [ ] **Goal:** Replace eager multi-pass checking + `FrozenChecker` overlays with
-  pull-based symbol resolution and N independent per-thread checkers, breaking
-  through both the remaining conformance ceiling and multi-core scaling on
-  unannotated real-world TypeScript.
-- **Scope:**
-  - Decompose `src/checker/model.blood` and
-    `src/checker/relations.blood` into cohesive sub-modules as prep.
-  - Replace the 5 eager global passes (`Declare` → `Prepare` → `AmbientGlobals`
-    → `Publish` → `Check`) and `pending_*`/`forward`/`TF_WAITING` fixup queues
-    with lazy on-demand `get_type_of_symbol(sym)` resolution and explicit
-    resolution stacks for cycle detection.
-  - Make `Program` (ASTs + bindings + `.tsb-index` lazy library stubs) immutable
-    after linking and run N independent per-thread checkers partitioned by
-    import-graph locality — deleting `FrozenChecker`, `find_parallel_files`
-    settled-export heuristics, overlay maps, and whole-program `demand_miss`
-    replays.
-- **Starting points:** [src/program.blood](src/program.blood),
-  [src/checker/model.blood](src/checker/model.blood),
-  [src/checker/relations.blood](src/checker/relations.blood).
-- **Done when:** Multi-core `large-2048` and real-world checking scale cleanly
-  across cores even with unannotated exports, `FrozenChecker`/overlay machinery
-  is deleted, and `make verify && make realworld` pass with zero regressions.
-
----
-
-## Verification reference
+## Verification Reference
 
 ```sh
 make test                 # blood check + blood lint + unit/property tests
@@ -592,11 +507,21 @@ make bandage              # static analysis (must be 0 findings)
 make changes-validate     # validate .changes/ release notes
 make changes-preview      # preview next version and CHANGELOG entry
 make verify               # full CI verification suite
-make realworld            # 17 pinned open-source repos vs tsgo 7.1.2
+make realworld-ci         # fast Tier 1 open-source repo gate
+make realworld            # all 17 pinned open-source repos vs tsgo 7.1.2
+make bench                # in-memory phase & Session benchmarks vs tsgo
+make bench-all            # CLI benchmarks across tsb, tsgo, and tsrs
 ```
 
-Inspect differential mismatches with `node tests/checker.mjs --details` and
-record reviewed new passes with `--record` on `tests/corpus.mjs`,
-`tests/checker.mjs`, `tests/semantics.mjs`, `tests/corpus-semantics.mjs`,
-`tests/emit.mjs`, and `tests/declarations.mjs` (see
-[docs/10_testing.md](docs/10_testing.md)).
+Inspect differential mismatches with `--details` and lock in reviewed new passes
+with `--record` (monotonic — refuses to drop existing passes):
+
+```sh
+node tests/corpus.mjs --details
+node tests/corpus-semantics.mjs --details
+node tests/emit.mjs --details
+node tests/declarations.mjs --details
+```
+
+See [docs/10_testing.md](docs/10_testing.md) for harness architecture and
+regression ledger formats.
