@@ -105,6 +105,7 @@ priv struct BlockDeclarations {
 
 priv fn check_block(mut c: Checker, block_node: Node) {
     let pq_mark = c.pending_var_queries.len()
+    let fnq_mark = c.fn_query_aliases.len()
     let block_info = declare_block(mut c, block_node)
     prepare_block(mut c, block_node, block_info)
     if !c.pending_keys.is_empty() { refresh_keys(mut c) }
@@ -114,6 +115,16 @@ priv fn check_block(mut c: Checker, block_node: Node) {
         for q in queries {
             { let _v = value_at(c, q.1) ?? ANY; with_type_mut(mut c, q.0) { mut _t => _t.base = _v } }
         }
+    }
+    if c.fn_query_aliases.len() > fnq_mark {
+        let popped: Vec<(u64,u64,u64)> = []
+        while c.fn_query_aliases.len() > fnq_mark {
+            popped.push(c.fn_query_aliases.pop() ?? { break })
+        }
+        let pending = [popped[popped.len() - 1 - j] for j in 0..popped.len()]
+        flush_block_fn_query_aliases(mut c, block_node, move pending)
+        if !c.pending_keys.is_empty() { refresh_keys(mut c) }
+        if !c.pending_member_unions.is_empty() { refresh_member_unions(mut c) }
     }
     check_statements(mut c, block_node)
     if c.pending_var_queries.len() > pq_mark {
@@ -497,7 +508,211 @@ priv fn read_namespace_defaults(mut c: Checker, n: Node) {
     }
 }
 
-priv fn complete_block_types(mut c: Checker, block_node: Node, info: BlockDeclarations) -> Vec<u64> {
+priv struct AliasMarks {
+    errors: u64
+    constraints: u64
+    fn_queries: u64
+    var_queries: u64
+    keys: u64
+    member_unions: u64
+    unsupported: Option<u64>
+    prev_name: str
+}
+
+priv fn capture_alias_marks(c: Checker, alias_id: u64) -> AliasMarks {
+    AliasMarks {
+        errors: c.errors.len(),
+        constraints: c.constraints.len(),
+        fn_queries: c.pending_fn_queries.len(),
+        var_queries: c.pending_var_queries.len(),
+        keys: c.pending_keys.len(),
+        member_unions: c.pending_member_unions.len(),
+        unsupported: c.unsupported,
+        prev_name: if alias_id != BAD { type_at(c, alias_id).name.clone() } else { "" },
+    }
+}
+
+priv fn alias_marks_changed(c: Checker, marks: AliasMarks) -> bool {
+    c.errors.len() > marks.errors ||
+        c.constraints.len() > marks.constraints ||
+        c.pending_fn_queries.len() > marks.fn_queries ||
+        c.pending_var_queries.len() > marks.var_queries ||
+        c.pending_keys.len() > marks.keys ||
+        c.pending_member_unions.len() > marks.member_unions ||
+        c.unsupported != marks.unsupported
+}
+
+priv fn rollback_alias_side_effects(mut c: Checker, marks: AliasMarks) {
+    truncate_errors(mut c, marks.errors)
+    c.constraints.truncate(marks.constraints)
+    c.pending_fn_queries.truncate(marks.fn_queries)
+    c.pending_var_queries.truncate(marks.var_queries)
+    c.pending_keys.truncate(marks.keys)
+    c.pending_member_unions.truncate(marks.member_unions)
+    c.unsupported = marks.unsupported
+}
+
+priv fn rollback_fn_query_alias(mut c: Checker, alias_id: u64, move marks: AliasMarks) {
+    rollback_alias_side_effects(mut c, marks)
+    if alias_id != BAD {
+        with_type_mut(mut c, alias_id) { mut _t => _t.base = BAD }
+        set_type_name(mut c, alias_id, move marks.prev_name)
+        invalidate_origin(mut c, alias_id)
+    }
+}
+
+priv fn defer_fn_query_alias(mut c: Checker, child_index: u64, alias_id: u64, move marks: AliasMarks) {
+    rollback_fn_query_alias(mut c, alias_id, move marks)
+    if alias_id != BAD {
+        let _ = c.unsettled_retry_aliases.remove(alias_id)
+        c.deferred_fn_aliases.insert(alias_id)
+    }
+    c.fn_query_aliases.push((c.file_index, child_index, alias_id))
+}
+
+priv fn try_complete_fn_query_alias(mut c: Checker, n: Node, alias_id: u64, keep_errors: bool) -> bool {
+    let marks = capture_alias_marks(c, alias_id)
+    let prev_defer = c.defer_fn_queries
+    let prev_merged = c.defer_merged_fn_queries
+    c.defer_fn_queries = false
+    c.defer_merged_fn_queries = false
+    c.current_alias = alias_id
+    c.saw_uncompleted_alias = false
+    c.uncompleted_alias_ids = []
+    complete_type(mut c, n)
+    c.current_alias = BAD
+    c.defer_fn_queries = prev_defer
+    c.defer_merged_fn_queries = prev_merged
+    if c.saw_uncompleted_alias {
+        c.saw_uncompleted_alias = false
+        c.uncompleted_alias_ids = []
+        if !keep_errors {
+            rollback_fn_query_alias(mut c, alias_id, move marks)
+            return false
+        }
+    }
+    if alias_id != BAD {
+        invalidate_origin(mut c, alias_id)
+        let _ = c.deferred_fn_aliases.remove(alias_id)
+        let _ = c.unsettled_retry_aliases.remove(alias_id)
+    }
+    true
+}
+
+priv fn flush_block_fn_query_aliases(mut c: Checker, block_node: Node, move pending: Vec<(u64,u64,u64)>) {
+    let force_keep = false
+    let max_passes = std.num.min(pending.len() + 1, 16)
+    for pass in 0..max_passes {
+        if pending.is_empty() { break }
+        let keep_errors = force_keep || pass + 1 == max_passes
+        let remaining: Vec<(u64,u64,u64)> = []
+        for idx_pos in 0..pending.len() {
+            let item = if (pass & 1) == 0 { pending[idx_pos] } else { pending[pending.len() - 1 - idx_pos] }
+            if !try_complete_fn_query_alias(mut c, block_node.children[item.1], item.2, keep_errors) {
+                remaining.push(item)
+            }
+        }
+        let made_progress = remaining.len() < pending.len()
+        pending = move remaining
+        if made_progress { bump_cache_epoch(mut c) }
+        if !made_progress {
+            if keep_errors { break }
+            force_keep = true
+        }
+    }
+    bump_cache_epoch(mut c)
+}
+
+priv fn defer_dependent_retry_aliases(
+    mut c: Checker,
+    block_node: Node,
+    mut retry_aliases: Vec<(u64,Vec<u64>,bool)>,
+    retry_names: Map<u64,str>,
+    record_cross_file: bool,
+) {
+    if retry_aliases.is_empty() { return }
+    if !c.deferred_fn_aliases.is_empty() {
+        let changed = true
+        while changed {
+            changed = false
+            let keep: Vec<(u64,Vec<u64>,bool)> = []
+            for entry in move std.mem.take(mut retry_aliases) {
+                if any_dep_deferred(c, entry.1) {
+                    let n = block_node.children[entry.0]
+                    let ni = name_index(n)
+                    let alias_id = if ni < n.children.len() { lookup_type(c, symbol_at(c, n.children[ni])) ?? BAD } else { BAD }
+                    if alias_id != BAD {
+                        let prev_name = retry_names.lookup(alias_id) ?? type_at(c, alias_id).name.clone()
+                        with_type_mut(mut c, alias_id) { mut _t => _t.base = BAD }
+                        set_type_name(mut c, alias_id, move prev_name)
+                        invalidate_origin(mut c, alias_id)
+                        let _ = c.unsettled_retry_aliases.remove(alias_id)
+                        c.deferred_fn_aliases.insert(alias_id)
+                    }
+                    c.fn_query_aliases.push((c.file_index, entry.0, alias_id))
+                    changed = true
+                } else {
+                    keep.push(move entry)
+                }
+            }
+            retry_aliases = move keep
+        }
+    }
+    if !record_cross_file { return }
+    let keep: Vec<(u64,Vec<u64>,bool)> = []
+    for entry in move std.mem.take(mut retry_aliases) {
+        if any_dep_unsettled(c, entry.1) {
+            let n = block_node.children[entry.0]
+            let ni = name_index(n)
+            let alias_id = if ni < n.children.len() { lookup_type(c, symbol_at(c, n.children[ni])) ?? BAD } else { BAD }
+            if alias_id != BAD {
+                let prev_name = retry_names.lookup(alias_id) ?? type_at(c, alias_id).name.clone()
+                c.cross_file_retry_aliases.push((c.file_index, entry.0, alias_id, move entry.1, move prev_name, entry.2))
+                continue
+            }
+        }
+        keep.push(move entry)
+    }
+    retry_aliases = move keep
+}
+
+priv fn promote_cross_file_fn_query_aliases(
+    mut c: Checker,
+    mut pending: Vec<(u64,u64,u64)>,
+    mut finalize_rolled: Vec<(u64,u64,u64)>,
+) {
+    if c.cross_file_retry_aliases.is_empty() { return }
+    let candidates = std.mem.take(mut c.cross_file_retry_aliases)
+    if !c.deferred_fn_aliases.is_empty() {
+        let changed = true
+        while changed {
+            changed = false
+            let keep: Vec<(u64,u64,u64,Vec<u64>,str,bool)> = []
+            for entry in move candidates {
+                if any_dep_deferred(c, entry.3) {
+                    with_type_mut(mut c, entry.2) { mut _t => _t.base = BAD }
+                    set_type_name(mut c, entry.2, move entry.4)
+                    invalidate_origin(mut c, entry.2)
+                    let _ = c.unsettled_retry_aliases.remove(entry.2)
+                    c.deferred_fn_aliases.insert(entry.2)
+                    pending.push((entry.0, entry.1, entry.2))
+                    changed = true
+                } else {
+                    keep.push(move entry)
+                }
+            }
+            candidates = move keep
+        }
+    }
+    for entry in move candidates {
+        if entry.5 {
+            set_type_name(mut c, entry.2, move entry.4)
+            finalize_rolled.push((entry.0, entry.1, entry.2))
+        }
+    }
+}
+
+priv fn complete_block_types(mut c: Checker, block_node: Node, info: BlockDeclarations, cross_file: bool = false) -> Vec<u64> {
     let var_query_aliases: Vec<u64> = []
     let prev_reading_defaults = c.reading_defaults
     c.reading_defaults = true
@@ -512,7 +727,8 @@ priv fn complete_block_types(mut c: Checker, block_node: Node, info: BlockDeclar
         if !is_omitted_node(c, decl) && decl.kind == .InterfaceDeclaration { read_merged_interface_bounds(mut c, decl) }
     }
     precomplete_namespace_interfaces(mut c, block_node)
-    let retry_aliases: Vec<(u64,u64,bool)> = []
+    let retry_aliases: Vec<(u64,Vec<u64>,bool)> = []
+    let retry_names: Map<u64,str> = Map.new()
     let alias_progressed = false
     let unread = if c.javascript { [lookup_type(c, symbol_at(c, declared_name(n))) ?? BAD for n in block_node.children if is_named_type(n.kind)] } else { [] }
     for id in unread { c.unread_types.insert(id) }
@@ -522,23 +738,41 @@ priv fn complete_block_types(mut c: Checker, block_node: Node, info: BlockDeclar
         if n.kind is .TypeAliasDeclaration | .JSTypeAliasDeclaration {
             let idx = name_index(n)
             let alias_id = if idx < n.children.len() { lookup_type(c, symbol_at(c, n.children[idx])) ?? BAD } else { BAD }
-            let err_mark = c.errors.len()
-            let pq_mark = c.pending_var_queries.len()
+            let marks = capture_alias_marks(c, alias_id)
+            let prev_defer_fn = c.defer_fn_queries
+            let prev_defer_merged = c.defer_merged_fn_queries
             c.current_alias = alias_id
             c.saw_uncompleted_alias = false
-            c.uncompleted_alias_id = BAD
+            c.uncompleted_alias_ids = []
+            c.defer_fn_queries = true
+            c.defer_merged_fn_queries = block_node.kind == .SourceFile
+            c.saw_fn_query = false
             complete_type(mut c, n)
+            c.defer_fn_queries = prev_defer_fn
+            c.defer_merged_fn_queries = prev_defer_merged
             c.current_alias = BAD
             let _ = c.unread_types.remove(alias_id)
-            if c.saw_uncompleted_alias {
-                let dep_id = c.uncompleted_alias_id
+            if c.saw_fn_query {
+                c.saw_fn_query = false
                 c.saw_uncompleted_alias = false
-                c.uncompleted_alias_id = BAD
-                let had_errs = c.errors.len() > err_mark
-                truncate_errors(mut c, err_mark)
-                retry_aliases.push((i, dep_id, had_errs))
+                c.uncompleted_alias_ids = []
+                defer_fn_query_alias(mut c, i, alias_id, move marks)
+            } else if c.saw_uncompleted_alias {
+                let deps = std.mem.take(mut c.uncompleted_alias_ids)
+                c.saw_uncompleted_alias = false
+                if any_dep_deferred(c, deps) {
+                    defer_fn_query_alias(mut c, i, alias_id, move marks)
+                } else {
+                    let rolled = alias_marks_changed(c, marks)
+                    rollback_alias_side_effects(mut c, marks)
+                    if alias_id != BAD {
+                        c.unsettled_retry_aliases.insert(alias_id)
+                        retry_names.insert(alias_id, move marks.prev_name)
+                    }
+                    retry_aliases.push((i, move deps, rolled))
+                }
             } else {
-                if info.variables && c.pending_var_queries.len() > pq_mark {
+                if info.variables && c.pending_var_queries.len() > marks.var_queries {
                     var_query_aliases.push(i)
                 }
                 alias_progressed = true
@@ -554,11 +788,18 @@ priv fn complete_block_types(mut c: Checker, block_node: Node, info: BlockDeclar
     }
     for id in unread { let _ = c.unread_types.remove(id) }
     if !retry_aliases.is_empty() {
-        let retried = if info.variables { retry_aliases.clone() } else { [] }
+        defer_dependent_retry_aliases(mut c, block_node, mut retry_aliases, retry_names, false)
+    }
+    if !retry_aliases.is_empty() {
+        let retried = if info.variables { [r.0 for r in retry_aliases] } else { [] }
         let pq_mark = c.pending_var_queries.len()
-        flush_retry_aliases(mut c, block_node, mut retry_aliases, true)
+        flush_retry_aliases(mut c, block_node, mut retry_aliases, false)
+        defer_dependent_retry_aliases(mut c, block_node, mut retry_aliases, retry_names, cross_file)
+        if !retry_aliases.is_empty() {
+            flush_retry_aliases(mut c, block_node, mut retry_aliases, true)
+        }
         if info.variables && c.pending_var_queries.len() > pq_mark {
-            for r in retried { var_query_aliases.push(r.0) }
+            for r in retried { var_query_aliases.push(r) }
         }
     }
     complete_plain_namespace_interfaces(mut c, block_node)
@@ -641,15 +882,16 @@ priv fn register_annotated_forward_values(mut c: Checker, block_node: Node, has_
     }
 }
 
-priv fn prepare_block(mut c: Checker, block_node: Node, info: BlockDeclarations) {
+priv fn prepare_block(mut c: Checker, block_node: Node, info: BlockDeclarations, cross_file: bool = false) {
     if info.import_equals { prepare_import_equals(mut c, block_node) }
     if info.variables { register_early_forward_values(mut c, block_node, info.named) }
-    let var_query_aliases = if info.named { complete_block_types(mut c, block_node, info) } else { [] }
+    let var_query_aliases = if info.named { complete_block_types(mut c, block_node, info, cross_file) } else { [] }
     if info.variables { register_annotated_forward_values(mut c, block_node, info.named, var_query_aliases) }
     if info.functions {
         for n in block_node.children {
             if n.kind != .FunctionDeclaration || is_omitted_node(c, n) { continue }
-            set_value(mut c, function_symbol(c, n), ANY)
+            let sym = function_symbol(c, n)
+            if value_at(c, sym).is_none() { set_value(mut c, sym, ANY) }
         }
     }
 }

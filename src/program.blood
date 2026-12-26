@@ -166,7 +166,7 @@ priv enum ProgramPass { Declare, Prepare, AmbientGlobals, Publish, Check }
 priv fn program_pass(mut c: Checker, mut file: SourceFile, mut state: FileState, pass: ProgramPass) {
     if !state.ready && pass != .Declare { return }
     if pass == .AmbientGlobals && !state.block_info.ambient_global { return }
-    if pass == .Publish && !state.block_info.functions { return }
+    if pass == .Publish && !state.block_info.functions && !state.block_info.named { return }
     if pass == .Prepare && !state.block_info.named && !state.block_info.variables && !state.block_info.functions && !state.block_info.import_equals { return }
     if pass == .Check && !state.block_info.has_check { return }
     exchange_file(mut c, mut file.text, mut state)
@@ -188,7 +188,7 @@ priv fn program_pass(mut c: Checker, mut file: SourceFile, mut state: FileState,
             if state.ready { state.block_info = declare_block(mut c, root) }
         },
         .Prepare => {
-            prepare_block(mut c, root, state.block_info)
+            prepare_block(mut c, root, state.block_info, true)
             // Class bodies in following files can refer to the library's
             // global values while their own signatures are being prepared.
             if file.library && state.block_info.variables {
@@ -198,7 +198,10 @@ priv fn program_pass(mut c: Checker, mut file: SourceFile, mut state: FileState,
             }
         },
         .AmbientGlobals => precomplete_ambient_globals(mut c, root),
-        .Publish => publish_signatures(mut c, root),
+        .Publish => {
+            if state.block_info.functions { publish_signatures(mut c, root) }
+            if state.block_info.named { publish_global_functions(mut c, root) }
+        },
         .Check => check_statements(mut c, root, file.library),
     }
     exchange_file(mut c, mut file.text, mut state)
@@ -387,19 +390,92 @@ priv fn run_early_passes(
         if !run_early_pass_subset(mut c, mut program, mut states, order, .Declare, false, false, true) { return (false, false) }
         for pass in [ProgramPass.Prepare, ProgramPass.Publish, ProgramPass.Check] {
             if !run_early_pass_subset(mut c, mut program, mut states, order, pass, true, false, true) { return (false, false) }
+            if pass == .Publish {
+                drain_settled_fn_queries(mut c)
+                if !flush_fn_query_aliases(mut c, mut program, mut states, true) { return (false, false) }
+            }
         }
         c.libraries_ready = true
         for pass in [ProgramPass.Prepare, ProgramPass.Publish] {
             if !run_early_pass_subset(mut c, mut program, mut states, order, pass, false, true, true) { return (false, false) }
         }
         drain_settled_fn_queries(mut c)
+        if !flush_fn_query_aliases(mut c, mut program, mut states, true) { return (false, false) }
         return (true, true)
     }
     for pass in [ProgramPass.Declare, ProgramPass.Prepare, ProgramPass.Publish] {
         if !run_early_pass_subset(mut c, mut program, mut states, order, pass, false, false, lazy) { return (false, false) }
     }
     drain_settled_fn_queries(mut c)
+    if !flush_fn_query_aliases(mut c, mut program, mut states, lazy) { return (false, false) }
     (true, false)
+}
+
+priv fn flush_fn_query_item(
+    mut c: Checker,
+    mut program: Program,
+    mut states: Vec<FileState>,
+    item: (u64,u64,u64),
+    keep_errors: bool,
+    lazy: bool,
+) -> (bool, bool) {
+    let idx = item.0
+    c.file_index = idx
+    exchange_file(mut c, mut program.files[idx].text, mut states[idx])
+    c.javascript = program.files[idx].bindings.javascript
+    c.module_file = program.files[idx].bindings.module_file
+    c.json_module = program.files[idx].path.ends_with(".json")
+    c.standard = program.files[idx].library
+    c.ambient = declaration_file(program.files[idx].path)
+    c.skip_declaration_checks = program.files[idx].trusted_lib || (c.ambient && c.options.skip_lib_check)
+    let done = try_complete_fn_query_alias(mut c, program.files[idx].tree.root.children[item.1], item.2, keep_errors)
+    exchange_file(mut c, mut program.files[idx].text, mut states[idx])
+    if lazy && demand_missed(c) {
+        restore_interfaces(mut c, mut program, mut states)
+        return (false, false)
+    }
+    (true, done)
+}
+
+priv fn flush_fn_query_aliases(mut c: Checker, mut program: Program, mut states: Vec<FileState>, lazy: bool) -> bool {
+    if c.fn_query_aliases.is_empty() && c.cross_file_retry_aliases.is_empty() {
+        c.deferred_fn_aliases = Set.new()
+        c.unsettled_retry_aliases = Set.new()
+        return true
+    }
+    let pending = std.mem.take(mut c.fn_query_aliases)
+    let finalize_rolled: Vec<(u64,u64,u64)> = []
+    promote_cross_file_fn_query_aliases(mut c, mut pending, mut finalize_rolled)
+    let force_keep = false
+    let max_passes = std.num.min(pending.len() + 1, 16)
+    for pass in 0..max_passes {
+        if pending.is_empty() { break }
+        let keep_errors = force_keep || pass + 1 == max_passes
+        let remaining: Vec<(u64,u64,u64)> = []
+        for idx_pos in 0..pending.len() {
+            let item = if (pass & 1) == 0 { pending[idx_pos] } else { pending[pending.len() - 1 - idx_pos] }
+            let (ok, done) = flush_fn_query_item(mut c, mut program, mut states, item, keep_errors, lazy)
+            if !ok { return false }
+            if !done { remaining.push(item) }
+        }
+        let made_progress = remaining.len() < pending.len()
+        pending = move remaining
+        if made_progress { bump_cache_epoch(mut c) }
+        if !made_progress {
+            if keep_errors { break }
+            force_keep = true
+        }
+    }
+    c.deferred_fn_aliases = Set.new()
+    c.unsettled_retry_aliases = Set.new()
+    for item in finalize_rolled {
+        let (ok, _) = flush_fn_query_item(mut c, mut program, mut states, item, true, lazy)
+        if !ok { return false }
+    }
+    if !c.pending_keys.is_empty() { refresh_keys(mut c) }
+    if !c.pending_member_unions.is_empty() { refresh_member_unions(mut c) }
+    bump_cache_epoch(mut c)
+    true
 }
 
 priv fn drain_settled_fn_queries(mut c: Checker) {
