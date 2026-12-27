@@ -1,0 +1,353 @@
+namespace tsb
+
+// Power-of-2 bucketed free-list recycler for TypeArena and BodyArena pools.
+// Every TypeSlice is uniquely owned by its parent TypeData/TypeExtraData slot.
+// Invariant: NEVER query, insert, remove, or free a zero-length TypeSlice
+// (`s.len == 0u32`), because empty slices have `offset == 0u32` and must never
+// collide with a real non-empty slice starting at offset 0.
+
+priv fn reset_pool_recycler(mut r: PoolRecycler) {
+    if r.caps.len() > 8192 { r.caps = Map.new() } else { r.caps.clear() }
+    for b in mut r.free {
+        if b.cap() > 1024 { b = [] } else { b.clear() }
+    }
+}
+
+@inline
+priv fn recycler_next_pow2(n: u32) -> u32 {
+    let cap = 4u32
+    while cap < n && cap < 0x8000_0000u32 { cap = cap << 1 }
+    if cap < n { n } else { cap }
+}
+
+@inline
+priv fn recycler_bucket(cap: u32) -> Option<u64> {
+    if cap < 4u32 || (cap & (cap - 1u32)) != 0u32 { return .None }
+    let b: u64 = 0
+    let v = cap >> 2
+    while v > 1u32 {
+        v = v >> 1
+        b += 1
+    }
+    .Some(b)
+}
+
+priv fn recycler_free_block(mut r: PoolRecycler, off: u32, cap: u32) {
+    if recycler_bucket(cap) is .Some(b) {
+        if b >= r.free.len() {
+            r.free.reserve(b + 1 - r.free.len())
+            for _ in r.free.len()..(b + 1) { r.free.push([]) }
+        }
+        r.free[b].push(off)
+    }
+}
+
+priv fn recycler_pop_block(mut r: PoolRecycler, cap: u32) -> Option<u32> {
+    if recycler_bucket(cap) is .Some(b) && b < r.free.len() && !r.free[b].is_empty() {
+        let off = r.free[b].pop() ?? { return .None }
+        return .Some(off)
+    }
+    .None
+}
+
+priv fn recycler_release_tail_check(mut r: PoolRecycler, s: TypeSlice, pool_len: u64) -> Option<u32> {
+    let cap = r.caps.remove(s.offset) ?? s.len
+    if s.offset.to_u64() + cap.to_u64() == pool_len { return .None }
+    .Some(cap)
+}
+
+priv fn pool_clear_fields(mut pool: Vec<Field>, off: u64, from: u64, to: u64) {
+    for i in from..to {
+        pool[off + i] = Field { name: "", ty: BAD }
+    }
+}
+
+priv fn pool_move_fields_to(mut pool: Vec<Field>, src_off: u64, dst_off: u64, len: u64) {
+    for i in 0..len {
+        let moved = std.mem.replace(mut pool[src_off + i], Field { name: "", ty: BAD })
+        pool[dst_off + i] = move moved
+    }
+}
+
+priv fn pool_move_fields_push(mut pool: Vec<Field>, src_off: u64, len: u64) {
+    for i in 0..len {
+        let moved = std.mem.replace(mut pool[src_off + i], Field { name: "", ty: BAD })
+        pool.push(move moved)
+    }
+}
+
+priv fn pool_release_ids(mut pool: Vec<u32>, mut r: PoolRecycler, s: TypeSlice) {
+    if s.len == 0u32 { return }
+    match recycler_release_tail_check(mut r, s, pool.len()) {
+        .None => pool.truncate(s.offset.to_u64()),
+        .Some(cap) => recycler_free_block(mut r, s.offset, cap),
+    }
+}
+
+priv fn pool_release_fields(mut pool: Vec<Field>, mut r: PoolRecycler, s: TypeSlice) {
+    if s.len == 0u32 { return }
+    match recycler_release_tail_check(mut r, s, pool.len()) {
+        .None => pool.truncate(s.offset.to_u64()),
+        .Some(cap) => {
+            pool_clear_fields(mut pool, s.offset.to_u64(), 0, s.len.to_u64())
+            recycler_free_block(mut r, s.offset, cap)
+        },
+    }
+}
+
+priv fn pool_alloc_ids(mut pool: Vec<u32>, mut r: PoolRecycler, items: [u32]) -> TypeSlice {
+    if items.is_empty() { return TypeSlice {} }
+    let need = items.len().to_u32()
+    let blk_cap = recycler_next_pow2(need)
+    if recycler_pop_block(mut r, blk_cap) is .Some(off) {
+        let off64 = off.to_u64()
+        for i in 0..items.len() { pool[off64 + i] = items[i] }
+        if blk_cap > need { r.caps.insert(off, blk_cap) }
+        return TypeSlice { offset: off, len: need }
+    }
+    let off = pool.len().to_u32()
+    for item in items { pool.push(item) }
+    TypeSlice { offset: off, len: need }
+}
+
+priv fn pool_alloc_fields(mut pool: Vec<Field>, mut r: PoolRecycler, move items: Vec<Field>) -> TypeSlice {
+    if items.is_empty() { return TypeSlice {} }
+    let need = items.len().to_u32()
+    let blk_cap = recycler_next_pow2(need)
+    if recycler_pop_block(mut r, blk_cap) is .Some(off) {
+        let idx = off.to_u64()
+        for item in move items {
+            pool[idx] = move item
+            idx += 1
+        }
+        if blk_cap > need { r.caps.insert(off, blk_cap) }
+        return TypeSlice { offset: off, len: need }
+    }
+    let off = pool.len().to_u32()
+    for item in move items { pool.push(move item) }
+    TypeSlice { offset: off, len: need }
+}
+
+priv fn pool_append_id(mut pool: Vec<u32>, mut r: PoolRecycler, s: TypeSlice, val: u32) -> TypeSlice {
+    if s.len == 0u32 {
+        let new_off = pool.len().to_u32()
+        pool.push(val)
+        return TypeSlice { offset: new_off, len: 1u32 }
+    }
+    let off = s.offset.to_u64()
+    let len = s.len.to_u64()
+    let cap = r.caps.lookup(s.offset) ?? s.len
+    if s.len < cap {
+        pool[off + len] = val
+        let next_len = s.len + 1u32
+        if next_len == cap { let _ = r.caps.remove(s.offset) }
+        return TypeSlice { offset: s.offset, len: next_len }
+    }
+    if off + cap.to_u64() == pool.len() {
+        pool.push(val)
+        return TypeSlice { offset: s.offset, len: s.len + 1u32 }
+    }
+    let new_len = s.len + 1u32
+    let new_cap = recycler_next_pow2(new_len)
+    let new_off: u32 = if recycler_pop_block(mut r, new_cap) is .Some(reused) {
+        let r64 = reused.to_u64()
+        for i in 0..len { pool[r64 + i] = pool[off + i] }
+        pool[r64 + len] = val
+        reused
+    } else {
+        let tail = pool.len().to_u32()
+        pool.reserve(new_cap.to_u64())
+        for i in 0..len { pool.push(pool[off + i]) }
+        pool.push(val)
+        let pad = (new_cap - new_len).to_u64()
+        for _ in 0..pad { pool.push(0u32) }
+        tail
+    }
+    let _ = r.caps.remove(s.offset)
+    recycler_free_block(mut r, s.offset, cap)
+    if new_cap > new_len { r.caps.insert(new_off, new_cap) }
+    TypeSlice { offset: new_off, len: new_len }
+}
+
+priv fn pool_append_field(mut pool: Vec<Field>, mut r: PoolRecycler, s: TypeSlice, move field: Field) -> TypeSlice {
+    if s.len == 0u32 {
+        let new_off = pool.len().to_u32()
+        pool.push(move field)
+        return TypeSlice { offset: new_off, len: 1u32 }
+    }
+    let off = s.offset.to_u64()
+    let len = s.len.to_u64()
+    let cap = r.caps.lookup(s.offset) ?? s.len
+    if s.len < cap {
+        pool[off + len] = move field
+        let next_len = s.len + 1u32
+        if next_len == cap { let _ = r.caps.remove(s.offset) }
+        return TypeSlice { offset: s.offset, len: next_len }
+    }
+    if off + cap.to_u64() == pool.len() {
+        pool.push(move field)
+        return TypeSlice { offset: s.offset, len: s.len + 1u32 }
+    }
+    let new_len = s.len + 1u32
+    let new_cap = recycler_next_pow2(new_len)
+    let new_off: u32 = if recycler_pop_block(mut r, new_cap) is .Some(reused) {
+        let r64 = reused.to_u64()
+        pool_move_fields_to(mut pool, off, r64, len)
+        pool[r64 + len] = move field
+        reused
+    } else {
+        let tail = pool.len().to_u32()
+        pool.reserve(new_cap.to_u64())
+        pool_move_fields_push(mut pool, off, len)
+        pool.push(move field)
+        let pad = (new_cap - new_len).to_u64()
+        for _ in 0..pad { pool.push(Field { name: "", ty: BAD }) }
+        tail
+    }
+    let _ = r.caps.remove(s.offset)
+    recycler_free_block(mut r, s.offset, cap)
+    if new_cap > new_len { r.caps.insert(new_off, new_cap) }
+    TypeSlice { offset: new_off, len: new_len }
+}
+
+priv fn pool_append_ids(mut pool: Vec<u32>, mut r: PoolRecycler, s: TypeSlice, items: [u32]) -> TypeSlice {
+    if items.is_empty() { return s }
+    if s.len == 0u32 { return pool_alloc_ids(mut pool, mut r, items) }
+    let off = s.offset.to_u64()
+    let len = s.len.to_u64()
+    let cap = r.caps.lookup(s.offset) ?? s.len
+    let new_len = s.len + items.len().to_u32()
+    if new_len <= cap {
+        for i in 0..items.len() { pool[off + len + i] = items[i] }
+        if new_len == cap { let _ = r.caps.remove(s.offset) }
+        return TypeSlice { offset: s.offset, len: new_len }
+    }
+    if off + cap.to_u64() == pool.len() {
+        if cap > s.len {
+            pool.truncate(off + len)
+            let _ = r.caps.remove(s.offset)
+        }
+        for item in items { pool.push(item) }
+        return TypeSlice { offset: s.offset, len: new_len }
+    }
+    let new_cap = recycler_next_pow2(new_len)
+    let new_off: u32 = if recycler_pop_block(mut r, new_cap) is .Some(reused) {
+        let r64 = reused.to_u64()
+        for i in 0..len { pool[r64 + i] = pool[off + i] }
+        for i in 0..items.len() { pool[r64 + len + i] = items[i] }
+        reused
+    } else {
+        let tail = pool.len().to_u32()
+        pool.reserve(new_cap.to_u64())
+        for i in 0..len { pool.push(pool[off + i]) }
+        for item in items { pool.push(item) }
+        let pad = (new_cap - new_len).to_u64()
+        for _ in 0..pad { pool.push(0u32) }
+        tail
+    }
+    let _ = r.caps.remove(s.offset)
+    recycler_free_block(mut r, s.offset, cap)
+    if new_cap > new_len { r.caps.insert(new_off, new_cap) }
+    TypeSlice { offset: new_off, len: new_len }
+}
+
+priv fn pool_append_fields(mut pool: Vec<Field>, mut r: PoolRecycler, s: TypeSlice, move items: Vec<Field>) -> TypeSlice {
+    if items.is_empty() { return s }
+    if s.len == 0u32 { return pool_alloc_fields(mut pool, mut r, move items) }
+    let off = s.offset.to_u64()
+    let len = s.len.to_u64()
+    let cap = r.caps.lookup(s.offset) ?? s.len
+    let new_len = s.len + items.len().to_u32()
+    if new_len <= cap {
+        let idx = off + len
+        for item in move items {
+            pool[idx] = move item
+            idx += 1
+        }
+        if new_len == cap { let _ = r.caps.remove(s.offset) }
+        return TypeSlice { offset: s.offset, len: new_len }
+    }
+    if off + cap.to_u64() == pool.len() {
+        if cap > s.len {
+            pool.truncate(off + len)
+            let _ = r.caps.remove(s.offset)
+        }
+        for item in move items { pool.push(move item) }
+        return TypeSlice { offset: s.offset, len: new_len }
+    }
+    let new_cap = recycler_next_pow2(new_len)
+    let new_off: u32 = if recycler_pop_block(mut r, new_cap) is .Some(reused) {
+        let r64 = reused.to_u64()
+        pool_move_fields_to(mut pool, off, r64, len)
+        let idx = r64 + len
+        for item in move items {
+            pool[idx] = move item
+            idx += 1
+        }
+        reused
+    } else {
+        let tail = pool.len().to_u32()
+        pool.reserve(new_cap.to_u64())
+        pool_move_fields_push(mut pool, off, len)
+        for item in move items { pool.push(move item) }
+        let pad = (new_cap - new_len).to_u64()
+        for _ in 0..pad { pool.push(Field { name: "", ty: BAD }) }
+        tail
+    }
+    let _ = r.caps.remove(s.offset)
+    recycler_free_block(mut r, s.offset, cap)
+    if new_cap > new_len { r.caps.insert(new_off, new_cap) }
+    TypeSlice { offset: new_off, len: new_len }
+}
+
+priv fn pool_replace_ids(mut pool: Vec<u32>, mut r: PoolRecycler, old: TypeSlice, items: [u32]) -> TypeSlice {
+    if items.is_empty() {
+        pool_release_ids(mut pool, mut r, old)
+        return TypeSlice {}
+    }
+    if old.len == 0u32 { return pool_alloc_ids(mut pool, mut r, items) }
+    let old_cap = r.caps.remove(old.offset) ?? old.len
+    let off = old.offset.to_u64()
+    let new_len = items.len().to_u32()
+    if off + old_cap.to_u64() == pool.len() {
+        pool.truncate(off)
+        for item in items { pool.push(item) }
+        return TypeSlice { offset: old.offset, len: new_len }
+    }
+    if new_len <= old_cap {
+        for i in 0..items.len() { pool[off + i] = items[i] }
+        if old_cap > new_len { r.caps.insert(old.offset, old_cap) }
+        return TypeSlice { offset: old.offset, len: new_len }
+    }
+    recycler_free_block(mut r, old.offset, old_cap)
+    pool_alloc_ids(mut pool, mut r, items)
+}
+
+priv fn pool_replace_fields(mut pool: Vec<Field>, mut r: PoolRecycler, old: TypeSlice, move items: Vec<Field>) -> TypeSlice {
+    if items.is_empty() {
+        pool_release_fields(mut pool, mut r, old)
+        return TypeSlice {}
+    }
+    if old.len == 0u32 { return pool_alloc_fields(mut pool, mut r, move items) }
+    let old_cap = r.caps.remove(old.offset) ?? old.len
+    let off = old.offset.to_u64()
+    let new_len = items.len().to_u32()
+    if off + old_cap.to_u64() == pool.len() {
+        pool.truncate(off)
+        for item in move items { pool.push(move item) }
+        return TypeSlice { offset: old.offset, len: new_len }
+    }
+    if new_len <= old_cap {
+        let idx = off
+        for item in move items {
+            pool[idx] = move item
+            idx += 1
+        }
+        pool_clear_fields(mut pool, off, new_len.to_u64(), old.len.to_u64())
+        if old_cap > new_len { r.caps.insert(old.offset, old_cap) }
+        return TypeSlice { offset: old.offset, len: new_len }
+    }
+    pool_clear_fields(mut pool, off, 0, old.len.to_u64())
+    recycler_free_block(mut r, old.offset, old_cap)
+    pool_alloc_fields(mut pool, mut r, move items)
+}
