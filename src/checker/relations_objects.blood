@@ -118,6 +118,7 @@ priv fn ensure_global_object_member(mut c: Checker, id: u32, key: str) {
         let sym = binding.id
         let flags = decl_flags(c, sym)
         if (flags & (VAR | FUNCTION | ENUM | MODULE)) != 0 &&
+            (flags & (BLOCK_VAR | CLASS)) == 0 &&
             !decl_at(c, sym).initializing &&
             !resolution_active(c, sym, .ValueType) &&
             !resolution_active(c, sym, .FunctionReturn) &&
@@ -137,7 +138,7 @@ priv fn global_object_field_meta(c: Checker, id: u32, key: str) -> Option<FieldM
     if lookup_global(c, key) is .Some(binding) {
         let sym = binding.id
         let flags = decl_flags(c, sym)
-        if (flags & (VAR | FUNCTION | ENUM | MODULE)) != 0 {
+        if (flags & (VAR | FUNCTION | ENUM | MODULE)) != 0 && (flags & (BLOCK_VAR | CLASS)) == 0 {
             let val = value_at(c, sym)
             if c.shared.is_some() && !decl_at(c, sym).initializing &&
                 !resolution_active(c, sym, .ValueType) && !resolution_active(c, sym, .FunctionReturn) &&
@@ -670,11 +671,266 @@ priv fn compare_method_field(c: Checker, mut rel: RelCtx, mut hint: u64, f: Fiel
     .None
 }
 
+priv fn collect_field_overloads(c: Checker, owner: u32, key: str, mut out: Vec<FieldMeta>, depth: u64) {
+    if depth > 12 { return }
+    let id = resolve_constraint(c, underlying(c, widen(c, owner)))
+    if id <= OBJECT || id == c.store.known.global_object { return }
+    let t = type_at(c, id)
+    if key.is_empty() && (t.form == .Function || t.form == .ClassValue) {
+        out.push(FieldMeta { ty: id })
+        return
+    }
+    if t.form == .Intersection {
+        for part in type_parts(c, id) {
+            collect_field_overloads(c, part, key, mut out, depth + 1)
+        }
+        return
+    }
+    if t.form is .Record | .ClassValue {
+        if t.form == .Record && type_flag(t, TF_DEFERRED_SHAPE) { set_demand_miss(c, true, id) }
+        let klen = key.len()
+        let before = out.len()
+        for f in type_fields(c, id) {
+            if f.name.len() == klen && f.name == key {
+                out.push(field_to_meta(f))
+            }
+        }
+        if out.len() > before { return }
+        if t.form == .Record { check_lazy_missing_member(c, id, t, key) }
+        if !(t.form == .ClassValue && key.starts_with("@#")) {
+            for parent in extra_bases(c, id) {
+                collect_field_overloads(c, parent, key, mut out, depth + 1)
+            }
+        }
+    }
+}
+
+priv fn signature_matches_overloads(
+    c: Checker,
+    mut rel: RelCtx,
+    tgt_sig: u32,
+    cands: [FieldMeta],
+    next_depth: u64,
+) -> bool {
+    let tu = resolve_bound_target(c, rel.path, tgt_sig)
+    let target_non_generic = type_at(c, tu).form == .Function && extra_generics(c, tu).is_empty()
+    let has_generic = false
+    for cand in cands {
+        let cu = identity_type(c, cand.ty)
+        if target_non_generic && type_at(c, cu).form == .Function && !extra_generics(c, cu).is_empty() {
+            has_generic = true
+            continue
+        }
+        if compatible(c, mut rel, tgt_sig, cand.ty, next_depth) { return true }
+    }
+    if has_generic {
+        for cand in cands {
+            let cu = identity_type(c, cand.ty)
+            if type_at(c, cu).form == .Function && !extra_generics(c, cu).is_empty() &&
+                compatible(c, mut rel, tgt_sig, cand.ty, next_depth) {
+                return true
+            }
+        }
+    }
+    if cands.len() > 1 && type_at(c, tu).form == .Function {
+        for cand in cands {
+            let cu = identity_type(c, cand.ty)
+            if type_at(c, cu).form == .Function &&
+                compare_erased_signature(c, mut rel, tgt_sig, cand.ty, next_depth, false) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn target_has_call_or_construct_sigs(c: Checker, id: u32) -> bool {
+    let t = type_at(c, id)
+    if t.form != .Record { return false }
+    if t.base != BAD { return true }
+    for tf in type_fields(c, id) {
+        if tf.name.is_empty() && type_at(c, identity_type(c, tf.ty)).form == .Function { return true }
+    }
+    false
+}
+
+priv fn target_accepts_overloads(c: Checker, path: Vec<(u32,u32)>, target_ty: u32, depth: u64 = 0) -> bool {
+    if depth > 6 { return false }
+    let tu = resolve_bound_target(c, path, target_ty)
+    let t = type_at(c, tu)
+    if t.form == .Function { return true }
+    if t.form == .Record {
+        if target_has_call_or_construct_sigs(c, tu) { return true }
+        for parent in extra_bases(c, tu) {
+            if target_accepts_overloads(c, path, parent, depth + 1) { return true }
+        }
+        return false
+    }
+    if t.form is .Union | .Intersection {
+        for part in type_parts(c, tu) {
+            if target_accepts_overloads(c, path, part, depth + 1) { return true }
+        }
+    }
+    false
+}
+
+priv fn type_may_be_undefined(c: Checker, mut rel: RelCtx, id: u32, depth: u64 = 0) -> bool {
+    if depth > 8 { return true }
+    let u = resolve_bound_source(c, rel.path, id)
+    if u == UNDEFINED || u == UNKNOWN || u == VOID || u == BAD { return true }
+    if u == NEVER || u == ANY { return false }
+    let t = type_at(c, u)
+    if t.form == .Parameter {
+        return t.base == BAD || type_may_be_undefined(c, mut rel, t.base, depth + 1)
+    }
+    if t.form == .Union {
+        for part in type_parts(c, u) {
+            if type_may_be_undefined(c, mut rel, part, depth + 1) { return true }
+        }
+        return false
+    }
+    if t.form == .Intersection {
+        let parts = type_parts(c, u)
+        if parts.is_empty() { return false }
+        for part in parts {
+            if !type_may_be_undefined(c, mut rel, part, depth + 1) { return false }
+        }
+        return true
+    }
+    if t.form is .Conditional | .Indexed { return true }
+    compatible_isolated(c, mut rel, u, UNDEFINED, 0)
+}
+
+priv fn match_target_against_overloads(
+    c: Checker,
+    mut rel: RelCtx,
+    target_ty: u32,
+    cands: [FieldMeta],
+    next_depth: u64,
+    depth: u64 = 0,
+) -> bool {
+    if depth > 8 || cands.is_empty() { return false }
+    let tu = resolve_bound_target(c, rel.path, target_ty)
+    if tu == ANY || tu == UNKNOWN { return true }
+    let t = type_at(c, tu)
+    if t.form == .Union {
+        for part in type_parts(c, tu) {
+            if match_target_against_overloads(c, mut rel, part, cands, next_depth, depth + 1) {
+                return true
+            }
+        }
+        return false
+    }
+    if t.form == .Intersection {
+        for part in type_parts(c, tu) {
+            if !match_target_against_overloads(c, mut rel, part, cands, next_depth, depth + 1) {
+                return false
+            }
+        }
+        return true
+    }
+    if t.form == .Function {
+        return signature_matches_overloads(c, mut rel, target_ty, cands, next_depth)
+    }
+    if t.form == .Record {
+        if !target_has_call_or_construct_sigs(c, tu) && (t.name == "Function" || t.name == "Object") {
+            for cand in cands {
+                if compatible(c, mut rel, tu, cand.ty, next_depth) { return true }
+            }
+            return false
+        }
+        if type_flag(t, TF_LAZY_MEMBERS) { set_demand_miss(c, true, tu) }
+        let a_fields = type_fields(c, tu)
+        let saw_sig = false
+        for tf in a_fields {
+            if tf.name.is_empty() {
+                if type_at(c, identity_type(c, tf.ty)).form == .Function {
+                    saw_sig = true
+                    if !signature_matches_overloads(c, mut rel, tf.ty, cands, next_depth) {
+                        return false
+                    }
+                }
+            } else {
+                let named_ok = for cand in cands {
+                    let cu = identity_type(c, cand.ty)
+                    let (oid, bs, os) = record_lookup_profile(c, cu)
+                    let h: u64 = 0
+                    if compare_record_field(c, mut rel, mut h, tf, cu, bs, oid, os, next_depth) {
+                        break true
+                    }
+                    let ct = type_at(c, cu)
+                    if !is_index_name(tf.name) && (ct.form == .Function || (ct.form == .Record && ct.base != BAD)) {
+                        let fn_id = if lookup_global(c, "Function") is .Some(gb) { lookup_type(c, gb.id) ?? BAD }
+                            else { lookup_intrinsic(c, "Function") ?? BAD }
+                        if fn_id != BAD && fn_id != cu {
+                            require_shape(c, fn_id)
+                            if field_meta_of(c, fn_id, tf.name) is .Some(fn_member) &&
+                                compare_found_field(c, mut rel, tf, fn_member, fn_id, next_depth) {
+                                break true
+                            }
+                        }
+                    }
+                } else { false }
+                if !named_ok { return false }
+            }
+        }
+        if !saw_sig && t.base != BAD {
+            if !signature_matches_overloads(c, mut rel, t.base, cands, next_depth) {
+                return false
+            }
+        }
+        for parent in extra_bases(c, tu) {
+            if !match_target_against_overloads(c, mut rel, parent, cands, next_depth, depth + 1) {
+                return false
+            }
+        }
+        return true
+    }
+    false
+}
+
+priv fn compare_overloaded_field(c: Checker, mut rel: RelCtx, f: Field, from: u32, next_depth: u64) -> bool {
+    if is_index_name(f.name) || !target_accepts_overloads(c, rel.path, f.ty, 0) { return false }
+    let raw: Vec<FieldMeta> = []
+    collect_field_overloads(c, from, f.name, mut raw, 0)
+    if raw.len() <= 1 && !(f.name.is_empty() && raw.len() == 1) { return false }
+    let cands: Vec<FieldMeta> = Vec.with_capacity(raw.len())
+    let any_required = false
+    for cand in raw {
+        if cand.private_owner != f.private_owner {
+            if !(f.private_owner != 0 && f.name.starts_with("@#") && derived_from(c, from, f.private_owner, 0)) {
+                continue
+            }
+        }
+        if !cand.optional && (!c.prog.options.strict_nulls || !type_may_be_undefined(c, mut rel, cand.ty, 0)) {
+            any_required = true
+        }
+        cands.push(cand)
+    }
+    if cands.is_empty() { return false }
+    if !f.optional && !any_required { return false }
+    match_target_against_overloads(c, mut rel, f.ty, cands.view_of(), next_depth, 0)
+}
+
 priv fn compare_found_field(c: Checker, mut rel: RelCtx, f: Field, other: FieldMeta, from: u32, next_depth: u64) -> bool {
     if other.private_owner != f.private_owner {
         return f.private_owner != 0 && f.name.starts_with("@#") && derived_from(c, from, f.private_owner, 0)
     }
-    if other.optional && !f.optional { return false }
+    if other.optional && !f.optional {
+        if type_at(c, from).form == .Intersection {
+            let has_required = false
+            for part in type_parts(c, from) {
+                if field_meta_of(c, part, f.name) is .Some(pf) && pf.private_owner == f.private_owner && !pf.optional {
+                    has_required = true
+                    if compatible(c, mut rel, f.ty, pf.ty, next_depth) { return true }
+                }
+            }
+            if has_required {
+                return compare_overloaded_field(c, mut rel, f, from, next_depth)
+            }
+        }
+        return false
+    }
     if f.optional && !c.prog.options.exact_optional && contains_undefined(c, other.ty) {
         if other.ty == UNDEFINED { return true }
         let source_id = underlying(c, other.ty)
@@ -696,7 +952,7 @@ priv fn compare_found_field(c: Checker, mut rel: RelCtx, f: Field, other: FieldM
         } else { false }
         if matched_part || domains == 0 { return true }
     }
-    false
+    compare_overloaded_field(c, mut rel, f, from, next_depth)
 }
 
 priv fn accepts_length_value(c: Checker, target: u32, n: u64, depth: u64 = 0) -> bool {
@@ -789,6 +1045,9 @@ priv fn compare_record_field(
     if field.is_none() && type_flag(b, TF_MAPPED_SHELL) && !c.body.eval.mapped_missing.contains((from, f.name.clone())) {
         note_mapped_miss(mut rel, from)
         return false
+    }
+    if field.is_none() && f.name.is_empty() && b.form == .Intersection {
+        if compare_overloaded_field(c, mut rel, f, from, next_depth) { return true }
     }
     let .Some(other) = field else { return f.optional }
     compare_found_field(c, mut rel, f, other, from, next_depth)
