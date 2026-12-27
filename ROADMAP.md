@@ -8,18 +8,22 @@ Our goal is **not** a marginally faster clone of `tsc` or `tsgo` — it is a
 **step-change improvement** in speed, memory footprint, architectural
 simplicity, and developer workflow:
 
-1. **O(used declarations), not O(installed code):** Pre-indexed `.tsb-index`
-   tables skip parsing unreferenced declarations — already proven on TypeScript's
-   116 bundled `lib.*.d.ts` files and extending to `node_modules` `.d.ts`
-   packages.
-2. **Two-tier demand-driven checking (zero N-way duplication):** Pull-based
-   `get_type_of_symbol` matches TypeScript's natural lazy semantics without
-   brittle multi-pass queues, while separating **shared cross-module export
-   types** from **disposable per-file body arenas** avoids both `FrozenChecker`
-   overlays and `tsgo`'s 4–8× duplicated type instantiation across workers.
-3. **Sub-10ms warm checks everywhere:** Content-addressed module interface
-   summaries make repeat CLI checks (`tsb --noEmit`), watch mode, git hooks, CI
-   caches, and coding-agent loops check only changed bodies in milliseconds.
+1. **Do less work at every layer — O(used declarations), not O(installed code):**
+   Option-independent, on-disk sidecar `.tsb-index` / binary AST+binding slabs
+   skip lexing, parsing, and binding unreferenced `lib.*.d.ts` and
+   `node_modules` `.d.ts` declarations — with zero `bin/tsb` bloat and full
+   soundness across `CheckOptions`, peer dependencies, and declaration merging.
+2. **Memoized lazy type algebra & unified two-tier arenas (zero N-way duplication):**
+   Cycle-safe subtype/assignability/identity memoization, pooled `Map`-free
+   substitution, lazy concrete mapped-type shells, and one unified
+   `SharedTypeArena` + disposable per-file `BodyArena` pipeline (for both 1 and
+   N cores) eliminate exponential generic blowups, `tsgo`'s N-way worker
+   duplication, and cross-file nondeterminism.
+3. **Sub-10ms warm checks everywhere:** A 4-primitive filesystem observation
+   recorder (`Read`, `Probe`, `Canon`, `Dir`) over existing incremental &
+   selective checking makes repeat CLI checks (`tsb --noEmit`), watch mode, git
+   hooks, CI caches, and coding-agent loops check only changed bodies in
+   milliseconds — with zero repository pollution.
 4. **One ~4 MB binary for type-powered CLI & agent workflows:** Type-checking,
    zero-IPC type-aware linting (`tsb lint` / `--lint`), and single-pass `.js` +
    rolled-up `.d.ts` bundling (`tsb bundle --dts`) share one pure in-memory
@@ -35,14 +39,18 @@ Already implemented, tested, and verified on `main` (see
 [docs/06_design.md](docs/06_design.md) and
 [docs/09_api_stability.md](docs/09_api_stability.md)):
 
-- **Front end & linker:** UTF-8 zero-copy scanner, TS/TSX/JSDoc parser, typed
-  AST query & visitor APIs (`src/syntax/query.blood`), read-only lexical binder,
+- **Front end & flat AST:** SIMD-accelerated UTF-8 scanner, TS/TSX/JSDoc parser
+  backed by flat contiguous `NodeId(u32)` / `NodeData` arenas
+  (`src/syntax/ast.blood`, `src/syntax/query.blood`), read-only lexical binder,
   standalone `FsResolver` & `extends`-aware `tsconfig` loader, and `.tsb-index`
   lazy standard library indexing (`src/program/library_index.blood`).
-- **Type checker & persistent `Session`:** Generics, narrowing, mapped /
-  conditional / template literal types, pure `Session` API (`src/session.blood`)
-  with generation-evicted semantic snapshots, persistent single-project watch
-  (`tsb -w`), and persistent monorepo solution watch (`tsb -b -w`).
+- **Pull-based checker, pooled `TypeId(u32)` arena & persistent `Session`:**
+  Three-tier `Checker` state (`LinkedProgram` / `TypeArena` / `BodyCheckCtx`),
+  demand-driven `get_type_of_symbol`, two-tier parallel body checking
+  (`SharedTypeArena` + disposable `BodyArena`), pure `Session` API
+  (`src/session.blood`) with generation-evicted semantic snapshots, persistent
+  single-project watch (`tsb -w`), and persistent monorepo solution watch
+  (`tsb -b -w`).
 - **Emit, minification & source maps:** JS/JSX/CJS/ES2017–ES2018 downlevel emit,
   `.d.ts` declaration emit, AST printer (`print_ast` in `src/emit/codegen.blood`),
   scope-safe mangler & minifier (`--minify`), Source Map v3 encoder/decoder/remapper,
@@ -59,13 +67,14 @@ Before picking up an item from this roadmap:
      (`src/checker/`, `src/emit/`, `src/program/`, `src/syntax/`, `docs/`) so
      Items 0.1–0.3 and 0.5 can run in parallel across disjoint directories,
      followed by Item 0.4 (accessor seam hygiene) on `main`.
-   - **Phase 1 reshapes core AST and `Checker` types across `src/syntax/*`,
-     `src/program*`, and `src/checker/*`.** Execute Phase 1 items **strictly
-     sequentially (one PR at a time on `main`)** — do not run parallel feature
-     or compatibility waves touching `src/syntax/` or `src/checker/` while Phase
-     1 is active.
+   - **Phase 1 & Phase 1.5 reshape core AST and `Checker` representations
+     across `src/syntax/*`, `src/program*`, and `src/checker/*`.** Execute
+     Phase 1.5 items **strictly sequentially (one PR at a time on `main`)** —
+     do not run parallel compatibility waves touching `src/checker/` until
+     Phase 1.5 lands (fixing timeouts and 5–8× RSS blowups first makes Phase 3
+     an order of magnitude faster to iterate on).
    - **Phases 2, 3, and 4 are designed for parallel execution** across
-     independent module boundaries once Phase 1 lands.
+     independent module boundaries once Phase 1.5 lands.
 2. **Follow [AGENTS.md](AGENTS.md):** Keep core compiler APIs pure (no
    `needs { ... }` host capabilities; isolate I/O in `src/main.blood`,
    `src/driver*`, and `src/project/*`), add unit tests (`src/*_tests.blood`),
@@ -335,32 +344,183 @@ simpler.
 
 ---
 
+## Phase 1.5: Memoized Relations, Lazy Mapped Types & Arena Hygiene *(Execute Sequentially)*
+
+Phase 1 made `tsb`'s frontend **1.5–2.2× faster than `tsgo`** on Load/Parse/Bind,
+but empirical profiling on real-world generic-heavy repos (`kysely` 2.6s vs
+94ms, `zod` >15s timeout vs 385ms, `trpc`/`react-hook-form` ~800 MB RSS vs
+93–151 MB) shows the checker still performs orders of magnitude of redundant
+work. Land these three focused, sequential PRs **before** Phase 2 and Phase 3.1
+so `tsb` beats `tsgo` on cold generic-heavy checks and unblocks fast conformance
+iteration.
+
+### 1.5.1 Cycle-safe relation memoization & canonical union/intersection interning
+- [ ] **Goal:** Eliminate exponential re-traversal of structural subtype,
+  assignability, and identity graphs (`compatible` / `identical_types`) and
+  ensure canonical unions, intersections, and arrays share one `TypeId`.
+- **Scope:**
+  - Add a **3-state cycle-safe relation cache** (`True | False | Maybe`) for
+    `compatible` ([src/checker/relations.blood](src/checker/relations.blood))
+    and `identical_types`
+    ([src/checker/relations_identity.blood](src/checker/relations_identity.blood))
+    with explicit `mut` cache plumbing (leaving immutable public queries like
+    `semantic_is_assignable` / `session_is_assignable` backed by a tiny scratch
+    cache) — frozen read-only in `SharedTypeArena` with a per-file table in
+    `BodyArena`.
+  - **Soundness contract (mandatory key & taint rules):**
+    - Encode `(base_relation, restrictive, method_callback, strict_arity)` in
+      the cache key (or bypass on rare `method_callback || strict_arity`).
+    - **Hard bypass (skip both read and write)** whenever
+      `has_binder_entry(path)` is true (active `PATH_BIND_*` /
+      `PATH_SWAP_SIDES` implicit substitution environment).
+    - Track a per-recursion `min_dep_depth` / `unsettled` watermark so active
+      coinductive cycle hits, `depth > 64`, heuristic cutoffs (`origin_hits` /
+      `large_depth`), `demand_miss`, negated sub-checks (`!compatible(...)`),
+      and unsettled/shell/incomplete types never poison the cache.
+    - Guard reads of `SharedTypeArena`'s frozen relation cache against worker
+      COW-shadowed `TypeId`s (`shadow_type_mask`), retain `cache_epoch` for
+      genuine in-place structural mutations (`heritage.blood`, `resolve.blood`,
+      `this_properties.blood`, `declarations_signatures.blood`), and replace
+      `cache_epoch != epoch` materialization sentinels in
+      [src/checker/relations.blood](src/checker/relations.blood) with an
+      explicit `materialized_count`.
+  - Strengthen **canonical structural hash-consing** for non-fresh **Unions,
+    Intersections, and Arrays** (replacing the 2048-slot direct-mapped
+    `recent_unions` cache while preserving `tsgo` alias/display/function-order
+    semantics).
+- **Starting points:** [src/checker/relations.blood](src/checker/relations.blood),
+  [src/checker/relations_identity.blood](src/checker/relations_identity.blood),
+  [src/checker/unions.blood](src/checker/unions.blood),
+  [src/checker/model_arena.blood](src/checker/model_arena.blood),
+  [src/checker/model_lifecycle.blood](src/checker/model_lifecycle.blood).
+- **Done when:** `kysely`, `zod`, and `type-fest` no longer suffer exponential
+  relation blowups, 1-vs-N worker diagnostics remain 100% identical, and
+  `make verify && make realworld-ci` pass with zero diagnostic regressions.
+
+### 1.5.2 Pooled `Map`-free `TypeMapper` & lazy concrete mapped-type shells
+- [ ] **Goal:** Stop allocating fresh `Map<u32, u32>` environments per
+  substitution/key and stop eagerly materializing every property of concrete
+  mapped types (`Partial<T>`, `Pick<T, K>`, `Omit<T, K>`, recursive mapped
+  schemas) when callers only inspect a subset of members.
+- **Scope:**
+  - Replace per-call `Map<u32, u32>` and `Set<u32>` allocations in
+    `generic_env`, `substitute`, `instantiate`, and `mapped_result`
+    ([src/checker/relations_instantiation.blood](src/checker/relations_instantiation.blood),
+    [src/checker/type_operators_mapped.blood](src/checker/type_operators_mapped.blood))
+    with a compact pooled flat-slice `TypeMapper` (typically 1–4 entries).
+  - Extend the existing `TF_IS_SHELL` / `shell_member` pattern to concrete
+    object-shaped `mapped_result` types
+    ([src/checker/type_operators_mapped.blood](src/checker/type_operators_mapped.blood))
+    with strict TypeScript 7.1.2 guardrails:
+    - **Eager outer form, lazy inner members:** resolve union distribution,
+      primitives, arrays, tuples, `any`/`never`/`unknown`, `as` key-remapping
+      clauses, and generic aliases eagerly; only keep concrete non-`as`
+      object-shaped mapped/instantiated records lazy.
+    - **Canonical `(origin, mapper_key)` interning** (including captured outer
+      params for `TF_CAPTURES_OUTER`, rebinding polymorphic `self_id`, and
+      preserving shadowed method type-parameter alpha-renaming) so recursive
+      types like `DeepPartial<Node>` always return one `TypeId` for cycle
+      detection.
+    - **Observationally pure on-demand member lookup:** resolve individual
+      properties via a `(thunk_id, name) -> Field` cache replicating exact
+      modifiers and `strictNullChecks` / `exactOptionalPropertyTypes` stripping
+      (never exposing an unmaterialized shell as an empty `{}` record).
+    - Keep homomorphic `M<A> <: M<B>` short-circuits strictly limited to
+      identity-projection / proven-covariant non-`as` templates over
+      non-distributing operands (building on existing
+      [src/checker/relations_mapped.blood](src/checker/relations_mapped.blood)
+      and
+      [src/checker/relations_variance.blood](src/checker/relations_variance.blood)).
+- **Starting points:** [src/checker/type_operators_mapped.blood](src/checker/type_operators_mapped.blood),
+  [src/checker/relations_instantiation.blood](src/checker/relations_instantiation.blood),
+  [src/checker/relations_mapped.blood](src/checker/relations_mapped.blood),
+  [src/checker/relations_objects.blood](src/checker/relations_objects.blood).
+- **Done when:** `zod`, `kysely`, `trpc-server`, and `react-hook-form` beat
+  `tsgo` on cold `--noEmit` wall time with dramatic RSS reductions, and
+  `make verify && make realworld-ci` pass with zero regressions.
+
+### 1.5.3 Arena reclamation, pool-leak fixes & hot lookup hygiene
+- [ ] **Goal:** Fix permanent `TypeArena` pool leaks and single-threaded memory
+  retention, eliminate catastrophic `demand_miss` full retries, and remove hot
+  string-cloning and `TypeId`-order determinism hazards.
+- **Scope:**
+  - **Unify 1-worker and N-worker checking:** Route `workers == 1` through
+    `freeze_shared_arena` + disposable per-file `BodyArena` (removing the
+    `if workers <= 1` bypass in
+    [src/program/parallel_check.blood](src/program/parallel_check.blood)) so
+    single-threaded checks reclaim body types O(1) per file and share 100%
+    identical code paths and diagnostics with multi-core runs. Keep
+    deterministic per-file `reset_body_for_file` (never carry `BodyArena`
+    shadows, `TS2589` step counts, or `unique symbol` state across files).
+  - **Fix permanent pool & slot leaks:** Eliminate `O(N²)` dead-slice copies in
+    `pool_append_field`, `pool_append_id`, and `set_type_fields`
+    ([src/checker/model_arena.blood](src/checker/model_arena.blood)), and stop
+    `instantiate`
+    ([src/checker/relations_instantiation.blood](src/checker/relations_instantiation.blood))
+    from pre-allocating orphaned dummy `TypeData` slots before unwrap/tuple
+    checks.
+  - **Trim Tier 1 & replace full `demand_miss` retries:** Restrict
+    `collect_tier1_symbols`
+    ([src/program/parallel_check.blood](src/program/parallel_check.blood)) to
+    settle only cross-file-referenced exports (skipping dead barrel
+    re-exports), and replace `check_pass_parallel`'s full `lazy = false`
+    whole-program retry with targeted loading of only the missed symbols.
+  - **Hot lookup hygiene & strict determinism:** Finish migrating hot
+    `field_of` (`Field.clone()`) callers to existing `@derive(Copy) FieldMeta`
+    (`field_meta_of`); pack `completed_records` and `merged_origins` into
+    unused `TypeData.flags` bits (`21`, `22`); and remove raw
+    `TypeId`/`arena_len`-dependent sorting in
+    [src/checker/model_describe.blood](src/checker/model_describe.blood) and
+    [src/checker/enums.blood](src/checker/enums.blood). *(Profile-gated: only
+    if post-1.5.2 profiles still show field lookups or the ~4 hot `u32`-keyed
+    maps above 5%, attach an optional sorted field-index side slice for >16-field
+    records — keeping `type_fields` strictly in source declaration order — or
+    convert those hot maps to dense vectors.)*
+- **Starting points:** [src/program/parallel_check.blood](src/program/parallel_check.blood),
+  [src/checker/model_arena.blood](src/checker/model_arena.blood),
+  [src/checker/model_lifecycle.blood](src/checker/model_lifecycle.blood),
+  [src/checker/relations_objects.blood](src/checker/relations_objects.blood),
+  [src/checker/model_describe.blood](src/checker/model_describe.blood).
+- **Done when:** Peak RSS on `trpc-server`, `react-hook-form`, `kysely`, and
+  `zod` drops into ~1–1.2× of `tsgo` on both 1 core and N cores, parallel check
+  is strictly faster than single-threaded check with 100% identical diagnostics,
+  and `make verify && make realworld-ci` pass.
+
+---
+
 ## Phase 2: Algorithmic Speed Multipliers *(Beyond `tsgo` & `tsrs`)*
 
 Exploit `tsb`'s pure architecture to skip orders of magnitude of work that
-`tsgo` is forced to repeat on every build.
+`tsgo` is forced to repeat on every build — using **100% option-independent,
+merge-safe representations** that never bloat `bin/tsb` or fight Phase 3's
+conformance work.
 
-### 2.1 Automatic `.tsb-index` lazy indexing & pre-baked binary library images
+### 2.1 Option-independent sidecar `.tsb-index` & binary AST+binding slabs (`lib.*.d.ts` & `node_modules`)
 - [ ] **Goal:** Turn cold project checking from **O(all installed `node_modules`
   `.d.ts` code + disk UTF-8 lib re-parsing)** into **O(declarations your
-  project actually imports)** with near-zero cold-start parse overhead.
+  project actually imports)** — with zero `bin/tsb` binary bloat and 100%
+  soundness across `CheckOptions`, peer dependencies, and declaration merging.
 - **Scope:**
-  - **Pre-baked binary library slabs:** Leverage Phase 1.2's flat `NodeData` /
-    `NodeId(u32)` pools to build compact, columnar/delta-encoded binary AST +
-    binding slabs (with chunk directories and matching-brace skip offsets for
-    O(1) body skipping) for bundled `lib.*.d.ts` files — eliminating per-run
-    UTF-8 scanning/parsing of referenced library declarations while preserving
-    `tsb`'s ~4 MB binary budget via lightweight compression and on-demand chunk
-    decompression.
-  - Generalize [src/program/library_index.blood](src/program/library_index.blood)
-    and [src/program/interface_bodies.blood](src/program/interface_bodies.blood)
-    from global `lib.*.d.ts` files to external module `.d.ts` packages in
-    `node_modules` when `skipLibCheck` is active.
-  - Automatically generate and cache content-addressed package indexes (keyed by
-    package manifest + `.d.ts` tree digest) recording exported symbol tables,
-    `export *` / `export * as` barrel re-export edges (handling cycles),
-    declaration byte spans, and brace-skip offsets for unreferenced interface /
-    namespace bodies.
+  - **On-disk sidecar binary AST+binding slabs for `lib.*.d.ts`:** Leverage
+    Phase 1.2's flat `NodeData` / `NodeId(u32)` pools to generate compact
+    columnar/delta-encoded binary AST + binding + symbol-index sidecars in
+    `lib/tsb/` (alongside existing `.tsb-index` files in `tools/package.mjs`,
+    validated by `xxh64` of the `.d.ts` bytes) — **adding 0 bytes to `bin/tsb`**
+    while preserving `--libDir`, `TSB_LIB_DIR`, `libReplacement`, and watch
+    edits cleanly.
+  - **Auto-cached `node_modules` `.d.ts` package indexes:** Generalize
+    [src/program/library_index.blood](src/program/library_index.blood) and
+    [src/program/interface_bodies.blood](src/program/interface_bodies.blood)
+    from global `lib.*.d.ts` files to external `.d.ts` packages in
+    `node_modules` when `skipLibCheck` is active, caching option-independent
+    symbol/export/span indexes (and optional AST+binding slabs) under
+    `$XDG_CACHE_HOME/tsb` keyed by package manifest + `.d.ts` tree digest.
+  - **Guardrail (never bake checked `TypeData` into package/lib slabs):**
+    Because `strictNullChecks`, `exactOptionalPropertyTypes`,
+    `strictBuiltinIteratorReturn`, `noUncheckedIndexedAccess`, peer
+    dependencies, and cross-file declaration merging (`Array<T>`, `Window`,
+    `declare module`) alter resolved types, keep Phase 2.1 slabs strictly at the
+    **AST + Bindings + Symbol/Export Index** level.
   - **Guardrail (never skip augmentations or side-effect directives):** Package
     indexes **must** scan and record every `declare global { ... }`,
     `declare module "..." { ... }` module augmentation, `/// <reference ... />`
@@ -368,28 +528,36 @@ Exploit `tsb`'s pure architecture to skip orders of magnitude of work that
     `.d.ts` tree, and eagerly activate them whenever any file in that package is
     reached (critical for `@types/*`, `vite/client`, `hono`, `vitest`,
     `express`, and `zustand`).
-  - Lazily parse/materialize only the exported declarations, interface members,
-    and active augmentations transitively reached from user code, skipping
-    untouched `.d.ts` files and unreferenced declarations completely.
+  - Lazily materialize only the exported declarations, interface members, and
+    active augmentations transitively reached from user code, skipping untouched
+    `.d.ts` files and unreferenced declarations completely.
 - **Starting points:** [src/program/library_index.blood](src/program/library_index.blood),
   [src/program/interface_bodies.blood](src/program/interface_bodies.blood),
   [src/driver/libraries.blood](src/driver/libraries.blood),
-  [src/driver/loader.blood](src/driver/loader.blood).
+  [src/driver/loader.blood](src/driver/loader.blood),
+  [tools/package.mjs](tools/package.mjs).
 - **Done when:** Cold `tsb --noEmit` on `node_modules`-heavy, augmentation-heavy,
   and deep-barrel repos (`hono`, `vite`, `zustand`, `date-fns-core`, `zod`,
   `tanstack-query-core`) skips >80% of unreferenced `.d.ts` parsing with **zero**
-  diagnostic differences against unindexed runs, bundled `lib.*.d.ts` cold-start
-  load time drops significantly without bloating binary size, and `make verify`
-  passes.
+  diagnostic differences against unindexed runs, `bin/tsb` stays ~4.4 MB, and
+  `make verify` passes.
 
 ### 2.2 Zero-config sub-10ms warm checks for `tsb --noEmit`
 - [ ] **Goal:** Deliver persistent-`Session` incremental speed (<10 ms) on
   ordinary stateless `tsb --noEmit` CLI runs, git hooks, CI caches, and coding
   agent loops — with zero `tsconfig.json` changes required.
 - **Scope:**
-  - **4-primitive filesystem observation recorder:** Instead of inferring cache
-    dependencies ad hoc, record every filesystem query made during a check as
-    one of four primitives:
+  - **Build directly on existing incremental & selective infrastructure:**
+    Extend [src/project/incremental.blood](src/project/incremental.blood)
+    (`tsb-build-3` + racy-ctime-safe `stat_file_stamp`) and lift the
+    `config.no_emit` guard in
+    [src/driver/selective.blood](src/driver/selective.blood) so stateless
+    `tsb --noEmit` runs reuse cached diagnostics and `.d.ts` dependency
+    summaries automatically (preserving `const enum` inlining, `type_only`
+    elision, `private`/`protected` class APIs, and `CheckOptions` soundness
+    without introducing a fragile binary Type-IR format ahead of Phase 3).
+  - **4-primitive filesystem observation recorder:** Record every filesystem
+    query made during a check as one of four primitives:
     1. `Read(path)` → `BLAKE3@stat_sig` (with settled `mtime`/`ctime` guard to
        avoid racy same-second edits, falling back to full content hashing)
     2. `Probe(path)` → missing / dir / file+size (soundly invalidates negative
@@ -406,31 +574,17 @@ Exploit `tsb`'s pure architecture to skip orders of magnitude of work that
     diagnostics and compact module interface summaries (`api_hash`, resolved
     dependency digests, and pre-indexed `.d.ts` stubs), with `--noCache` /
     `TSB_NO_CACHE=1` opt-out.
-  - **Guardrail (never pollute project trees & bound disk usage):** Store
-    automatic caches outside the repository in the platform user cache directory
-    (e.g. `$XDG_CACHE_HOME/tsb` / `~/Library/Caches/tsb`, overridable via
-    `TSB_CACHE_DIR`), write a standard `CACHEDIR.TAG` marker, memoize compiler
-    binary `build_id` keyed by `(dev, ino, size, mtime, ctime)` under `id/`,
-    and enforce bounded LRU eviction (`TSB_CACHE_SIZE`, touching hits via
-    `mtime`). Never write untracked cache files into the user's working tree by
-    default.
-  - **Guardrail (fail closed on any invalidation ambiguity):** Key cache entries
-    on compiler `build_id` + cache schema, the **full resolved `tsconfig.json`
-    `extends` chain** (including preset configs inside `node_modules`), CLI flag
-    fingerprint, and the full recorded observation log. Any mismatch or corrupt
-    checksum must unlink/ignore the entry and fall back cleanly to a full cold
-    check.
-  - **Guardrail (concurrent-run safe & lock-free):** Write cache blobs via temp
-    file + atomic rename and perform lock-free reads (no advisory `.lock` files)
-    so simultaneous invocations (coding agent + pre-commit hook + watch mode)
-    never corrupt or block each other.
-  - On `tsb --noEmit`, short-circuit unchanged clean builds in single-digit
-    milliseconds and use selective single-file checking whenever edits are
-    confined to function/method bodies, falling back transparently to full
-    checking when exported APIs, globals, or configs change.
-- **Starting points:** [src/session.blood](src/session.blood),
+  - **Guardrails (zero repo pollution, fail closed, lock-free):** Store caches
+    outside the repo (`$XDG_CACHE_HOME/tsb` / `~/Library/Caches/tsb`,
+    overridable via `TSB_CACHE_DIR`, with `CACHEDIR.TAG`, memoized compiler
+    `build_id` under `id/`, and bounded LRU eviction via `TSB_CACHE_SIZE`), key
+    on compiler `build_id` + cache schema + full resolved `tsconfig.json`
+    `extends` chain + CLI flag fingerprint + full observation log, write via
+    temp file + atomic rename, and fall back cleanly to a full cold check on
+    any mismatch or corruption.
+- **Starting points:** [src/project/incremental.blood](src/project/incremental.blood),
   [src/driver/selective.blood](src/driver/selective.blood),
-  [src/project/incremental.blood](src/project/incremental.blood).
+  [src/session.blood](src/session.blood).
 - **Done when:** Unchanged repeat `tsb --noEmit` and body-only CLI edits on
   `app-512` and `large-2048` finish in <10 ms with verified diagnostic
   equivalence to cold `--noCache` checks, and integration tests cover
@@ -458,9 +612,9 @@ Exploit `tsb`'s pure architecture to skip orders of magnitude of work that
 
 ## Phase 3: TypeScript 7.1.2 Compatibility & Two-Path Emit *(Parallelizable)*
 
-With Phase 1's pull-based checker in place, burn down remaining TypeScript 7.1.2
-conformance and real-world discrepancies cleanly under monotonic regression
-ledgers.
+With Phase 1 and Phase 1.5's lazy, memoized checker in place, burn down
+remaining TypeScript 7.1.2 conformance and real-world discrepancies cleanly
+under monotonic regression ledgers.
 
 ### 3.1 Real-world zero-discrepancy gate (`make realworld`: 17/17 repos)
 - [ ] **Goal:** Reach **0 diagnostic discrepancies** against `tsgo` 7.1.2 across
@@ -640,6 +794,12 @@ non-type-aware syntax tooling (`4.4`).
   build pipelines, and coding-agent verification loops first; `Session`,
   `NodeId(u32)`, and demand-driven checking keep adding an LSP straightforward
   later if real demand emerges. Do not start LSP work unprompted.
+- **Parallel Tier 1 (SCC-DAG) & Binary Type-IR module summaries (`.tsb-mod`):**
+  Intentionally deferred until **after** Phase 1.5 benchmarks and Phase 3's
+  conformance work stabilize `TypeData`. Keep `SharedTypeArena` strictly
+  single-freeze and keep Phase 2.1/2.2 on option-independent AST+binding slabs
+  and `.d.ts` summaries unless post-Phase-1.5 profiles prove serial Tier 1 or
+  stub parsing exceeds ~15% of runtime.
 
 ---
 
