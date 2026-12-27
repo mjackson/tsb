@@ -67,16 +67,11 @@ pub fn check_program_semantic_parallel(
     mut program: Program,
     options: CheckOptions = CheckOptions {},
 ) -> SemanticProgram needs { std.tasks.Tasks } {
-    if program.files.len() < 8 {
+    if program.files.len() <= 1 {
         return check_program_semantic(mut program, options)
     }
     let lazy = options.skip_lib_check && program.libraries != 0
-    let (sem, missed) = check_semantic_parallel_pass(mut program, options, lazy)
-    if missed && lazy {
-        let (retry, _) = check_semantic_parallel_pass(mut program, options, false)
-        return move retry
-    }
-    move sem
+    check_semantic_parallel_pass(mut program, options, lazy)
 }
 
 // bandage-ignore-next-line test-only-definition -- helper for public Blood API
@@ -84,6 +79,8 @@ priv struct SemanticWorkerResult {
     index: u64 = 0
     delta: BodySemanticDelta = empty_body_semantic_delta(0)
     demand_miss: bool = false
+    miss_kind: u64 = DM_NONE
+    miss_target: u64 = 0
 }
 
 priv fn empty_semantic_file() -> SemanticFile {
@@ -174,7 +171,6 @@ priv fn run_semantic_worker(
     pre_outputs: [FileCheckOutput],
     next_idx: std.sync.Atomic<u64>,
     options: CheckOptions,
-    lazy: bool,
 ) -> Vec<SemanticWorkerResult> {
     let done: Vec<SemanticWorkerResult> = []
     let local = new_worker_checker(shared)
@@ -183,14 +179,16 @@ priv fn run_semantic_worker(
         if slot >= tasks.len() { break }
         let fidx = tasks[slot]
         let st = run_worker_body_file(mut local, shared, files[fidx], fidx, pre_outputs[fidx])
-        if lazy && demand_missed(local) {
-            done.push(SemanticWorkerResult { index: fidx, demand_miss: true })
-            break
+        if demand_missed(local) {
+            let (mk, mt) = capture_worker_miss(local, shared)
+            done.push(SemanticWorkerResult { index: fidx, demand_miss: true, miss_kind: mk, miss_target: mt })
+            continue
         }
         let file_sem = finalize_worker_semantic_file(mut local, files[fidx], fidx, mut st, options)
-        if lazy && demand_missed(local) {
-            done.push(SemanticWorkerResult { index: fidx, demand_miss: true })
-            break
+        if demand_missed(local) {
+            let (mk, mt) = capture_worker_miss(local, shared)
+            done.push(SemanticWorkerResult { index: fidx, demand_miss: true, miss_kind: mk, miss_target: mt })
+            continue
         }
         let delta = extract_body_semantic_delta(local, fidx, move file_sem)
         done.push(SemanticWorkerResult { index: fidx, delta: move delta, demand_miss: false })
@@ -235,53 +233,59 @@ priv fn check_semantic_parallel_pass(
     mut program: Program,
     options: CheckOptions,
     lazy: bool,
-) -> (SemanticProgram, bool) needs { std.tasks.Tasks } {
-    let (c, order) = prepare_parallel_tier1(mut program, options, true, true, lazy)
-    let (task_indices, total_bytes) = build_lpt_tasks(c, program, order.view_of())
-    let workers = compute_worker_count(task_indices.len(), total_bytes)
-    if workers <= 1 {
-        for i in order {
-            if program.files[i].library { continue }
-            check_file_single_pass(mut c, program.files[i], i)
-        }
-        let files = finish_semantic_files(mut c, mut program, options, lazy)
-        return (SemanticProgram { files: move files, checker: [move c] }, false)
-    }
+) -> SemanticProgram needs { std.tasks.Tasks } {
+    let (c, order, task_indices, workers) = prepare_parallel_tasks(mut program, options, true, true, lazy)
 
-    settle_tier1_exports(mut c, program, order.view_of(), options)
-    let pre_outputs = std.mem.take(mut c.file_outputs)
-
-    let next_idx = std.sync.Atomic.new(0u64)
-    let files_view = program.files.view_of()
-    let tasks_view = task_indices.view_of()
-    let outputs_view = pre_outputs.view_of()
-    let shared = freeze_shared_arena(mut c)
-    let worker_outs = std.tasks.run_workers(workers) { _ =>
-        run_semantic_worker(shared, files_view, tasks_view, outputs_view, next_idx, options, lazy)
-    }
-    unfreeze_shared_arena(mut c, move shared)
-    c.file_outputs = move pre_outputs
-
-    let any_miss = false
-    for w in 0..worker_outs.len() {
-        for r in worker_outs[w] {
-            if r.demand_miss { any_miss = true }
-        }
-    }
-    if any_miss {
-        abort_parallel_miss(mut c, mut program, lazy)
-        return (SemanticProgram { files: [] }, true)
-    }
+    let prepared_files = settle_tier1_exports(mut c, program, order.view_of(), options)
 
     let slots: Vec<Option<BodySemanticDelta>> = Vec.with_capacity(program.files.len())
     for _ in 0..program.files.len() { slots.push(.None) }
-    for w in 0..worker_outs.len() {
-        for k in 0..worker_outs[w].len() {
-            let idx = worker_outs[w][k].index
-            let placeholder = empty_body_semantic_delta(0)
-            let delta = std.mem.replace(mut worker_outs[w][k].delta, move placeholder)
-            slots[idx] = .Some(move delta)
+    let pending_tasks = move task_indices
+
+    for _ in 0..4 {
+        if pending_tasks.is_empty() { break }
+        let round_outputs = std.mem.take(mut c.file_outputs)
+        let next_idx = std.sync.Atomic.new(0u64)
+        let files_view = program.files.view_of()
+        let tasks_view = pending_tasks.view_of()
+        let outputs_view = round_outputs.view_of()
+        let shared = freeze_shared_arena(mut c)
+        let worker_outs: Vec<Vec<SemanticWorkerResult>> = if workers <= 1 || pending_tasks.len() <= 1 {
+            [run_semantic_worker(shared, files_view, tasks_view, outputs_view, next_idx, options)]
+        } else {
+            let w = std.num.min(workers, pending_tasks.len())
+            std.tasks.run_workers(w) { _ =>
+                run_semantic_worker(shared, files_view, tasks_view, outputs_view, next_idx, options)
+            }
         }
+        unfreeze_shared_arena(mut c, move shared)
+        c.file_outputs = move round_outputs
+
+        let retry_tasks: Vec<u64> = []
+        let missed_targets: Vec<(u64, u64)> = []
+        for w in 0..worker_outs.len() {
+            for k in 0..worker_outs[w].len() {
+                let idx = worker_outs[w][k].index
+                if worker_outs[w][k].demand_miss {
+                    retry_tasks.push(idx)
+                    let mk = worker_outs[w][k].miss_kind
+                    if mk != DM_NONE {
+                        missed_targets.push((mk, worker_outs[w][k].miss_target))
+                    }
+                } else {
+                    let placeholder = empty_body_semantic_delta(0)
+                    let delta = std.mem.replace(mut worker_outs[w][k].delta, move placeholder)
+                    slots[idx] = .Some(move delta)
+                }
+            }
+        }
+        if retry_tasks.is_empty() {
+            pending_tasks = []
+            break
+        }
+        let progressed = settle_demand_miss_targets(mut c, mut missed_targets, mut prepared_files, options)
+        pending_tasks = move retry_tasks
+        if !progressed { break }
     }
 
     let files: Vec<SemanticFile> = Vec.with_capacity(program.files.len())
@@ -294,8 +298,18 @@ priv fn check_semantic_parallel_pass(
             }
         }
     }
+    if !pending_tasks.is_empty() {
+        set_demand_miss(c, false)
+        let pending_set: Set<u64> = Set.new()
+        for fidx in pending_tasks { let _ = pending_set.insert(fidx) }
+        for fidx in order {
+            if !pending_set.contains(fidx) { continue }
+            check_file_single_pass(mut c, program.files[fidx], fidx)
+            files[fidx] = finalize_semantic_file(mut c, program.files[fidx], fidx, options)
+        }
+    }
     finalize_semantic_libraries(mut c, mut program, mut files, options, lazy)
-    (SemanticProgram { files: move files, checker: [move c] }, false)
+    SemanticProgram { files: move files, checker: [move c] }
 }
 
 priv fn check_semantic_pass(mut program: Program, options: CheckOptions, lazy: bool) -> SemanticProgram {

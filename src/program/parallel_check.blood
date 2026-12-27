@@ -4,6 +4,8 @@ priv struct BodyCheckResult {
     index: u64
     result: Checked = Checked { diagnostics: [], trace: "", unsupported: .None }
     demand_miss: bool = false
+    miss_kind: u64 = DM_NONE
+    miss_target: u64 = 0
 }
 
 priv fn has_non_library_site(c: Checker, sym: u64) -> bool {
@@ -30,21 +32,42 @@ priv fn symbol_first_file_rank(c: Checker, sym: u64, file_rank: [u64]) -> u64 {
     best
 }
 
-priv fn add_tier1_symbol(
+priv fn enqueue_tier1_namespace(
+    c: Checker,
+    ns: u32,
+    mut ns_seen: Set<u32>,
+    mut ns_queue: Vec<u32>,
+) {
+    if ns <= OBJECT || c.prog.omitted_namespaces.contains(ns) { return }
+    if ns_seen.insert(ns) { ns_queue.push(ns) }
+}
+
+priv fn add_tier1_symbol_direct(
     c: Checker,
     sym: u64,
     mut seen: Set<u64>,
     mut syms: Vec<u64>,
     mut files: Set<u64>,
+    mut ns_seen: Set<u32>,
+    mut ns_queue: Vec<u32>,
 ) {
     if sym == 0 { return }
-    let (target, cyclic) = follow_alias_chain(c, sym)
-    if target == 0 || cyclic { return }
-    if !has_non_library_site(c, target) { return }
-    if !seen.insert(target) { return }
-    syms.push(target)
-    if target < c.prog.decl_index.heads.len() {
-        let cur = c.prog.decl_index.heads[target]
+    if c.prog.namespace_types.lookup(sym) is .Some(ns) {
+        enqueue_tier1_namespace(c, ns, mut ns_seen, mut ns_queue)
+    }
+    if value_at(c, sym) is .Some(v) && v > OBJECT {
+        if type_at(c, v).form == .Namespace {
+            enqueue_tier1_namespace(c, v, mut ns_seen, mut ns_queue)
+        }
+        if c.prog.merged_namespaces.lookup(v) is .Some(mns) {
+            enqueue_tier1_namespace(c, mns, mut ns_seen, mut ns_queue)
+        }
+    }
+    if !has_non_library_site(c, sym) { return }
+    if !seen.insert(sym) { return }
+    syms.push(sym)
+    if sym < c.prog.decl_index.heads.len() {
+        let cur = c.prog.decl_index.heads[sym]
         while cur != 0u32 {
             let site = c.prog.decl_index.sites[cur.to_u64() - 1]
             if (site.flags & DS_LIBRARY) == 0u8 {
@@ -53,6 +76,35 @@ priv fn add_tier1_symbol(
             cur = site.next
         }
     }
+}
+
+priv fn add_tier1_symbol(
+    c: Checker,
+    sym: u64,
+    mut seen: Set<u64>,
+    mut syms: Vec<u64>,
+    mut files: Set<u64>,
+    mut ns_seen: Set<u32>,
+    mut ns_queue: Vec<u32>,
+) {
+    if sym == 0 { return }
+    add_tier1_symbol_direct(c, sym, mut seen, mut syms, mut files, mut ns_seen, mut ns_queue)
+    let (target, cyclic) = follow_alias_chain(c, sym)
+    if target != 0 && target != sym && !cyclic {
+        add_tier1_symbol_direct(c, target, mut seen, mut syms, mut files, mut ns_seen, mut ns_queue)
+    }
+}
+
+priv fn is_typeof_global_this(text: str, start: u64) -> bool {
+    let q = start
+    while q > 0 && (text.byte(q - 1) == ' ' || text.byte(q - 1) == '\t' || text.byte(q - 1) == '\n' || text.byte(q - 1) == '\r') {
+        q -= 1
+    }
+    if !text[0..q].ends_with("typeof") { return false }
+    let prev = if q >= 7 { text.byte(q - 7) } else { ' ' }
+    let is_id = (prev >= 'a' && prev <= 'z') || (prev >= 'A' && prev <= 'Z') ||
+        (prev >= '0' && prev <= '9') || prev == '_' || prev == '$'
+    !is_id
 }
 
 priv fn collect_tier1_symbols(
@@ -76,42 +128,137 @@ priv fn collect_tier1_symbols(
     let seen: Set<u64> = Set.new()
     let syms: Vec<u64> = []
     let files: Set<u64> = Set.new()
+    let ns_seen: Set<u32> = Set.new()
+    let ns_queue: Vec<u32> = []
 
-    // 1. All cross-file import/re-export alias targets.
-    for k in c.prog.alias_targets.keys_view() {
-        if c.prog.alias_targets.lookup(k) is .Some(target) {
-            add_tier1_symbol(c, target, mut seen, mut syms, mut files)
+    // 1. Genuinely cross-file referenced imports, import() types, and passed aliases
+    //    (skipping dead barrel re-exports and unused imports).
+    for i in 0..n {
+        if program.files[i].library { continue }
+        let lf = c.prog.files[i]
+        for pos in lf.imports.keys_view() {
+            let sym = lookup_position(lf.symbols, pos) ?? 0
+            if sym == 0 { continue }
+            if c.prog.ns_aliases.contains(sym) {
+                if c.prog.namespace_types.lookup(sym) is .Some(ns) {
+                    enqueue_tier1_namespace(c, ns, mut ns_seen, mut ns_queue)
+                }
+                if value_at(c, sym) is .Some(v) && v > OBJECT && type_at(c, v).form == .Namespace {
+                    enqueue_tier1_namespace(c, v, mut ns_seen, mut ns_queue)
+                }
+            } else if sym < lf.sym_start || sym >= lf.sym_end {
+                add_tier1_symbol(c, sym, mut seen, mut syms, mut files, mut ns_seen, mut ns_queue)
+            } else {
+                let (target, cyclic) = follow_alias_chain(c, sym)
+                if target != 0 && !cyclic && (target < lf.sym_start || target >= lf.sym_end) {
+                    add_tier1_symbol(c, target, mut seen, mut syms, mut files, mut ns_seen, mut ns_queue)
+                }
+            }
+        }
+        for pos in lf.import_types.keys_view() {
+            let .Some(ns) = lf.import_types.lookup(pos) else { continue }
+            if import_type_member(lf.text, pos) is .Some(mname) && !mname.is_empty() {
+                let found_member = false
+                if c.prog.module_members.get_view(ns) is .Some(members) {
+                    if members.lookup(mname) is .Some(msym) && msym != 0 {
+                        add_tier1_symbol(c, msym, mut seen, mut syms, mut files, mut ns_seen, mut ns_queue)
+                        found_member = true
+                    }
+                }
+                if c.prog.member_types.lookup((ns, mname.clone())) is .Some(tsym) && tsym != 0 {
+                    add_tier1_symbol(c, tsym, mut seen, mut syms, mut files, mut ns_seen, mut ns_queue)
+                    found_member = true
+                }
+                if !found_member {
+                    enqueue_tier1_namespace(c, ns, mut ns_seen, mut ns_queue)
+                }
+            } else {
+                enqueue_tier1_namespace(c, ns, mut ns_seen, mut ns_queue)
+            }
+        }
+        for pos in lf.passed_aliases.keys_view() {
+            let sym = lookup_position(lf.symbols, pos) ?? 0
+            if sym != 0 && (sym < lf.sym_start || sym >= lf.sym_end) {
+                add_tier1_symbol(c, sym, mut seen, mut syms, mut files, mut ns_seen, mut ns_queue)
+            }
         }
     }
 
-    // 2. All members of actually-linked namespaces/modules (skipping omitted library namespaces).
-    for ns in c.prog.module_members.keys_view() {
-        if c.prog.omitted_namespaces.contains(ns) { continue }
-        if c.prog.module_members.get_view(ns) is .Some(members) {
-            for mname in members.keys_view() {
-                if members.lookup(mname) is .Some(msym) {
-                    add_tier1_symbol(c, msym, mut seen, mut syms, mut files)
+    // 2. Cross-file referenced global bindings with at least one non-library declaration.
+    //    Single-file scripts settle their own globals in exact statement order inside Tier 2
+    //    so definite-assignment (TS2454) and top-level CFA match sequential checking.
+    let non_lib_count: u64 = 0
+    for i in 0..n {
+        if !program.files[i].library { non_lib_count += 1 }
+    }
+    if non_lib_count > 1 {
+        let non_lib_globals: Set<u64> = Set.new()
+        let non_lib_global_list: Vec<u64> = []
+        for gname in c.prog.globals.keys_view() {
+            if c.prog.globals.lookup(gname) is .Some(gb) && has_non_library_site(c, gb.id) {
+                if non_lib_globals.insert(gb.id) {
+                    non_lib_global_list.push(gb.id)
+                }
+            }
+        }
+        if !non_lib_globals.is_empty() {
+            for i in 0..n {
+                if program.files[i].library { continue }
+                let lf = c.prog.files[i]
+                for slot in lf.symbols.slots {
+                    if slot == 0 { continue }
+                    let sym = slot & WIDE_SYMBOL
+                    if sym != 0 && sym != WIDE_SYMBOL &&
+                        (sym < lf.sym_start || sym >= lf.sym_end) &&
+                        non_lib_globals.contains(sym) {
+                        add_tier1_symbol(c, sym, mut seen, mut syms, mut files, mut ns_seen, mut ns_queue)
+                    }
+                }
+                for sym in lf.symbols.overflow.values_view() {
+                    if sym != 0 &&
+                        (sym < lf.sym_start || sym >= lf.sym_end) &&
+                        non_lib_globals.contains(sym) {
+                        add_tier1_symbol(c, sym, mut seen, mut syms, mut files, mut ns_seen, mut ns_queue)
+                    }
+                }
+                let escaped_global_this = false
+                for r in program.files[i].bindings.references {
+                    let start = r.span.start.to_u64()
+                    let end = r.span.end.to_u64()
+                    if end <= start || end - start != 10 || end > lf.text.len() || lf.text[start..end] != "globalThis" {
+                        continue
+                    }
+                    let sym = lookup_position(lf.symbols, start) ?? 0
+                    if sym != 0 && sym >= lf.sym_start && sym < lf.sym_end { continue }
+                    match global_this_member(lf.text, start, end) {
+                        .Some(member) => {
+                            if !member.is_empty() {
+                                if c.prog.globals.lookup(member) is .Some(gb) &&
+                                    non_lib_globals.contains(gb.id) &&
+                                    (gb.id < lf.sym_start || gb.id >= lf.sym_end) &&
+                                    (decl_flags(c, gb.id) & (VAR | FUNCTION | ENUM | MODULE | TYPES)) != 0 {
+                                    add_tier1_symbol(c, gb.id, mut seen, mut syms, mut files, mut ns_seen, mut ns_queue)
+                                }
+                            } else if is_typeof_global_this(lf.text, start) {
+                                escaped_global_this = true
+                            }
+                        },
+                        .None => { escaped_global_this = true },
+                    }
+                }
+                if escaped_global_this {
+                    for gsym in non_lib_global_list {
+                        if (gsym < lf.sym_start || gsym >= lf.sym_end) &&
+                            (decl_flags(c, gsym) & (VAR | FUNCTION | ENUM | MODULE)) != 0 {
+                            add_tier1_symbol(c, gsym, mut seen, mut syms, mut files, mut ns_seen, mut ns_queue)
+                        }
+                    }
                 }
             }
         }
     }
-    for mk in c.prog.member_types.keys_view() {
-        if c.prog.member_types.lookup(mk) is .Some(msym) {
-            add_tier1_symbol(c, msym, mut seen, mut syms, mut files)
-        }
-    }
-    for nsym in c.prog.namespace_types.keys_view() {
-        add_tier1_symbol(c, nsym, mut seen, mut syms, mut files)
-    }
 
-    // 3. All global bindings with at least one non-library declaration (scripts, declare global, lib augmentations).
-    for gname in c.prog.globals.keys_view() {
-        if c.prog.globals.lookup(gname) is .Some(gb) {
-            add_tier1_symbol(c, gb.id, mut seen, mut syms, mut files)
-        }
-    }
-
-    // 4. Multi-file merged symbols and ambient module declarations in DeclIndex.
+    // 3. Multi-file merged symbols and ambient module declarations in DeclIndex.
     for sym in 1..c.prog.decl_index.heads.len() {
         let cur = c.prog.decl_index.heads[sym]
         if cur == 0u32 { continue }
@@ -131,25 +278,59 @@ priv fn collect_tier1_symbols(
             cur = site.next
         }
         if has_non_lib && (multi_file || has_ambient_mod) {
-            add_tier1_symbol(c, sym, mut seen, mut syms, mut files)
+            add_tier1_symbol(c, sym, mut seen, mut syms, mut files, mut ns_seen, mut ns_queue)
         }
     }
 
-    // 5. Imported export-default / export= values and declaration-emit export tables.
+    // 4. Imported export-default / export= values and declaration-emit export tables.
     let need_all_exports = options.declaration || options.declaration_errors
     for i in 0..n {
         if program.files[i].library { continue }
         let ev = c.prog.files[i].export_value
         if ev != 0 && (is_imported[i] || need_all_exports) {
-            add_tier1_symbol(c, ev, mut seen, mut syms, mut files)
+            add_tier1_symbol(c, ev, mut seen, mut syms, mut files, mut ns_seen, mut ns_queue)
         }
     }
     if need_all_exports {
         for es in c.prog.exported_symbols {
-            add_tier1_symbol(c, es.symbol, mut seen, mut syms, mut files)
+            add_tier1_symbol(c, es.symbol, mut seen, mut syms, mut files, mut ns_seen, mut ns_queue)
         }
         for uc in c.prog.unnamed_classes {
-            add_tier1_symbol(c, uc.symbol, mut seen, mut syms, mut files)
+            add_tier1_symbol(c, uc.symbol, mut seen, mut syms, mut files, mut ns_seen, mut ns_queue)
+        }
+    }
+
+    // 5. BFS closure over referenced, JSX, and ambient namespaces (skipping unexported
+    //    file-local namespaces and omitted library namespaces).
+    if c.store.known.jsx_namespace != BAD {
+        enqueue_tier1_namespace(c, c.store.known.jsx_namespace, mut ns_seen, mut ns_queue)
+    }
+    let filter_amb = c.prog.options.skip_lib_check && c.prog.ambient_modules.len() >= 16 && !c.prog.used_ambient_modules.is_empty()
+    for mod_name in c.prog.ambient_modules.keys_view() {
+        if filter_amb && !c.prog.used_ambient_modules.contains(mod_name) { continue }
+        if c.prog.ambient_modules.lookup(mod_name) is .Some(ns) {
+            enqueue_tier1_namespace(c, ns, mut ns_seen, mut ns_queue)
+        }
+    }
+    let ns_head: u64 = 0
+    while ns_head < ns_queue.len() {
+        let ns = ns_queue[ns_head]
+        ns_head += 1
+        if c.prog.omitted_namespaces.contains(ns) { continue }
+        if c.prog.namespace_owners.lookup(ns.to_u64()) is .Some(owners) {
+            for owner in owners {
+                add_tier1_symbol(c, owner, mut seen, mut syms, mut files, mut ns_seen, mut ns_queue)
+            }
+        }
+        if c.prog.module_members.get_view(ns) is .Some(members) {
+            for mname in members.keys_view() {
+                if members.lookup(mname) is .Some(msym) {
+                    add_tier1_symbol(c, msym, mut seen, mut syms, mut files, mut ns_seen, mut ns_queue)
+                }
+                if c.prog.member_types.lookup((ns, mname.clone())) is .Some(tsym) {
+                    add_tier1_symbol(c, tsym, mut seen, mut syms, mut files, mut ns_seen, mut ns_queue)
+                }
+            }
         }
     }
 
@@ -168,6 +349,21 @@ priv fn prepare_file_unique_keys(mut c: Checker, fidx: u64) {
     checkout_file_output(mut c, fidx)
     declare_unique_keys(mut c, root)
     checkin_file_output(mut c, fidx)
+}
+
+priv fn ensure_symbol_unique_keys(mut c: Checker, sym: u64, mut prepared_files: Set<u64>) {
+    if sym == 0 || sym >= c.prog.decl_index.heads.len() { return }
+    let cur = c.prog.decl_index.heads[sym]
+    while cur != 0u32 {
+        let site = c.prog.decl_index.sites[cur.to_u64() - 1]
+        if (site.flags & DS_LIBRARY) == 0u8 {
+            let fidx = site.file.to_u64()
+            if prepared_files.insert(fidx) {
+                prepare_file_unique_keys(mut c, fidx)
+            }
+        }
+        cur = site.next
+    }
 }
 
 priv fn settle_tier1_classes(mut c: Checker, tier1_syms: [u64]) {
@@ -204,10 +400,13 @@ priv fn settle_tier1_classes(mut c: Checker, tier1_syms: [u64]) {
     }
 }
 
-priv fn settle_tier1_exports(mut c: Checker, program: Program, order: [u64], options: CheckOptions) {
+priv fn settle_tier1_exports(mut c: Checker, program: Program, order: [u64], options: CheckOptions) -> Set<u64> {
     let (tier1_files, tier1_syms) = collect_tier1_symbols(c, program, order, options)
+    let prepared_files: Set<u64> = Set.new()
     for fidx in tier1_files {
-        prepare_file_unique_keys(mut c, fidx)
+        if prepared_files.insert(fidx) {
+            prepare_file_unique_keys(mut c, fidx)
+        }
     }
     for sym in tier1_syms {
         if sym == 0 { continue }
@@ -217,7 +416,225 @@ priv fn settle_tier1_exports(mut c: Checker, program: Program, order: [u64], opt
         if (flags & (VALUES | MODULE | ALIAS)) != 0 { let _ = get_type_of_symbol(mut c, sym) }
     }
     settle_tier1_classes(mut c, tier1_syms.view_of())
+    settle_namespace_base_interfaces(mut c, mut prepared_files)
     if options.declaration { populate_unnamed_types(mut c) }
+    set_demand_miss(c, false)
+    move prepared_files
+}
+
+priv fn settle_namespace_base_types(
+    mut c: Checker,
+    ty: u32,
+    mut prepared_files: Set<u64>,
+    depth: u64 = 0,
+) {
+    if depth >= 32 { return }
+    let u = identity_type(c, ty)
+    if u == BAD { return }
+    let t = type_at(c, u)
+    if t.form == .Namespace {
+        if c.prog.omitted_namespaces.contains(u) {
+            let _ = resolve_namespace_by_type(mut c, u)
+        }
+        if c.prog.namespace_owners.lookup(u.to_u64()) is .Some(owners) {
+            let owner_list = owners.clone()
+            for owner in owner_list {
+                ensure_symbol_unique_keys(mut c, owner, mut prepared_files)
+                let _ = resolve_namespace_of_symbol(mut c, owner)
+            }
+        }
+        let dummy: Vec<u64> = []
+        settle_namespace_members_targeted(mut c, u, mut prepared_files, mut dummy)
+        return
+    }
+    if t.form == .Intersection {
+        let parts = type_parts_owned(c, u)
+        for part in parts {
+            settle_namespace_base_types(mut c, part, mut prepared_files, depth + 1)
+        }
+    }
+}
+
+priv fn settle_namespace_base_interfaces(mut c: Checker, mut prepared_files: Set<u64>) {
+    while !c.store.pending_ns_base_interfaces.is_empty() {
+        let pending = std.mem.take(mut c.store.pending_ns_base_interfaces)
+        for id in pending {
+            if id == BAD || id.to_u64() >= c.store.arena.len() { continue }
+            if type_at(c, id).form != .Record || type_flag(type_at(c, id), TF_DEFERRED_SHAPE) { continue }
+            let bases = extra_bases_owned(c, id)
+            let inherited = false
+            for b in bases {
+                if !has_namespace_base(c, b) || ns_base_inherited(c, id, b) { continue }
+                settle_namespace_base_types(mut c, b, mut prepared_files)
+                inherit_members(mut c, id, b)
+                c.store.inherited_ns_bases.insert((id, b))
+                inherited = true
+            }
+            if inherited {
+                order_type_fields(mut c, id)
+                invalidate_origin(mut c, id)
+            }
+        }
+    }
+}
+
+priv fn settle_namespace_members_targeted(
+    mut c: Checker,
+    ns: u32,
+    mut prepared_files: Set<u64>,
+    mut settled_syms: Vec<u64>,
+) {
+    if ns <= OBJECT || c.prog.omitted_namespaces.contains(ns) { return }
+    let member_syms: Vec<u64> = []
+    if c.prog.module_members.get_view(ns) is .Some(members) {
+        for mname in members.keys_view() {
+            if members.lookup(mname) is .Some(msym) && msym != 0 {
+                member_syms.push(msym)
+            }
+            if c.prog.member_types.lookup((ns, mname.clone())) is .Some(tsym) && tsym != 0 {
+                member_syms.push(tsym)
+            }
+        }
+    }
+    member_syms.sort_by_key { s => s }
+    let prev: u64 = 0
+    for msym in member_syms {
+        if msym == prev { continue }
+        prev = msym
+        let (target, cyclic) = follow_alias_chain(c, msym)
+        if target == 0 || cyclic { continue }
+        ensure_symbol_unique_keys(mut c, target, mut prepared_files)
+        let flags = decl_flags(c, target)
+        if (flags & MODULE) != 0 { let _ = resolve_namespace_of_symbol(mut c, target) }
+        if (flags & (TYPES | ALIAS)) != 0 { let _ = get_declared_type_of_symbol(mut c, target) }
+        if (flags & (VALUES | MODULE | ALIAS)) != 0 { let _ = get_type_of_symbol(mut c, target) }
+        settled_syms.push(target)
+    }
+}
+
+priv fn settle_demand_miss_targets(
+    mut c: Checker,
+    mut targets: Vec<(u64, u64)>,
+    mut prepared_files: Set<u64>,
+    options: CheckOptions,
+) -> bool {
+    if targets.is_empty() { return false }
+    // Deterministic sort & deduplication guarantees identical shared-arena TypeIds
+    // across 1-worker and N-worker schedules.
+    targets.sort_by_key { pair => pair }
+    let unique: Vec<(u64, u64)> = []
+    for pair in targets {
+        if unique.is_empty() || unique[unique.len() - 1] != pair {
+            unique.push(pair)
+        }
+    }
+
+    let before_arena = c.store.arena.len()
+    let before_checked = c.store.checked_decls.len()
+    let before_omitted_types = c.prog.omitted_types.len()
+    let before_omitted_values = c.prog.omitted_values.len()
+    let before_omitted_ns = c.prog.omitted_namespaces.len()
+    let before_ibodies = c.prog.interface_bodies.len()
+    let before_ns_inherited = c.store.inherited_ns_bases.len()
+    let progressed = false
+    let settled_syms: Vec<u64> = []
+
+    for pair in unique {
+        let kind = pair.0
+        let target = pair.1
+        match kind {
+            1u64 => {
+                // DM_INTERFACE
+                let id = target.to_u32()
+                if id != BAD && id.to_u64() < c.store.arena.len() {
+                    if is_lazy_type(type_at(c, id)) || has_interface_body(c, id) {
+                        load_interface(mut c, id)
+                        progressed = true
+                    }
+                }
+            },
+            2u64 => {
+                // DM_DECL_SYM
+                let sym = if (decl_flags(c, target) & TYPES) != 0 { target } else { follow_alias_chain(c, target).0 }
+                if sym != 0 {
+                    ensure_symbol_unique_keys(mut c, sym, mut prepared_files)
+                    let prev_ty = lookup_type(c, sym)
+                    let prev_st = decl_type_state_of(c, sym)
+                    let ty = get_declared_type_of_symbol(mut c, sym)
+                    if ty != BAD && ty.to_u64() < c.store.arena.len() && is_lazy_type(type_at(c, ty)) {
+                        load_interface(mut c, ty)
+                        progressed = true
+                    }
+                    if lookup_type(c, sym) != prev_ty || decl_type_state_of(c, sym) != prev_st {
+                        progressed = true
+                    }
+                    settled_syms.push(sym)
+                }
+            },
+            3u64 => {
+                // DM_VAL_SYM
+                let sym = if (decl_flags(c, target) & VALUES) != 0 { target } else { follow_alias_chain(c, target).0 }
+                if sym != 0 {
+                    ensure_symbol_unique_keys(mut c, sym, mut prepared_files)
+                    let prev_val = value_at(c, sym)
+                    let prev_st = value_type_state_of(c, sym)
+                    let flags = decl_flags(c, sym)
+                    if (flags & (TYPES | ALIAS)) != 0 {
+                        let _ = get_declared_type_of_symbol(mut c, sym)
+                    }
+                    let v = get_type_of_symbol(mut c, sym)
+                    if (flags & MODULE) != 0 && v != BAD && type_at(c, v).form == .Namespace {
+                        settle_namespace_members_targeted(mut c, v, mut prepared_files, mut settled_syms)
+                    }
+                    if value_at(c, sym) != prev_val || value_type_state_of(c, sym) != prev_st {
+                        progressed = true
+                    }
+                    settled_syms.push(sym)
+                }
+            },
+            4u64 => {
+                // DM_NS_SYM
+                let sym = if (decl_flags(c, target) & MODULE) != 0 { target } else { follow_alias_chain(c, target).0 }
+                if sym != 0 {
+                    ensure_symbol_unique_keys(mut c, sym, mut prepared_files)
+                    let prev_st = ns_state_of(c, sym)
+                    let ns = resolve_namespace_of_symbol(mut c, sym)
+                    if ns_state_of(c, sym) != prev_st { progressed = true }
+                    if ns != BAD {
+                        settle_namespace_members_targeted(mut c, ns, mut prepared_files, mut settled_syms)
+                    }
+                    settled_syms.push(sym)
+                }
+            },
+            5u64 => {
+                // DM_NS_TYPE
+                let ns = target.to_u32()
+                if ns != BAD {
+                    let was_omitted = c.prog.omitted_namespaces.contains(ns)
+                    let _ = resolve_namespace_by_type(mut c, ns)
+                    if was_omitted && !c.prog.omitted_namespaces.contains(ns) { progressed = true }
+                    settle_namespace_members_targeted(mut c, ns, mut prepared_files, mut settled_syms)
+                }
+            },
+            _ => (),
+        }
+    }
+
+    if !settled_syms.is_empty() {
+        settle_tier1_classes(mut c, settled_syms.view_of())
+    }
+    settle_namespace_base_interfaces(mut c, mut prepared_files)
+    if options.declaration { populate_unnamed_types(mut c) }
+    set_demand_miss(c, false)
+
+    progressed ||
+        c.store.arena.len() > before_arena ||
+        c.store.checked_decls.len() > before_checked ||
+        c.prog.omitted_types.len() < before_omitted_types ||
+        c.prog.omitted_values.len() < before_omitted_values ||
+        c.prog.omitted_namespaces.len() < before_omitted_ns ||
+        c.prog.interface_bodies.len() < before_ibodies ||
+        c.store.inherited_ns_bases.len() > before_ns_inherited
 }
 
 priv fn seed_file_output(src: FileCheckOutput) -> FileCheckOutput {
@@ -273,6 +690,25 @@ priv fn build_lpt_tasks(c: Checker, program: Program, order: [u64]) -> (Vec<u64>
     (move tasks, total_bytes)
 }
 
+priv fn prepare_sequential_tier1(
+    mut program: Program,
+    options: CheckOptions,
+    record_observations: bool,
+    record_expression_types: bool,
+    lazy: bool,
+) -> (Checker, Vec<u64>) {
+    let c = init_program_checker(program, options, record_observations, record_expression_types, lazy)
+    let (files, outputs, order, namespaces) = link_symbols(mut c, program)
+    if c.prog.real_lib && has_prunable_libraries(program, options) {
+        let reserved = select_declarations(mut c, program, mut files, lazy)
+        if apply_library_selection(mut c, program, mut files, namespaces, move reserved, lazy) {
+            order = dependency_order(files)
+        }
+    }
+    prepare_program_libraries(mut c, mut program, move files, move outputs, order.view_of(), lazy)
+    (move c, move order)
+}
+
 priv fn prepare_parallel_tier1(
     mut program: Program,
     options: CheckOptions,
@@ -306,10 +742,80 @@ priv fn run_worker_body_file(
     move st
 }
 
-priv fn abort_parallel_miss(mut c: Checker, mut program: Program, lazy: bool) {
-    if lazy { restore_interfaces(mut c, mut program) }
-    c.file_outputs = []
-    detach_program_texts(mut c.prog, mut program)
+priv fn min_local_symbol_for_type(local: Checker, tid: u32) -> u64 {
+    let best: u64 = 0
+    for sym in local.store.types.keys_view() {
+        if local.store.types.lookup(sym) == .Some(tid) && (best == 0 || sym < best) {
+            best = sym
+        }
+    }
+    best
+}
+
+priv fn capture_worker_miss(local: Checker, shared: view SharedTypeArena) -> (u64, u64) {
+    let kind = demand_miss_kind(local)
+    let target = demand_miss_target(local)
+    if kind == DM_INTERFACE && target >= shared.base_type_id.to_u64() {
+        let tid = target.to_u32()
+        let sym = min_local_symbol_for_type(local, tid)
+        if sym != 0 { return (DM_DECL_SYM, sym) }
+        let local_end = local.body_arena.base_type_id.to_u64() + local.body_arena.types.len()
+        if target < local_end {
+            let cur = tid
+            for _ in 0..8 {
+                let origin = extra_of(local, cur).generic_origin
+                if origin == BAD || origin == cur { break }
+                if origin < shared.base_type_id {
+                    return (DM_INTERFACE, origin.to_u64())
+                }
+                let origin_sym = min_local_symbol_for_type(local, origin)
+                if origin_sym != 0 { return (DM_DECL_SYM, origin_sym) }
+                if origin.to_u64() >= local_end { break }
+                cur = origin
+            }
+        }
+    }
+    (kind, target)
+}
+
+priv fn check_one_worker_body_file(
+    mut local: Checker,
+    shared: view SharedTypeArena,
+    file: SourceFile,
+    fidx: u64,
+    pre_out: FileCheckOutput,
+    options: CheckOptions,
+    trace_types: bool,
+    collect_facts: bool,
+) -> BodyCheckResult {
+    let st = run_worker_body_file(mut local, shared, file, fidx, pre_out)
+    if demand_missed(local) {
+        let (mk, mt) = capture_worker_miss(local, shared)
+        return BodyCheckResult { index: fidx, demand_miss: true, miss_kind: mk, miss_target: mt }
+    }
+    let checked = finalize_one_file(mut local, file, mut st, options, trace_types, collect_facts)
+    if demand_missed(local) {
+        let (mk, mt) = capture_worker_miss(local, shared)
+        return BodyCheckResult { index: fidx, demand_miss: true, miss_kind: mk, miss_target: mt }
+    }
+    BodyCheckResult { index: fidx, result: move checked, demand_miss: false }
+}
+
+priv fn run_body_sequential(
+    shared: view SharedTypeArena,
+    files: [SourceFile],
+    tasks: [u64],
+    pre_outputs: [FileCheckOutput],
+    options: CheckOptions,
+    trace_types: bool,
+    collect_facts: bool,
+) -> Vec<BodyCheckResult> {
+    let done: Vec<BodyCheckResult> = Vec.with_capacity(tasks.len())
+    let local = new_worker_checker(shared)
+    for fidx in tasks {
+        done.push(check_one_worker_body_file(mut local, shared, files[fidx], fidx, pre_outputs[fidx], options, trace_types, collect_facts))
+    }
+    move done
 }
 
 priv fn run_body_worker(
@@ -321,7 +827,6 @@ priv fn run_body_worker(
     options: CheckOptions,
     trace_types: bool,
     collect_facts: bool,
-    lazy: bool,
 ) -> Vec<BodyCheckResult> {
     let done: Vec<BodyCheckResult> = []
     let local = new_worker_checker(shared)
@@ -329,19 +834,160 @@ priv fn run_body_worker(
         let slot = next_idx.fetch_add(1u64, .Relaxed)
         if slot >= tasks.len() { break }
         let fidx = tasks[slot]
-        let st = run_worker_body_file(mut local, shared, files[fidx], fidx, pre_outputs[fidx])
-        if lazy && demand_missed(local) {
-            done.push(BodyCheckResult { index: fidx, demand_miss: true })
-            break
-        }
-        let checked = finalize_one_file(mut local, files[fidx], mut st, options, trace_types, collect_facts)
-        if lazy && demand_missed(local) {
-            done.push(BodyCheckResult { index: fidx, demand_miss: true })
-            break
-        }
-        done.push(BodyCheckResult { index: fidx, result: move checked, demand_miss: false })
+        done.push(check_one_worker_body_file(mut local, shared, files[fidx], fidx, pre_outputs[fidx], options, trace_types, collect_facts))
     }
     move done
+}
+
+priv fn partition_body_results(
+    mut worker_outs: Vec<Vec<BodyCheckResult>>,
+    mut results: Vec<Checked>,
+) -> (Vec<u64>, Vec<(u64, u64)>) {
+    let retry_tasks: Vec<u64> = []
+    let missed_targets: Vec<(u64, u64)> = []
+    for w in 0..worker_outs.len() {
+        for k in 0..worker_outs[w].len() {
+            let idx = worker_outs[w][k].index
+            if worker_outs[w][k].demand_miss {
+                retry_tasks.push(idx)
+                let mk = worker_outs[w][k].miss_kind
+                if mk != DM_NONE {
+                    missed_targets.push((mk, worker_outs[w][k].miss_target))
+                }
+            } else {
+                let placeholder = Checked { diagnostics: [], trace: "", unsupported: .None }
+                results[idx] = std.mem.replace(mut worker_outs[w][k].result, move placeholder)
+            }
+        }
+    }
+    (move retry_tasks, move missed_targets)
+}
+
+priv fn finish_pending_unfrozen(
+    mut c: Checker,
+    program: Program,
+    order: [u64],
+    pending_tasks: [u64],
+    mut results: Vec<Checked>,
+    options: CheckOptions,
+    trace_types: bool,
+    collect_facts: bool,
+) {
+    set_demand_miss(c, false)
+    let pending_set: Set<u64> = Set.new()
+    for fidx in pending_tasks { let _ = pending_set.insert(fidx) }
+    for fidx in order {
+        if !pending_set.contains(fidx) { continue }
+        check_file_single_pass(mut c, program.files[fidx], fidx)
+        results[fidx] = finalize_indexed_file(mut c, program.files[fidx], fidx, options, trace_types, collect_facts)
+    }
+}
+
+priv fn prepare_parallel_tasks(
+    mut program: Program,
+    options: CheckOptions,
+    record_observations: bool,
+    record_expression_types: bool,
+    lazy: bool,
+) -> (Checker, Vec<u64>, Vec<u64>, u64) needs { std.tasks.Tasks } {
+    let (c, order) = prepare_parallel_tier1(mut program, options, record_observations, record_expression_types, lazy)
+    let (task_indices, total_bytes) = build_lpt_tasks(c, program, order.view_of())
+    let workers = compute_worker_count(task_indices.len(), total_bytes)
+    (move c, move order, move task_indices, workers)
+}
+
+priv fn setup_body_check_pass(
+    mut c: Checker,
+    program: Program,
+    order: [u64],
+    options: CheckOptions,
+) -> (Set<u64>, Vec<Checked>) {
+    let prepared_files = settle_tier1_exports(mut c, program, order, options)
+    check_casing_collisions(program, mut c.file_outputs, options)
+    let pre_outputs = std.mem.take(mut c.file_outputs)
+    check_import_helpers(program, c.prog.files.view_of(), mut pre_outputs, options)
+    c.file_outputs = move pre_outputs
+    let results: Vec<Checked> = Vec.with_capacity(program.files.len())
+    for _ in 0..program.files.len() {
+        results.push(Checked { diagnostics: [], trace: "", unsupported: .None })
+    }
+    (move prepared_files, move results)
+}
+
+priv fn finish_body_check_pass(
+    mut c: Checker,
+    mut program: Program,
+    order: [u64],
+    pending_tasks: [u64],
+    move results: Vec<Checked>,
+    options: CheckOptions,
+    trace_types: bool,
+    collect_facts: bool,
+    lazy: bool,
+) -> Vec<Checked> {
+    if !pending_tasks.is_empty() {
+        finish_pending_unfrozen(mut c, program, order, pending_tasks, mut results, options, trace_types, collect_facts)
+    }
+    finalize_library_files(mut c, mut program, mut results, options, trace_types, collect_facts, lazy)
+    detach_program_texts(mut c.prog, mut program)
+    move results
+}
+
+priv fn run_sequential_body_round(
+    mut c: Checker,
+    program: Program,
+    pending_tasks: [u64],
+    options: CheckOptions,
+    trace_types: bool,
+    collect_facts: bool,
+) -> Vec<Vec<BodyCheckResult>> {
+    let round_outputs = std.mem.take(mut c.file_outputs)
+    let files_view = program.files.view_of()
+    let outputs_view = round_outputs.view_of()
+    let shared = freeze_shared_arena(mut c)
+    let worker_outs: Vec<Vec<BodyCheckResult>> = [
+        run_body_sequential(shared, files_view, pending_tasks, outputs_view, options, trace_types, collect_facts),
+    ]
+    unfreeze_shared_arena(mut c, move shared)
+    c.file_outputs = move round_outputs
+    move worker_outs
+}
+
+priv fn advance_body_round(
+    mut c: Checker,
+    mut worker_outs: Vec<Vec<BodyCheckResult>>,
+    mut results: Vec<Checked>,
+    mut prepared_files: Set<u64>,
+    options: CheckOptions,
+) -> (Vec<u64>, bool) {
+    let (retry_tasks, missed_targets) = partition_body_results(mut worker_outs, mut results)
+    if retry_tasks.is_empty() { return ([], false) }
+    let progressed = settle_demand_miss_targets(mut c, mut missed_targets, mut prepared_files, options)
+    (move retry_tasks, progressed)
+}
+
+priv fn check_pass_sequential(
+    mut program: Program,
+    options: CheckOptions,
+    trace_types: bool,
+    lazy: bool,
+    collect_facts: bool = true,
+) -> Vec<Checked> {
+    let (c, order) = prepare_sequential_tier1(mut program, options, trace_types, false, lazy)
+    let (task_indices, _) = build_lpt_tasks(c, program, order.view_of())
+    let (prepared_files, results) = setup_body_check_pass(mut c, program, order.view_of(), options)
+    let pending_tasks = move task_indices
+
+    // Tier 2: Disposable per-file BodyArena checking with targeted demand_miss convergence.
+    for _ in 0..4 {
+        if pending_tasks.is_empty() { break }
+        let worker_outs = run_sequential_body_round(mut c, program, pending_tasks.view_of(), options, trace_types, collect_facts)
+        let (next_tasks, progressed) = advance_body_round(mut c, mut worker_outs, mut results, mut prepared_files, options)
+        pending_tasks = move next_tasks
+        if pending_tasks.is_empty() || !progressed { break }
+    }
+
+    finish_body_check_pass(mut c, mut program, order.view_of(), pending_tasks.view_of(), move results, options, trace_types, collect_facts, lazy)
 }
 
 priv fn check_program_parallel(
@@ -350,7 +996,7 @@ priv fn check_program_parallel(
     trace_types: bool,
     collect_facts: bool,
 ) -> Vec<Checked> needs { std.tasks.Tasks } {
-    if program.files.len() < 8 {
+    if program.files.len() <= 1 {
         return check_program_with_facts(mut program, options, trace_types, collect_facts)
     }
     let lazy = has_prunable_libraries(program, options)
@@ -365,75 +1011,34 @@ priv fn check_pass_parallel(
     lazy: bool,
     collect_facts: bool = true,
 ) -> Vec<Checked> needs { std.tasks.Tasks } {
-    let (results, missed) = check_pass_parallel_attempt(mut program, options, trace_types, lazy, collect_facts)
-    if missed && lazy {
-        let (retry, _) = check_pass_parallel_attempt(mut program, options, trace_types, false, collect_facts)
-        return move retry
-    }
-    move results
-}
+    let (c, order, task_indices, workers) = prepare_parallel_tasks(mut program, options, trace_types, false, lazy)
+    let (prepared_files, results) = setup_body_check_pass(mut c, program, order.view_of(), options)
+    let pending_tasks = move task_indices
 
-priv fn check_pass_parallel_attempt(
-    mut program: Program,
-    options: CheckOptions,
-    trace_types: bool,
-    lazy: bool,
-    collect_facts: bool,
-) -> (Vec<Checked>, bool) needs { std.tasks.Tasks } {
-    let (c, order) = prepare_parallel_tier1(mut program, options, trace_types, false, lazy)
-    let (task_indices, total_bytes) = build_lpt_tasks(c, program, order.view_of())
-    let workers = compute_worker_count(task_indices.len(), total_bytes)
-    if workers <= 1 {
-        for i in order {
-            if program.files[i].library { continue }
-            check_file_single_pass(mut c, program.files[i], i)
+    // Tier 2: Unified 1-worker / N-worker disposable BodyArena checking with targeted demand_miss convergence.
+    for _ in 0..4 {
+        if pending_tasks.is_empty() { break }
+        let worker_outs: Vec<Vec<BodyCheckResult>> = if workers <= 1 || pending_tasks.len() <= 1 {
+            run_sequential_body_round(mut c, program, pending_tasks.view_of(), options, trace_types, collect_facts)
+        } else {
+            let round_outputs = std.mem.take(mut c.file_outputs)
+            let files_view = program.files.view_of()
+            let tasks_view = pending_tasks.view_of()
+            let outputs_view = round_outputs.view_of()
+            let next_idx = std.sync.Atomic.new(0u64)
+            let w = std.num.min(workers, pending_tasks.len())
+            let shared = freeze_shared_arena(mut c)
+            let outs = std.tasks.run_workers(w) { _ =>
+                run_body_worker(shared, files_view, tasks_view, outputs_view, next_idx, options, trace_types, collect_facts)
+            }
+            unfreeze_shared_arena(mut c, move shared)
+            c.file_outputs = move round_outputs
+            move outs
         }
-        let results = finalize_check_results(mut c, mut program, options, trace_types, collect_facts, lazy)
-        detach_program_texts(mut c.prog, mut program)
-        return (move results, false)
+        let (next_tasks, progressed) = advance_body_round(mut c, mut worker_outs, mut results, mut prepared_files, options)
+        pending_tasks = move next_tasks
+        if pending_tasks.is_empty() || !progressed { break }
     }
 
-    // Tier 1: Settle all cross-file-visible exports & globals into the shared arena before freezing.
-    settle_tier1_exports(mut c, program, order.view_of(), options)
-    check_casing_collisions(program, mut c.file_outputs, options)
-    let pre_outputs = std.mem.take(mut c.file_outputs)
-    check_import_helpers(program, c.prog.files.view_of(), mut pre_outputs, options)
-
-    // Tier 2: Lock-free Atomic<u64> LPT work-stealing across ALL non-library source files.
-    let next_idx = std.sync.Atomic.new(0u64)
-    let files_view = program.files.view_of()
-    let tasks_view = task_indices.view_of()
-    let outputs_view = pre_outputs.view_of()
-    let shared = freeze_shared_arena(mut c)
-    let worker_outs = std.tasks.run_workers(workers) { _ =>
-        run_body_worker(shared, files_view, tasks_view, outputs_view, next_idx, options, trace_types, collect_facts, lazy)
-    }
-    unfreeze_shared_arena(mut c, move shared)
-    c.file_outputs = move pre_outputs
-
-    let any_miss = false
-    for w in 0..worker_outs.len() {
-        for r in worker_outs[w] {
-            if r.demand_miss { any_miss = true }
-        }
-    }
-    if any_miss {
-        abort_parallel_miss(mut c, mut program, lazy)
-        return ([], true)
-    }
-
-    let results: Vec<Checked> = Vec.with_capacity(program.files.len())
-    for _ in 0..program.files.len() {
-        results.push(Checked { diagnostics: [], trace: "", unsupported: .None })
-    }
-    for w in 0..worker_outs.len() {
-        for k in 0..worker_outs[w].len() {
-            let idx = worker_outs[w][k].index
-            let placeholder = Checked { diagnostics: [], trace: "", unsupported: .None }
-            results[idx] = std.mem.replace(mut worker_outs[w][k].result, move placeholder)
-        }
-    }
-    finalize_library_files(mut c, mut program, mut results, options, trace_types, collect_facts, lazy)
-    detach_program_texts(mut c.prog, mut program)
-    (move results, false)
+    finish_body_check_pass(mut c, mut program, order.view_of(), pending_tasks.view_of(), move results, options, trace_types, collect_facts, lazy)
 }

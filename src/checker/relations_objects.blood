@@ -89,13 +89,69 @@ priv fn resolve_constraint(c: Checker, id: u32) -> u32 {
     cur
 }
 
+priv fn global_binding_unsettled(c: Checker, sym: u64, flags: u64) -> bool {
+    if linked_prog(c).omitted_values.contains(sym) { return true }
+    let .Some(v) = value_at(c, sym) else { return true }
+    if v == BAD { return true }
+    if (flags & FUNCTION) != 0 && value_type_state_of(c, sym) == RES_UNRESOLVED { return true }
+    if type_at(c, v).form == .Namespace && linked_prog(c).omitted_namespaces.contains(v) { return true }
+    false
+}
+
+priv fn global_binding_has_external_site(c: Checker, sym: u64) -> bool {
+    let prog = linked_prog(c)
+    if prog.omitted_values.contains(sym) { return true }
+    if sym == 0 || sym >= prog.decl_index.heads.len() { return false }
+    let cur_file = current_file_index(c).to_u32()
+    let cur = prog.decl_index.heads[sym]
+    while cur != 0u32 {
+        let site = prog.decl_index.sites[cur.to_u64() - 1]
+        if (site.flags & DS_OMITTED) != 0u8 || site.file != cur_file { return true }
+        cur = site.next
+    }
+    false
+}
+
+priv fn ensure_global_object_member(mut c: Checker, id: u32, key: str) {
+    if id == BAD || id != c.store.known.global_object || key == "globalThis" || key == "undefined" { return }
+    if lookup_global(c, key) is .Some(binding) {
+        let sym = binding.id
+        let flags = decl_flags(c, sym)
+        if (flags & (VAR | FUNCTION | ENUM | MODULE)) != 0 &&
+            !decl_at(c, sym).initializing &&
+            !resolution_active(c, sym, .ValueType) &&
+            !resolution_active(c, sym, .FunctionReturn) &&
+            global_binding_unsettled(c, sym, flags) {
+            if value_at(c, sym) is .Some(v) && type_at(c, v).form == .Namespace && linked_prog(c).omitted_namespaces.contains(v) {
+                let _ = resolve_namespace_by_type(mut c, v)
+            } else {
+                let _ = get_type_of_symbol(mut c, sym)
+            }
+        }
+    }
+}
+
 priv fn global_object_field_meta(c: Checker, id: u32, key: str) -> Option<FieldMeta> {
     if key == "globalThis" { return .Some(FieldMeta { ty: id }) }
     if key == "undefined" { return .Some(FieldMeta { ty: UNDEFINED, readonly: true }) }
     if lookup_global(c, key) is .Some(binding) {
-        let flags = decl_flags(c, binding.id)
+        let sym = binding.id
+        let flags = decl_flags(c, sym)
         if (flags & (VAR | FUNCTION | ENUM | MODULE)) != 0 {
-            return .Some(FieldMeta { ty: value_at(c, binding.id) ?? BAD })
+            let val = value_at(c, sym)
+            if c.shared.is_some() && !decl_at(c, sym).initializing &&
+                !resolution_active(c, sym, .ValueType) && !resolution_active(c, sym, .FunctionReturn) &&
+                global_binding_unsettled(c, sym, flags) {
+                if val is .Some(v) && type_at(c, v).form == .Namespace && linked_prog(c).omitted_namespaces.contains(v) {
+                    set_demand_miss_target(c, DM_NS_TYPE, v.to_u64())
+                    return .Some(FieldMeta { ty: BAD })
+                }
+                if global_binding_has_external_site(c, sym) {
+                    set_demand_miss_target(c, DM_VAL_SYM, sym)
+                    return .Some(FieldMeta { ty: BAD })
+                }
+            }
+            return .Some(FieldMeta { ty: val ?? BAD })
         }
     }
     .None
@@ -238,6 +294,61 @@ priv fn name_hash_bit(s: str) -> u64 {
     let b2 = s.byte(n >> 1).to_u64()
     let h = n ^ (b0 * 31) ^ (b1 * 17) ^ (b2 * 7) ^ (b0 >> 3)
     1u64 << (h & 63)
+}
+
+priv fn record_tree_bloom(c: Checker, id: u32, depth: u64) -> Option<u64> {
+    if depth > 4 || id <= OBJECT || id == c.store.known.global_object { return .None }
+    let t = type_at(c, id)
+    if t.form != .Record || type_flag(t, TF_IS_SHELL | TF_DEFERRED_SHAPE | TF_LAZY_MEMBERS | TF_MAPPED_SHELL) { return .None }
+    let mask = fields_bloom(type_fields(c, id))
+    for base in extra_bases(c, id) {
+        let ub = identity_type(c, base)
+        let .Some(bm) = record_tree_bloom(c, ub, depth + 1) else { return .None }
+        mask = mask | bm
+    }
+    .Some(mask)
+}
+
+priv fn intersection_record_bloom(c: Checker, from: u32) -> Option<u64> {
+    let mask: u64 = 0
+    for part in type_parts(c, from) {
+        if part <= OBJECT || part == c.store.known.global_object { return .None }
+        let pt = type_at(c, part)
+        if pt.form != .Record || type_flag(pt, TF_DEFERRED_SHAPE | TF_LAZY_MEMBERS | TF_IS_SHELL | TF_MAPPED_SHELL) {
+            return .None
+        }
+        let .Some(pm) = record_tree_bloom(c, part, 0) else { return .None }
+        mask = mask | pm
+    }
+    .Some(mask)
+}
+
+priv fn lookup_intersection_record_field(c: Checker, from: u32, key: str, mut hint: u64) -> (bool, Option<FieldMeta>) {
+    let klen = key.len()
+    let used_hint = false
+    for part in type_parts(c, from) {
+        if part <= OBJECT || part == c.store.known.global_object { return (false, .None) }
+        let pt = type_at(c, part)
+        if pt.form != .Record || type_flag(pt, TF_DEFERRED_SHAPE | TF_LAZY_MEMBERS | TF_IS_SHELL | TF_MAPPED_SHELL) {
+            return (false, .None)
+        }
+        let pf = type_fields(c, part)
+        if !used_hint && pf.len() >= 8 {
+            used_hint = true
+            if field_index_near(pf, key, hint) is .Some(idx) {
+                hint = idx + 1
+                return (true, .Some(field_to_meta(pf[idx])))
+            }
+        } else {
+            for f in pf {
+                if f.name.len() == klen && f.name == key { return (true, .Some(field_to_meta(f))) }
+            }
+        }
+        for parent in extra_bases(c, part) {
+            if field_meta_of(c, parent, key, 1) is .Some(m) { return (true, .Some(m)) }
+        }
+    }
+    (true, .None)
 }
 
 priv fn fields_bloom(fields: [Field]) -> u64 {
@@ -469,26 +580,80 @@ priv fn compare_record_index_field(c: Checker, mut rel: RelCtx, f: Field, from: 
     true
 }
 
-priv fn compare_method_field(c: Checker, mut rel: RelCtx, hint: u64, f: Field, from: u32, next_depth: u64) -> Option<bool> {
+priv fn compare_method_field(c: Checker, mut rel: RelCtx, mut hint: u64, f: Field, from: u32, next_depth: u64) -> Option<bool> {
     let b_fields = type_fields(c, from)
     let klen = f.name.len()
-    let checked_fi = hint < b_fields.len() && b_fields[hint].name.len() == klen && b_fields[hint].name == f.name
-    if checked_fi && (!b_fields[hint].optional || f.optional) &&
-        compatible(c, mut rel, f.ty, b_fields[hint].ty, next_depth) {
-        return .Some(true)
+    let f_u = identity_type(c, f.ty)
+    let target_non_generic = type_at(c, f_u).form == .Function && extra_generics(c, f_u).is_empty()
+    let has_binder = !rel.path.is_empty() && has_binder_entry(rel.path)
+    let checked_fi = false
+    if hint < b_fields.len() && b_fields[hint].name.len() == klen && b_fields[hint].name == f.name {
+        let hf = b_fields[hint]
+        if !hf.optional || f.optional {
+            if !has_binder && hf.ty == f.ty {
+                hint += 1
+                return .Some(true)
+            }
+            let hu = identity_type(c, hf.ty)
+            let hint_is_generic = target_non_generic && type_at(c, hu).form == .Function && !extra_generics(c, hu).is_empty()
+            if !hint_is_generic {
+                checked_fi = true
+                if compatible(c, mut rel, f.ty, hf.ty, next_depth) {
+                    hint += 1
+                    return .Some(true)
+                }
+            }
+        }
     }
     let match_count: u64 = if checked_fi { 1 } else { 0 }
-    let found = for ci in 0..b_fields.len() {
+    let has_generic_cand = false
+    for ci in 0..b_fields.len() {
         if checked_fi && ci == hint { continue }
         let candidate = b_fields[ci]
         if candidate.name.len() == klen && f.name == candidate.name {
             match_count += 1
-            if (!candidate.optional || f.optional) &&
-                compatible(c, mut rel, f.ty, candidate.ty, next_depth) { break true }
+            if !has_binder && (!candidate.optional || f.optional) && candidate.ty == f.ty {
+                hint = ci + 1
+                return .Some(true)
+            }
+        }
+    }
+    if match_count == 0 { return .None }
+    let found = for ci in 0..b_fields.len() {
+        if checked_fi && ci == hint { continue }
+        let candidate = b_fields[ci]
+        if candidate.name.len() == klen && f.name == candidate.name {
+            if candidate.optional && !f.optional { continue }
+            if target_non_generic {
+                let cu = identity_type(c, candidate.ty)
+                if type_at(c, cu).form == .Function && !extra_generics(c, cu).is_empty() {
+                    has_generic_cand = true
+                    continue
+                }
+            }
+            if compatible(c, mut rel, f.ty, candidate.ty, next_depth) {
+                hint = ci + 1
+                break true
+            }
         }
     } else { false }
     if found { return .Some(true) }
-    if match_count > 1 && type_at(c, identity_type(c, f.ty)).form == .Function {
+    if has_generic_cand {
+        let gen_found = for ci in 0..b_fields.len() {
+            if checked_fi && ci == hint { continue }
+            let candidate = b_fields[ci]
+            if candidate.name.len() == klen && f.name == candidate.name && (!candidate.optional || f.optional) {
+                let cu = identity_type(c, candidate.ty)
+                if type_at(c, cu).form == .Function && !extra_generics(c, cu).is_empty() &&
+                    compatible(c, mut rel, f.ty, candidate.ty, next_depth) {
+                    hint = ci + 1
+                    break true
+                }
+            }
+        } else { false }
+        if gen_found { return .Some(true) }
+    }
+    if match_count > 1 && type_at(c, f_u).form == .Function {
         let erased_ok = for ci in 0..b_fields.len() {
             let candidate = b_fields[ci]
             if candidate.name.len() == klen && f.name == candidate.name &&
@@ -576,7 +741,7 @@ priv fn compare_record_field(
         }
     }
     if f.method && f.private_owner == 0 {
-        if compare_method_field(c, mut rel, hint, f, from, next_depth) is .Some(result) { return result }
+        if compare_method_field(c, mut rel, mut hint, f, from, next_depth) is .Some(result) { return result }
     }
     if b.form == .Record {
         let b_fields = type_fields(c, from)
@@ -584,6 +749,12 @@ priv fn compare_record_field(
             hint = idx + 1
             let bf = b_fields[idx]
             return compare_found_field(c, mut rel, f, field_to_meta(bf), from, next_depth)
+        }
+    } else if b.form == .Intersection {
+        let (handled, hit) = lookup_intersection_record_field(c, from, f.name, mut hint)
+        if handled {
+            let .Some(other) = hit else { return f.optional }
+            return compare_found_field(c, mut rel, f, other, from, next_depth)
         }
     }
     let field: Option<FieldMeta> = if b_simple { .None } else { field_meta_of(c, from, f.name) }
@@ -768,14 +939,66 @@ priv fn compare_record_target(c: Checker, mut rel: RelCtx, to: u32, from: u32, n
     }
     let (object_id, b_simple, obj_simple) = record_lookup_profile(c, from)
     let b_fields = type_fields(c, from)
-    let can_bloom = b_simple && !type_flag(b, TF_IS_SHELL) &&
-        a_fields.len() >= 16 && b_fields.len() * 2 <= a_fields.len()
     let bloom_ready = false
     let b_bloom: u64 = 0xffffffffffffffff
     let obj_bloom: u64 = 0xffffffffffffffff
+    if a_fields.len() >= 16 && b.form == .Record &&
+        !type_flag(b, TF_IS_SHELL | TF_LAZY_MEMBERS | TF_DEFERRED_SHAPE | TF_MAPPED_SHELL) &&
+        from != c.store.known.global_object && has_all_members(c, from) {
+        let obj_fields = if object_id != BAD && object_id != from { type_fields(c, object_id) } else { [] }
+        let pre_bloom_ok = false
+        if record_tree_bloom(c, from, 0) is .Some(bm) {
+            b_bloom = bm
+            obj_bloom = if obj_simple {
+                fields_bloom(obj_fields)
+            } else if object_id == BAD || object_id == from {
+                0
+            } else {
+                record_tree_bloom(c, object_id, 0) ?? 0xffffffffffffffff
+            }
+            pre_bloom_ok = true
+            if b_simple { bloom_ready = true }
+        }
+        let pre_hint: u64 = 0
+        for fi in 0..a_fields.len() {
+            let f = a_fields[fi]
+            if f.optional || f.name.is_empty() || is_index_name(f.name) { continue }
+            if pre_bloom_ok {
+                let bit = name_hash_bit(f.name)
+                if (b_bloom & bit) == 0 && (f.private_owner != 0 || (obj_bloom & bit) == 0) {
+                    return false
+                }
+            }
+            if field_index_near(b_fields, f.name, pre_hint) is .Some(idx) {
+                pre_hint = idx + 1
+                continue
+            }
+            if !b_simple && field_meta_of(c, from, f.name) is .Some(_) { continue }
+            if f.private_owner == 0 && !obj_fields.is_empty() && field_index_near(obj_fields, f.name, 0) is .Some(_) { continue }
+            if f.private_owner == 0 && object_id != BAD && object_id != from && !obj_simple &&
+                field_meta_of(c, object_id, f.name) is .Some(_) { continue }
+            return false
+        }
+    }
+    let can_bloom = !bloom_ready && b_simple && !type_flag(b, TF_IS_SHELL) &&
+        a_fields.len() >= 16 && b_fields.len() * 2 <= a_fields.len()
+    let inter_bloom_ready = false
+    let inter_bloom: u64 = 0xffffffffffffffff
+    if b.form == .Intersection && a_fields.len() >= 16 {
+        if intersection_record_bloom(c, from) is .Some(im) {
+            inter_bloom_ready = true
+            inter_bloom = im
+        }
+    }
     let hint: u64 = 0
     for fi in 0..a_fields.len() {
         let f = a_fields[fi]
+        if inter_bloom_ready && !f.name.is_empty() && !is_index_name(f.name) {
+            if (inter_bloom & name_hash_bit(f.name)) == 0 {
+                if f.optional { continue }
+                return false
+            }
+        }
         if can_bloom && fi == 2 && !bloom_ready {
             bloom_ready = true
             b_bloom = fields_bloom(b_fields)

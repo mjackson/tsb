@@ -440,7 +440,7 @@ iteration.
   `make verify && make realworld-ci` pass with zero regressions.
 
 ### 1.5.3 Arena reclamation, pool-leak fixes & hot lookup hygiene
-- [ ] **Goal:** Fix permanent `TypeArena` pool leaks and single-threaded memory
+- [x] **Goal:** Fix permanent `TypeArena` pool leaks and single-threaded memory
   retention, eliminate catastrophic `demand_miss` full retries, and remove hot
   string-cloning and `TypeId`-order determinism hazards.
 - **Scope:**
