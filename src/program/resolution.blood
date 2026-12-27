@@ -124,14 +124,92 @@ priv struct ProbeCache {
     anchors: Map<str,str> = Map.new()
     nm_ancestors: Map<str,Vec<str>> = Map.new()
     canon_targets: Map<str,str> = Map.new()
+    canon_pkg_roots: Map<str,str> = Map.new()
+    realpaths: Map<str,str> = Map.new()
+}
+
+priv fn realpath_cached(path: str, mut probes: ProbeCache) -> Option<str> needs { std.sys.Fs } {
+    if path.is_empty() { return .None }
+    if probes.realpaths.lookup(path) is .Some(hit) {
+        return if hit.is_empty() { .None } else { .Some(move hit) }
+    }
+    if (try std.sys.Fs.resolve(path)) is .Ok(canon) && !canon.is_empty() {
+        probes.realpaths.insert(path.clone(), canon.clone())
+        return .Some(move canon)
+    }
+    probes.realpaths.insert(path.clone(), "")
+    .None
+}
+
+priv fn lookup_canon_pkg_root(canon: str, probes: ProbeCache) -> Option<(str, str)> {
+    let anc = parent_dir(canon)
+    while anc is .Some(dir) {
+        if (std.path.file_name(dir) ?? "") == "node_modules" { break }
+        if probes.canon_pkg_roots.lookup(dir) is .Some(mapped_root) {
+            return .Some((move dir, move mapped_root))
+        }
+        anc = parent_dir(dir)
+    }
+    .None
+}
+
+priv fn nm_package_root_and_depth(path: str) -> Option<(str, u64)> {
+    let marker = "/node_modules/"
+    let after: u64 = 0u64
+    let found = false
+    if (try path.rfind(marker)) is .Ok(idx) {
+        after = idx + marker.len()
+        found = true
+    } else if path.starts_with("node_modules/") {
+        after = 13u64
+        found = true
+    }
+    if !found || after >= path.len() { return .None }
+    let rest = path[after..path.len()].clone()
+    let parts = rest.split("/")
+    if parts.len() < 2 || parts[0].is_empty() { return .None }
+    if parts[0].starts_with("@") {
+        if parts.len() < 3 || parts[1].is_empty() { return .None }
+        let root = "${path[0..after]}${parts[0]}/${parts[1]}"
+        return .Some((move root, parts.len() - 2))
+    }
+    let root = "${path[0..after]}${parts[0]}"
+    .Some((move root, parts.len() - 1))
 }
 
 priv fn dedup_symlink_target(move target: str, preserve_symlinks: bool, mut probes: ProbeCache) -> str needs { std.sys.Fs } {
     if preserve_symlinks || target.is_empty() || !in_node_modules_path(target) { return move target }
-    let .Ok(canon) = (try std.sys.Fs.resolve(target)) else { return move target }
+    let .Some(canon) = realpath_cached(target, mut probes) else { return move target }
     if probes.canon_targets.lookup(canon) is .Some(existing) { return move existing }
+    if lookup_canon_pkg_root(canon, probes) is .Some((dir, mapped_root)) {
+        if canon.len() > dir.len() && canon.starts_with(dir) && canon.byte(dir.len()) == '/' {
+            let suffix = canon[dir.len()..canon.len()]
+            let rewritten = "$mapped_root$suffix"
+            probes.realpaths.insert(rewritten.clone(), canon.clone())
+            probes.canon_targets.insert(move canon, rewritten.clone())
+            return move rewritten
+        }
+    }
+    if nm_package_root_and_depth(target) is .Some((target_root, depth)) {
+        let cur = canon.clone()
+        let ok = for _ in 0..depth {
+            if parent_dir(cur) is .Some(p) { cur = move p } else { break false }
+        } else { true }
+        if ok && canon.len() > cur.len() && canon.starts_with(cur) && canon.byte(cur.len()) == '/' {
+            if !probes.canon_pkg_roots.contains(cur) {
+                if realpath_cached(target_root, mut probes) is .Some(resolved_root) && resolved_root == cur {
+                    probes.canon_pkg_roots.insert(move cur, move target_root)
+                }
+            }
+        }
+    }
     probes.canon_targets.insert(move canon, target.clone())
     move target
+}
+
+priv fn resolve_importer_realpath(path: str, preserve_symlinks: bool, mut probes: ProbeCache) -> str needs { std.sys.Fs } {
+    if preserve_symlinks || path.is_empty() || !in_node_modules_path(path) { return path.clone() }
+    realpath_cached(path, mut probes) ?? path.clone()
 }
 
 priv fn parent_dir(cur: str) -> Option<str> {
@@ -436,6 +514,21 @@ priv fn probe_candidates_only(candidates: [str]) -> (str, Vec<str>) needs { std.
     ("", move misses)
 }
 
+priv fn resolve_bare_from(
+    from_path: str, from_anchor: str, spec: str, require_mode: Option<bool>,
+    resolution: ResolutionOptions, track_probes: bool, paths: Map<str,u64>, virtual_files: Set<str>,
+    mut manifests: Map<str,str>, mut searched: Set<str>, mut absent: Set<str>, mut probes: ProbeCache,
+) -> str needs { std.sys.Fs } {
+    let nm_dirs = node_modules_ancestors(from_anchor, mut probes)
+    collect_manifests_at_into(mut manifests, mut searched, from_path, spec, nm_dirs.view_of(), mut probes, resolution)
+    let packages = bare_candidates_known(from_path, spec, require_mode, manifests, resolution, probes.dirs, nm_dirs.view_of(), true)
+    disk_target(paths, packages, track_probes, mut absent, mut probes, virtual_files)
+}
+
+priv fn canon_already_mapped(canon: str, probes: ProbeCache) -> bool {
+    probes.canon_targets.contains(canon) || lookup_canon_pkg_root(canon, probes).is_some()
+}
+
 priv fn resolve_bare_specifier(
     resolution: ResolutionOptions,
     mut manifests: Map<str,str>,
@@ -451,14 +544,30 @@ priv fn resolve_bare_specifier(
     mut cache: Map<str,str>,
     mut probes: ProbeCache,
 ) -> str needs { std.sys.Fs } {
-    let req_mode = resolve_require_mode(path, require_mode, resolution, manifests)
+    let lookup_path = resolve_importer_realpath(path, resolution.preserve_symlinks, mut probes)
+    let lookup_anchor = if lookup_path == path { anchor.clone() } else { resolution_anchor(dir_or_dot(lookup_path), mut probes) }
+    if resolution.mode == "node16" || resolution.mode == "nodenext" {
+        read_nearest_manifest_into(mut manifests, mut searched, lookup_path)
+    }
+    let req_mode = resolve_require_mode(lookup_path, require_mode, resolution, manifests)
     let mode = if req_mode { "require" } else { "import" }
-    let key = "$mode\0$anchor\0$spec"
+    let key = "$mode\0$lookup_anchor\0$spec"
     if cache.lookup(key) is .Some(prior) { return move prior }
-    let nm_dirs = node_modules_ancestors(anchor, mut probes)
-    collect_manifests_at_into(mut manifests, mut searched, path, spec, nm_dirs.view_of(), mut probes, resolution)
-    let packages = bare_candidates_known(path, spec, require_mode, manifests, resolution, probes.dirs, nm_dirs.view_of(), true)
-    let target = disk_target(paths, packages, track_probes, mut absent, mut probes, virtual_files)
+    let target = resolve_bare_from(
+        lookup_path, lookup_anchor, spec, require_mode, resolution, track_probes, paths, virtual_files,
+        mut manifests, mut searched, mut absent, mut probes,
+    )
+    if !target.is_empty() && lookup_path != path && !resolution.preserve_symlinks && in_node_modules_path(target) {
+        if realpath_cached(target, mut probes) is .Some(canon) && !canon_already_mapped(canon, probes) {
+            let sym_target = resolve_bare_from(
+                path, anchor, spec, require_mode, resolution, false, paths, virtual_files,
+                mut manifests, mut searched, mut absent, mut probes,
+            )
+            if !sym_target.is_empty() && sym_target != target && realpath_cached(sym_target, mut probes) is .Some(sym_canon) && sym_canon == canon {
+                target = move sym_target
+            }
+        }
+    }
     target = dedup_symlink_target(move target, resolution.preserve_symlinks, mut probes)
     cache.insert(move key, target.clone())
     move target
