@@ -5,6 +5,10 @@ priv struct TypeofGuard {
     subject: u64
     target: u32
     equal: bool
+    is_alias: bool = false
+    expr: NodeId = NODE_NONE
+    file: u64 = 0
+    depth: u8 = 0
 }
 
 @derive(Copy)
@@ -29,19 +33,103 @@ priv fn parse_typeof_comparison(c: Checker, expr: NodeId) -> Option<TypeofCompar
     .Some(TypeofComparison { reversed, target, equal })
 }
 
-// A const can preserve the result of a typeof test. Retain binder identities
-// only, so an assignment or a shadowing declaration cannot reuse the test.
+priv fn expr_has_mutable_ref_or_mutation(c: Checker, n: NodeId) -> bool {
+    let k = c_kind(c, n)
+    if k is .FunctionDeclaration | .FunctionExpression | .ArrowFunction |
+        .ClassDeclaration | .ClassExpression { return false }
+    if k == .Identifier {
+        let sym = symbol_at(c, n)
+        return sym != 0 && decl_at(c, sym).assigned
+    }
+    if k == .PropertyAccessExpression {
+        return c_has_children(c, n) && expr_has_mutable_ref_or_mutation(c, c_first_child(c, n))
+    }
+    if k == .BinaryExpression && c_child_count(c, n) >= 3 {
+        if is_assignment(c_kind(c, c_child(c, n, 1))) { return true }
+    } else if (k is .PrefixUnaryExpression | .PostfixUnaryExpression) &&
+        (c_op(c, n) is .Increment | .Decrement) {
+        return true
+    }
+    for ci in 0..c_child_count(c, n) {
+        if expr_has_mutable_ref_or_mutation(c, c_child(c, n, ci)) { return true }
+    }
+    false
+}
+
+priv fn aliased_condition_depth(c: Checker, n: NodeId) -> Option<u8> {
+    let cur = n
+    while c_kind(c, cur) is .ParenthesizedExpression | .NonNullExpression && c_has_children(c, cur) {
+        cur = c_first_child(c, cur)
+    }
+    let k = c_kind(c, cur)
+    if k == .PrefixUnaryExpression && c_op(c, cur) == .Not && c_has_children(c, cur) {
+        let d = aliased_condition_depth(c, c_first_child(c, cur)) ?? { return .None }
+        return if d < 5 { .Some(d) } else { .None }
+    }
+    if k == .Identifier {
+        let sym = symbol_at(c, cur)
+        if sym == 0 || decl_at(c, sym).assigned { return .None }
+        if lookup_guard(c, sym) is .Some(g) {
+            return if g.depth < 5 { .Some(g.depth + 1u8) } else { .None }
+        }
+        return .Some(1u8)
+    }
+    if k is .PropertyAccessExpression | .ElementAccessExpression {
+        return if !expr_has_mutable_ref_or_mutation(c, cur) { .Some(1u8) } else { .None }
+    }
+    if k == .CallExpression {
+        if c.body.out.predicates.lookup(c_start(c, cur)).is_some() && !expr_has_mutable_ref_or_mutation(c, cur) {
+            return .Some(1u8)
+        }
+        return .None
+    }
+    if k == .BinaryExpression && c_child_count(c, cur) >= 3 {
+        let op = c_kind(c, c_child(c, cur, 1))
+        let left = c_first_child(c, cur)
+        let right = c_child(c, cur, 2)
+        if op is .AmpersandAmpersandToken | .BarBarToken {
+            if expr_has_mutable_ref_or_mutation(c, cur) { return .None }
+            let ld = aliased_condition_depth(c, left)
+            let rd = aliased_condition_depth(c, right)
+            if ld.is_none() && rd.is_none() { return .None }
+            let d = std.num.max(ld ?? 0u8, rd ?? 0u8)
+            return if d <= 5 { .Some(d) } else { .None }
+        }
+        if op is .InKeyword | .InstanceOfKeyword | .EqualsEqualsToken | .EqualsEqualsEqualsToken |
+            .ExclamationEqualsToken | .ExclamationEqualsEqualsToken {
+            if !expr_has_mutable_ref_or_mutation(c, cur) { return .Some(1u8) }
+        }
+    }
+    .None
+}
+
+// Match a direct `typeof x === "..."` guard or a previously recorded guard on an identifier.
 priv fn typeof_guard(c: Checker, expr: NodeId) -> Option<TypeofGuard> {
     let k = c_kind(c, expr)
     if k == .ParenthesizedExpression { return typeof_guard(c, c_first_child(c, expr)) }
     if k == .Identifier { return lookup_guard(c, symbol_at(c, expr)) }
-    let .Some(cmp) = parse_typeof_comparison(c, expr) else { return .None }
-    let test_node = if cmp.reversed { c_child(c, expr, 2) } else { c_first_child(c, expr) }
-    let subject_node = unwrap_target(checker_tree(c), c_first_child(c, test_node))
-    if c_kind(c, subject_node) != .Identifier { return .None }
-    let subject = symbol_at(c, subject_node)
-    if subject == 0 { return .None }
-    .Some(TypeofGuard { subject, target: cmp.target, equal: cmp.equal })
+    if parse_typeof_comparison(c, expr) is .Some(cmp) {
+        let test_node = if cmp.reversed { c_child(c, expr, 2) } else { c_first_child(c, expr) }
+        let subject_node = unwrap_target(checker_tree(c), c_first_child(c, test_node))
+        if c_kind(c, subject_node) == .Identifier {
+            let subject = symbol_at(c, subject_node)
+            if subject != 0 {
+                return .Some(TypeofGuard { subject, target: cmp.target, equal: cmp.equal })
+            }
+        }
+    }
+    .None
+}
+
+// A const can preserve the result of a typeof test or an aliased condition.
+// Retain binder identities only, so an assignment or a shadowing declaration
+// cannot reuse the test.
+priv fn variable_guard(c: Checker, expr: NodeId) -> Option<TypeofGuard> {
+    if typeof_guard(c, expr) is .Some(guard) { return .Some(guard) }
+    if aliased_condition_depth(c, expr) is .Some(depth) {
+        return .Some(TypeofGuard { subject: 0, target: BAD, equal: true, is_alias: true, expr, file: current_file_index(c), depth })
+    }
+    .None
 }
 
 priv fn typeof_tag_type(c: Checker, label: str) -> u32 {
@@ -58,15 +146,93 @@ priv fn typeof_tag_type(c: Checker, label: str) -> u32 {
     }
 }
 
-priv fn apply_access_typeof(mut c: Checker, expr: NodeId, truth: bool) -> bool {
-    let .Some(cmp) = parse_typeof_comparison(c, expr) else { return false }
+priv fn narrow_union_by_property_typeof(mut c: Checker, ty: u32, name: str, target: u32, assume_true: bool, declared: u32 = BAD) -> Option<u32> {
+    narrow_union_by_discriminant_property(mut c, ty, name, target, assume_true, declared, 0)
+}
+
+priv fn apply_boolean_comparison(mut c: Checker, expr: NodeId, truth: bool, aliased: bool = false, depth: u8 = 0) -> bool {
+    if c_kind(c, expr) != .BinaryExpression || c_child_count(c, expr) < 3 { return false }
+    let op = c_kind(c, c_child(c, expr, 1))
+    let eq = op is .EqualsEqualsToken | .EqualsEqualsEqualsToken
+    if !eq && !(op is .ExclamationEqualsToken | .ExclamationEqualsEqualsToken) { return false }
+    let lu = c_first_child(c, expr)
+    while c_kind(c, lu) == .ParenthesizedExpression && c_has_children(c, lu) { lu = c_first_child(c, lu) }
+    let ru = c_child(c, expr, 2)
+    while c_kind(c, ru) == .ParenthesizedExpression && c_has_children(c, ru) { ru = c_first_child(c, ru) }
+    let lk = c_kind(c, lu)
+    let rk = c_kind(c, ru)
+    let other = NODE_NONE
+    let is_true = false
+    if rk is .TrueKeyword | .FalseKeyword && !(lk is .PropertyAccessExpression | .ElementAccessExpression) {
+        other = lu
+        is_true = rk == .TrueKeyword
+    } else if lk is .TrueKeyword | .FalseKeyword && !(rk is .PropertyAccessExpression | .ElementAccessExpression) {
+        other = ru
+        is_true = lk == .TrueKeyword
+    } else {
+        return false
+    }
+    let next_truth = if eq == is_true { truth } else { !truth }
+    if c_kind(c, other) == .Identifier {
+        let sym = symbol_at(c, other)
+        if lookup_guard(c, sym) is .Some(guard) && !decl_at(c, guard.subject).assigned {
+            if aliased && guard.is_alias {
+                if guard.expr != NODE_NONE && guard.file == current_file_index(c) {
+                    apply_aliased_condition(mut c, guard.expr, next_truth, depth + 1u8)
+                }
+            } else {
+                apply_guard(mut c, guard, next_truth)
+            }
+            return true
+        }
+        return false
+    }
+    if aliased { apply_aliased_condition(mut c, other, next_truth, depth) }
+    else { narrow(mut c, other, next_truth) }
+    true
+}
+
+priv fn apply_access_typeof(mut c: Checker, expr: NodeId, truth: bool, aliased: bool = false, depth: u8 = 0) -> bool {
+    let .Some(cmp) = parse_typeof_comparison(c, expr) else { return apply_boolean_comparison(mut c, expr, truth, aliased, depth) }
     let test_node = if cmp.reversed { c_child(c, expr, 2) } else { c_first_child(c, expr) }
     let subject = unwrap_target(checker_tree(c), c_first_child(c, test_node))
     let assume_true = cmp.equal == truth
     if c.prog.options.strict_nulls && optional_chain(checker_tree(c), subject) && assume_true == (cmp.target != UNDEFINED) {
-        narrow_optional_chain(mut c, subject)
+        if aliased { narrow_const_optional_chain(mut c, subject) }
+        else { narrow_optional_chain(mut c, subject) }
     }
-    if !(c_kind(c, subject) is .PropertyAccessExpression | .ElementAccessExpression) { return false }
+    let sk = c_kind(c, subject)
+    if !(sk is .PropertyAccessExpression | .ElementAccessExpression) { return false }
+    let obj = unwrap_target(checker_tree(c), c_first_child(c, subject))
+    let prop_name: Option<str> = if sk == .PropertyAccessExpression {
+        .Some(c_spelling(c, c_last_child(c, subject)))
+    } else {
+        let kn = c_last_child(c, subject)
+        let kk = c_kind(c, kn)
+        if kk is .StringLiteral | .NoSubstitutionTemplateLiteral | .NumericLiteral { .Some(c_spelling(c, kn)) }
+        else { constant_key_name(c, kn) }
+    }
+    if prop_name is .Some(pname) && (!aliased || is_const_access_chain(mut c, obj)) {
+        if property_receiver(c, obj) is .Some(sym) && sym != 0 && sym != THIS_RECEIVER {
+            let old_recv = receiver_type(c, sym)
+            if type_at(c, old_recv).form is .Union | .Intersection {
+                if narrow_union_by_property_typeof(mut c, old_recv, pname, cmp.target, assume_true, declared_type_of(c, sym)) is .Some(narrowed) {
+                    set_value(mut c, sym, narrowed)
+                    if narrowed != old_recv { propagate_dependent_narrowing(mut c, sym, narrowed) }
+                    return true
+                }
+            }
+        } else if c_kind(c, obj) is .PropertyAccessExpression | .ElementAccessExpression {
+            if current_access_type(mut c, obj) is .Some((obj_slot, obj_ty)) &&
+                type_at(c, identity_type(c, obj_ty)).form is .Union | .Intersection {
+                if narrow_union_by_property_typeof(mut c, obj_ty, pname, cmp.target, assume_true) is .Some(narrowed) {
+                    set_value(mut c, obj_slot, narrowed)
+                    return true
+                }
+            }
+        }
+    }
+    if aliased && !is_const_access_chain(mut c, subject) { return false }
     let .Some((slot, ty)) = current_access_type(mut c, subject) else { return false }
     let memo: Map<u32,u32> = Map.new()
     let result = typeof_branch(mut c, ty, cmp.target, assume_true, mut memo)
@@ -74,7 +240,298 @@ priv fn apply_access_typeof(mut c: Checker, expr: NodeId, truth: bool) -> bool {
     true
 }
 
+priv fn is_const_access_chain(mut c: Checker, n: NodeId) -> bool {
+    let cur = unwrap_target(checker_tree(c), n)
+    let ck = c_kind(c, cur)
+    if ck == .ThisKeyword { return true }
+    if ck == .Identifier {
+        let sym = symbol_at(c, cur)
+        return sym != 0 && !decl_at(c, sym).assigned
+    }
+    if !(ck is .PropertyAccessExpression | .ElementAccessExpression) || !c_has_children(c, cur) { return false }
+    let obj = c_first_child(c, cur)
+    if !is_const_access_chain(mut c, obj) { return false }
+    let owner = if property_receiver(c, unwrap_target(checker_tree(c), obj)) is .Some(sym) {
+        receiver_type(c, sym)
+    } else if current_access_type(mut c, obj) is .Some((_, pty)) {
+        identity_type(c, pty)
+    } else { BAD }
+    if owner == BAD { return false }
+    let key = c_last_child(c, cur)
+    let name: Option<str> = if ck == .PropertyAccessExpression {
+        .Some(c_spelling(c, key))
+    } else {
+        let kk = c_kind(c, key)
+        if kk is .StringLiteral | .NoSubstitutionTemplateLiteral | .NumericLiteral { .Some(c_spelling(c, key)) }
+        else { constant_key_name(c, key) }
+    }
+    let .Some(pname) = name else { return false }
+    if member_type(mut c, owner, pname) is .Some(f) { f.readonly } else { false }
+}
+
+priv fn narrow_const_optional_chain(mut c: Checker, expr: NodeId) {
+    let cur = unwrap_target(checker_tree(c), expr)
+    if !optional_chain(checker_tree(c), cur) { return }
+    let first = c_first_child(c, cur)
+    narrow_const_optional_chain(mut c, first)
+    if is_const_access_chain(mut c, first) { narrow_non_nullish(mut c, first) }
+}
+
+priv fn apply_aliased_discriminant(mut c: Checker, access: NodeId, other_const: u32, other_ty: u32, equal: bool, loose: bool) {
+    let .Some(key) = access_discriminant_key(c, access) else { return }
+    let tag = if other_const != BAD { other_const } else { other_ty }
+    if tag == BAD { return }
+    let is_const_tag = other_const != BAD
+    if is_const_access_chain(mut c, access) {
+        narrow_tag(mut c, access, tag, equal, loose, is_const_tag)
+        return
+    }
+    let recv = unwrap_target(checker_tree(c), c_first_child(c, access))
+    if !is_const_access_chain(mut c, recv) { return }
+    let optional = optional_chain(checker_tree(c), access)
+    if c.prog.options.strict_nulls && optional {
+        let remove_null = (!equal && every_type_nullable(c, tag, loose)) ||
+            (equal && excludes_nullable_domain(c, tag, loose))
+        if remove_null { narrow_const_optional_chain(mut c, access) }
+    }
+    if c_kind(c, recv) is .PropertyAccessExpression | .ElementAccessExpression {
+        if current_access_type(mut c, recv) is .Some((slot, recv_ty)) {
+            let ty = identity_type(c, recv_ty)
+            if ty != BAD && (type_at(c, ty).form is .Union | .Intersection) {
+                if narrow_discriminant_type(mut c, ty, key, tag, equal, loose, optional, is_const_tag) is .Some(narrowed) {
+                    set_value(mut c, slot, narrowed)
+                }
+            }
+        }
+        return
+    }
+    if c_kind(c, recv) != .Identifier { return }
+    let symbol = symbol_at(c, recv)
+    let ty = identity_type(c, value_at(c, symbol) ?? BAD)
+    if ty == BAD || !(type_at(c, ty).form is .Union | .Intersection) { return }
+    let declared = declared_type_of(c, symbol)
+    let dec_u = if declared != BAD { identity_type(c, declared) } else { BAD }
+    let declared_disc = dec_u != BAD && dec_u != ty && has_declared_discriminant(mut c, declared, key)
+    if narrow_discriminant_type(mut c, ty, key, tag, equal, loose, optional, is_const_tag, declared_disc) is .Some(narrowed) {
+        set_value(mut c, symbol, narrowed)
+        if narrowed != ty { propagate_dependent_narrowing(mut c, symbol, narrowed) }
+    }
+}
+
+priv fn apply_aliased_equality(mut c: Checker, expr: NodeId, truth: bool, depth: u8) {
+    let op_node = c_child(c, expr, 1)
+    let op = c_kind(c, op_node)
+    let is_eq = op is .EqualsEqualsToken | .EqualsEqualsEqualsToken
+    let is_neq = op is .ExclamationEqualsToken | .ExclamationEqualsEqualsToken
+    if !is_eq && !is_neq { return }
+    let lhs = c_first_child(c, expr)
+    let rhs = c_child(c, expr, 2)
+    let is_strict = op is .EqualsEqualsEqualsToken | .ExclamationEqualsEqualsToken
+    let is_loose = !is_strict
+    let op_pos = c_start(c, if c_child_count(c, expr) == 4 { c_child(c, expr, 2) } else { op_node })
+    let packed = c.body.out.equality_types.lookup(op_pos) ?? pack_u32_pair(BAD, BAD)
+    let lt = unpack_u32_hi(packed)
+    let rt = unpack_u32_lo(packed)
+    let lnode = unwrap_target(checker_tree(c), lhs)
+    let rnode = unwrap_target(checker_tree(c), rhs)
+    if c.prog.options.strict_nulls {
+        if optional_chain(checker_tree(c), lnode) && rt != BAD {
+            let remove_null = (is_eq != truth && every_type_nullable(c, rt, is_loose)) ||
+                (is_eq == truth && excludes_nullable_domain(c, rt, is_loose))
+            if remove_null { narrow_const_optional_chain(mut c, lnode) }
+        }
+        if optional_chain(checker_tree(c), rnode) && lt != BAD {
+            let remove_null = (is_eq != truth && every_type_nullable(c, lt, is_loose)) ||
+                (is_eq == truth && excludes_nullable_domain(c, lt, is_loose))
+            if remove_null { narrow_const_optional_chain(mut c, rnode) }
+        }
+        let r_null = nullish_operand(c, rhs)
+        let null_tag = if r_null != BAD { r_null } else { nullish_operand(c, lhs) }
+        if null_tag != BAD {
+            let tested = if r_null != BAD { lnode } else { rnode }
+            if is_const_access_chain(mut c, tested) && narrow_nullish_equality(mut c, lhs, rhs, op, is_eq, truth) { return }
+        }
+    } else if is_eq != truth && c_kind(c, lhs) == .Identifier && c_kind(c, rhs) == .NullKeyword {
+        let sym = symbol_at(c, lhs)
+        if sym != 0 && !decl_at(c, sym).assigned {
+            set_value(mut c, sym, without_null(mut c, value_at(c, sym) ?? BAD))
+        }
+    }
+    if (c_kind(c, lhs) == .Identifier && is_const_access_chain(mut c, lhs)) ||
+        (c_kind(c, rhs) == .Identifier && is_const_access_chain(mut c, rhs)) {
+        let ok_l = c_kind(c, lhs) != .Identifier || is_const_access_chain(mut c, lhs)
+        let ok_r = c_kind(c, rhs) != .Identifier || is_const_access_chain(mut c, rhs)
+        if ok_l && ok_r { narrow_identifier_equality(mut c, lhs, rhs, is_strict, is_eq, truth) }
+    }
+    let lconst = constant_tag(mut c, lnode)
+    let rconst = constant_tag(mut c, rnode)
+    if lconst == BAD { apply_aliased_discriminant(mut c, lnode, rconst, rt, truth == is_eq, is_loose) }
+    if rconst == BAD { apply_aliased_discriminant(mut c, rnode, lconst, lt, truth == is_eq, is_loose) }
+    let _ = apply_access_typeof(mut c, expr, truth, true, depth)
+}
+
+priv fn snapshot_branch_values(c: Checker, mark: u64) -> Vec<(u64,u32)> {
+    let entries: Vec<(u64,u32)> = []
+    for i in mark..c.body.flow.changes.len() {
+        entries.push((c.body.flow.changes[i].symbol.to_u64(), c.body.flow.changes[i].after))
+    }
+    entries
+}
+
+priv fn apply_aliased_disjunction(mut c: Checker, left: NodeId, right: NodeId, truth: bool, depth: u8) {
+    let old_this = c.body.eval.this_type
+    let m1 = mark_values(mut c)
+    apply_aliased_condition(mut c, left, truth, depth)
+    let left_this = c.body.eval.this_type
+    let left_map: Map<u64,u32> = Map.new()
+    for (sym, val) in snapshot_branch_values(c, m1) { left_map.insert(sym, val) }
+    restore_values(mut c, m1)
+    c.body.eval.this_type = old_this
+    let m2 = mark_values(mut c)
+    apply_aliased_condition(mut c, left, !truth, depth)
+    apply_aliased_condition(mut c, right, truth, depth)
+    let right_this = c.body.eval.this_type
+    let right_map: Map<u64,u32> = Map.new()
+    for (sym, val) in snapshot_branch_values(c, m2) { right_map.insert(sym, val) }
+    restore_values(mut c, m2)
+    c.body.eval.this_type = if left_this != old_this && right_this != old_this {
+        union_of(mut c, [left_this, right_this])
+    } else { old_this }
+    for sym in left_map.keys_view() {
+        let .Some(lv) = left_map.lookup(sym) else { continue }
+        let .Some(rv) = right_map.lookup(sym) else { continue }
+        set_value(mut c, sym, if lv == rv { lv } else { union_of(mut c, [lv, rv]) })
+    }
+}
+
+priv fn apply_aliased_condition(mut c: Checker, expr: NodeId, truth: bool, depth: u8) {
+    if depth > 5 { return }
+    let cur = expr
+    while c_kind(c, cur) is .ParenthesizedExpression | .NonNullExpression && c_has_children(c, cur) {
+        cur = c_first_child(c, cur)
+    }
+    let k = c_kind(c, cur)
+    if k == .PrefixUnaryExpression && c_op(c, cur) == .Not && c_has_children(c, cur) {
+        apply_aliased_condition(mut c, c_first_child(c, cur), !truth, depth)
+        return
+    }
+    if k == .Identifier {
+        let sym = symbol_at(c, cur)
+        if sym == 0 || decl_at(c, sym).assigned { return }
+        if lookup_guard(c, sym) is .Some(g) && !decl_at(c, g.subject).assigned {
+            if g.is_alias {
+                if g.expr != NODE_NONE && g.file == current_file_index(c) {
+                    apply_aliased_condition(mut c, g.expr, truth, depth + 1u8)
+                }
+            } else {
+                apply_guard(mut c, g, truth)
+            }
+        }
+        if truth || c.prog.options.strict_nulls {
+            let ty = value_at(c, sym) ?? BAD
+            let filtered = truth_filter(mut c, ty, truth)
+            set_value(mut c, sym, filtered)
+            if truth { c.body.flow.unassigned.remove(sym) }
+            if filtered != ty { propagate_dependent_narrowing(mut c, sym, filtered) }
+        }
+        return
+    }
+    if k is .PropertyAccessExpression | .ElementAccessExpression {
+        if truth && c.prog.options.strict_nulls && optional_chain(checker_tree(c), cur) {
+            narrow_const_optional_chain(mut c, cur)
+        }
+        let narrowed_parent = false
+        if k == .PropertyAccessExpression {
+            let obj = unwrap_target(checker_tree(c), c_first_child(c, cur))
+            let name = c_spelling(c, c_last_child(c, cur))
+            if is_const_access_chain(mut c, obj) {
+                if property_receiver(c, obj) is .Some(sym) && sym != 0 && sym != THIS_RECEIVER {
+                    let old_recv = receiver_type(c, sym)
+                    if type_at(c, old_recv).form is .Union | .Intersection {
+                        if narrow_union_by_property_truth(mut c, old_recv, name, truth, declared_type_of(c, sym)) is .Some(narrowed) {
+                            set_value(mut c, sym, narrowed)
+                            if narrowed != old_recv { propagate_dependent_narrowing(mut c, sym, narrowed) }
+                            narrowed_parent = true
+                        }
+                    }
+                } else if c_kind(c, obj) is .PropertyAccessExpression | .ElementAccessExpression {
+                    if current_access_type(mut c, obj) is .Some((obj_slot, obj_ty)) &&
+                        type_at(c, identity_type(c, obj_ty)).form is .Union | .Intersection {
+                        if narrow_union_by_property_truth(mut c, obj_ty, name, truth) is .Some(narrowed) {
+                            set_value(mut c, obj_slot, narrowed)
+                            narrowed_parent = true
+                        }
+                    }
+                }
+            }
+        }
+        if !narrowed_parent && is_const_access_chain(mut c, cur) {
+            if current_access_type(mut c, cur) is .Some((slot, ty)) {
+                let filtered = truth_filter(mut c, ty, truth)
+                if filtered != ty { set_value(mut c, slot, filtered) }
+            }
+        }
+        return
+    }
+    if k == .CallExpression {
+        if truth && c.prog.options.strict_nulls && optional_chain(checker_tree(c), cur) {
+            narrow_const_optional_chain(mut c, cur)
+        }
+        if c.body.out.predicates.lookup(c_start(c, cur)) is .Some(guard_info) {
+            if predicate_subject(checker_tree(c), cur, guard_info.argument) is .Some(key) {
+                let ukey = unwrap_target(checker_tree(c), key)
+                if c.prog.options.strict_nulls && optional_chain(checker_tree(c), ukey) &&
+                    ((truth && !accepts(c, guard_info.ty, UNDEFINED)) ||
+                     (!truth && guard_info.ty != BAD && guard_info.ty != ANY && guard_info.ty != UNKNOWN &&
+                      every_type_nullable(c, guard_info.ty, true) && accepts(c, guard_info.ty, UNDEFINED))) {
+                    narrow_const_optional_chain(mut c, ukey)
+                }
+                if is_const_access_chain(mut c, ukey) {
+                    if c_kind(c, ukey) == .ThisKeyword && truth { refine(mut c, ukey, guard_info.ty) }
+                    else { filter_value(mut c, ukey, guard_info.ty, truth) }
+                }
+            }
+        }
+        return
+    }
+    if k != .BinaryExpression || c_child_count(c, cur) < 3 { return }
+    let op = c_kind(c, c_child(c, cur, 1))
+    let left = c_first_child(c, cur)
+    let right = c_child(c, cur, 2)
+    if op == .CommaToken { apply_aliased_condition(mut c, right, truth, depth); return }
+    if (truth && op == .AmpersandAmpersandToken) || (!truth && op == .BarBarToken) {
+        apply_aliased_condition(mut c, left, truth, depth)
+        apply_aliased_condition(mut c, right, truth, depth)
+        return
+    }
+    if (truth && op == .BarBarToken) || (!truth && op == .AmpersandAmpersandToken) {
+        apply_aliased_disjunction(mut c, left, right, truth, depth)
+        return
+    }
+    if op == .InstanceOfKeyword {
+        let lhs = unwrap_target(checker_tree(c), left)
+        if truth && c.prog.options.strict_nulls && optional_chain(checker_tree(c), lhs) {
+            narrow_const_optional_chain(mut c, lhs)
+        }
+        if is_const_access_chain(mut c, lhs) { narrow(mut c, cur, truth) }
+        return
+    }
+    if op == .InKeyword {
+        let rhs = unwrap_target(checker_tree(c), right)
+        if is_const_access_chain(mut c, rhs) { narrow(mut c, cur, truth) }
+        return
+    }
+    if op is .EqualsEqualsToken | .EqualsEqualsEqualsToken | .ExclamationEqualsToken | .ExclamationEqualsEqualsToken {
+        apply_aliased_equality(mut c, cur, truth, depth)
+    }
+}
+
 priv fn apply_guard(mut c: Checker, guard: TypeofGuard, truth: bool) {
+    if guard.is_alias {
+        if guard.expr == NODE_NONE || guard.file != current_file_index(c) { return }
+        apply_aliased_condition(mut c, guard.expr, truth, 0u8)
+        return
+    }
     let ty = value_at(c, guard.subject) ?? BAD
     let umemo: Map<u32,u32> = Map.new()
     let excludes_undef = typeof_branch(mut c, UNDEFINED, guard.target, guard.equal == truth, mut umemo) == NEVER
@@ -98,19 +555,57 @@ priv fn narrow_by_assignment(mut c: Checker, declared: u32, assigned: u32) -> u3
     if declared == BAD || declared == ANY || assigned == BAD || assigned == ANY { return declared }
     if !c.prog.options.strict_nulls && nullable(assigned) { return declared }
     let dec = underlying(c, declared)
+    let rhs_id = underlying(c, assigned)
+    if dec == BOOLEAN {
+        if type_at(c, rhs_id).form == .Literal && type_at(c, rhs_id).base == BOOLEAN {
+            return assigned
+        }
+        return declared
+    }
     if type_at(c, dec).form != .Union { return declared }
     let dec_parts = type_parts_owned(c, dec)
-    let rhs_id = underlying(c, assigned)
     let rhs_parts: Vec<u32> = if type_at(c, rhs_id).form == .Union { type_parts_owned(c, rhs_id) } else { [assigned] }
     let kept: Vec<u32> = []
+    let changed = false
     for part in dec_parts {
+        if identity_type(c, part) == BOOLEAN {
+            let has_true = false
+            let has_false = false
+            let has_bool = false
+            let true_non_fresh = false
+            let false_non_fresh = false
+            for r in rhs_parts {
+                let ru = identity_type(c, r)
+                if ru == BOOLEAN { has_bool = true }
+                else if type_at(c, ru).form == .Literal && type_at(c, ru).base == BOOLEAN {
+                    if type_at(c, ru).name == "true" {
+                        has_true = true
+                        if !type_flag(type_at(c, r), TF_FRESH) { true_non_fresh = true }
+                    } else {
+                        has_false = true
+                        if !type_flag(type_at(c, r), TF_FRESH) { false_non_fresh = true }
+                    }
+                }
+            }
+            if has_bool || (has_true && has_false) { kept.push(part) }
+            else if has_true {
+                let lit = literal_type(mut c, BOOLEAN, "true")
+                kept.push(if true_non_fresh { regular_literal(mut c, lit) } else { lit })
+                changed = true
+            } else if has_false {
+                let lit = literal_type(mut c, BOOLEAN, "false")
+                kept.push(if false_non_fresh { regular_literal(mut c, lit) } else { lit })
+                changed = true
+            } else { changed = true }
+            continue
+        }
         let matched = for r in rhs_parts {
             if !c.prog.options.strict_nulls && (part == NULL || part == UNDEFINED) && r != part { continue }
             if same_type(c, part, r) || accepts(c, part, r) { break true }
         } else { false }
-        if matched { kept.push(part) }
+        if matched { kept.push(part) } else { changed = true }
     }
-    if kept.is_empty() || kept.len() == dec_parts.len() { return declared }
+    if kept.is_empty() || !changed { return declared }
     union_of(mut c, kept)
 }
 
@@ -243,13 +738,16 @@ priv fn current_access_type(mut c: Checker, expr: NodeId) -> Option<(u64, u32)> 
     let cur = expr
     while c_kind(c, cur) is .NonNullExpression | .ParenthesizedExpression { cur = c_first_child(c, cur) }
     let ck = c_kind(c, cur)
-    let obj = unwrap_target(checker_tree(c), c_first_child(c, cur))
+    let raw_obj = c_first_child(c, cur)
+    let strip_obj_null = c_kind(c, raw_obj) == .NonNullExpression || c_has_child(c, cur, .QuestionDotToken)
+    let obj = unwrap_target(checker_tree(c), raw_obj)
     let owner = if property_receiver(c, obj) is .Some(sym) {
         receiver_type(c, sym)
     } else if c_kind(c, obj) is .PropertyAccessExpression | .ElementAccessExpression {
         let .Some((_, parent_ty)) = current_access_type(mut c, obj) else { return .None }
         identity_type(c, parent_ty)
     } else { return .None }
+    if strip_obj_null { owner = without_null(mut c, owner) }
     if owner == BAD || owner == ANY || owner == UNKNOWN { return .None }
     let key = c_last_child(c, cur)
     let kk = c_kind(c, key)
@@ -879,9 +1377,8 @@ priv fn check_for(mut c: Checker, n: NodeId) {
         c.body.eval.super_context.before_call = fp.before
         let next_header = if pass < 3 { merge_tracked_maps(mut c, fp.entry_vals, back_edge, tracked) } else { Map.new() }
         if pass == 3 || !tracked_values_changed(c, tracked, fp.header_vals, next_header) {
-            if has_cond {
-                finalize_loop_unassigned(mut c, c_kind(c, c_child(c, n, cond_idx.to_u64())) == .TrueKeyword, move cond_false_u, loop_state.has_break_unassigned, move loop_state.break_unassigned)
-            }
+            let cond_is_true = !has_cond || c_kind(c, c_child(c, n, cond_idx.to_u64())) == .TrueKeyword
+            finalize_loop_unassigned(mut c, cond_is_true, move cond_false_u, loop_state.has_break_unassigned, move loop_state.break_unassigned)
             break
         }
         fp.header_vals = move next_header
