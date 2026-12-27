@@ -5,24 +5,47 @@ priv fn accepts(c: Checker, target: u32, source: u32) -> bool {
     compatible(c, mut rel, target, source, 0)
 }
 
-priv fn accepts_cached(mut c: Checker, target: u32, source: u32) -> bool {
+priv fn accepts_cached_with_eph(mut c: Checker, target: u32, source: u32, mut eph: Map<u64, u8>, abort_on_miss: bool = false) -> bool {
     for _ in 0..32 {
         let rel = checkout_rel_ctx(mut c)
+        rel.ephemeral = std.mem.replace(mut eph, Map.new())
+        rel.abort_on_demand_miss = abort_on_miss
         let ok = compatible(c, mut rel, target, source, 0)
         let missed = rel.mapped_miss
+        eph = std.mem.replace(mut rel.ephemeral, Map.new())
         checkin_rel_ctx(mut c, move rel)
+        if abort_on_miss && demand_miss_kind(c) == DM_INTERFACE { return ok }
         if missed == BAD { return ok }
         materialize_mapped_shell(mut c, missed)
+        eph.clear()
     }
     let rel = checkout_rel_ctx(mut c)
+    rel.ephemeral = std.mem.replace(mut eph, Map.new())
+    rel.abort_on_demand_miss = abort_on_miss
     let ok = compatible(c, mut rel, target, source, 0)
+    eph = std.mem.replace(mut rel.ephemeral, Map.new())
     checkin_rel_ctx(mut c, move rel)
     ok
 }
 
+priv fn accepts_cached(mut c: Checker, target: u32, source: u32, abort_on_miss: bool = false) -> bool {
+    let eph: Map<u64, u8> = Map.new()
+    accepts_cached_with_eph(mut c, target, source, mut eph, abort_on_miss)
+}
+
 priv fn fast_compatible_answer(c: Checker, to: u32, from: u32) -> Option<bool> {
     if to == from || to == BAD || from == BAD || from == NEVER || to == ANY || to == UNKNOWN { return .Some(true) }
-    if type_at(c, from).form == .Literal && type_at(c, from).base == to { return .Some(true) }
+    let ft = type_at(c, from)
+    let tt = type_at(c, to)
+    if ft.form == .Literal {
+        if ft.base == to { return .Some(true) }
+        if tt.form == .Literal && tt.extra == 0u32 && ft.extra == 0u32 {
+            return .Some(tt.base != SYMBOL && tt.base == ft.base && tt.name == ft.name)
+        }
+    } else if tt.form == .Literal && tt.extra == 0u32 &&
+        (from == STRING || from == NUMBER || from == BIGINT || from == SYMBOL || from == OBJECT) {
+        return .Some(false)
+    }
     if to == NEVER { return .Some(false) }
     if from == ANY { return .Some(true) }
     if !c.prog.options.strict_nulls && nullable(from) { return .Some(true) }
@@ -55,6 +78,17 @@ priv fn has_binder_entry(path: Vec<(u32,u32)>) -> bool {
     for pair in path {
         let tag = pair.0 & PATH_TAG_MASK
         if tag == PATH_BIND_SOURCE || tag == PATH_BIND_TARGET || tag == PATH_SWAP_SIDES { return true }
+    }
+    false
+}
+
+@inline
+priv fn has_binder_before(path: Vec<(u32,u32)>, limit: u64) -> bool {
+    let i: u64 = 0
+    while i < limit && i < path.len() {
+        let tag = path[i].0 & PATH_TAG_MASK
+        if tag == PATH_BIND_SOURCE || tag == PATH_BIND_TARGET || tag == PATH_SWAP_SIDES { return true }
+        i += 1
     }
     false
 }
@@ -140,7 +174,7 @@ priv fn is_param_bound_in_path(path: Vec<(u32,u32)>, id: u32) -> bool {
 priv fn type_mentions_bound_param_inner(c: Checker, path: Vec<(u32,u32)>, id: u32, depth: u64, mut budget: u64, mut visited: Vec<u32>) -> bool {
     if depth > 6 || budget == 0 { return false }
     let u = identity_type(c, id)
-    if u <= OBJECT || visited.contains(u) { return false }
+    if u <= OBJECT || is_closed_record(c, path, u) || visited.contains(u) { return false }
     budget -= 1
     visited.push(u)
     let t = type_at(c, u)
@@ -221,6 +255,10 @@ priv fn compatible_swapped(c: Checker, mut rel: RelCtx, target: u32, source: u32
 // ancestor, binder substitution, depth/heuristic cutoff, demand_miss, or
 // unsettled surface are never stored in `rel.cache`.
 priv fn compatible(c: Checker, mut rel: RelCtx, target: u32, source: u32, depth: u64, method_callback: bool = false) -> bool {
+    if rel.abort_on_demand_miss && demand_miss_kind(c) == DM_INTERFACE {
+        rel.min_dep = REL_TAINTED
+        return false
+    }
     if depth > 64 {
         rel.min_dep = REL_TAINTED
         return false
@@ -233,7 +271,7 @@ priv fn compatible(c: Checker, mut rel: RelCtx, target: u32, source: u32, depth:
     }
     let has_binder = !rel.path.is_empty() && has_binder_entry(rel.path)
     if to == from {
-        if to <= OBJECT || !has_binder || !type_mentions_bound_param(c, rel.path, to, 0) {
+        if to <= OBJECT || !has_binder || is_closed_record(c, rel.path, to) || !type_mentions_bound_param(c, rel.path, to, 0) {
             return true
         }
     } else if fast_compatible_answer(c, to, from) is .Some(quick) {
@@ -242,7 +280,8 @@ priv fn compatible(c: Checker, mut rel: RelCtx, target: u32, source: u32, depth:
     if is_trivial_relation_pair(c, to, from) {
         return compare_types(c, mut rel, to, from, depth, method_callback)
     }
-    let key_eligible = !has_binder && to < REL_MAX_ID && from < REL_MAX_ID
+    let binder_free = !has_binder || (is_closed_record(c, rel.path, to) && is_closed_record(c, rel.path, from))
+    let key_eligible = binder_free && to < REL_MAX_ID && from < REL_MAX_ID
     let key = if key_eligible {
         let flags: u64 =
             (if !rel.path.is_empty() && has_restrictive_entry(rel.path) { REL_FLAG_RESTRICTIVE } else { 0u64 }) |
@@ -250,10 +289,9 @@ priv fn compatible(c: Checker, mut rel: RelCtx, target: u32, source: u32, depth:
             (if c.body.eval.strict_arity { REL_FLAG_STRICT_ARITY } else { 0u64 })
         pack_rel_key(to, from, flags)
     } else { 0u64 }
-    let hit = rel_cache_probe(c, rel, key_eligible, key, to, from)
+    let hit = rel_cache_probe(c, mut rel, key_eligible, key, to, from)
     if hit != REL_UNKNOWN { return hit == REL_TRUE }
-    let unsettled = rel_mark_unsettled(c, mut rel, to, from)
-    let can_cache = key_eligible && !unsettled
+    let unsettled_kind = rel_mark_unsettled(c, mut rel, to, from)
     if !rel.path.is_empty() {
         let a = type_at(c, to)
         let b = type_at(c, from)
@@ -268,12 +306,7 @@ priv fn compatible(c: Checker, mut rel: RelCtx, target: u32, source: u32, depth:
             let pair = rel.path[idx]
             if (pair.0 & PATH_TAG_MASK) != 0u32 { continue }
             if pair.0 == to && pair.1 == from {
-                if has_binder {
-                    rel.min_dep = REL_TAINTED
-                } else {
-                    let dep = (idx + 1).to_u32()
-                    if dep < rel.min_dep { rel.min_dep = dep }
-                }
+                rel_note_cycle_hit(mut rel, has_binder, binder_free, idx)
                 return true
             }
             if to_origin != BAD && from_origin != BAD &&
@@ -297,18 +330,13 @@ priv fn compatible(c: Checker, mut rel: RelCtx, target: u32, source: u32, depth:
     }
     let frame_id = (rel.path.len() + 1).to_u32()
     let parent_dep = rel.min_dep
+    let parent_shell = rel.shell_tainted
     rel.min_dep = REL_CLEAN
+    rel.shell_tainted = unsettled_kind == UNSETTLED_SHELL
     rel.path.push((to, from))
     let result = compare_types(c, mut rel, to, from, depth, method_callback)
     let _ = rel.path.pop() ?? (0u32, 0u32)
-    let frame_dep = rel.min_dep
-    if unsettled || demand_missed(c) { frame_dep = REL_TAINTED }
-    if can_cache && frame_dep >= frame_id && (rel.persist || depth > 0) {
-        rel_cache_store(mut rel, key, result)
-    }
-    let propagated = if frame_dep >= frame_id { REL_CLEAN } else { frame_dep }
-    rel.min_dep = std.num.min(parent_dep, propagated)
-    result
+    rel_finish_frame(c, mut rel, frame_id, parent_dep, parent_shell, key_eligible, unsettled_kind, key, depth, result)
 }
 
 priv fn non_null_strip_mask(c: Checker, id: u32) -> u8 {
@@ -564,7 +592,28 @@ priv fn compare_union_target(c: Checker, mut rel: RelCtx, to: u32, from: u32, ne
         for member in type_fields(c, from) { if !compatible(c, mut rel, to, member.ty, next_depth) { return false } }
         return true
     }
-    if !has_binder_entry(rel.path) && slice_contains_id(a_parts, from) { return true }
+    if (!has_binder_entry(rel.path) || b.form == .Literal || from <= OBJECT) && slice_contains_id(a_parts, from) { return true }
+    if b.form == .Literal && b.extra == 0u32 && b.base != SYMBOL {
+        let all_plain_literals = true
+        let blen = b.name.len()
+        for t in a_parts {
+            if t == from || t == b.base || t == ANY || t == UNKNOWN { return true }
+            let td = type_at(c, t)
+            if td.form == .Literal && td.extra == 0u32 {
+                if td.base == b.base && td.name.len() == blen && td.name == b.name { return true }
+            } else {
+                all_plain_literals = false
+            }
+        }
+        if all_plain_literals { return false }
+    } else if b.form == .Intrinsic && (from == STRING || from == NUMBER || from == BIGINT || from == SYMBOL) {
+        let all_plain_literals = for t in a_parts {
+            if t == from || t == ANY || t == UNKNOWN { return true }
+            let td = type_at(c, t)
+            if td.form != .Literal || td.extra != 0u32 { break false }
+        } else { true }
+        if all_plain_literals { return false }
+    }
     for t in a_parts { if compatible(c, mut rel, t, from, next_depth) { return true } }
     if b.form == .Record && record_fits_discriminated_union(c, mut rel, to, from, next_depth) { return true }
     false
@@ -730,10 +779,10 @@ priv fn compare_types(c: Checker, mut rel: RelCtx, target: u32, source: u32, dep
 }
 
 priv fn try_load_missed(mut c: Checker) -> bool {
-    if !c.prog.libraries_ready || !demand_missed(c) { return false }
+    if !c.prog.libraries_ready || demand_miss_kind(c) != DM_INTERFACE { return false }
     let loaded_any = false
     for _ in 0..32 {
-        if !demand_missed(c) { return loaded_any }
+        if demand_miss_kind(c) != DM_INTERFACE { return loaded_any }
         let missed = demand_miss_id(c)
         if missed == 0 || (!type_flag(type_at(c, missed), TF_DEFERRED_SHAPE) && !type_flag(type_at(c, missed), TF_LAZY_MEMBERS)) {
             set_demand_miss(c, false)
@@ -745,12 +794,12 @@ priv fn try_load_missed(mut c: Checker) -> bool {
                 set_type_flag(mut _t, TF_LAZY_MEMBERS, false)
             }
             set_demand_miss(c, false)
-            return loaded_any
+            return true
         }
         set_demand_miss(c, false)
         load_interface(mut c, missed)
         loaded_any = true
-        if !demand_missed(c) { return true }
+        if demand_miss_kind(c) != DM_INTERFACE { return !demand_missed(c) }
         let next = demand_miss_id(c)
         if next == 0 || next == missed {
             set_demand_miss(c, false)
@@ -766,16 +815,19 @@ priv fn resolve_mapped_apparent_pair(mut c: Checker, a: u32, b: u32) -> bool {
     ra || rb
 }
 
-priv fn equivalent_types_cached(mut c: Checker, a: u32, b: u32) -> bool {
+priv fn equivalent_types_cached(mut c: Checker, a: u32, b: u32, abort_on_miss: bool = false) -> bool {
     for _ in 0..32 {
         let rel = checkout_rel_ctx(mut c)
+        rel.abort_on_demand_miss = abort_on_miss
         let ok = equivalent_types_with_rel(c, mut rel, a, b)
         let missed = rel.mapped_miss
         checkin_rel_ctx(mut c, move rel)
+        if abort_on_miss && demand_miss_kind(c) == DM_INTERFACE { return ok }
         if missed == BAD { return ok }
         materialize_mapped_shell(mut c, missed)
     }
     let rel = checkout_rel_ctx(mut c)
+    rel.abort_on_demand_miss = abort_on_miss
     let ok = equivalent_types_with_rel(c, mut rel, a, b)
     checkin_rel_ctx(mut c, move rel)
     ok
@@ -787,11 +839,12 @@ priv fn equivalent_types_demand(mut c: Checker, a: u32, b: u32) -> bool {
     let ok = if !c.prog.libraries_ready {
         equivalent_types_cached(mut c, a, b)
     } else {
-        if demand_missed(c) { let _ = try_load_missed(mut c) }
-        for _ in 0..64 {
-            let res = equivalent_types_cached(mut c, a, b)
-            if !try_load_missed(mut c) { break res }
-        } else { equivalent_types_cached(mut c, a, b) }
+        if demand_miss_kind(c) == DM_INTERFACE { let _ = try_load_missed(mut c) }
+        for _ in 0..256 {
+            let res = equivalent_types_cached(mut c, a, b, true)
+            if demand_miss_kind(c) != DM_INTERFACE { break res }
+            if !try_load_missed(mut c) { break equivalent_types_cached(mut c, a, b, false) }
+        } else { equivalent_types_cached(mut c, a, b, false) }
     }
     if !ok && resolve_mapped_apparent_pair(mut c, a, b) {
         ok = equivalent_types_cached(mut c, a, b)
@@ -808,11 +861,16 @@ priv fn equivalent_types_demand(mut c: Checker, a: u32, b: u32) -> bool {
 
 // The flag covers the comparison only. Members that are loaded for it are
 // checked in the ordinary way.
-priv fn accepts_by_arity(mut c: Checker, target: u32, source: u32, strict_arity: bool) -> bool {
+priv fn accepts_by_arity_eph(mut c: Checker, target: u32, source: u32, strict_arity: bool, mut eph: Map<u64, u8>, abort_on_miss: bool = false) -> bool {
     c.body.eval.strict_arity = strict_arity
-    let ok = accepts_cached(mut c, target, source)
+    let ok = accepts_cached_with_eph(mut c, target, source, mut eph, abort_on_miss)
     c.body.eval.strict_arity = false
     ok
+}
+
+priv fn accepts_by_arity(mut c: Checker, target: u32, source: u32, strict_arity: bool, abort_on_miss: bool = false) -> bool {
+    let eph: Map<u64, u8> = Map.new()
+    accepts_by_arity_eph(mut c, target, source, strict_arity, mut eph, abort_on_miss)
 }
 
 // The walk before a comparison skips members with many fields of their own.
@@ -903,23 +961,36 @@ priv fn accepts_loaded(mut c: Checker, target: u32, source: u32, strict_arity: b
     if !c.prog.libraries_ready {
         return accepts_by_arity(mut c, target, source, strict_arity)
     }
-    if demand_missed(c) { let _ = try_load_missed(mut c) }
-    for attempt in 0..64 {
-        let ok = accepts_by_arity(mut c, target, source, strict_arity)
-        if !demand_missed(c) { return ok }
+    if demand_miss_kind(c) == DM_INTERFACE { let _ = try_load_missed(mut c) }
+    let eph: Map<u64, u8> = Map.new()
+    let eph_epoch = c.store.cache_epoch
+    let eph_mat = c.store.materialized_count
+    for attempt in 0..256 {
+        if c.store.cache_epoch != eph_epoch || c.store.materialized_count != eph_mat {
+            eph.clear()
+            eph_epoch = c.store.cache_epoch
+            eph_mat = c.store.materialized_count
+        }
+        let ok = accepts_by_arity_eph(mut c, target, source, strict_arity, mut eph, true)
+        if demand_miss_kind(c) != DM_INTERFACE { return ok }
         if attempt == 0 {
             let missed = demand_miss_id(c)
             set_demand_miss(c, false)
             request_for_relation(mut c, target, source)
-            if missed != 0 && type_flag(type_at(c, missed), TF_DEFERRED_SHAPE) {
+            if demand_miss_kind(c) != DM_NONE && demand_miss_kind(c) != DM_INTERFACE { return ok }
+            if missed != 0 && is_lazy_type(type_at(c, missed)) {
                 set_demand_miss(c, true, missed)
                 let _ = try_load_missed(mut c)
             }
             continue
         }
-        if !try_load_missed(mut c) { return ok }
+        if !try_load_missed(mut c) {
+            eph.clear()
+            return accepts_by_arity_eph(mut c, target, source, strict_arity, mut eph, false)
+        }
     }
-    accepts_by_arity(mut c, target, source, strict_arity)
+    eph.clear()
+    accepts_by_arity_eph(mut c, target, source, strict_arity, mut eph, false)
 }
 
 priv fn overlaps_demand(mut c: Checker, a: u32, b: u32, strict: bool = false) -> bool {
@@ -936,16 +1007,19 @@ priv fn overlaps_demand(mut c: Checker, a: u32, b: u32, strict: bool = false) ->
     c.store.materialized_count != mat && comparable_members_loaded(mut c, a, b, strict)
 }
 
-priv fn comparable_members_cached(mut c: Checker, a: u32, b: u32, strict: bool) -> bool {
+priv fn comparable_members_cached(mut c: Checker, a: u32, b: u32, strict: bool, abort_on_miss: bool = false) -> bool {
     for _ in 0..32 {
         let rel = checkout_rel_ctx(mut c)
+        rel.abort_on_demand_miss = abort_on_miss
         let ok = comparable_members_with_rel(c, mut rel, a, b, strict)
         let missed = rel.mapped_miss
         checkin_rel_ctx(mut c, move rel)
+        if abort_on_miss && demand_miss_kind(c) == DM_INTERFACE { return ok }
         if missed == BAD { return ok }
         materialize_mapped_shell(mut c, missed)
     }
     let rel = checkout_rel_ctx(mut c)
+    rel.abort_on_demand_miss = abort_on_miss
     let ok = comparable_members_with_rel(c, mut rel, a, b, strict)
     checkin_rel_ctx(mut c, move rel)
     ok
@@ -955,12 +1029,13 @@ priv fn comparable_members_loaded(mut c: Checker, a: u32, b: u32, strict: bool) 
     if !c.prog.libraries_ready {
         return comparable_members_cached(mut c, a, b, strict)
     }
-    if demand_missed(c) { let _ = try_load_missed(mut c) }
-    for _ in 0..64 {
-        let ok = comparable_members_cached(mut c, a, b, strict)
-        if !try_load_missed(mut c) { return ok }
+    if demand_miss_kind(c) == DM_INTERFACE { let _ = try_load_missed(mut c) }
+    for _ in 0..256 {
+        let ok = comparable_members_cached(mut c, a, b, strict, true)
+        if demand_miss_kind(c) != DM_INTERFACE { return ok }
+        if !try_load_missed(mut c) { return comparable_members_cached(mut c, a, b, strict, false) }
     }
-    comparable_members_cached(mut c, a, b, strict)
+    comparable_members_cached(mut c, a, b, strict, false)
 }
 
 // Two instances of one generic overlap by their type arguments. `load` also
@@ -1032,16 +1107,19 @@ priv fn has_comparable_members_with_rel(c: Checker, mut rel: RelCtx, target: u32
     true
 }
 
-priv fn overlaps_cached(mut c: Checker, a: u32, b: u32, strict: bool) -> bool {
+priv fn overlaps_cached(mut c: Checker, a: u32, b: u32, strict: bool, abort_on_miss: bool = false) -> bool {
     for _ in 0..32 {
         let rel = checkout_rel_ctx(mut c)
+        rel.abort_on_demand_miss = abort_on_miss
         let ok = overlaps_with_rel(c, mut rel, a, b, 0, strict)
         let missed = rel.mapped_miss
         checkin_rel_ctx(mut c, move rel)
+        if abort_on_miss && demand_miss_kind(c) == DM_INTERFACE { return ok }
         if missed == BAD { return ok }
         materialize_mapped_shell(mut c, missed)
     }
     let rel = checkout_rel_ctx(mut c)
+    rel.abort_on_demand_miss = abort_on_miss
     let ok = overlaps_with_rel(c, mut rel, a, b, 0, strict)
     checkin_rel_ctx(mut c, move rel)
     ok
@@ -1051,12 +1129,13 @@ priv fn overlaps_loaded(mut c: Checker, a: u32, b: u32, strict: bool) -> bool {
     if !c.prog.libraries_ready {
         return overlaps_cached(mut c, a, b, strict)
     }
-    if demand_missed(c) { let _ = try_load_missed(mut c) }
-    for _ in 0..64 {
-        let ok = overlaps_cached(mut c, a, b, strict)
-        if !try_load_missed(mut c) { return ok }
+    if demand_miss_kind(c) == DM_INTERFACE { let _ = try_load_missed(mut c) }
+    for _ in 0..256 {
+        let ok = overlaps_cached(mut c, a, b, strict, true)
+        if demand_miss_kind(c) != DM_INTERFACE { return ok }
+        if !try_load_missed(mut c) { return overlaps_cached(mut c, a, b, strict, false) }
     }
-    overlaps_cached(mut c, a, b, strict)
+    overlaps_cached(mut c, a, b, strict, false)
 }
 
 priv fn infer_arguments_demand(mut c: Checker, param: u32, actual: u32, generics: Vec<u32>,

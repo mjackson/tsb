@@ -23,11 +23,16 @@ priv const REL_FLAG_STRICT_ARITY: u64 = 1u64 << 59
 priv const REL_TAINTED: u32 = 0u32
 priv const REL_CLEAN: u32 = 0xffff_ffffu32
 
-priv const TF_UNSETTLED_RELATION: u32 =
-    TF_IS_SHELL | TF_DEFERRED_SHAPE | TF_LAZY_MEMBERS | TF_UNRESOLVED | TF_INSTANTIATING
+priv const TF_UNSETTLED_HARD: u32 =
+    TF_DEFERRED_SHAPE | TF_LAZY_MEMBERS | TF_UNRESOLVED | TF_INSTANTIATING
+
+priv const UNSETTLED_NONE: u8 = 0u8
+priv const UNSETTLED_SHELL: u8 = 1u8
+priv const UNSETTLED_HARD: u8 = 2u8
 
 priv struct RelCtx {
     cache: Map<u64, u64> = Map.new()
+    ephemeral: Map<u64, u8> = Map.new()
     path: Vec<(u32, u32)> = []
     epoch: u32 = 1u32
     allow_shared: bool = false
@@ -35,7 +40,9 @@ priv struct RelCtx {
     read_body_cache: bool = false
     persist: bool = true
     min_dep: u32 = REL_CLEAN
+    shell_tainted: bool = false
     mapped_miss: u32 = BAD
+    abort_on_demand_miss: bool = false
 }
 
 @inline
@@ -130,6 +137,11 @@ priv fn rel_cache_store(mut rel: RelCtx, key: u64, ok: bool) {
 }
 
 @inline
+priv fn rel_ephemeral_store(mut rel: RelCtx, key: u64, ok: bool) {
+    rel.ephemeral.insert(key, if ok { REL_TRUE } else { REL_FALSE })
+}
+
+@inline
 priv fn is_trivial_relation_pair(c: Checker, to: u32, from: u32) -> bool {
     if to <= OBJECT && from <= OBJECT { return true }
     let af = type_at(c, to).form
@@ -138,113 +150,257 @@ priv fn is_trivial_relation_pair(c: Checker, to: u32, from: u32) -> bool {
     bf is .Intrinsic | .Literal
 }
 
-priv fn has_unsettled_record_extra(c: Checker, id: u32, extra_idx: u32, depth: u64) -> bool {
-    if is_stale_record(c, id) { return true }
+priv fn unsettled_record_extra_kind(c: Checker, id: u32, extra_idx: u32, depth: u64) -> u8 {
+    if depth > 8 || is_stale_record(c, id) { return UNSETTLED_HARD }
     let te = extra_at(c, extra_idx)
     let origin = te.generic_origin
+    let res = UNSETTLED_NONE
     if origin != BAD {
         if !c.body.eval.instantiating_origins.is_empty() &&
             c.body.eval.instantiating_origins.contains(origin) {
-            return true
+            return UNSETTLED_HARD
         }
         let ot = type_at(c, origin)
-        if (ot.flags & TF_UNSETTLED_RELATION) != 0u32 { return true }
-        if type_flag(ot, TF_DECLARED_RECORD) && !completed_record(c, origin) { return true }
-        if type_fields(c, id).is_empty() && !type_fields(c, origin).is_empty() { return true }
+        if (ot.flags & TF_UNSETTLED_HARD) != 0u32 { return UNSETTLED_HARD }
+        if type_flag(ot, TF_IS_SHELL) {
+            if type_flag(ot, TF_MAPPED_SHELL) { return UNSETTLED_HARD }
+            res = UNSETTLED_SHELL
+        }
+        if type_flag(ot, TF_DECLARED_RECORD) && !completed_record(c, origin) { return UNSETTLED_HARD }
+        if type_fields(c, id).is_empty() && !type_fields(c, origin).is_empty() { return UNSETTLED_HARD }
+        if origin != id && ot.extra != 0u32 {
+            let ok = unsettled_record_extra_kind(c, origin, ot.extra, depth + 1)
+            if ok == UNSETTLED_HARD { return UNSETTLED_HARD }
+            if ok > res { res = ok }
+        }
     }
     if te.bases.len != 0u32 {
         for base in extra_bases(c, id) {
-            if has_unsettled_surface_inner(c, base, depth + 1) { return true }
+            let bk = unsettled_surface_kind_inner(c, base, depth + 1)
+            if bk == UNSETTLED_HARD { return UNSETTLED_HARD }
+            if bk > res { res = bk }
         }
     }
-    false
+    res
 }
 
 @inline
-priv fn has_unsettled_record(c: Checker, id: u32, t: TypeData, depth: u64) -> bool {
+priv fn unsettled_record_kind(c: Checker, id: u32, t: TypeData, depth: u64) -> u8 {
     if t.extra == 0u32 {
-        return type_flag(t, TF_DECLARED_RECORD) && !completed_record(c, id)
+        return if type_flag(t, TF_DECLARED_RECORD) && !completed_record(c, id) { UNSETTLED_HARD } else { UNSETTLED_NONE }
     }
     if extra_at(c, t.extra).generic_origin == BAD &&
         type_flag(t, TF_DECLARED_RECORD) && !completed_record(c, id) {
-        return true
+        return UNSETTLED_HARD
     }
-    has_unsettled_record_extra(c, id, t.extra, depth)
+    unsettled_record_extra_kind(c, id, t.extra, depth)
 }
 
-priv fn has_unsettled_surface_inner(c: Checker, raw_id: u32, depth: u64) -> bool {
-    if depth > 8 { return true }
-    if raw_id <= OBJECT { return false }
-    if c.store.known.global_object != BAD && raw_id == c.store.known.global_object { return true }
-    let t0 = type_at(c, raw_id)
-    if (t0.flags & TF_UNSETTLED_RELATION) != 0u32 { return true }
-    let id = if t0.form is .Alias | .SelfType { identity_type(c, raw_id) } else { raw_id }
-    if id == BAD { return true }
-    if id <= OBJECT { return false }
-    if c.store.known.global_object != BAD && id == c.store.known.global_object { return true }
-    let t = type_at(c, id)
-    if (t.flags & TF_UNSETTLED_RELATION) != 0u32 { return true }
-    match t.form {
-        .Record => has_unsettled_record(c, id, t, depth),
-        .Enum => !completed_record(c, id),
-        .Intersection => {
-            for part in type_parts(c, id) {
-                if has_unsettled_surface_inner(c, part, depth + 1) { return true }
-            }
-            false
+@inline
+priv fn shell_unsettled_kind(c: Checker, id: u32, t: TypeData, depth: u64) -> u8 {
+    if type_flag(t, TF_MAPPED_SHELL) { return UNSETTLED_HARD }
+    if t.extra != 0u32 {
+        let origin = extra_at(c, t.extra).generic_origin
+        if origin != BAD && origin != id && unsettled_surface_kind_inner(c, origin, depth + 1) == UNSETTLED_HARD {
+            return UNSETTLED_HARD
         }
-        .Parameter => t.base != BAD && has_unsettled_surface_inner(c, t.base, depth + 1),
-        .Mapped => {
-            if t.extra == 0u32 { return false }
-            let te = extra_at(c, t.extra)
-            if te.mapped_source != BAD && has_unsettled_surface_inner(c, te.mapped_source, depth + 1) { return true }
-            if te.mapped_apparent != BAD && te.mapped_apparent != id &&
-                has_unsettled_surface_inner(c, te.mapped_apparent, depth + 1) {
-                return true
+    }
+    UNSETTLED_SHELL
+}
+
+priv fn unsettled_surface_kind_inner(c: Checker, raw_id: u32, depth: u64) -> u8 {
+    if depth > 8 { return UNSETTLED_HARD }
+    if raw_id <= OBJECT { return UNSETTLED_NONE }
+    if c.store.known.global_object != BAD && raw_id == c.store.known.global_object { return UNSETTLED_HARD }
+    let t0 = type_at(c, raw_id)
+    if (t0.flags & TF_UNSETTLED_HARD) != 0u32 { return UNSETTLED_HARD }
+    if type_flag(t0, TF_IS_SHELL) { return shell_unsettled_kind(c, raw_id, t0, depth) }
+    let id = if t0.form is .Alias | .SelfType { identity_type(c, raw_id) } else { raw_id }
+    if id == BAD { return UNSETTLED_HARD }
+    if id <= OBJECT { return UNSETTLED_NONE }
+    if c.store.known.global_object != BAD && id == c.store.known.global_object { return UNSETTLED_HARD }
+    let t = type_at(c, id)
+    if (t.flags & TF_UNSETTLED_HARD) != 0u32 { return UNSETTLED_HARD }
+    if type_flag(t, TF_IS_SHELL) { return shell_unsettled_kind(c, id, t, depth) }
+    match t.form {
+        .Record => unsettled_record_kind(c, id, t, depth),
+        .Enum => if !completed_record(c, id) { UNSETTLED_HARD } else { UNSETTLED_NONE },
+        .Intersection => {
+            let res = UNSETTLED_NONE
+            for part in type_parts(c, id) {
+                let pk = unsettled_surface_kind_inner(c, part, depth + 1)
+                if pk == UNSETTLED_HARD { return UNSETTLED_HARD }
+                if pk > res { res = pk }
             }
-            false
+            res
+        }
+        .Parameter => if t.base != BAD { unsettled_surface_kind_inner(c, t.base, depth + 1) } else { UNSETTLED_NONE },
+        .Mapped => {
+            if t.extra == 0u32 { return UNSETTLED_NONE }
+            let te = extra_at(c, t.extra)
+            let res = UNSETTLED_NONE
+            if te.mapped_source != BAD {
+                let sk = unsettled_surface_kind_inner(c, te.mapped_source, depth + 1)
+                if sk == UNSETTLED_HARD { return UNSETTLED_HARD }
+                if sk > res { res = sk }
+            }
+            if te.mapped_apparent != BAD && te.mapped_apparent != id {
+                let ak = unsettled_surface_kind_inner(c, te.mapped_apparent, depth + 1)
+                if ak == UNSETTLED_HARD { return UNSETTLED_HARD }
+                if ak > res { res = ak }
+            }
+            res
         }
         .Indexed => {
             let parts = type_parts(c, id)
-            !parts.is_empty() && has_unsettled_surface_inner(c, parts[0], depth + 1)
+            if !parts.is_empty() { unsettled_surface_kind_inner(c, parts[0], depth + 1) } else { UNSETTLED_NONE }
         }
         .ClassValue => {
-            if t.base != BAD && has_unsettled_surface_inner(c, t.base, depth + 1) { return true }
+            let res = UNSETTLED_NONE
+            if t.base != BAD {
+                let bk = unsettled_surface_kind_inner(c, t.base, depth + 1)
+                if bk == UNSETTLED_HARD { return UNSETTLED_HARD }
+                if bk > res { res = bk }
+            }
             if t.extra != 0u32 && extra_at(c, t.extra).bases.len != 0u32 {
                 for base in extra_bases(c, id) {
-                    if has_unsettled_surface_inner(c, base, depth + 1) { return true }
+                    let bk = unsettled_surface_kind_inner(c, base, depth + 1)
+                    if bk == UNSETTLED_HARD { return UNSETTLED_HARD }
+                    if bk > res { res = bk }
                 }
             }
-            false
+            res
         }
-        _ => false,
+        _ => UNSETTLED_NONE,
     }
 }
 
 @inline
-priv fn has_unsettled_surface(c: Checker, id: u32) -> bool {
-    if id <= OBJECT { return false }
-    if c.store.known.global_object != BAD && id == c.store.known.global_object { return true }
+priv fn unsettled_surface_kind(c: Checker, id: u32) -> u8 {
+    if id <= OBJECT { return UNSETTLED_NONE }
+    if c.store.known.global_object != BAD && id == c.store.known.global_object { return UNSETTLED_HARD }
     let t = type_at(c, id)
-    if (t.flags & TF_UNSETTLED_RELATION) != 0u32 { return true }
-    if t.form == .Record { return has_unsettled_record(c, id, t, 0) }
-    if t.form == .Enum { return !completed_record(c, id) }
+    if (t.flags & TF_UNSETTLED_HARD) != 0u32 { return UNSETTLED_HARD }
+    if type_flag(t, TF_IS_SHELL) { return shell_unsettled_kind(c, id, t, 0) }
+    if t.form == .Record { return unsettled_record_kind(c, id, t, 0) }
+    if t.form == .Enum { return if !completed_record(c, id) { UNSETTLED_HARD } else { UNSETTLED_NONE } }
     if t.form is .Intersection | .Parameter | .Mapped | .Indexed | .Alias | .SelfType | .ClassValue {
-        return has_unsettled_surface_inner(c, id, 0)
+        return unsettled_surface_kind_inner(c, id, 0)
     }
-    false
+    UNSETTLED_NONE
 }
 
 @inline
-priv fn rel_cache_probe(c: Checker, rel: RelCtx, key_eligible: bool, key: u64, to: u32, from: u32) -> u8 {
-    if key_eligible { rel_cache_lookup(c, rel, key, to, from) } else { REL_UNKNOWN }
+priv fn rel_cache_probe(c: Checker, mut rel: RelCtx, key_eligible: bool, key: u64, to: u32, from: u32) -> u8 {
+    if !key_eligible { return REL_UNKNOWN }
+    let settled = rel_cache_lookup(c, rel, key, to, from)
+    if settled != REL_UNKNOWN { return settled }
+    if !rel.ephemeral.is_empty() {
+        if rel.ephemeral.lookup(key) is .Some(v) {
+            rel.shell_tainted = true
+            return v
+        }
+    }
+    REL_UNKNOWN
 }
 
 @inline
-priv fn rel_mark_unsettled(c: Checker, mut rel: RelCtx, to: u32, from: u32) -> bool {
-    let unsettled = has_unsettled_surface(c, to) || has_unsettled_surface(c, from)
-    if unsettled { rel.min_dep = REL_TAINTED }
-    unsettled
+priv fn rel_mark_unsettled(c: Checker, mut rel: RelCtx, to: u32, from: u32) -> u8 {
+    let a = unsettled_surface_kind(c, to)
+    if a == UNSETTLED_HARD {
+        rel.min_dep = REL_TAINTED
+        return UNSETTLED_HARD
+    }
+    let b = unsettled_surface_kind(c, from)
+    let kind = if b > a { b } else { a }
+    if kind == UNSETTLED_HARD {
+        rel.min_dep = REL_TAINTED
+    } else if kind == UNSETTLED_SHELL {
+        rel.shell_tainted = true
+    }
+    kind
+}
+
+@inline
+priv fn rel_note_cycle_hit(mut rel: RelCtx, has_binder: bool, binder_free: bool, idx: u64) {
+    if !has_binder || (binder_free && !has_binder_before(rel.path, idx)) {
+        let dep = (idx + 1).to_u32()
+        if dep < rel.min_dep { rel.min_dep = dep }
+    } else {
+        rel.min_dep = REL_TAINTED
+    }
+}
+
+@inline
+priv fn rel_finish_frame(
+    c: Checker,
+    mut rel: RelCtx,
+    frame_id: u32,
+    parent_dep: u32,
+    parent_shell: bool,
+    key_eligible: bool,
+    unsettled_kind: u8,
+    key: u64,
+    depth: u64,
+    result: bool,
+) -> bool {
+    let frame_dep = rel.min_dep
+    let frame_shell = rel.shell_tainted
+    if unsettled_kind == UNSETTLED_HARD || demand_missed(c) { frame_dep = REL_TAINTED }
+    if key_eligible && frame_dep >= frame_id && (rel.persist || depth > 0) {
+        if unsettled_kind == UNSETTLED_NONE && !frame_shell {
+            rel_cache_store(mut rel, key, result)
+        } else if unsettled_kind != UNSETTLED_HARD {
+            rel_ephemeral_store(mut rel, key, result)
+        }
+    }
+    let propagated = if frame_dep >= frame_id { REL_CLEAN } else { frame_dep }
+    rel.min_dep = std.num.min(parent_dep, propagated)
+    rel.shell_tainted = parent_shell || frame_shell
+    result
+}
+
+priv fn is_closed_record(c: Checker, path: Vec<(u32,u32)>, id: u32, depth: u64 = 0) -> bool {
+    if id <= OBJECT { return true }
+    if depth > 4 { return false }
+    let t = type_at(c, id)
+    if t.form is .Intrinsic | .Literal | .Enum | .Namespace { return true }
+    if t.form == .Union {
+        for part in type_parts(c, id) {
+            if part <= OBJECT { continue }
+            let pt = type_at(c, part)
+            if pt.form != .Literal || pt.extra != 0u32 { return false }
+        }
+        return true
+    }
+    if t.form == .Indexed {
+        let parts = type_parts(c, id)
+        if parts.len() < 2 || !is_closed_record(c, path, parts[0], depth + 1) { return false }
+        let k = identity_type(c, parts[1])
+        if k <= OBJECT { return true }
+        let kt = type_at(c, k)
+        if kt.form == .Literal { return true }
+        if kt.form == .Parameter && !is_param_bound_in_path(path, k) {
+            if kt.base == BAD { return true }
+            let kb = identity_type(c, kt.base)
+            if kb <= OBJECT { return true }
+            let kbt = type_at(c, kb)
+            if kbt.form == .KeySet { return is_closed_record(c, path, kbt.base, depth + 1) }
+            return is_closed_record(c, path, kb, depth + 1)
+        }
+        return false
+    }
+    if t.form != .Record || t.name.is_empty() ||
+        !type_flag(t, TF_DECLARED_RECORD) || t.parts.len != 0u32 ||
+        type_flag(t, TF_CAPTURES_OUTER | TF_MAPPED_SHELL | TF_DEFERRED_SHAPE) {
+        return false
+    }
+    if t.extra == 0u32 { return true }
+    let te = extra_at(c, t.extra)
+    te.generic_origin == BAD &&
+        te.generics.len == 0u32 &&
+        te.arguments.len == 0u32 &&
+        (te.self_id == BAD || !is_param_bound_in_path(path, te.self_id))
 }
 
 @inline

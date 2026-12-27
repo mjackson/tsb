@@ -1,0 +1,772 @@
+namespace tsb
+
+priv fn assert_unified_checked_equal(a: [Checked], b: [Checked]) {
+    assert a.len() == b.len()
+    for i in 0..a.len() {
+        assert a[i].unsupported == b[i].unsupported
+        assert a[i].trace == b[i].trace
+        assert a[i].diagnostics.len() == b[i].diagnostics.len()
+        for j in 0..a[i].diagnostics.len() {
+            assert a[i].diagnostics[j].code == b[i].diagnostics[j].code
+            assert a[i].diagnostics[j].span.start == b[i].diagnostics[j].span.start
+            assert a[i].diagnostics[j].span.end == b[i].diagnostics[j].span.end
+            assert a[i].diagnostics[j].message == b[i].diagnostics[j].message
+        }
+        assert a[i].declaration.is_some() == b[i].declaration.is_some()
+        if a[i].declaration is .Some(da) && b[i].declaration is .Some(db) {
+            assert da.text == db.text
+        }
+        assert a[i].facts.values.len() == b[i].facts.values.len()
+        for k in a[i].facts.values.keys_view() {
+            assert a[i].facts.values.lookup(k) == b[i].facts.values.lookup(k)
+        }
+        assert a[i].facts.erased_exports.len() == b[i].facts.erased_exports.len()
+        assert a[i].facts.type_exports.len() == b[i].facts.type_exports.len()
+    }
+}
+
+priv fn build_unified_parity_program() -> Program fails { Unsupported } {
+    let p = new_program()
+    add_library(mut p, "lib.core.d.ts", r#"
+        interface DeferredLeaf { id: number; label: string }
+        interface DeferredNode { leaf: DeferredLeaf; next(): DeferredNode }
+        interface DeferredApi { root(): DeferredNode }
+        declare const deferredApi: DeferredApi;
+        declare module "virtual-pkg" {
+            export interface PkgConfig { host: string; port: number }
+            export function connect(cfg: PkgConfig): DeferredLeaf;
+        }
+    "#)?
+    add_source(mut p, "globals.ts", r#"
+        export const symTag: unique symbol = Symbol("tag");
+        export interface Tagged { [symTag]: string }
+        declare global {
+            interface GlobalRegistry {
+                version: number;
+                tag: typeof symTag;
+            }
+            const globalReg: GlobalRegistry;
+        }
+        export namespace MergedNs {
+            export interface Item { key: string }
+            export const seed = 10;
+        }
+        export namespace MergedNs {
+            export function make(key: string): Item { return { key }; }
+        }
+        export type DeepBox<T, N extends number = 0> = { value: T; next: DeepBox<T, N> };
+    "#)?
+    add_source(mut p, "impl.ts", r#"
+        import { Tagged, symTag, MergedNs } from "./globals";
+        export interface UsedModel extends Tagged {
+            count: number;
+            item: MergedNs.Item;
+        }
+        export function createModel(key: string, count: number): UsedModel {
+            return { [symTag]: key, count, item: MergedNs.make(key) };
+        }
+        export const unusedImplA = { alpha: 1, nested: { a: "a" } };
+        export const unusedImplB = { beta: 2, nested: { b: "b" } };
+        export interface UnusedShape { x: number; y: string; z: boolean }
+    "#)?
+    add_source(mut p, "barrel.ts", r#"
+        export * from "./impl";
+        export { MergedNs, symTag, type DeepBox } from "./globals";
+    "#)?
+    for i in 0..24 {
+        let extra_err = if i % 4 == 0 {
+            "    const badNum: number = cfg.host;\n"
+        } else {
+            "    const okStr: string = cfg.host;\n"
+        }
+        let src = "import { createModel, MergedNs, symTag } from './barrel';
+import { connect, type PkgConfig } from 'virtual-pkg';
+
+namespace LocalOnly_$i {
+    export interface Hidden { secret: number }
+    export const hiddenVal: Hidden = { secret: $i };
+}
+
+export function run_$i(name: string) {
+    const m = createModel(name, MergedNs.seed + $i);
+    const cfg: PkgConfig = { host: m[symTag], port: globalReg.version + LocalOnly_$i.hiddenVal.secret };
+    const leaf = connect(cfg);
+    const deferred = deferredApi.root().next().leaf;
+$extra_err
+    // Padding comments so total bytes cleanly cross the multi-worker PoolTasks threshold (16384 bytes).
+    // Module $i exercises barrel re-exports, ambient modules, merged namespaces, unique symbols,
+    // declare global augmentations, file-local namespaces, and deferred library interfaces.
+    // Additional source padding ensures real PoolTasks workers always execute Tier 2 in parallel.
+    return { id: leaf.id + deferred.id + m.count, label: deferred.label + m.item.key };
+}
+"
+        add_source(mut p, "worker_$i.ts", move src)?
+    }
+    move p
+}
+
+test "1-worker sequential and N-worker parallel produce identical diagnostics, traces, and emit facts" {
+    let options = CheckOptions { strict_nulls: true, skip_lib_check: true, declaration: true }
+    let p_seq = build_unified_parity_program()?
+    let p_par = build_unified_parity_program()?
+    let total_bytes: u64 = 0
+    for f in p_par.files {
+        if !f.library { total_bytes += f.text.len() }
+    }
+    let expected_workers = provide { std.tasks.PoolTasks } {
+        compute_worker_count(p_par.files.len() - 1, total_bytes)
+    }
+    assert expected_workers >= 2
+
+    let seq = check_program_with_facts(mut p_seq, options, true, true)
+    let par = provide { std.tasks.PoolTasks } {
+        check_program_parallel(mut p_par, options, true, true)
+    }
+    assert_unified_checked_equal(seq.view_of(), par.view_of())
+
+    let err_count: u64 = 0
+    for r in seq { err_count += r.diagnostics.len() }
+    assert err_count >= 4
+}
+
+priv fn lookup_file_symbol(c: Checker, p: Program, fidx: u64, name: str) -> u64 {
+    let b = p.files[fidx].bindings
+    if semantic_find_in_scope(b, 0, name) is .Some(bsym) && bsym < c.prog.files[fidx].ids.len() {
+        return c.prog.files[fidx].ids[bsym].to_u64()
+    }
+    0u64
+}
+
+test "trimmed Tier 1 skips dead barrel re-exports and file-local namespaces" {
+    let p = new_program()
+    let impl_src = "export interface Used { id: number }\nexport const usedVal: Used = { id: 1 };\n"
+    for i in 0..20 {
+        impl_src = "${impl_src}export interface DeadType_$i { f_$i: string; n_$i: number }\n"
+        impl_src = "${impl_src}export const deadVal_$i = { a: $i, b: 'dead_$i' };\n"
+    }
+    add_source(mut p, "impl.ts", move impl_src)?
+    add_source(mut p, "barrel.ts", r#"
+        export { Used, usedVal } from "./impl";
+        export {
+            DeadType_0, DeadType_1, DeadType_2, DeadType_3, DeadType_4,
+            deadVal_0, deadVal_1, deadVal_2, deadVal_3, deadVal_4,
+            deadVal_5, deadVal_6, deadVal_7, deadVal_8, deadVal_9
+        } from "./impl";
+    "#)?
+    add_source(mut p, "app.ts", r#"
+        import { Used, usedVal } from "./barrel";
+        namespace FileLocalNs {
+            export interface LocalHelper { tag: string }
+            export const localValue: LocalHelper = { tag: "local" };
+        }
+        export function getSummary(): { id: number; tag: string } {
+            const u: Used = usedVal;
+            return { id: u.id, tag: FileLocalNs.localValue.tag };
+        }
+    "#)?
+
+    let options = CheckOptions { strict_nulls: true }
+    let (c, order) = prepare_sequential_tier1(mut p, options, false, false, false)
+    let (_, tier1_syms) = collect_tier1_symbols(c, p, order.view_of(), options)
+    let tier1_set: Set<u64> = Set.new()
+    for s in tier1_syms { let _ = tier1_set.insert(s) }
+
+    // Referenced imports from barrel -> impl MUST be in Tier 1.
+    let used_sym = lookup_file_symbol(c, p, 0, "usedVal")
+    let used_ty_sym = lookup_file_symbol(c, p, 0, "Used")
+    assert used_sym != 0 && tier1_set.contains(used_sym)
+    assert used_ty_sym != 0 && tier1_set.contains(used_ty_sym)
+
+    // Dead barrel re-exports must NOT be eagerly settled in Tier 1.
+    let dead_val = lookup_file_symbol(c, p, 0, "deadVal_0")
+    let dead_ty = lookup_file_symbol(c, p, 0, "DeadType_0")
+    assert dead_val != 0 && !tier1_set.contains(dead_val)
+    assert dead_ty != 0 && !tier1_set.contains(dead_ty)
+
+    // Unexported file-local namespace must NOT be eagerly settled in Tier 1.
+    let app_local_ns: u64 = 0
+    for s in 1..c.prog.files[2].ids.len() {
+        let pid = c.prog.files[2].ids[s].to_u64()
+        if pid != 0 && c.prog.namespace_types.lookup(pid).is_some() {
+            app_local_ns = pid
+        }
+    }
+    assert app_local_ns != 0 && !tier1_set.contains(app_local_ns)
+    detach_program_texts(mut c.prog, mut p)
+
+    // Full check with --declaration still succeeds cleanly and matches 1-worker vs N-worker.
+    let decl_opts = CheckOptions { strict_nulls: true, declaration: true }
+    let seq = check_program_with_facts(mut p, decl_opts, false, true)
+    let par = provide { std.tasks.PoolTasks } {
+        check_program_parallel(mut p, decl_opts, false, true)
+    }
+    assert_unified_checked_equal(seq.view_of(), par.view_of())
+    for r in seq { assert r.diagnostics.is_empty() }
+    assert seq[2].declaration is .Some(d) && d.text.contains("getSummary")
+}
+
+test "targeted demand_miss settles all miss kinds, preserves completed files, and keeps mapped_miss separate" {
+    let p = new_program()
+    add_library(mut p, "lib.lazy.d.ts", r#"
+        interface LazyItem { count: number; title: string }
+        interface LazyContainer { item: LazyItem }
+        declare const lazyContainer: LazyContainer;
+    "#)?
+    add_source(mut p, "defs.ts", r#"
+        export interface DeclShape { code: number }
+        export const valExport = { name: "hello", ok: true };
+        export namespace TargetNs {
+            export interface NsShape { nested: string }
+            export const nsVal = 42;
+        }
+    "#)?
+    add_source(mut p, "consumer.ts", r#"
+        import { DeclShape, valExport, TargetNs } from "./defs";
+        const a: DeclShape = { code: TargetNs.nsVal };
+        const b: TargetNs.NsShape = { nested: valExport.name };
+        const c = lazyContainer.item.count;
+        const ok: number = a.code + c;
+        const label: string = b.nested;
+    "#)?
+    let options = CheckOptions { strict_nulls: true, skip_lib_check: true }
+
+    // Exercise settle_demand_miss_targets directly for all 5 DM_* kinds.
+    let (c, _) = prepare_sequential_tier1(mut p, options, false, false, true)
+    let prepared: Set<u64> = Set.new()
+
+    // Pull `lazyContainer` so `LazyContainer` gets its lazy placeholder TypeId without loading its body.
+    let container_sym = c.prog.globals.lookup("lazyContainer") ?? { assert false; return }
+    let _ = get_type_of_symbol(mut c, container_sym.id)
+    let lazy_iface_sym = c.prog.globals.lookup("LazyContainer") ?? { assert false; return }
+    assert lazy_iface_sym.id != 0
+    let lazy_iface_ty = lookup_type(c, lazy_iface_sym.id) ?? BAD
+    assert lazy_iface_ty != BAD && is_lazy_type(type_at(c, lazy_iface_ty))
+
+    let decl_sym = lookup_file_symbol(c, p, 1, "DeclShape")
+    let val_sym = lookup_file_symbol(c, p, 1, "valExport")
+    let ns_sym = lookup_file_symbol(c, p, 1, "TargetNs")
+    let ns_ty = c.prog.namespace_types.lookup(ns_sym) ?? BAD
+    assert decl_sym != 0 && val_sym != 0 && ns_sym != 0 && ns_ty != BAD
+
+    // Deliberately pass unsorted duplicates to verify deterministic sort/dedup + progress.
+    let targets: Vec<(u64, u64)> = [
+        (DM_NS_TYPE, ns_ty.to_u64()),
+        (DM_VAL_SYM, val_sym),
+        (DM_INTERFACE, lazy_iface_ty.to_u64()),
+        (DM_DECL_SYM, decl_sym),
+        (DM_NS_SYM, ns_sym),
+        (DM_VAL_SYM, val_sym),
+        (DM_INTERFACE, lazy_iface_ty.to_u64()),
+    ]
+    let progressed = settle_demand_miss_targets(mut c, mut targets, mut prepared, options)
+    assert progressed
+    assert !is_lazy_type(type_at(c, lazy_iface_ty))
+    assert value_at(c, val_sym).is_some()
+
+    // Verify RelCtx.mapped_miss and non-interface demand_miss stay cleanly separated.
+    set_demand_miss_target(c, DM_DECL_SYM, decl_sym)
+    let rc = RelCtx {}
+    note_mapped_miss(mut rc, lazy_iface_ty)
+    assert !try_load_missed(mut c)
+    assert demand_miss_kind(c) == DM_DECL_SYM && demand_miss_target(c) == decl_sym
+    assert rc.mapped_miss == lazy_iface_ty && rc.min_dep == REL_TAINTED
+    set_demand_miss(c, false)
+    assert demand_miss_kind(c) == DM_NONE && rc.mapped_miss == lazy_iface_ty
+    restore_interfaces(mut c, mut p)
+    detach_program_texts(mut c.prog, mut p)
+
+    // Verify partition_body_results preserves completed files and only queues missed files.
+    let results: Vec<Checked> = [
+        Checked { diagnostics: [], trace: "", unsupported: .None },
+        Checked { diagnostics: [], trace: "", unsupported: .None },
+        Checked { diagnostics: [], trace: "", unsupported: .None },
+    ]
+    let outs: Vec<Vec<BodyCheckResult>> = [[
+        BodyCheckResult {
+            index: 1,
+            result: Checked { diagnostics: [], trace: "completed-file-1", unsupported: .None },
+            demand_miss: false,
+        },
+        BodyCheckResult {
+            index: 2,
+            result: Checked { diagnostics: [], trace: "discarded", unsupported: .None },
+            demand_miss: true,
+            miss_kind: DM_VAL_SYM,
+            miss_target: val_sym,
+        },
+    ]]
+    let (retry, missed) = partition_body_results(mut outs, mut results)
+    assert results[1].trace == "completed-file-1"
+    assert results[2].trace == ""
+    assert retry.len() == 1 && retry[0] == 2
+    assert missed.len() == 1 && missed[0] == (DM_VAL_SYM, val_sym)
+
+    // End-to-end lazy vs eager parity under both 1-worker and N-worker.
+    let lazy_seq = check_program_with_facts(mut p, options, true, true)
+    let eager_seq = check_program_with_facts(mut p, CheckOptions { strict_nulls: true, skip_lib_check: false }, true, true)
+    let lazy_par = provide { std.tasks.PoolTasks } {
+        check_program_parallel(mut p, options, true, true)
+    }
+    assert_unified_checked_equal(lazy_seq.view_of(), lazy_par.view_of())
+    assert lazy_seq[2].trace == eager_seq[2].trace && lazy_seq[2].diagnostics.is_empty()
+}
+
+test "sequential BodyArena reset bounds shared arena growth and isolates per-file state" {
+    let p = new_program()
+    add_source(mut p, "shared.ts", r#"
+        export type Box<T> = { value: T };
+        export type Wrap<A, B> = { first: Box<A>; second: Box<B> };
+        export type Chain<T> = { head: T; tail?: Chain<Box<T>> };
+    "#)?
+    for i in 0..12 {
+        let src = "import { Box, Wrap } from './shared';
+declare const u_$i: unique symbol;
+export function compute_$i() {
+    const a: Wrap<{ k_$i: number; a: string }, { v_$i: boolean; b: number }> = {
+        first: { value: { k_$i: $i, a: 'a_$i' } },
+        second: { value: { v_$i: true, b: $i } },
+    };
+    const b: Box<{ c0: number; c1: string; c2: boolean; c3: typeof u_$i }> = {
+        value: { c0: $i, c1: 's_$i', c2: false, c3: u_$i },
+    };
+    return a.first.value.k_$i + b.value.c0;
+}
+"
+        add_source(mut p, "file_$i.ts", move src)?
+    }
+    let options = CheckOptions { strict_nulls: true }
+    let (c, order) = prepare_sequential_tier1(mut p, options, false, false, false)
+    let (task_indices, _) = build_lpt_tasks(c, p, order.view_of())
+    let _ = setup_body_check_pass(mut c, p, order.view_of(), options)
+    let shared_len_before = c.store.arena.len()
+
+    let outs = run_sequential_body_round(mut c, p, task_indices.view_of(), options, false, true)
+    let shared_len_after = c.store.arena.len()
+    detach_program_texts(mut c.prog, mut p)
+
+    // Disposable per-file BodyArena must not leak body-local types into the shared arena!
+    assert shared_len_after == shared_len_before
+    assert outs.len() == 1 && outs[0].len() == 13
+    for r in outs[0] {
+        assert !r.demand_miss
+        if !r.result.diagnostics.is_empty() {
+            assert r.result.diagnostics[0].message == ""
+        }
+    }
+}
+
+priv fn check_semantic_equal(prog: Program, a: SemanticProgram, b: SemanticProgram) -> str {
+    if a.files.len() != b.files.len() { return "file count mismatch" }
+    let max_a = semantic_type_count(a)
+    let max_b = semantic_type_count(b)
+    if max_a == 0 || max_b == 0 { return "empty arena" }
+    for i in 0..a.files.len() {
+        if a.files[i].diagnostics.len() != b.files[i].diagnostics.len() {
+            return "file $i diag len ${a.files[i].diagnostics.len()} vs ${b.files[i].diagnostics.len()}"
+        }
+        for j in 0..a.files[i].diagnostics.len() {
+            if a.files[i].diagnostics[j].code != b.files[i].diagnostics[j].code ||
+                a.files[i].diagnostics[j].message != b.files[i].diagnostics[j].message {
+                return "file $i diag $j mismatch"
+            }
+        }
+        for ty in b.files[i].expression_types {
+            if ty >= max_b { return "file $i dangling expr type $ty >= $max_b" }
+        }
+        for obs in b.files[i].observations {
+            if obs.ty >= max_b { return "file $i dangling obs type ${obs.ty} >= $max_b" }
+        }
+        for k in b.files[i].symbol_types.keys_view() {
+            let tb = b.files[i].symbol_types.lookup(k) ?? TYPE_BAD
+            if tb >= max_b { return "file $i dangling sym $k type $tb >= $max_b" }
+            if a.files[i].symbol_types.lookup(k) is .Some(ta) {
+                if ta >= max_a { return "file $i dangling seq sym $k" }
+                let na = semantic_type_name(a, ta)
+                let nb = semantic_type_name(b, tb)
+                if na != nb {
+                    return "file $i sym $k seq='$na' par='$nb'"
+                }
+            }
+        }
+        if a.files[i].expression_types.len() != b.files[i].expression_types.len() {
+            return "file $i expr_types len ${a.files[i].expression_types.len()} vs ${b.files[i].expression_types.len()}"
+        }
+        for nid in 0..a.files[i].expression_types.len() {
+            let ea = a.files[i].expression_types[nid]
+            let eb = b.files[i].expression_types[nid]
+            if ea != TYPE_BAD || eb != TYPE_BAD {
+                let na = semantic_type_name(a, ea)
+                let nb = semantic_type_name(b, eb)
+                if na != nb {
+                    let txt = semantic_node_text(prog.files[i].text, prog.files[i].tree.tree, NodeId { raw: nid.to_u32() })
+                    return "file $i node $nid '$txt' seq='$na' par='$nb'"
+                }
+            }
+        }
+    }
+    ""
+}
+
+test "semantic parallel matches sequential for both small 1-worker and multi-worker programs" {
+    let options = CheckOptions { strict_nulls: true, skip_lib_check: true }
+
+    // 2-file program exercises the unified workers == 1 frozen BodyArena path inside check_program_semantic_parallel.
+    let small = new_program()
+    add_source(mut small, "a.ts", r#"
+        export interface User { id: number; name: string }
+        export function makeUser(id: number): User { return { id, name: "u" }; }
+    "#)?
+    add_source(mut small, "b.ts", r#"
+        import { User, makeUser } from "./a";
+        export const u = makeUser(7);
+        const bad: User = { id: "wrong", name: "x" };
+    "#)?
+    let small_seq = check_program_semantic(mut small, options)
+    let small_par = provide { std.tasks.PoolTasks } {
+        check_program_semantic_parallel(mut small, options)
+    }
+    assert check_semantic_equal(small, small_seq, small_par) == ""
+    // Verify cross-file assignability on merged semantic arena.
+    assert !small_par.files[1].observations.is_empty()
+    let u_ty_par = small_par.files[1].observations[0].ty
+    let u_ty_seq = small_seq.files[1].observations[0].ty
+    assert semantic_is_assignable(small_par, u_ty_par, u_ty_par)
+    assert semantic_is_assignable(small_seq, u_ty_seq, u_ty_seq)
+
+    // Multi-file program with deferred library exercises multi-worker semantic delta merge + targeted retry.
+    let large_seq_prog = build_unified_parity_program()?
+    let large_par_prog = build_unified_parity_program()?
+    let large_seq = check_program_semantic(mut large_seq_prog, options)
+    let large_par = provide { std.tasks.PoolTasks } {
+        check_program_semantic_parallel(mut large_par_prog, options)
+    }
+    assert check_semantic_equal(large_seq_prog, large_seq, large_par) == ""
+}
+
+test "unified body arena preserves script CFA, declaration param defaults, merged interface heritage, and JSX namespace" {
+    // 1. Single-file global script preserves definite-assignment (TS2454) in exact statement order.
+    let script = new_program()
+    add_source(mut script, "script.ts", r#"
+        interface Bar { (): string }
+        var a: Bar;
+        var kitty = a();
+    "#)?
+    let script_res = check_program(mut script, CheckOptions { strict_nulls: true }, false)
+    let saw_2454 = for d in script_res[0].diagnostics {
+        if d.code == 2454 { break true }
+    } else { false }
+    assert saw_2454
+
+    // 2. Declaration mode pulling an exported class before a preceding `declare var` must not emit false TS2373.
+    let decl_prog = new_program()
+    add_source(mut decl_prog, "foo.ts", r#"
+        export class Conn { item = 3; }
+    "#)?
+    add_source(mut decl_prog, "usage.ts", r#"
+        type Conn = import("./foo").Conn;
+        declare var x: Conn;
+        export class Wrap {
+            connItem: number;
+            constructor(c = x) {
+                this.connItem = c.item;
+            }
+        }
+    "#)?
+    let decl_res = check_program(mut decl_prog, CheckOptions { strict_nulls: true, declaration: true, declaration_errors: true }, false)
+    for d in decl_res[1].diagnostics {
+        assert d.code != 2373
+    }
+
+    // 3. Multi-file merged interface heritage diagnostic emitted once on the canonical first non-lib site
+    //    and matches between 1-worker and multi-worker schedules.
+    let merged_1 = new_program()
+    let merged_n = new_program()
+    let first_src = r#"
+        interface GlobalBase { value: number }
+        interface GlobalInterface extends GlobalBase {}
+    "#
+    let second_src = r#"
+        interface GlobalInterface { value: string }
+    "#
+    add_source(mut merged_1, "first.ts", first_src.clone())?
+    add_source(mut merged_1, "second.ts", second_src.clone())?
+    add_source(mut merged_n, "first.ts", first_src)?
+    add_source(mut merged_n, "second.ts", second_src)?
+    let mopts = CheckOptions { strict_nulls: true }
+    let r1 = check_program(mut merged_1, mopts, false)
+    let rn = provide { std.tasks.PoolTasks } {
+        check_program_parallel(mut merged_n, mopts, false, false)
+    }
+    assert_unified_checked_equal(r1.view_of(), rn.view_of())
+    let first_2430: u64 = 0
+    for d in r1[0].diagnostics {
+        if d.code == 2430 { first_2430 += 1 }
+    }
+    let second_2430: u64 = 0
+    for d in r1[1].diagnostics {
+        if d.code == 2430 { second_2430 += 1 }
+    }
+    assert first_2430 == 1
+    assert second_2430 == 0
+
+    // 4. Re-exported JSX namespace is settled in Tier 1 even when the TSX file has no AST ref to the factory import.
+    let jsx_prog = new_program()
+    add_source(mut jsx_prog, "library.ts", r#"
+        function createElement(element: string, props: any, ...children: any[]): any {}
+        namespace JSX {
+            export interface IntrinsicElements {
+                [key: string]: { title?: string };
+            }
+        }
+        export { createElement, JSX };
+    "#)?
+    add_source(mut jsx_prog, "index.tsx", r#"
+        import * as MyLib from "./library";
+        const content = <my-element/>;
+    "#)?
+    let jsx_res = check_program(mut jsx_prog, CheckOptions { strict_nulls: true, implicit_any: true, jsx: true }, false)
+    for d in jsx_res[1].diagnostics {
+        assert d.code != 7026
+    }
+}
+
+test "interfaces extending namespace types retain inherited members across files and merged sites" {
+    let options = CheckOptions { strict_nulls: true }
+
+    // 1. Cross-file imported interface extending `typeof MyNs` retains `x: number` under disposable BodyArena.
+    let p_seq = new_program()
+    let p_par = new_program()
+    let a_src = r#"
+        export namespace MyNs { export const x: number = 1; }
+        export type NsType = typeof MyNs;
+        export interface NsIface extends NsType { y: string; }
+    "#
+    let b_src = r#"
+        import { NsIface } from "./a";
+        declare const n: NsIface;
+        const v: number = n.x;
+        const s: string = n.y;
+    "#
+    add_source(mut p_seq, "a.ts", a_src.clone())?
+    add_source(mut p_seq, "b.ts", b_src.clone())?
+    add_source(mut p_par, "a.ts", a_src)?
+    add_source(mut p_par, "b.ts", b_src)?
+    let seq = check_program(mut p_seq, options, false)
+    let par = provide { std.tasks.PoolTasks } {
+        check_program_parallel(mut p_par, options, false, false)
+    }
+    assert_unified_checked_equal(seq.view_of(), par.view_of())
+    assert seq[0].diagnostics.is_empty()
+    assert seq[1].diagnostics.is_empty()
+
+    // 2. Multi-file merged interface where non-first site adds `extends NsType` + index signature emits TS2411.
+    let m_seq = new_program()
+    let m_par = new_program()
+    let ma_src = r#"
+        namespace MyNs { export const x: number = 1; }
+        type NsType = typeof MyNs;
+        interface NsIface { y: string; }
+    "#
+    let mb_src = r#"
+        interface NsIface extends NsType { [key: string]: string; }
+    "#
+    add_source(mut m_seq, "a.ts", ma_src.clone())?
+    add_source(mut m_seq, "b.ts", mb_src.clone())?
+    add_source(mut m_par, "a.ts", ma_src)?
+    add_source(mut m_par, "b.ts", mb_src)?
+    let mseq = check_program(mut m_seq, options, false)
+    let mpar = provide { std.tasks.PoolTasks } {
+        check_program_parallel(mut m_par, options, false, false)
+    }
+    assert_unified_checked_equal(mseq.view_of(), mpar.view_of())
+    let saw_2411 = for d in mseq[1].diagnostics {
+        if d.code == 2411 { break true }
+    } else { false }
+    assert saw_2411
+
+    // 3. File-local merged interface where namespace appears between site 1 and site 2 emits TS2411.
+    let local_p = new_program()
+    add_source(mut local_p, "a.ts", r#"
+        interface NsIface { y: string; }
+        namespace MyNs { export const x: number = 1; }
+        type NsType = typeof MyNs;
+        interface NsIface extends NsType { [key: string]: string; }
+    "#)?
+    add_source(mut local_p, "b.ts", "export const ok = 1;\n")?
+    let local_res = check_program(mut local_p, options, false)
+    let local_2411 = for d in local_res[0].diagnostics {
+        if d.code == 2411 { break true }
+    } else { false }
+    assert local_2411
+}
+
+test "library-augmented merged interface emits TS2430 when first user site has no extends clause" {
+    let options = CheckOptions { strict_nulls: true, skip_lib_check: true }
+    let lib_src = r#"
+        interface Error {
+            name: string;
+            message: string;
+        }
+    "#
+    let a_src = r#"
+        interface Error { extraA: string; }
+    "#
+    let b_src = r#"
+        interface BadBase { message: number; }
+        interface Error extends BadBase { extraB: string; }
+    "#
+    let p_seq = new_program()
+    let p_par = new_program()
+    add_library(mut p_seq, "lib.err.d.ts", lib_src.clone())?
+    add_source(mut p_seq, "a.ts", a_src.clone())?
+    add_source(mut p_seq, "b.ts", b_src.clone())?
+    add_library(mut p_par, "lib.err.d.ts", lib_src)?
+    add_source(mut p_par, "a.ts", a_src)?
+    add_source(mut p_par, "b.ts", b_src)?
+    let seq = check_program(mut p_seq, options, false)
+    let par = provide { std.tasks.PoolTasks } {
+        check_program_parallel(mut p_par, options, false, false)
+    }
+    assert_unified_checked_equal(seq.view_of(), par.view_of())
+    let b_2430: u64 = 0
+    for d in seq[2].diagnostics {
+        if d.code == 2430 { b_2430 += 1 }
+    }
+    assert b_2430 == 1
+}
+
+test "capture_worker_miss deterministically picks minimum symbol and falls back to generic_origin" {
+    let p = new_program()
+    add_source(mut p, "a.ts", "export interface SharedGeneric<T> { value: T }\n")?
+    add_source(mut p, "b.ts", "import { SharedGeneric } from './a';\nexport const x: SharedGeneric<number> = { value: 1 };\n")?
+    let options = CheckOptions { strict_nulls: true }
+    let (c, order) = prepare_sequential_tier1(mut p, options, false, false, false)
+    let _ = setup_body_check_pass(mut c, p, order.view_of(), options)
+    let shared_sym = lookup_file_symbol(c, p, 0, "SharedGeneric")
+    let shared_origin = lookup_type(c, shared_sym) ?? BAD
+    assert shared_origin != BAD
+
+    let shared = freeze_shared_arena(mut c)
+    let local = new_worker_checker(shared)
+
+    // 1. Multiple symbols mapped to the same body-local type ID must deterministically return the minimum sym.
+    let local_tid = add_type(mut local, Type { form: .Record, name: "LocalRec" })
+    assert local_tid >= shared.base_type_id
+    local.store.types.insert(400u64, local_tid)
+    local.store.types.insert(120u64, local_tid)
+    local.store.types.insert(250u64, local_tid)
+    set_demand_miss_target(local, DM_INTERFACE, local_tid.to_u64())
+    let (k1, t1) = capture_worker_miss(local, shared)
+    assert k1 == DM_DECL_SYM && t1 == 120u64
+
+    // 2. Unmapped body-local instantiated record falls back to shared generic_origin.
+    set_demand_miss(local, false)
+    let inst_tid = add_type_extra(mut local, Type { form: .Record, name: "InstRec" }, TypeExtra { generic_origin: shared_origin })
+    assert inst_tid >= shared.base_type_id
+    set_demand_miss_target(local, DM_INTERFACE, inst_tid.to_u64())
+    let (k2, t2) = capture_worker_miss(local, shared)
+    assert k2 == DM_INTERFACE && t2 == shared_origin.to_u64()
+
+    // 3. Unmapped body-local instantiated record with body-local generic_origin maps via origin's minimum symbol.
+    set_demand_miss(local, false)
+    let local_origin = add_type(mut local, Type { form: .Record, name: "LocalOrigin" })
+    local.store.types.insert(700u64, local_origin)
+    local.store.types.insert(300u64, local_origin)
+    let inst_local = add_type_extra(mut local, Type { form: .Record, name: "InstLocal" }, TypeExtra { generic_origin: local_origin })
+    set_demand_miss_target(local, DM_INTERFACE, inst_local.to_u64())
+    let (k3, t3) = capture_worker_miss(local, shared)
+    assert k3 == DM_DECL_SYM && t3 == 300u64
+
+    unfreeze_shared_arena(mut c, move shared)
+    detach_program_texts(mut c.prog, mut p)
+}
+
+test "cross-file globalThis resolves script variables and functions without exposing lexical bindings" {
+    let options = CheckOptions { strict_nulls: true }
+    let globals_src = "var total = 2; const privateCount = 3; function getTotal(): number { return total; }\n"
+    let app_src = "const a = globalThis.total; const b = globalThis.getTotal(); const c = globalThis.privateCount;\nconst okA: number = a; const okB: number = b;\n"
+
+    // 1. Minimal 2-file program: 1-worker vs parallel parity, exact inferred types, TS2339 only on privateCount.
+    let p_seq = new_program()
+    let p_par = new_program()
+    add_source(mut p_seq, "globals.ts", globals_src.clone())?
+    add_source(mut p_seq, "app.ts", app_src.clone())?
+    add_source(mut p_par, "globals.ts", globals_src.clone())?
+    add_source(mut p_par, "app.ts", app_src.clone())?
+    let seq = check_program_with_facts(mut p_seq, options, true, true)
+    let par = provide { std.tasks.PoolTasks } {
+        check_program_parallel(mut p_par, options, true, true)
+    }
+    assert_unified_checked_equal(seq.view_of(), par.view_of())
+    assert seq[0].diagnostics.is_empty()
+    assert seq[1].diagnostics.len() == 1 && seq[1].diagnostics[0].code == 2339
+    assert seq[1].diagnostics[0].message.contains("privateCount")
+
+    // 2. Multi-worker PoolTasks schedule (workers >= 2) with direct, aliased, and `typeof globalThis` access.
+    let m_seq = new_program()
+    let m_par = new_program()
+    add_source(mut m_seq, "globals.ts", globals_src.clone())?
+    add_source(mut m_par, "globals.ts", globals_src)?
+    for i in 0..24 {
+        let src = "export function readGlobal_$i(): number {
+    const a: number = globalThis.total;
+    const b: number = globalThis.getTotal();
+    const g = globalThis;
+    const ga: number = g.total;
+    const gb: number = g.getTotal();
+    const gt: typeof globalThis = globalThis;
+    const gtb: number = gt.getTotal();
+    const bad = globalThis.privateCount;
+    // Padding comments so total program bytes exceed the multi-worker PoolTasks threshold (16384 bytes).
+    // Worker $i exercises cross-file globalThis script variable and function resolution under PoolTasks,
+    // ensuring Tier 1 pre-settlement and global_object demand_miss handling stay deterministic across threads.
+    // Additional source padding keeps compute_worker_count >= 2 across sequential and parallel schedules.
+    // Extra padding comment line to ensure total source bytes are comfortably above the 16384-byte minimum
+    // threshold used by compute_worker_count so multi-worker PoolTasks execution is always exercised here.
+    return a + b + ga + gb + gtb + (bad ? 1 : 0);
+}
+"
+        add_source(mut m_seq, "consumer_$i.ts", src.clone())?
+        add_source(mut m_par, "consumer_$i.ts", move src)?
+    }
+    let total_bytes: u64 = 0
+    for f in m_par.files { total_bytes += f.text.len() }
+    let workers = provide { std.tasks.PoolTasks } {
+        compute_worker_count(m_par.files.len(), total_bytes)
+    }
+    assert workers >= 2
+    let mseq = check_program_with_facts(mut m_seq, options, true, true)
+    let mpar = provide { std.tasks.PoolTasks } {
+        check_program_parallel(mut m_par, options, true, true)
+    }
+    assert_unified_checked_equal(mseq.view_of(), mpar.view_of())
+    assert mseq[0].diagnostics.is_empty()
+    for i in 1..mseq.len() {
+        assert mseq[i].diagnostics.len() == 1 && mseq[i].diagnostics[0].code == 2339
+    }
+
+    // 3. Direct frozen-arena test: unsettled cross-file script global accessed via global_object_field_meta
+    //    records DM_VAL_SYM when not pre-settled in Tier 1.
+    let miss_prog = new_program()
+    add_source(mut miss_prog, "globals.ts", "var lazyGlobal = 42;\n")?
+    add_source(mut miss_prog, "app.ts", "export const x = 1;\n")?
+    let (mc, _) = prepare_sequential_tier1(mut miss_prog, options, false, false, false)
+    let gsym = mc.prog.globals.lookup("lazyGlobal") ?? { assert false; return }
+    assert value_at(mc, gsym.id).is_none()
+    let glob_ty = builtin_value(mut mc, "globalThis")
+    let shared = freeze_shared_arena(mut mc)
+    let local = new_worker_checker(shared)
+    // Same-file access does not trigger a cross-file demand miss.
+    reset_body_for_file(mut local, shared, 0)
+    local.body.out.file_index = 0
+    let _ = field_meta_of(local, glob_ty, "lazyGlobal")
+    assert !demand_missed(local)
+    // Cross-file access records (DM_VAL_SYM, gsym.id).
+    reset_body_for_file(mut local, shared, 1)
+    local.body.out.file_index = 1
+    let _ = field_meta_of(local, glob_ty, "lazyGlobal")
+    assert demand_missed(local)
+    assert demand_miss_kind(local) == DM_VAL_SYM && demand_miss_target(local) == gsym.id
+    unfreeze_shared_arena(mut mc, move shared)
+    detach_program_texts(mut mc.prog, mut miss_prog)
+}
