@@ -355,7 +355,7 @@ so `tsb` beats `tsgo` on cold generic-heavy checks and unblocks fast conformance
 iteration.
 
 ### 1.5.1 Cycle-safe relation memoization & canonical union/intersection interning
-- [ ] **Goal:** Eliminate exponential re-traversal of structural subtype,
+- [x] **Goal:** Eliminate exponential re-traversal of structural subtype,
   assignability, and identity graphs (`compatible` / `identical_types`) and
   ensure canonical unions, intersections, and arrays share one `TypeId`.
 - **Scope:**
