@@ -25,8 +25,8 @@ priv fn unwrap_rest_array_tuple(mut c: Checker, t: Type, slots: [TupleSlot]) -> 
 }
 
 priv fn tuple_annotation(mut c: Checker, n: NodeId) -> u32 {
-    let t = Type { form: .Tuple }
-    let slots: Vec<TupleSlot> = []
+    let raw_parts: Vec<u32> = []
+    let raw_slots: Vec<TupleSlot> = []
     let optional_seen = false
     for ci in 0..c_child_count(c, n) {
         let item = c_child(c, n, ci)
@@ -41,7 +41,6 @@ priv fn tuple_annotation(mut c: Checker, n: NodeId) -> u32 {
         let ty = read_type(mut c, item)
         if optional { optional_seen = true }
         else if rest {
-            t.rest = true
             bound_rest_infer(mut c, c_last_child(c, item), ty)
             // The parser keeps `...T[]?` so that it can be reported. With strict null checks,
             // `T[] | undefined` is not an array; `any | undefined` is still `any`.
@@ -55,11 +54,123 @@ priv fn tuple_annotation(mut c: Checker, n: NodeId) -> u32 {
                 grammar_error(mut c, c_first_child(c, item), 17019, "'?' at the end of a type is not valid TypeScript syntax. Did you mean to write '${type_name(c, ty)}$suffix'?")
             }
         } else if optional_seen { grammar_error(mut c, item, 1257, "A required element cannot follow an optional element.") }
-        t.parts.push(ty)
-        slots.push(TupleSlot { label: move label, optional, rest })
+        raw_parts.push(ty)
+        raw_slots.push(TupleSlot { label: move label, optional, rest })
     }
-    if unwrap_rest_array_tuple(mut c, t, slots) is .Some(arr) { return arr }
-    add_tuple_type(mut c, move t, move slots)
+    normalize_tuple_elements(mut c, raw_parts, raw_slots, 0)
+}
+
+priv fn append_normalized_tuple_elem(
+    mut c: Checker,
+    ty: u32,
+    move slot: TupleSlot,
+    mut out_parts: Vec<u32>,
+    mut out_slots: Vec<TupleSlot>,
+    mut any_rest: bool,
+    depth: u64,
+) -> bool {
+    if slot.rest && depth < 16 {
+        let u = underlying(c, ty)
+        if type_at(c, u).form == .Tuple {
+            let ep = type_parts_owned(c, u)
+            let es = extra_tuple_slots_owned(c, u)
+            if out_parts.len() + ep.len() >= 10000 {
+                c.body.eval.instantiation_overflow = true
+                return false
+            }
+            for j in 0..ep.len() {
+                let inner_slot = if j < es.len() { es[j].clone() } else { TupleSlot { label: "", optional: false, rest: false } }
+                if !append_normalized_tuple_elem(mut c, ep[j], move inner_slot, mut out_parts, mut out_slots, mut any_rest, depth + 1) {
+                    return false
+                }
+            }
+            return true
+        }
+    }
+    if out_parts.len() >= 10000 {
+        c.body.eval.instantiation_overflow = true
+        return false
+    }
+    if slot.rest { any_rest = true }
+    out_parts.push(ty)
+    out_slots.push(move slot)
+    true
+}
+
+priv fn normalize_tuple_elements(mut c: Checker, raw_parts: [u32], raw_slots: [TupleSlot], depth: u64) -> u32 {
+    let out_parts: Vec<u32> = []
+    let out_slots: Vec<TupleSlot> = []
+    let any_rest = false
+    for i in 0..raw_parts.len() {
+        let slot = if i < raw_slots.len() { raw_slots[i].clone() } else { TupleSlot { label: "", optional: false, rest: false } }
+        if !append_normalized_tuple_elem(mut c, raw_parts[i], move slot, mut out_parts, mut out_slots, mut any_rest, depth) {
+            return ANY
+        }
+    }
+    // Optional elements preceding the last required element become required (with `| undefined` under strictNullChecks).
+    let last_required: i64 = -1
+    let first_array_rest: i64 = -1
+    let last_opt_or_array_rest: i64 = -1
+    for i in 0..out_parts.len() {
+        let slot = out_slots[i]
+        if !slot.rest && !slot.optional {
+            last_required = i.to_i64()
+        } else if slot.optional {
+            last_opt_or_array_rest = i.to_i64()
+        } else if slot.rest {
+            let u = underlying(c, out_parts[i])
+            if type_at(c, u).form == .Array || u == ANY {
+                if first_array_rest < 0 { first_array_rest = i.to_i64() }
+                last_opt_or_array_rest = i.to_i64()
+            }
+        }
+    }
+    if last_required > 0 {
+        for i in 0..last_required.to_u64() {
+            if out_slots[i].optional {
+                out_slots[i].optional = false
+                if c.prog.options.strict_nulls {
+                    out_parts[i] = union_of(mut c, [out_parts[i], UNDEFINED])
+                }
+            }
+        }
+    }
+    // Collapse elements from the first unbounded array rest through the last optional/array-rest element into a single rest element.
+    if first_array_rest >= 0 && first_array_rest < last_opt_or_array_rest {
+        let lo = first_array_rest.to_u64()
+        let hi = last_opt_or_array_rest.to_u64()
+        let span_items: Vec<u32> = []
+        for i in lo..hi + 1 {
+            if out_slots[i].rest {
+                span_items.push(tuple_rest_element(mut c, out_parts[i], depth))
+            } else {
+                let item = out_parts[i]
+                if c.prog.options.strict_nulls && out_slots[i].optional {
+                    span_items.push(union_of(mut c, [item, UNDEFINED]))
+                } else {
+                    span_items.push(item)
+                }
+            }
+        }
+        let collapsed = array_of(mut c, union_of(mut c, span_items))
+        let new_parts: Vec<u32> = []
+        let new_slots: Vec<TupleSlot> = []
+        for i in 0..lo {
+            new_parts.push(out_parts[i])
+            new_slots.push(out_slots[i].clone())
+        }
+        new_parts.push(collapsed)
+        new_slots.push(TupleSlot { label: out_slots[lo].label.clone(), optional: false, rest: true })
+        for i in hi + 1..out_parts.len() {
+            new_parts.push(out_parts[i])
+            new_slots.push(out_slots[i].clone())
+        }
+        out_parts = move new_parts
+        out_slots = move new_slots
+    }
+    let t = Type { form: .Tuple, parts: move out_parts, rest: any_rest }
+    if unwrap_rest_array_tuple(mut c, t, out_slots) is .Some(arr) { return arr }
+    add_tuple_type(mut c, move t, move out_slots)
 }
 
 priv fn tuple_min(c: Checker, id: u32) -> u64 {
@@ -98,30 +209,91 @@ priv fn tuple_part(c: Checker, id: u32, index: u64) -> u32 {
     parts[i]
 }
 
-priv fn tuple_element(mut c: Checker, id: u32, index: u64) -> u32 {
-    let item = tuple_part(c, id, index)
+priv fn tuple_rest_element(mut c: Checker, rest_ty: u32, depth: u64) -> u32 {
+    if depth >= 16 { return ANY }
+    let u = underlying(c, rest_ty)
+    if u == ANY { return ANY }
+    if u == NEVER { return NEVER }
+    if type_at(c, u).form == .Array { return type_at(c, u).base }
+    if type_at(c, u).form == .Tuple { return tuple_index(mut c, u, NUMBER, "", false, depth + 1) }
+    let elem = index_type(mut c, rest_ty, NUMBER, depth + 1)
+    if elem != BAD { return elem }
+    rest_ty
+}
+
+priv fn tuple_first_rest(c: Checker, id: u32) -> u64 {
     let slots = extra_tuple_slots(c, id)
+    for i in 0..slots.len() {
+        if slots[i].rest { return i }
+    }
+    type_parts(c, id).len()
+}
+
+priv fn tuple_trailing_fixed(c: Checker, id: u32) -> u64 {
+    let count = type_parts(c, id).len()
+    let slots = extra_tuple_slots(c, id)
+    let trailing: u64 = 0
+    let i = count
+    while i > 0 {
+        i -= 1
+        if i < slots.len() && slots[i].rest { break }
+        trailing += 1
+    }
+    trailing
+}
+
+priv fn tuple_slot_value(mut c: Checker, id: u32, index: u64, depth: u64) -> u32 {
+    let parts = type_parts(c, id)
+    if index >= parts.len() { return BAD }
+    let slots = extra_tuple_slots(c, id)
+    if index < slots.len() && slots[index].rest {
+        return tuple_rest_element(mut c, parts[index], depth)
+    }
+    let item = parts[index]
     if c.prog.options.strict_nulls && index < slots.len() && slots[index].optional {
         return union_of(mut c, [item, UNDEFINED])
     }
     item
 }
 
-priv fn tuple_index(mut c: Checker, id: u32, key: u32, name: str, include_undefined: bool = false) -> u32 {
+priv fn tuple_element(mut c: Checker, id: u32, index: u64) -> u32 {
+    let parts = type_parts(c, id)
+    if parts.is_empty() { return BAD }
+    let i = std.num.min(index, parts.len() - 1)
+    let slots = extra_tuple_slots(c, id)
+    if i < slots.len() && slots[i].rest {
+        return tuple_rest_element(mut c, parts[i], 0)
+    }
+    if index >= parts.len() { return BAD }
+    let item = parts[i]
+    if c.prog.options.strict_nulls && index < slots.len() && slots[index].optional {
+        return union_of(mut c, [item, UNDEFINED])
+    }
+    item
+}
+
+priv fn tuple_index(mut c: Checker, id: u32, key: u32, name: str, include_undefined: bool = false, depth: u64 = 0) -> u32 {
+    if depth >= 16 { return ANY }
+    let count = type_parts(c, id).len()
     if key == NUMBER {
         let items: Vec<u32> = []
-        let count = type_parts(c, id).len()
-        for i in 0..count { items.push(tuple_element(mut c, id, i)) }
+        for i in 0..count { items.push(tuple_slot_value(mut c, id, i, depth)) }
         if include_undefined && c.prog.options.strict_nulls { items.push(UNDEFINED) }
         return union_of(mut c, items)
     }
     let position = std.num.parse_u64(name) ?? std.num.parse_u64(type_at(c, key).name) ?? { return BAD }
-    let elem = tuple_element(mut c, id, position)
-    if elem != BAD && include_undefined && c.prog.options.strict_nulls && type_at(c, id).rest &&
-        position >= tuple_min(c, id) {
-        return union_of(mut c, [elem, UNDEFINED])
+    let fixed_len = tuple_first_rest(c, id)
+    if position < fixed_len {
+        return tuple_slot_value(mut c, id, position, depth)
     }
-    elem
+    if fixed_len == count { return BAD }
+    let items: Vec<u32> = []
+    for i in fixed_len..count { items.push(tuple_slot_value(mut c, id, i, depth)) }
+    let total_fixed = fixed_len + tuple_trailing_fixed(c, id)
+    if include_undefined && c.prog.options.strict_nulls && position >= total_fixed {
+        items.push(UNDEFINED)
+    }
+    union_of(mut c, items)
 }
 
 priv fn implicit_tuple(c: Checker, id: u32) -> bool {
@@ -352,60 +524,526 @@ priv fn base_signature(mut c: Checker, id: u32) -> u32 {
     out
 }
 
-priv fn array_parameter(c: Checker, ty: u32, depth: u64) -> bool {
-    if depth >= 16 { return false }
+priv fn resolve_param_in_env(c: Checker, ty: u32, gens: [u32], args: [u32]) -> (u32, bool) {
     let id = underlying(c, ty)
+    if type_at(c, id).form == .Parameter && !gens.is_empty() && gens.len() == args.len() {
+        for i in 0..gens.len() {
+            if gens[i] == id { return (args[i], true) }
+        }
+    }
+    (id, false)
+}
+
+priv fn literal_key_names(c: Checker, key: u32) -> Option<Vec<str>> {
+    let k = underlying(c, key)
+    let kt = type_at(c, k)
+    if kt.form == .Literal && (kt.base == STRING || kt.base == NUMBER) {
+        return .Some([index_name(c, k)])
+    }
+    if kt.form == .Union {
+        let parts = type_parts(c, k)
+        if parts.is_empty() { return .None }
+        let out: Vec<str> = []
+        for part in parts {
+            let p = underlying(c, part)
+            let pt = type_at(c, p)
+            if pt.form != .Literal || !(pt.base is STRING | NUMBER) { return .None }
+            out.push(index_name(c, p))
+        }
+        return .Some(move out)
+    }
+    .None
+}
+
+priv fn element_is_array(
+    c: Checker,
+    elem: u32,
+    is_optional: bool,
+    gens: [u32],
+    args: [u32],
+    ignore_optional: bool,
+    force_optional: bool,
+    depth: u64,
+    mut seen_conds: Vec<u32>,
+) -> bool {
+    if (force_optional || (!ignore_optional && is_optional)) && c.prog.options.strict_nulls {
+        let (et, esub) = resolve_param_in_env(c, elem, gens, args)
+        let resolved = if esub { underlying(c, et) } else { et }
+        if resolved != ANY { return false }
+    }
+    array_parameter_in(c, elem, gens, args, depth + 1, mut seen_conds)
+}
+
+priv fn field_optional_in_record(c: Checker, rec: u32, name: str, depth: u64) -> Option<bool> {
+    if depth >= 16 || rec == BAD { return .None }
+    let u = underlying(c, rec)
+    let ut = type_at(c, u)
+    if ut.form != .Record { return .None }
+    if type_flag(ut, TF_IS_SHELL) && !type_flag(ut, TF_MAPPED_SHELL) {
+        let origin = extra_of(c, u).generic_origin
+        if origin == BAD || type_at(c, origin).form != .Record { return .None }
+        return field_optional_in_record(c, origin, name, depth + 1)
+    }
+    for f in type_fields(c, u) {
+        if f.name == name { return .Some(f.optional) }
+    }
+    for parent in extra_bases(c, u) {
+        if field_optional_in_record(c, parent, name, depth + 1) is .Some(opt) {
+            return .Some(opt)
+        }
+    }
+    .None
+}
+
+priv fn any_record_field_optional(c: Checker, rec: u32, omit_keys: Option<Vec<str>>, depth: u64) -> bool {
+    if depth >= 16 || rec == BAD { return false }
+    let u = underlying(c, rec)
+    let ut = type_at(c, u)
+    if ut.form != .Record { return false }
+    if type_flag(ut, TF_IS_SHELL) && !type_flag(ut, TF_MAPPED_SHELL) {
+        let origin = extra_of(c, u).generic_origin
+        if origin == BAD || type_at(c, origin).form != .Record { return false }
+        return any_record_field_optional(c, origin, omit_keys, depth + 1)
+    }
+    for f in type_fields(c, u) {
+        if f.name.is_empty() { continue }
+        if omit_keys is .Some(omitted) && omitted.contains(f.name) { continue }
+        if f.optional { return true }
+    }
+    for parent in extra_bases(c, u) {
+        if any_record_field_optional(c, parent, omit_keys, depth + 1) { return true }
+    }
+    false
+}
+
+priv fn source_has_optional_field(c: Checker, src: u32, key_bound: u32, omit_keys: Option<Vec<str>>, depth: u64) -> bool {
+    if depth >= 16 || src == BAD { return false }
+    let u = underlying(c, src)
+    let t = type_at(c, u)
+    if t.form == .Parameter {
+        return t.base != BAD && source_has_optional_field(c, t.base, key_bound, omit_keys, depth + 1)
+    }
+    if t.form == .Union {
+        for part in type_parts(c, u) {
+            if source_has_optional_field(c, part, key_bound, omit_keys, depth + 1) { return true }
+        }
+        return false
+    }
+    if t.form == .Intersection {
+        if literal_key_names(c, key_bound) is .Some(names) && !names.is_empty() {
+            for name in names {
+                if omit_keys is .Some(omitted) && omitted.contains(name) { continue }
+                let saw_opt = false
+                let saw_req = false
+                for part in type_parts(c, u) {
+                    if field_optional_in_record(c, part, name, depth + 1) is .Some(opt) {
+                        if opt { saw_opt = true } else { saw_req = true }
+                    }
+                }
+                if saw_opt && !saw_req { return true }
+            }
+            return false
+        }
+        for part in type_parts(c, u) {
+            if source_has_optional_field(c, part, key_bound, omit_keys, depth + 1) { return true }
+        }
+        return false
+    }
+    if t.form == .Mapped {
+        if t.optional_mode == 1 { return true }
+        if t.optional_mode == 2 { return false }
+        let te = extra_of(c, u)
+        return te.mapped_source != BAD && source_has_optional_field(c, te.mapped_source, key_bound, omit_keys, depth + 1)
+    }
+    if t.form == .Tuple {
+        let slots = extra_tuple_slots(c, u)
+        if literal_key_names(c, key_bound) is .Some(names) && !names.is_empty() {
+            for name in names {
+                let pos = std.num.parse_u64(name) ?? { continue }
+                if pos < slots.len() && slots[pos].optional { return true }
+            }
+            return false
+        }
+        for slot in slots { if slot.optional { return true } }
+        return false
+    }
+    if t.form != .Record { return false }
+    if type_flag(t, TF_MAPPED_SHELL) {
+        let te = extra_of(c, u)
+        if te.mapped_kind == MS_UTILITY {
+            if t.optional_mode == 1 { return true }
+            if t.optional_mode == 2 { return false }
+            return te.mapped_source != BAD && source_has_optional_field(c, te.mapped_source, key_bound, omit_keys, depth + 1)
+        }
+        if te.mapped_kind == MS_EXPLICIT {
+            if t.optional_mode == 1 { return true }
+            if t.optional_mode == 2 { return false }
+            let mod_src = if te.mapped_source != BAD { te.mapped_source } else { te.mapped_modifiers }
+            return mod_src != BAD && source_has_optional_field(c, mod_src, key_bound, omit_keys, depth + 1)
+        }
+        if te.mapped_kind == MS_PICK && te.mapped_source != BAD {
+            let eff_key = if literal_key_names(c, key_bound).is_some() { key_bound } else { te.mapped_keys }
+            return source_has_optional_field(c, te.mapped_source, eff_key, omit_keys, depth + 1)
+        }
+        if te.mapped_kind == MS_OMIT && te.mapped_source != BAD {
+            return source_has_optional_field(c, te.mapped_source, key_bound, literal_key_names(c, te.mapped_keys), depth + 1)
+        }
+        return false
+    }
+    if literal_key_names(c, key_bound) is .Some(names) && !names.is_empty() {
+        for name in names {
+            if omit_keys is .Some(omitted) && omitted.contains(name) { continue }
+            if field_optional_in_record(c, u, name, depth + 1) is .Some(opt) && opt { return true }
+        }
+        return false
+    }
+    any_record_field_optional(c, u, omit_keys, depth + 1)
+}
+
+priv fn resolve_shell_args_in_env(c: Checker, s_args: [u32], env_gens: [u32], env_args: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(s_args.len())
+    for a in s_args {
+        if env_gens.is_empty() {
+            out.push(a)
+        } else {
+            let (ra, _) = resolve_param_in_env(c, a, env_gens, env_args)
+            out.push(ra)
+        }
+    }
+    move out
+}
+
+priv fn lookup_record_field_array(
+    c: Checker,
+    rec: u32,
+    name: str,
+    gens: [u32],
+    args: [u32],
+    ignore_optional: bool,
+    force_optional: bool,
+    depth: u64,
+    mut seen_conds: Vec<u32>,
+) -> Option<bool> {
+    if depth >= 16 { return .Some(false) }
+    let u = underlying(c, rec)
+    let ut = type_at(c, u)
+    if ut.form != .Record { return .None }
+    if type_flag(ut, TF_IS_SHELL) && !type_flag(ut, TF_MAPPED_SHELL) {
+        let origin = extra_of(c, u).generic_origin
+        if origin == BAD || type_at(c, origin).form != .Record { return .None }
+        let o_gens = extra_generics(c, origin)
+        let resolved = resolve_shell_args_in_env(c, extra_arguments(c, u), gens, args)
+        return lookup_record_field_array(c, origin, name, o_gens, resolved, ignore_optional, force_optional, depth + 1, mut seen_conds)
+    }
+    for f in type_fields(c, u) {
+        if f.name == name {
+            return .Some(element_is_array(c, f.ty, f.optional, gens, args, ignore_optional, force_optional, depth, mut seen_conds))
+        }
+    }
+    for parent in extra_bases(c, u) {
+        if lookup_record_field_array(c, parent, name, gens, args, ignore_optional, force_optional, depth + 1, mut seen_conds) is .Some(ok) {
+            return .Some(ok)
+        }
+    }
+    .None
+}
+
+priv fn all_record_fields_are_arrays(
+    c: Checker,
+    rec: u32,
+    omit_keys: Option<Vec<str>>,
+    gens: [u32],
+    args: [u32],
+    ignore_optional: bool,
+    force_optional: bool,
+    depth: u64,
+    mut seen_conds: Vec<u32>,
+) -> (bool, bool) {
+    if depth >= 16 { return (false, false) }
+    let u = underlying(c, rec)
+    let ut = type_at(c, u)
+    if ut.form != .Record { return (true, false) }
+    if type_flag(ut, TF_IS_SHELL) && !type_flag(ut, TF_MAPPED_SHELL) {
+        let origin = extra_of(c, u).generic_origin
+        if origin == BAD || type_at(c, origin).form != .Record { return (false, false) }
+        let o_gens = extra_generics(c, origin)
+        let resolved = resolve_shell_args_in_env(c, extra_arguments(c, u), gens, args)
+        return all_record_fields_are_arrays(c, origin, omit_keys, o_gens, resolved, ignore_optional, force_optional, depth + 1, mut seen_conds)
+    }
+    let checked = false
+    for f in type_fields(c, u) {
+        if f.name.is_empty() { continue }
+        if omit_keys is .Some(omitted) && omitted.contains(f.name) { continue }
+        checked = true
+        if !element_is_array(c, f.ty, f.optional, gens, args, ignore_optional, force_optional, depth, mut seen_conds) {
+            return (false, true)
+        }
+    }
+    for parent in extra_bases(c, u) {
+        let (ok, parent_checked) = all_record_fields_are_arrays(c, parent, omit_keys, gens, args, ignore_optional, force_optional, depth + 1, mut seen_conds)
+        if !ok { return (false, true) }
+        if parent_checked { checked = true }
+    }
+    (true, checked)
+}
+
+priv fn record_fields_are_arrays(
+    c: Checker,
+    rec: u32,
+    key_bound: u32,
+    omit_keys: Option<Vec<str>>,
+    gens: [u32],
+    args: [u32],
+    ignore_optional: bool,
+    force_optional: bool,
+    depth: u64,
+    mut seen_conds: Vec<u32>,
+) -> bool {
+    if depth >= 16 { return false }
+    let rt = type_at(c, rec)
+    if type_flag(rt, TF_IS_SHELL) && !type_flag(rt, TF_MAPPED_SHELL) {
+        let origin = extra_of(c, rec).generic_origin
+        if origin == BAD || type_at(c, origin).form != .Record { return false }
+        let o_gens = extra_generics(c, origin)
+        let resolved_args = resolve_shell_args_in_env(c, extra_arguments(c, rec), gens, args)
+        return record_fields_are_arrays(c, origin, key_bound, omit_keys, o_gens, resolved_args, ignore_optional, force_optional, depth + 1, mut seen_conds)
+    }
+    if type_fields(c, rec).is_empty() && extra_bases(c, rec).is_empty() { return false }
+    if key_bound != BAD {
+        if literal_key_names(c, key_bound) is .Some(names) {
+            if names.is_empty() { return false }
+            for name in names {
+                if omit_keys is .Some(omitted) && omitted.contains(name) { return false }
+                let found = lookup_record_field_array(c, rec, name, gens, args, ignore_optional, force_optional, depth, mut seen_conds)
+                if found.is_none() && numeric_key(name) {
+                    found = lookup_record_field_array(c, rec, "[number]", gens, args, ignore_optional, force_optional, depth, mut seen_conds)
+                }
+                if found.is_none() {
+                    found = lookup_record_field_array(c, rec, "[string]", gens, args, ignore_optional, force_optional, depth, mut seen_conds)
+                }
+                let .Some(ok) = found else { return false }
+                if !ok { return false }
+            }
+            return true
+        }
+        if key_bound == NUMBER {
+            let found = lookup_record_field_array(c, rec, "[number]", gens, args, ignore_optional, force_optional, depth, mut seen_conds)
+            if found.is_none() {
+                found = lookup_record_field_array(c, rec, "[string]", gens, args, ignore_optional, force_optional, depth, mut seen_conds)
+            }
+            if found is .Some(ok) { return ok }
+            let elem = extra_of(c, rec).array_element
+            if elem != BAD {
+                return array_parameter_in(c, elem, gens, args, depth + 1, mut seen_conds)
+            }
+        }
+    }
+    let (ok, checked) = all_record_fields_are_arrays(c, rec, omit_keys, gens, args, ignore_optional, force_optional, depth, mut seen_conds)
+    ok && checked
+}
+
+priv fn tuple_range_is_array(
+    c: Checker,
+    oparts: [u32],
+    slots: [TupleSlot],
+    start: u64,
+    gens: [u32],
+    args: [u32],
+    ignore_optional: bool,
+    force_optional: bool,
+    depth: u64,
+    mut seen_conds: Vec<u32>,
+) -> bool {
+    for i in start..oparts.len() {
+        if i < slots.len() && slots[i].rest {
+            if !array_parameter_indexed(c, oparts[i], NUMBER, gens, args, ignore_optional, force_optional, depth + 1, mut seen_conds) {
+                return false
+            }
+        } else {
+            let is_opt = i < slots.len() && slots[i].optional
+            if !element_is_array(c, oparts[i], is_opt, gens, args, ignore_optional, force_optional, depth, mut seen_conds) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn array_parameter_indexed(
+    c: Checker,
+    obj_ty: u32,
+    key_ty: u32,
+    gens: [u32],
+    args: [u32],
+    ignore_optional: bool,
+    force_optional: bool,
+    depth: u64,
+    mut seen_conds: Vec<u32>,
+) -> bool {
+    if depth >= 16 { return false }
+    let (key_resolved, _) = resolve_param_in_env(c, key_ty, gens, args)
+    let key_bound = key_resolved
+    let khops: u64 = 0
+    while khops < 8 && type_at(c, key_bound).form == .Parameter && type_at(c, key_bound).base != BAD {
+        key_bound = underlying(c, type_at(c, key_bound).base)
+        khops += 1
+    }
+    let (obj, obj_sub) = resolve_param_in_env(c, obj_ty, gens, args)
+    let obj_gens = if obj_sub { [] } else { gens }
+    let obj_args = if obj_sub { [] } else { args }
+    if type_at(c, obj).form == .Parameter && type_at(c, obj).base != BAD {
+        return array_parameter_indexed(c, type_at(c, obj).base, key_bound, obj_gens, obj_args, ignore_optional, force_optional, depth + 1, mut seen_conds)
+    }
+    if obj == NEVER || key_bound == NEVER { return true }
+    let ot = type_at(c, obj)
+    let oparts = type_parts(c, obj)
+    if ot.form == .Mapped && oparts.len() >= 2 {
+        let ote = extra_of(c, obj)
+        let eff_force = force_optional
+        if ot.optional_mode == 0 && !ignore_optional && !eff_force && c.prog.options.strict_nulls && ote.mapped_source != BAD {
+            let (ms_resolved, _) = resolve_param_in_env(c, ote.mapped_source, obj_gens, obj_args)
+            if source_has_optional_field(c, ms_resolved, key_bound, .None, depth + 1) { eff_force = true }
+        }
+        return element_is_array(c, oparts[oparts.len() - 1], ot.optional_mode == 1, obj_gens, obj_args, ignore_optional, eff_force, depth, mut seen_conds)
+    }
+    if ot.form == .Record {
+        if type_flag(ot, TF_MAPPED_SHELL) {
+            let ote = extra_of(c, obj)
+            if ote.mapped_kind == MS_EXPLICIT && oparts.len() >= 2 {
+                let eff_force = force_optional
+                if ot.optional_mode == 0 && !ignore_optional && !eff_force && c.prog.options.strict_nulls {
+                    let mod_src = if ote.mapped_source != BAD { ote.mapped_source } else { ote.mapped_modifiers }
+                    if mod_src != BAD && source_has_optional_field(c, mod_src, key_bound, .None, depth + 1) {
+                        eff_force = true
+                    }
+                }
+                return element_is_array(c, oparts[1], ot.optional_mode == 1, obj_gens, obj_args, ignore_optional, eff_force, depth, mut seen_conds)
+            }
+            if ote.mapped_kind == MS_UTILITY && ote.mapped_source != BAD {
+                let next_ignore = ignore_optional || ot.optional_mode == 2
+                let next_force = force_optional || (!ignore_optional && ot.optional_mode == 1)
+                return array_parameter_indexed(c, ote.mapped_source, key_bound, obj_gens, obj_args, next_ignore, next_force, depth + 1, mut seen_conds)
+            }
+            if ote.mapped_kind == MS_PICK && ote.mapped_source != BAD {
+                let eff_key = if literal_key_names(c, key_bound).is_some() { key_bound } else { ote.mapped_keys }
+                return array_parameter_indexed(c, ote.mapped_source, eff_key, obj_gens, obj_args, ignore_optional, force_optional, depth + 1, mut seen_conds)
+            }
+            if ote.mapped_kind == MS_OMIT && ote.mapped_source != BAD {
+                let src = underlying(c, ote.mapped_source)
+                let st = type_at(c, src)
+                if st.form == .Record && !type_flag(st, TF_MAPPED_SHELL) {
+                    return record_fields_are_arrays(c, src, key_bound, literal_key_names(c, ote.mapped_keys), obj_gens, obj_args, ignore_optional, force_optional, depth, mut seen_conds)
+                }
+                return array_parameter_indexed(c, ote.mapped_source, key_bound, obj_gens, obj_args, ignore_optional, force_optional, depth + 1, mut seen_conds)
+            }
+            return false
+        }
+        return record_fields_are_arrays(c, obj, key_bound, .None, obj_gens, obj_args, ignore_optional, force_optional, depth, mut seen_conds)
+    }
+    if ot.form == .Array {
+        return element_is_array(c, ot.base, false, obj_gens, obj_args, ignore_optional, force_optional, depth, mut seen_conds)
+    }
+    if ot.form == .Tuple {
+        let slots = extra_tuple_slots(c, obj)
+        if literal_key_names(c, key_bound) is .Some(names) && !names.is_empty() {
+            let fixed_len = tuple_first_rest(c, obj)
+            for name in names {
+                let pos = std.num.parse_u64(name) ?? { return false }
+                if pos < fixed_len {
+                    let is_opt = pos < slots.len() && slots[pos].optional
+                    if !element_is_array(c, oparts[pos], is_opt, obj_gens, obj_args, ignore_optional, force_optional, depth, mut seen_conds) { return false }
+                } else {
+                    if fixed_len == oparts.len() { return false }
+                    if !tuple_range_is_array(c, oparts, slots, fixed_len, obj_gens, obj_args, ignore_optional, force_optional, depth, mut seen_conds) {
+                        return false
+                    }
+                }
+            }
+            return true
+        }
+        return tuple_range_is_array(c, oparts, slots, 0, obj_gens, obj_args, ignore_optional, force_optional, depth, mut seen_conds)
+    }
+    if ot.form == .Union {
+        for part in oparts {
+            if !array_parameter_indexed(c, part, key_bound, obj_gens, obj_args, ignore_optional, force_optional, depth + 1, mut seen_conds) {
+                return false
+            }
+        }
+        return true
+    }
+    if ot.form == .Intersection {
+        for part in oparts {
+            if array_parameter_indexed(c, part, key_bound, obj_gens, obj_args, ignore_optional, force_optional, depth + 1, mut seen_conds) {
+                return true
+            }
+        }
+        return false
+    }
+    false
+}
+
+priv fn alias_origin_id(c: Checker, ty: u32) -> u32 {
+    if ty == BAD { return BAD }
+    let t = type_at(c, ty)
+    if t.form != .Alias { return BAD }
+    let origin = extra_of(c, ty).generic_origin
+    if origin != BAD { origin } else { ty }
+}
+
+priv fn array_parameter_in(c: Checker, ty: u32, gens: [u32], args: [u32], depth: u64, mut seen_conds: Vec<u32>) -> bool {
+    if depth >= 16 { return false }
+    let alias_orig = alias_origin_id(c, ty)
+    if alias_orig != BAD && seen_conds.contains(alias_orig) {
+        return true
+    }
+    let (id, substituted) = resolve_param_in_env(c, ty, gens, args)
+    if substituted {
+        return array_parameter_in(c, id, [], [], depth + 1, mut seen_conds)
+    }
     let t = type_at(c, id)
     let te = extra_of(c, id)
     let parts = type_parts(c, id)
     if t.form == .Union {
-        for part in parts { if !array_parameter(c, part, depth+1) { return false } }
+        for part in parts { if !array_parameter_in(c, part, gens, args, depth + 1, mut seen_conds) { return false } }
         return true
     }
     if t.form == .Intersection {
-        for part in parts { if array_parameter(c, part, depth+1) { return true } }
+        for part in parts { if array_parameter_in(c, part, gens, args, depth + 1, mut seen_conds) { return true } }
         return false
     }
     if t.form == .Conditional && parts.len() == 4 {
-        return array_parameter(c, parts[2], depth+1) && array_parameter(c, parts[3], depth+1)
+        let cond_key = if alias_orig != BAD { alias_orig } else { id }
+        if seen_conds.contains(cond_key) { return true }
+        let mark = seen_conds.len()
+        seen_conds.push(cond_key)
+        let true_ok = array_parameter_in(c, parts[2], gens, args, depth + 1, mut seen_conds) ||
+            (underlying(c, parts[2]) == underlying(c, parts[0]) &&
+             array_parameter_in(c, parts[1], gens, args, depth + 1, mut seen_conds))
+        let ok = true_ok && array_parameter_in(c, parts[3], gens, args, depth + 1, mut seen_conds)
+        while seen_conds.len() > mark { let _ = seen_conds.pop() ?? 0 }
+        return ok
     }
     if t.form == .Indexed && parts.len() == 2 {
-        let obj = underlying(c, parts[0])
-        if type_at(c, obj).form == .Parameter && type_at(c, obj).base != BAD {
-            obj = underlying(c, type_at(c, obj).base)
-        }
-        let ot = type_at(c, obj)
-        let oparts = type_parts(c, obj)
-        if ot.form == .Mapped && oparts.len() >= 2 {
-            return array_parameter(c, oparts[oparts.len() - 1], depth+1)
-        }
-        if ot.form == .Record && !type_flag(ot, TF_IS_SHELL) && !type_fields(c, obj).is_empty() {
-            for f in type_fields(c, obj) {
-                if !array_parameter(c, f.ty, depth+1) { return false }
-            }
-            return true
-        }
-        if ot.form == .Array { return array_parameter(c, ot.base, depth+1) }
-        if ot.form == .Tuple {
-            for part in oparts { if !array_parameter(c, part, depth+1) { return false } }
-            return true
-        }
-        if ot.form == .Union {
-            for part in oparts { if !array_parameter(c, part, depth+1) { return false } }
-            return true
-        }
-        if ot.form == .Intersection {
-            for part in oparts { if array_parameter(c, part, depth+1) { return true } }
-            return false
-        }
+        return array_parameter_indexed(c, parts[0], parts[1], gens, args, false, false, depth + 1, mut seen_conds)
     }
     if t.form == .Mapped && (parts.is_empty() || parts.len() == 2) && te.mapped_source != BAD {
-        let source = type_at(c, te.mapped_source)
-        let bound = if source.form == .Parameter { source.base } else { te.mapped_source }
-        return bound != BAD && array_parameter(c, bound, depth+1)
+        let (src_id, src_sub) = resolve_param_in_env(c, te.mapped_source, gens, args)
+        let s_gens = if src_sub { [] } else { gens }
+        let s_args = if src_sub { [] } else { args }
+        let source = type_at(c, src_id)
+        let bound = if source.form == .Parameter { source.base } else { src_id }
+        return bound != BAD && array_parameter_in(c, bound, s_gens, s_args, depth + 1, mut seen_conds)
     }
-    id == ANY || id == NEVER || t.form is .Array | .Tuple | .Parameter || te.array_element != BAD ||
+    if t.form == .Parameter {
+        return t.base != BAD && array_parameter_in(c, t.base, gens, args, depth + 1, mut seen_conds)
+    }
+    id == ANY || id == NEVER || t.form is .Array | .Tuple || te.array_element != BAD ||
         (type_flag(t, TF_IS_SHELL) && te.generic_origin != BAD && extra_of(c, te.generic_origin).array_element != BAD)
+}
+
+priv fn array_parameter(c: Checker, ty: u32, depth: u64) -> bool {
+    let seen_conds: Vec<u32> = []
+    array_parameter_in(c, ty, [], [], depth, mut seen_conds)
 }
 
 // A tuple alternative in a generic constraint requests positional
