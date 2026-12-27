@@ -3434,7 +3434,7 @@ test('Milestone 7: declaration maps, CJS JS declarations, JSDoc @implements/@thi
   })
   const jsxErr = jsxCheck.run(tsb, ['-p', '.'], 2).stderr
   assert.match(jsxErr, /app\.tsx\(16,35\): error TS2322/)
-  assert.match(jsxErr, /app\.tsx\(17,14\): error TS2322/)
+  assert.match(jsxErr, /app\.tsx\(17,19\): error TS2322/)
   assert.ok(!jsxErr.includes('app.tsx(14,'))
   assert.ok(!jsxErr.includes('app.tsx(15,'))
 })
