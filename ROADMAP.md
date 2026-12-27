@@ -438,7 +438,7 @@ Exploit `tsb`'s pure architecture to skip orders of magnitude of work that
   symlink/`pnpm` updates, branch switches, and concurrent invocations.
 
 ### 2.3 Automated upstream TypeScript diff radar (`tools/upstream-diff.mjs`)
-- [ ] **Goal:** Make keeping up with future TypeScript `7.x+` releases fast,
+- [x] **Goal:** Make keeping up with future TypeScript `7.x+` releases fast,
   mechanical, and regression-locked.
 - **Scope:**
   - Build `tools/upstream-diff.mjs` operating on `.cache/typescript.git` between
