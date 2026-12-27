@@ -55,6 +55,8 @@ function smoke() {
     return r
   }
   assert.equal(run(['--version']).stdout.trim(),'tsb ' + version)
+  const libEntriesBefore = readdirSync(join(checkout,'lib/tsb')).sort()
+  assert.equal(libEntriesBefore.filter(f => f.endsWith('.tsb-index') || f === 'lib.tsb-slab').length, 0)
   write('package.json', {type:'module'})
   write('tsconfig.json',{compilerOptions:{rootDir:'src',outDir:'out',strict:true,sourceMap:true,
     declaration:true, noEmitOnError:true}, files:['src/main.ts']})
@@ -65,10 +67,23 @@ function smoke() {
   assert.equal(execFileSync(process.execPath,['out/main.js'],{...smokeOptions,cwd,encoding:'utf8'}),'42\n')
   assert.equal(readFileSync(join(cwd,'out/read.d.ts'),'utf8'),'export declare function read(n: number): number;\n')
   assert.deepEqual(JSON.parse(readFileSync(join(cwd,'out/read.js.map'))).sources,['../src/read.ts'])
-  assert.ok(existsSync(join(checkout,'lib/tsb/lib.dom.d.ts.tsb-index')))
-  assert.ok(existsSync(join(checkout,'lib/tsb/lib.tsb-slab')))
   const listed = run(['--noEmit','--skipLibCheck','--listFiles'],0,true)
   assert.ok(listed.stdout.includes('lib/tsb/lib.es2026.full.d.ts'))
+  run(['--noEmit','--skipLibCheck'],0,true)
+  run(['--noEmit','--skipLibCheck'],0,true)
+  assert.deepEqual(readdirSync(join(checkout,'lib/tsb')).sort(), libEntriesBefore)
+  const cacheRoot = process.platform === 'darwin' ? join(test,'Library/Caches/tsb') : join(test,'.cache/tsb')
+  const slabFiles = []
+  function collectSlabs(d) {
+    if (!existsSync(d)) return
+    for (const entry of readdirSync(d,{withFileTypes:true})) {
+      const full = join(d,entry.name)
+      if (entry.isDirectory()) collectSlabs(full)
+      else if (entry.name.endsWith('.tsb-slab')) slabFiles.push(full)
+    }
+  }
+  collectSlabs(join(cacheRoot,'slabs/v1'))
+  assert.ok(slabFiles.length > 0, `expected on-demand .tsb-slab files under ${join(cacheRoot,'slabs/v1')}`)
   const prior = readFileSync(join(cwd,'out/main.js'),'utf8')
   write('src/main.ts', "import {read} from './read.js'; console.log(read('bad'));")
   assert.match(run(['-p','.'],2).stderr,/src\/main\.ts.*TS2345/)
@@ -84,12 +99,10 @@ try {
   const paths = git('ls-tree','-r','--name-only',revision,libs).trim().split('\n')
     .filter(path => /^lib.*\.d\.ts$/.test(basename(path)))
   assert.equal(paths.length,116)
-  const indexTargets = []
   for (const path of paths) {
     const file = 'lib/tsb/' + basename(path)
     const text = git('show',revision + ':' + path)
     put(file,text)
-    if (Buffer.byteLength(text) >= 65536) indexTargets.push(file)
   }
   // The development store can change object ordering based on edit history.
   // Give each release an empty store with only the package's source inputs.
@@ -107,12 +120,6 @@ try {
     execFileSync(realpathSync(tool),['build','--release','--lto','full','--opt','s','--strip-blame','-o',bin],
       {...buildOptions,cwd:build,stdio:'inherit'})
   }
-  for (const file of indexTargets) {
-    put(file + '.tsb-index',execFileSync(bin,['--index-lib',join(root,file)],smokeOptions))
-  }
-  const bundleOut = join(root,'lib/tsb/lib.tsb-slab')
-  execFileSync(bin,['--index-lib-bundle',join(root,'lib','tsb'),bundleOut],smokeOptions)
-  files.push('lib/tsb/lib.tsb-slab')
   for (const file of ['LICENSE.txt','NOTICE.txt']) put('lib/tsb/' + file,git('show',revision + ':' + file))
   for (const file of ['LICENSE','THIRD-PARTY-NOTICES.md']) put('share/doc/tsb/blood/' + file,readFileSync(join(home,file)))
   put('share/doc/tsb/LICENSE',readFileSync('LICENSE'))

@@ -1,15 +1,13 @@
 // Standard library coverage is separate from the compiler fixture counts.
 // Compare declarations before using them as inputs to the shared checker.
 import assert from 'node:assert/strict'
-import { execFileSync, spawn, spawnSync } from 'node:child_process'
-import { createHash } from 'node:crypto'
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { spawn, spawnSync } from 'node:child_process'
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { availableParallelism, tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import { buildReference, git, revision } from './upstream.mjs'
 
 const prepareOnly = process.argv.includes('--prepare')
-const tsbBin = process.env.TSB_BIN || './tsb'
 const root = 'tsc/internal/bundled/libs'
 const paths = git('ls-tree', '-r', '--name-only', revision, root).trim().split('\n')
   .filter(path => basename(path).startsWith('lib') && path.endsWith('.d.ts'))
@@ -27,35 +25,34 @@ if (!existsSync(revStamp) || readFileSync(revStamp, 'utf8').trim() !== revision 
   writeFileSync(revStamp, revision + '\n')
 }
 
-function buildIndexes(force = false) {
-  const tsbHash = createHash('sha256').update(revision + '\n').update(readFileSync(tsbBin)).digest('hex')
-  const indexStamp = join(dir, '.index.sha256')
-  const bundlePath = join(dir, 'lib.tsb-slab')
-  const large = paths.map(p => join(dir, basename(p))).filter(file => statSync(file).size >= 65536)
-  assert.equal(large.length, 3)
-  if (!force && existsSync(indexStamp) && readFileSync(indexStamp, 'utf8').trim() === tsbHash &&
-      existsSync(bundlePath) && large.every(file => existsSync(file + '.tsb-index'))) {
-    return large.length
+// Clean up any leftover pre-baked library slab/index files from older builds.
+for (const entry of readdirSync(dir)) {
+  if (entry.endsWith('.tsb-index') || entry === 'lib.tsb-slab' || entry === '.index.sha256') {
+    rmSync(join(dir, entry), { force: true })
   }
-  for (const file of large) {
-    const data = execFileSync(tsbBin, ['--index-lib', file], { ...options, encoding: 'buffer' })
-    assert.ok(data.length > 48)
-    writeFileSync(file + '.tsb-index', data)
-  }
-  execFileSync(tsbBin, ['--index-lib-bundle', dir, bundlePath], options)
-  assert.ok(existsSync(bundlePath) && statSync(bundlePath).size > 32)
-  writeFileSync(indexStamp, tsbHash + '\n')
-  return large.length
 }
 
 if (prepareOnly) {
-  buildIndexes(false)
   process.exit(0)
 }
 
-function runAsync(bin, args) {
+function listAllFiles(baseDir) {
+  const out = []
+  if (!existsSync(baseDir)) return out
+  function walk(d) {
+    for (const entry of readdirSync(d, { withFileTypes: true })) {
+      const full = join(d, entry.name)
+      if (entry.isDirectory()) walk(full)
+      else out.push(full)
+    }
+  }
+  walk(baseDir)
+  return out
+}
+
+function runAsync(bin, args, extraEnv = {}) {
   return new Promise((resolve, reject) => {
-    const child = spawn(bin, args, { stdio: ['ignore', 'pipe', 'pipe'] })
+    const child = spawn(bin, args, { stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, ...extraEnv } })
     const out = []
     const err = []
     const timer = setTimeout(() => child.kill('SIGKILL'), 30000)
@@ -119,11 +116,8 @@ try {
     console.log('Standard library', phase, 'matches', passed, 'of', paths.length, 'declaration files.')
   }
 
-  const eager = join(work, 'eager')
-  mkdirSync(eager)
-  for (const path of paths) copyFileSync(join(dir, basename(path)), join(eager, basename(path)))
-  const indexed = buildIndexes(true)
-  console.log('Prepared dependency indexes for', indexed, 'large libraries.')
+  const slabCache = join(work, 'slab-cache')
+  mkdirSync(slabCache)
 
   const checker = buildReference('checker')
   const semanticCases = [
@@ -218,8 +212,8 @@ try {
     const flags = skipLibCheck ? ['--skipLibCheck'] : []
     const [wantRes, got, plain] = await Promise.all([
       runAsync(checker, [file, 'input.ts', JSON.stringify(settings)]),
-      runAsync('./tsb', ['--types', '--lib', libs, ...flags, file]),
-      runAsync('./tsb', ['--types', '--lib', libs, '--libDir', eager, ...flags, file]),
+      runAsync('./tsb', ['--types', '--lib', libs, ...flags, file], { TSB_CACHE_DIR: slabCache }),
+      runAsync('./tsb', ['--types', '--lib', libs, ...flags, file], { TSB_NO_CACHE: '1' }),
     ])
     assert.equal(wantRes.status, 0, wantRes.stderr)
     const want = wantRes.stdout
@@ -227,40 +221,160 @@ try {
     assert.equal(got.stderr, '', label)
     assert.deepEqual(got.stdout.trimEnd().split('\n').sort(), want.trimEnd().split('\n').sort(), label)
     assert.equal(plain.status, got.status, plain.stderr)
-    assert.equal(plain.stdout, got.stdout, 'index must preserve types and diagnostics for ' + label)
+    assert.equal(plain.stdout, got.stdout, 'on-demand slab cache must preserve types and diagnostics for ' + label)
     assert.equal(plain.stderr, got.stderr, label)
     console.log('Standard library types matched for', label)
   })
 
-  // Reuse an old index with changed contents and inject a syntax error
-  // into an otherwise unused declaration. skipLibCheck must still report it.
-  const changed = join(eager, 'lib.es5.d.ts')
-  const stale = changed + '.tsb-index'
-  copyFileSync(join(dir, 'lib.es5.d.ts.tsb-index'), stale)
-  writeFileSync(changed, '\ninterface Broken { value: }\n', { flag: 'a' })
+  // 1. Warm on-demand slab cache creation under TSB_CACHE_DIR/slabs/v1 with zero writes to lib_dir.
+  const isolatedLibDir = join(work, 'isolated-libs')
+  mkdirSync(isolatedLibDir)
+  for (const path of paths) copyFileSync(join(dir, basename(path)), join(isolatedLibDir, basename(path)))
+  const libSnapshotBefore = readdirSync(isolatedLibDir).sort()
+  const isolatedCache = join(work, 'isolated-cache')
   const probe = join(work, 'probe.ts')
   writeFileSync(probe, 'const ok = true;')
-  const staleRun = spawnSync('./tsb', ['--check', '--lib', 'es5', '--libDir', eager, '--skipLibCheck', probe], options)
-  assert.equal(staleRun.status, 2, staleRun.stderr)
-  assert.match(staleRun.stderr, /lib\.es5\.d\.ts.*error TS1110/)
+  const coldWarm = spawnSync('./tsb', ['--check', '--lib', 'es2015,dom', '--libDir', isolatedLibDir, '--skipLibCheck', probe], {
+    ...options,
+    env: { ...process.env, TSB_CACHE_DIR: isolatedCache },
+  })
+  assert.equal(coldWarm.status, 0, coldWarm.stderr)
+  assert.deepEqual(readdirSync(isolatedLibDir).sort(), libSnapshotBefore, 'must never write slab files into lib_dir')
+  const createdSlabs = listAllFiles(join(isolatedCache, 'slabs', 'v1')).filter(p => p.endsWith('.tsb-slab'))
+  let selectiveCount = 0
+  let wholeFileCount = 0
+  for (const slabPath of createdSlabs) {
+    const buf = readFileSync(slabPath)
+    assert.ok(buf.length >= 48, `slab too small: ${slabPath}`)
+    assert.equal(buf.readUInt32LE(0), 0x53425354, `invalid TSBS magic in ${slabPath}`)
+    const flags = buf.readUInt32LE(40)
+    if ((flags & 2) !== 0) wholeFileCount++
+    else if ((flags & 4) !== 0) selectiveCount++
+  }
+  assert.ok(selectiveCount >= 2, `expected selective slabs for es5+dom, got ${selectiveCount}`)
+  assert.ok(wholeFileCount >= 5, `expected whole-file slabs for es2015 small libs, got ${wholeFileCount}`)
+  const secondWarm = spawnSync('./tsb', ['--check', '--lib', 'es2015,dom', '--libDir', isolatedLibDir, '--skipLibCheck', probe], {
+    ...options,
+    env: { ...process.env, TSB_CACHE_DIR: isolatedCache },
+  })
+  assert.equal(secondWarm.status, 0, secondWarm.stderr)
 
-  // Verify byte-for-byte determinism of --index-lib-bundle across repeated runs.
-  const bundleA = join(work, 'bundle-a.tsb-slab')
-  const bundleB = join(work, 'bundle-b.tsb-slab')
-  execFileSync('./tsb', ['--index-lib-bundle', dir, bundleA], options)
-  execFileSync('./tsb', ['--index-lib-bundle', dir, bundleB], options)
-  assert.equal(Buffer.compare(readFileSync(bundleA), readFileSync(bundleB)), 0, 'lib.tsb-slab must be byte-for-byte deterministic')
+  // 2. Corrupt cached .tsb-slab files (truncated + bit-flipped) recover fail-closed.
+  const selectiveSlab = createdSlabs.find(p => (readFileSync(p).readUInt32LE(40) & 2) === 0)
+  const wholeSlab = createdSlabs.find(p => (readFileSync(p).readUInt32LE(40) & 2) !== 0)
+  assert.ok(selectiveSlab && wholeSlab)
+  writeFileSync(selectiveSlab, readFileSync(selectiveSlab).subarray(0, 20))
+  const flipped = Buffer.from(readFileSync(wholeSlab))
+  flipped[48] ^= 0xff
+  writeFileSync(wholeSlab, flipped)
+  const afterCorrupt = spawnSync('./tsb', ['--check', '--lib', 'es2015,dom', '--libDir', isolatedLibDir, '--skipLibCheck', probe], {
+    ...options,
+    env: { ...process.env, TSB_CACHE_DIR: isolatedCache },
+  })
+  assert.equal(afterCorrupt.status, 0, afterCorrupt.stderr)
+  const afterRebuild = spawnSync('./tsb', ['--check', '--lib', 'es2015,dom', '--libDir', isolatedLibDir, '--skipLibCheck', probe], {
+    ...options,
+    env: { ...process.env, TSB_CACHE_DIR: isolatedCache },
+  })
+  assert.equal(afterRebuild.status, 0, afterRebuild.stderr)
 
-  // Reuse a copied small-library slab bundle after modifying a small lib on disk.
-  // text_xxh64 mismatch must fail closed to UTF-8 parsing and still report TS1110.
-  const staleBundleDir = join(work, 'stale-bundle')
-  mkdirSync(staleBundleDir)
-  for (const path of paths) copyFileSync(join(dir, basename(path)), join(staleBundleDir, basename(path)))
-  copyFileSync(join(dir, 'lib.tsb-slab'), join(staleBundleDir, 'lib.tsb-slab'))
-  writeFileSync(join(staleBundleDir, 'lib.es2015.core.d.ts'), '\ninterface BrokenSmall { value: }\n', { flag: 'a' })
-  const staleBundleRun = spawnSync('./tsb', ['--check', '--lib', 'es2015', '--libDir', staleBundleDir, '--skipLibCheck', probe], options)
-  assert.equal(staleBundleRun.status, 2, staleBundleRun.stderr)
-  assert.match(staleBundleRun.stderr, /lib\.es2015\.core\.d\.ts.*error TS1110/)
+  // 3. Stale/edited lib.es5.d.ts and small lib with syntax error report TS1110 even with --skipLibCheck
+  // and warm TSB_CACHE_DIR, and do NOT cache the broken file.
+  const slabsBeforeBroken = new Set(listAllFiles(join(isolatedCache, 'slabs', 'v1')).filter(p => p.endsWith('.tsb-slab')))
+  const brokenEs5Dir = join(work, 'broken-es5')
+  mkdirSync(brokenEs5Dir)
+  for (const path of paths) copyFileSync(join(dir, basename(path)), join(brokenEs5Dir, basename(path)))
+  writeFileSync(join(brokenEs5Dir, 'lib.es5.d.ts'), '\ninterface Broken { value: }\n', { flag: 'a' })
+  const brokenEs5Run = spawnSync('./tsb', ['--check', '--lib', 'es5', '--libDir', brokenEs5Dir, '--skipLibCheck', probe], {
+    ...options,
+    env: { ...process.env, TSB_CACHE_DIR: isolatedCache },
+  })
+  assert.equal(brokenEs5Run.status, 2, brokenEs5Run.stderr)
+  assert.match(brokenEs5Run.stderr, /lib\.es5\.d\.ts.*error TS1110/)
+  const slabsAfterBrokenEs5 = listAllFiles(join(isolatedCache, 'slabs', 'v1')).filter(p => p.endsWith('.tsb-slab'))
+  assert.equal(slabsAfterBrokenEs5.filter(p => !slabsBeforeBroken.has(p)).length, 0, 'broken lib.es5.d.ts must not be cached')
+
+  const brokenSmallDir = join(work, 'broken-small')
+  mkdirSync(brokenSmallDir)
+  for (const path of paths) copyFileSync(join(dir, basename(path)), join(brokenSmallDir, basename(path)))
+  writeFileSync(join(brokenSmallDir, 'lib.es2015.core.d.ts'), '\ninterface BrokenSmall { value: }\n', { flag: 'a' })
+  const brokenSmallRun = spawnSync('./tsb', ['--check', '--lib', 'es2015', '--libDir', brokenSmallDir, '--skipLibCheck', probe], {
+    ...options,
+    env: { ...process.env, TSB_CACHE_DIR: isolatedCache },
+  })
+  assert.equal(brokenSmallRun.status, 2, brokenSmallRun.stderr)
+  assert.match(brokenSmallRun.stderr, /lib\.es2015\.core\.d\.ts.*error TS1110/)
+  const slabsAfterBrokenSmall = listAllFiles(join(isolatedCache, 'slabs', 'v1')).filter(p => p.endsWith('.tsb-slab'))
+  assert.equal(slabsAfterBrokenSmall.filter(p => !slabsBeforeBroken.has(p)).length, 0, 'broken small lib must not be cached')
+
+  // 4. --noCache and TSB_NO_CACHE=1 write ZERO files to a fresh TSB_CACHE_DIR.
+  const noCacheProj = join(work, 'nocache-proj')
+  mkdirSync(noCacheProj)
+  writeFileSync(join(noCacheProj, 'tsconfig.json'), JSON.stringify({
+    compilerOptions: { target: 'es2015', lib: ['es2015', 'dom'], strict: true, skipLibCheck: true, noEmit: true },
+    files: ['index.ts'],
+  }))
+  writeFileSync(join(noCacheProj, 'index.ts'), 'export const n: number = 1;\n')
+  const freshCache1 = join(work, 'fresh-nocache-flag')
+  const freshCache2 = join(work, 'fresh-nocache-env')
+  const freshCache3 = join(work, 'fresh-nocache-check')
+  const noCacheFlagRun = spawnSync('./tsb', ['-p', noCacheProj, '--noEmit', '--noCache'], {
+    ...options,
+    env: { ...process.env, TSB_LIB_DIR: isolatedLibDir, TSB_CACHE_DIR: freshCache1 },
+  })
+  assert.equal(noCacheFlagRun.status, 0, noCacheFlagRun.stderr)
+  assert.equal(listAllFiles(freshCache1).length, 0, '--noCache must write zero files to TSB_CACHE_DIR')
+
+  const noCacheEnvRun = spawnSync('./tsb', ['-p', noCacheProj, '--noEmit'], {
+    ...options,
+    env: { ...process.env, TSB_LIB_DIR: isolatedLibDir, TSB_CACHE_DIR: freshCache2, TSB_NO_CACHE: '1' },
+  })
+  assert.equal(noCacheEnvRun.status, 0, noCacheEnvRun.stderr)
+  assert.equal(listAllFiles(freshCache2).length, 0, 'TSB_NO_CACHE=1 must write zero files to TSB_CACHE_DIR')
+
+  const noCacheCheckRun = spawnSync('./tsb', ['--check', '--lib', 'es2015,dom', '--libDir', isolatedLibDir, '--skipLibCheck', probe], {
+    ...options,
+    env: { ...process.env, TSB_CACHE_DIR: freshCache3, TSB_NO_CACHE: '1' },
+  })
+  assert.equal(noCacheCheckRun.status, 0, noCacheCheckRun.stderr)
+  assert.equal(listAllFiles(freshCache3).length, 0, 'TSB_NO_CACHE=1 on --check must write zero files to TSB_CACHE_DIR')
+
+  // 5. TSB_CACHE_SIZE=0 writes ZERO files/directories to a fresh TSB_CACHE_DIR.
+  const freshCacheZeroProj = join(work, 'fresh-size-zero-proj')
+  const sizeZeroProjRun = spawnSync('./tsb', ['-p', noCacheProj, '--noEmit'], {
+    ...options,
+    env: { ...process.env, TSB_LIB_DIR: isolatedLibDir, TSB_CACHE_DIR: freshCacheZeroProj, TSB_CACHE_SIZE: '0' },
+  })
+  assert.equal(sizeZeroProjRun.status, 0, sizeZeroProjRun.stderr)
+  assert.equal(existsSync(freshCacheZeroProj), false, 'TSB_CACHE_SIZE=0 on -p must not create TSB_CACHE_DIR')
+
+  const freshCacheZeroCheck = join(work, 'fresh-size-zero-check')
+  const sizeZeroCheckRun = spawnSync('./tsb', ['--check', '--lib', 'es2015,dom', '--libDir', isolatedLibDir, '--skipLibCheck', probe], {
+    ...options,
+    env: { ...process.env, TSB_CACHE_DIR: freshCacheZeroCheck, TSB_CACHE_SIZE: '0' },
+  })
+  assert.equal(sizeZeroCheckRun.status, 0, sizeZeroCheckRun.stderr)
+  assert.equal(existsSync(freshCacheZeroCheck), false, 'TSB_CACHE_SIZE=0 on --check must not create TSB_CACHE_DIR')
+
+  // 6. Custom >= 65536-byte lib.es5.d.ts with /// <reference path="./extra.d.ts" /> resolves
+  // symbols from extra.d.ts with caching enabled (does not drop path reference in selective slab).
+  const refPathLibDir = join(work, 'ref-path-lib')
+  mkdirSync(refPathLibDir)
+  for (const path of paths) copyFileSync(join(dir, basename(path)), join(refPathLibDir, basename(path)))
+  writeFileSync(join(refPathLibDir, 'extra.d.ts'), 'declare const __extraFromLibPathRef: string;\n')
+  const origEs5 = readFileSync(join(refPathLibDir, 'lib.es5.d.ts'), 'utf8')
+  assert.ok(origEs5.length >= 65536)
+  writeFileSync(join(refPathLibDir, 'lib.es5.d.ts'), '/// <reference path="./extra.d.ts" />\n' + origEs5)
+  const refPathProbe = join(work, 'ref-path-probe.ts')
+  writeFileSync(refPathProbe, 'const s: string = __extraFromLibPathRef;\n')
+  const refPathCache = join(work, 'ref-path-cache')
+  for (let pass = 0; pass < 2; pass++) {
+    const refPathRun = spawnSync('./tsb', ['--check', '--lib', 'es5', '--libDir', refPathLibDir, '--skipLibCheck', refPathProbe], {
+      ...options,
+      env: { ...process.env, TSB_CACHE_DIR: refPathCache },
+    })
+    assert.equal(refPathRun.status, 0, `pass ${pass}: ${refPathRun.stderr}`)
+  }
 
   // A declaration fragment can depend on types supplied by other libraries.
   // Exercise the loader for every selectable name with a self-contained

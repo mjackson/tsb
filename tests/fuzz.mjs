@@ -3,17 +3,17 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { tmpdir } from 'node:os'
 
 const tsb = resolve('./tsb')
 const libDir = resolve('.cache/tsb-lib')
 
-function runTsb(cwd, args, timeout = 10000) {
+function runTsb(cwd, args, timeout = 10000, extraEnv = {}) {
   const r = spawnSync(tsb, args, {
     cwd,
-    env: { ...process.env, TSB_LIB_DIR: libDir },
+    env: { ...process.env, TSB_LIB_DIR: libDir, ...extraEnv },
     timeout,
     maxBuffer: 16 * 1024 * 1024,
     encoding: 'utf8'
@@ -75,14 +75,30 @@ test('fuzz: corrupt .tsbbuildinfo and .tsb-index files recover cleanly', t => {
     assert.ok(existsSync(join(cwd, 'dist/index.js')))
   }
 
-  // Corrupt library index file falls back to normal parsing cleanly.
+  // Corrupt cached library slab under TSB_CACHE_DIR/slabs/v1 falls back cleanly with zero writes to lib_dir.
   const fakeLibDir = join(cwd, 'libs')
+  const fakeCacheDir = join(cwd, 'slab-cache')
   mkdirSync(fakeLibDir, { recursive: true })
   const libText = 'interface Object {}\ninterface Function {}\ninterface String {}\ninterface Boolean {}\ninterface Number {}\ninterface RegExp {}\ninterface IArguments {}\ninterface Array<T> { length: number; }\n' + '// pad\n'.repeat(12000)
   writeFileSync(join(fakeLibDir, 'lib.es5.d.ts'), libText)
-  writeFileSync(join(fakeLibDir, 'lib.es5.d.ts.tsb-index'), Buffer.from('TSBIDX\0\xff\xfeCORRUPT'))
-  const r = runTsb(cwd, ['--check', '--lib', 'es5', '--libDir', fakeLibDir, '--skipLibCheck', join(cwd, 'index.ts')])
+  const warm = runTsb(cwd, ['--check', '--lib', 'es5', '--libDir', fakeLibDir, '--skipLibCheck', join(cwd, 'index.ts')], 10000, { TSB_CACHE_DIR: fakeCacheDir })
+  assert.equal(warm.status, 0, warm.stderr)
+  assert.deepEqual(readdirSync(fakeLibDir), ['lib.es5.d.ts'])
+  const slabFiles = []
+  function collectSlabs(d) {
+    if (!existsSync(d)) return
+    for (const entry of readdirSync(d, { withFileTypes: true })) {
+      const full = join(d, entry.name)
+      if (entry.isDirectory()) collectSlabs(full)
+      else if (entry.name.endsWith('.tsb-slab')) slabFiles.push(full)
+    }
+  }
+  collectSlabs(join(fakeCacheDir, 'slabs', 'v1'))
+  assert.equal(slabFiles.length, 1, 'expected on-demand .tsb-slab in TSB_CACHE_DIR/slabs/v1')
+  writeFileSync(slabFiles[0], Buffer.from('TSBS\0\xff\xfeCORRUPT'))
+  const r = runTsb(cwd, ['--check', '--lib', 'es5', '--libDir', fakeLibDir, '--skipLibCheck', join(cwd, 'index.ts')], 10000, { TSB_CACHE_DIR: fakeCacheDir })
   assert.equal(r.status, 0, r.stderr)
+  assert.deepEqual(readdirSync(fakeLibDir), ['lib.es5.d.ts'])
 })
 
 test('fuzz: hostile tsconfig.json and package.json fail cleanly without crashes or hangs', t => {

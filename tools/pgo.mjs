@@ -542,12 +542,6 @@ function main() {
     runTrain(instBin, ['-b'], wSol, env, 'solution-cold', rawDir)
     runTrain(instBin, ['-b'], wSol, env, 'solution-unchanged', rawDir)
 
-    // Exercise --index-lib if bundled DOM declarations are present.
-    const domLib = join(opts.libDir, 'lib.dom.d.ts')
-    if (existsSync(domLib)) {
-      runTrain(instBin, ['--index-lib', domLib], trainDir, env, 'index-lib', rawDir)
-    }
-
     const rawFiles = readdirSync(rawDir).filter(f => f.endsWith('.profraw')).map(f => join(rawDir, f))
     assert.ok(rawFiles.length > 0, `No .profraw files generated in ${rawDir}`)
 
