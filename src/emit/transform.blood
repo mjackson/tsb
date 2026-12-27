@@ -107,14 +107,293 @@ priv enum TypeNodeAction {
     PushChild(u64),
 }
 
+priv fn is_control_body_child(tree: SyntaxTree, parent: NodeId, idx: u64) -> bool {
+    let count = node_child_count(tree, parent)
+    match node_kind(tree, parent) {
+        .IfStatement => idx >= 1 && idx < count,
+        .WhileStatement | .ForStatement | .ForInStatement | .ForOfStatement | .WithStatement | .LabeledStatement =>
+            count > 0 && idx == count - 1,
+        .DoStatement => idx == 0,
+        _ => false,
+    }
+}
+
+priv fn erase_or_empty_stmt(mut plan: Transform, tree: SyntaxTree, parent: NodeId, idx: u64, child: NodeId) {
+    let c_start = node_start(tree, child)
+    let c_end = node_end(tree, child)
+    if is_control_body_child(tree, parent, idx) {
+        plan.edits.push(Edit { start: c_start, end: c_end, replacement: ";" })
+    } else {
+        erase(mut plan, c_start, c_end)
+    }
+}
+
+priv fn chain_needs_parens(tree: SyntaxTree, n: NodeId, reject_call: bool) -> bool {
+    let cur = n
+    loop {
+        match node_kind(tree, cur) {
+            .CallExpression => {
+                if reject_call || has_child(tree, cur, .QuestionDotToken) { return true }
+                if !node_has_children(tree, cur) { return false }
+                cur = node_first_child(tree, cur)
+            },
+            .PropertyAccessExpression | .ElementAccessExpression => {
+                if has_child(tree, cur, .QuestionDotToken) { return true }
+                if !node_has_children(tree, cur) { return false }
+                cur = node_first_child(tree, cur)
+            },
+            .TaggedTemplateExpression | .NonNullExpression | .AsExpression | .SatisfiesExpression => {
+                if !node_has_children(tree, cur) { return false }
+                cur = node_first_child(tree, cur)
+            },
+            .TypeAssertionExpression => {
+                if node_child_count(tree, cur) < 2 { return false }
+                cur = node_child(tree, cur, 1)
+            },
+            _ => return false,
+        }
+    }
+}
+
+priv fn is_inline_spaces_only(source: str, start: u64, end: u64) -> bool {
+    let k = start
+    while k < end {
+        let b = source.byte(k)
+        if b != ' ' && b != '\t' { return false }
+        k += 1
+    }
+    true
+}
+
+priv fn unwrap_paren_type_cast(tree: SyntaxTree, parent: NodeId, paren: NodeId, source: str, downlevel_exp: bool) -> Option<NodeId> {
+    if node_kind(tree, paren) != .ParenthesizedExpression || !node_has_children(tree, paren) { return .None }
+    let parent_kind = node_kind(tree, parent)
+    if downlevel_exp && parent_kind == .BinaryExpression && node_child_count(tree, parent) == 3 &&
+        (node_kind(tree, node_child(tree, parent, 1)) is .AsteriskAsteriskToken | .AsteriskAsteriskEqualsToken) {
+        return .None
+    }
+    if parent_kind == .PropertyAccessExpression && node_child_count(tree, parent) >= 2 &&
+        node_kind(tree, node_last_child(tree, parent)) == .PrivateIdentifier {
+        return .None
+    }
+    let p_start = node_start(tree, paren)
+    let p_end = node_end(tree, paren)
+    if p_start >= p_end || p_end > source.len() || source.byte(p_start) != '(' || source.byte(p_end - 1) != ')' {
+        return .None
+    }
+    if p_start > 0 {
+        let prev = source.byte(p_start - 1)
+        if (prev >= 'a' && prev <= 'z') || (prev >= 'A' && prev <= 'Z') || (prev >= '0' && prev <= '9') ||
+            prev == '_' || prev == '$' || prev >= 128 {
+            return .None
+        }
+    }
+    let first_child = node_first_child(tree, paren)
+    let fc_start = node_start(tree, first_child)
+    let fc_end = node_end(tree, first_child)
+    if fc_start < p_start + 1 || fc_end > p_end - 1 ||
+        !is_inline_spaces_only(source, p_start + 1, fc_start) ||
+        !is_inline_spaces_only(source, fc_end, p_end - 1) {
+        return .None
+    }
+    let cur = first_child
+    let saw_cast = false
+    loop {
+        match node_kind(tree, cur) {
+            .AsExpression | .SatisfiesExpression => {
+                if !node_has_children(tree, cur) { return .None }
+                saw_cast = true
+                cur = node_first_child(tree, cur)
+            },
+            .TypeAssertionExpression => {
+                if node_child_count(tree, cur) < 2 { return .None }
+                saw_cast = true
+                cur = node_child(tree, cur, 1)
+            },
+            .NonNullExpression => {
+                if !node_has_children(tree, cur) { return .None }
+                cur = node_first_child(tree, cur)
+            },
+            _ => break,
+        }
+    }
+    if !saw_cast { return .None }
+    let i_start = node_start(tree, cur)
+    if i_start > p_end { return .None }
+    let k = p_start + 1
+    while k < i_start {
+        let b = source.byte(k)
+        if b == '\n' || b == '\r' { return .None }
+        if b == '/' && k + 1 < i_start && (source.byte(k + 1) == '/' || source.byte(k + 1) == '*') {
+            return .None
+        }
+        k += 1
+    }
+    let ik = node_kind(tree, cur)
+    let is_parent_base = node_has_children(tree, parent) && node_first_child(tree, parent) == paren
+    if parent_kind == .NewExpression && is_parent_base && chain_needs_parens(tree, cur, true) { return .None }
+    if is_parent_base &&
+        parent_kind is .PropertyAccessExpression | .ElementAccessExpression | .CallExpression |
+            .TaggedTemplateExpression | .NewExpression &&
+        chain_needs_parens(tree, cur, false) {
+        return .None
+    }
+    if parent_kind == .PropertyAccessExpression && ik == .NumericLiteral { return .None }
+    if parent_kind == .ExpressionStatement && ik == .ElementAccessExpression {
+        if node_has_children(tree, cur) && node_kind(tree, node_first_child(tree, cur)) == .Identifier &&
+            spelling(source, tree, node_first_child(tree, cur)) == "let" {
+            return .None
+        }
+    }
+    if ik is .Identifier | .ThisKeyword | .SuperKeyword | .NullKeyword | .TrueKeyword | .FalseKeyword |
+        .StringLiteral | .NoSubstitutionTemplateLiteral | .TemplateExpression |
+        .ArrayLiteralExpression | .PropertyAccessExpression | .ElementAccessExpression |
+        .CallExpression | .ParenthesizedExpression {
+        return .Some(cur)
+    }
+    .None
+}
+
+priv fn erase_trailing_comma_before_rparen(mut plan: Transform, source: str, from: u64, limit: u64) {
+    let lim = std.num.min(limit, source.len())
+    if from >= lim { return }
+    let s = Scanner { pos: from }
+    let tok = scan(mut s, source)
+    if tok.value == "," && tok.span.end <= lim {
+        let next = scan(mut s, source)
+        if next.value == ")" && next.span.end <= lim {
+            erase(mut plan, tok.span.start, tok.span.end)
+        }
+    }
+}
+
+priv fn normalize_generator_star_and_async_arrow(mut plan: Transform, source: str, tree: SyntaxTree, n: NodeId, downlevel_async: bool) {
+    let nk = node_kind(tree, n)
+    if nk == .MethodDeclaration {
+        let count = node_child_count(tree, n)
+        for i in 0..count {
+            let ch = node_child(tree, n, i)
+            if node_kind(tree, ch) == .AsteriskToken && i + 1 < count {
+                let s_end = node_end(tree, ch)
+                let next_start = node_start(tree, node_child(tree, n, i + 1))
+                if s_end < next_start && next_start <= source.len() {
+                    let only_ws = true
+                    let k = s_end
+                    while k < next_start {
+                        let b = source.byte(k)
+                        if b != ' ' && b != '\t' { only_ws = false; break }
+                        k += 1
+                    }
+                    if only_ws { erase(mut plan, s_end, next_start) }
+                }
+                break
+            }
+        }
+        return
+    }
+    if nk is .FunctionDeclaration | .FunctionExpression {
+        for ch in node_children(tree, n) {
+            if node_kind(tree, ch) == .AsteriskToken {
+                let star_start = node_start(tree, ch)
+                let back = star_start
+                while back > 0 && (source.byte(back - 1) == ' ' || source.byte(back - 1) == '\t') { back -= 1 }
+                if back < star_start && back >= 8 && source[back - 8..back] == "function" {
+                    erase(mut plan, back, star_start)
+                }
+                break
+            }
+        }
+        return
+    }
+    if nk == .ArrowFunction && !downlevel_async && has_child(tree, n, .AsyncKeyword) {
+        let async_end: u64 = 0
+        let param_count: u64 = 0
+        let only_param = NODE_NONE
+        for ch in node_children(tree, n) {
+            let ck = node_kind(tree, ch)
+            if ck == .AsyncKeyword { async_end = node_end(tree, ch) }
+            else if ck == .Parameter {
+                param_count += 1
+                only_param = ch
+            } else if ck == .TypeParameter {
+                return
+            }
+        }
+        if param_count == 1 && only_param != NODE_NONE && async_end > 0 {
+            let p_start = node_start(tree, only_param)
+            let p_end = node_end(tree, only_param)
+            if async_end <= p_start && p_end <= source.len() {
+                let has_paren = false
+                let k = async_end
+                while k < p_start {
+                    if source.byte(k) == '(' { has_paren = true; break }
+                    k += 1
+                }
+                if !has_paren {
+                    insert_at(mut plan, p_start, "(", PLAIN)
+                    insert_at(mut plan, p_end, ")", CLOSE_EXPR)
+                }
+            }
+        }
+    }
+}
+
+priv fn erase_trailing_list_comma(mut plan: Transform, source: str, tree: SyntaxTree, n: NodeId) {
+    let nk = node_kind(tree, n)
+    let n_end = node_end(tree, n)
+    if nk is .CallExpression | .NewExpression {
+        let count = node_child_count(tree, n)
+        if count < 2 { return }
+        let last_arg = NODE_NONE
+        for j in 1..count {
+            let ch = node_child(tree, n, j)
+            let ck = node_kind(tree, ch)
+            if ck == .QuestionDotToken || annotation_node(ck) { continue }
+            last_arg = ch
+        }
+        if last_arg != NODE_NONE {
+            erase_trailing_comma_before_rparen(mut plan, source, node_end(tree, last_arg), n_end)
+        }
+        return
+    }
+    if nk is .FunctionDeclaration | .FunctionExpression | .ArrowFunction | .MethodDeclaration |
+        .Constructor | .GetAccessor | .SetAccessor {
+        let last_param = NODE_NONE
+        for ch in node_children(tree, n) {
+            if node_kind(tree, ch) == .Parameter { last_param = ch }
+        }
+        if last_param != NODE_NONE {
+            if !is_this_parameter(source, tree, last_param) {
+                erase_trailing_comma_before_rparen(mut plan, source, node_end(tree, last_param), n_end)
+            }
+        } else if nk == .GetAccessor {
+            let s = Scanner { pos: std.num.min(node_start(tree, n), source.len()) }
+            let lim = std.num.min(n_end, source.len())
+            while s.pos < lim {
+                let tok = scan(mut s, source)
+                if tok.value == "(" {
+                    erase_trailing_comma_before_rparen(mut plan, source, tok.span.end, lim)
+                    break
+                }
+                if tok.kind == .EndOfFile || tok.value == "{" { break }
+            }
+        }
+    }
+}
+
 priv fn erase_type_node(mut plan: Transform, source: str, tree: SyntaxTree, n: NodeId) -> TypeNodeAction {
     match node_kind(tree, n) {
         .Parameter => if erase_parameter(mut plan, source, tree, n) { .Skip } else { .Continue },
         .NonNullExpression | .AsExpression | .SatisfiesExpression => {
+            if !node_has_children(tree, n) { return .Skip }
             erase(mut plan, node_end(tree, node_first_child(tree, n)), node_end(tree, n))
             .PushChild(0)
         },
         .TypeAssertionExpression => {
+            if node_child_count(tree, n) < 2 {
+                erase(mut plan, node_start(tree, n), node_end(tree, n))
+                return .Skip
+            }
             erase(mut plan, node_start(tree, n), node_span_start(tree, node_child(tree, n, 1)))
             .PushChild(1)
         },
@@ -132,13 +411,13 @@ priv fn erase_type_node(mut plan: Transform, source: str, tree: SyntaxTree, n: N
 }
 
 priv fn erase_type_child(mut plan: Transform, source: str, tree: SyntaxTree, parent: NodeId, mut i: u64,
-    lower_jsx: bool, strict_colon: bool) -> bool fails { Unsupported } {
+    lower_jsx: bool, strict_colon: bool, allow_recovery: bool = false) -> bool fails { Unsupported } {
     let child = node_child(tree, parent, i)
     let ckind = node_kind(tree, child)
     let pkind = node_kind(tree, parent)
     if ckind == .TypeParameter {
         while i < node_child_count(tree, parent) && node_kind(tree, node_child(tree, parent, i)) == .TypeParameter { i += 1 }
-        erase_angles(mut plan, source, tree, child, node_child(tree, parent, i - 1))?
+        erase_angles(mut plan, source, tree, child, node_child(tree, parent, i - 1), allow_recovery)?
         return true
     }
     if lower_jsx && pkind is .JsxOpeningElement | .JsxSelfClosingElement && annotation_node(ckind) {
@@ -149,12 +428,12 @@ priv fn erase_type_child(mut plan: Transform, source: str, tree: SyntaxTree, par
         if pkind is .CallExpression | .NewExpression | .ExpressionWithTypeArguments |
             .TaggedTemplateExpression | .JsxOpeningElement | .JsxSelfClosingElement {
             while i < node_child_count(tree, parent) && annotation_node(node_kind(tree, node_child(tree, parent, i))) { i += 1 }
-            erase_angles(mut plan, source, tree, child, node_child(tree, parent, i - 1))?
+            erase_angles(mut plan, source, tree, child, node_child(tree, parent, i - 1), allow_recovery)?
             return true
         }
         let cspan_start = node_span_start(tree, child)
         if cspan_start == 0 || peek(source, cspan_start - 1) != ':' {
-            if strict_colon { fail Unsupported { at: node_start(tree, child) } }
+            if strict_colon && !allow_recovery { fail Unsupported { at: node_start(tree, child) } }
         } else {
             erase(mut plan, cspan_start - 1, node_end(tree, child))
         }
@@ -170,30 +449,45 @@ priv fn erase_type_child(mut plan: Transform, source: str, tree: SyntaxTree, par
     false
 }
 
-priv fn erase_angles(mut plan: Transform, source: str, tree: SyntaxTree, first: NodeId, last: NodeId) fails { Unsupported } {
+priv fn erase_angles(mut plan: Transform, source: str, tree: SyntaxTree, first: NodeId, last: NodeId, allow_recovery: bool = false) fails { Unsupported } {
     let start = node_span_start(tree, first)
-    if start == 0 || peek(source, start-1) != '<' { fail Unsupported { at: node_start(tree, first) } }
+    if start == 0 || peek(source, start-1) != '<' {
+        if allow_recovery { return }
+        fail Unsupported { at: node_start(tree, first) }
+    }
     let last_end = node_end(tree, last)
-    let scanner = Scanner { pos: last_end }
+    let scanner = Scanner { pos: std.num.min(last_end, source.len()) }
     let close = scan(mut scanner, source)
     if close.value == "," { close = scan(mut scanner, source) }
-    if close.value != ">" { fail Unsupported { at: last_end } }
+    if close.value != ">" {
+        if allow_recovery {
+            erase(mut plan, start - 1, std.num.min(last_end, source.len()))
+            return
+        }
+        fail Unsupported { at: last_end }
+    }
     erase(mut plan, start-1, close.span.end)
 }
 
-priv fn erase_parameter(mut plan: Transform, source: str, tree: SyntaxTree, n: NodeId) -> bool {
+priv fn is_this_parameter(source: str, tree: SyntaxTree, n: NodeId) -> bool {
     let i = name_index(tree, n)
-    if i >= node_child_count(tree, n) || node_kind(tree, node_child(tree, n, i)) != .Identifier || spelling(source, tree, node_child(tree, n, i)) != "this" {
+    i < node_child_count(tree, n) &&
+        node_kind(tree, node_child(tree, n, i)) == .Identifier &&
+        spelling(source, tree, node_child(tree, n, i)) == "this"
+}
+
+priv fn erase_parameter(mut plan: Transform, source: str, tree: SyntaxTree, n: NodeId) -> bool {
+    if !is_this_parameter(source, tree, n) {
         return false
     }
     let n_start = node_start(tree, n)
-    let n_end = node_end(tree, n)
+    let n_end = std.num.min(node_end(tree, n), source.len())
     let scanner = Scanner { pos: n_end }
     let next = scan(mut scanner, source)
     if next.value == "," {
         erase(mut plan, n_start, next.span.end)
     } else {
-        let start = n_start
+        let start = std.num.min(n_start, source.len())
         let back = start
         while back > 0 && (source.byte(back - 1) is ' ' | '\t' | '\r' | '\n') { back -= 1 }
         if back > 0 && source.byte(back - 1) == ',' { start = back - 1 }
@@ -317,13 +611,14 @@ priv fn terminate_statement(mut plan: Transform, source: str, tree: SyntaxTree, 
         .PropertyDeclaration | .ExportAssignment) { return }
     let start = node_start(tree, n)
     let end = node_end(tree, n)
-    if end > start && source.byte(end - 1) != ';' && !plan.loop_ends.contains(end) {
+    if end > start && end <= source.len() && source.byte(end - 1) != ';' && !plan.loop_ends.contains(end) {
         insert_at(mut plan, end, ";", CLOSE_STMT)
     }
 }
 
 priv fn transforms(source: str, tree: SyntaxTree, root: NodeId, bindings: Bindings, jsx: JsxEmit, commonjs: bool, facts: EmitFacts,
-    downlevel: DownlevelOptions = DownlevelOptions {}, rewrite_extensions: bool = false, typed_javascript: bool = false) -> Transform fails { Unsupported } {
+    downlevel: DownlevelOptions = DownlevelOptions {}, rewrite_extensions: bool = false, typed_javascript: bool = false,
+    has_parse_errors: bool = false) -> Transform fails { Unsupported } {
     let plan = Transform { replacements: facts.values.clone(), type_imports: type_only_imports(source, tree, root, bindings, facts), metadata: facts.metadata.clone(),
         moved_refs: facts.metadata.uses.clone(), preserve_enums: facts.preserve_enums, isolated: facts.isolated,
         downlevel_exponentiation: downlevel.downlevel_exponentiation,
@@ -426,9 +721,25 @@ priv fn transforms(source: str, tree: SyntaxTree, root: NodeId, bindings: Bindin
                 }
                 continue
             },
-            .EnumDeclaration | .ModuleDeclaration | .AccessorKeyword => fail Unsupported { at: n_start },
+            .AccessorKeyword => {
+                if has_parse_errors {
+                    erase(mut plan, n_start, n_end)
+                    continue
+                }
+                fail Unsupported { at: n_start }
+            },
+            .EnumDeclaration | .ModuleDeclaration => {
+                if has_parse_errors { continue }
+                fail Unsupported { at: n_start }
+            },
             .ExportAssignment => {
-                if !commonjs && node_op(tree, n) == .ExportEquals { fail Unsupported { at: n_start } }
+                if !commonjs && node_op(tree, n) == .ExportEquals {
+                    if has_parse_errors {
+                        erase(mut plan, n_start, n_end)
+                        continue
+                    }
+                    fail Unsupported { at: n_start }
+                }
                 plan.has_module_syntax = true
             },
             _ => match erase_type_node(mut plan, source, tree, n) {
@@ -440,6 +751,8 @@ priv fn transforms(source: str, tree: SyntaxTree, root: NodeId, bindings: Bindin
                 .Continue => {},
             },
         }
+        erase_trailing_list_comma(mut plan, source, tree, n)
+        normalize_generator_star_and_async_arrow(mut plan, source, tree, n, downlevel.downlevel_async)
         let is_block = n_kind is .SourceFile | .ModuleBlock
         if push_exp_assign_children(plan, tree, n, mut pending) { continue }
         if n_kind == .CaseBlock { mark_reopened_enums(mut plan, source, tree, n) }
@@ -452,12 +765,30 @@ priv fn transforms(source: str, tree: SyntaxTree, root: NodeId, bindings: Bindin
             if skipped_children.contains(i) { i += 1; continue }
             let child = node_child(tree, n, i)
             let ckind = node_kind(tree, child)
-            if parameter_property(tree, child) && n_kind != .Constructor { fail Unsupported { at: node_start(tree, child) } }
+            if parameter_property(tree, child) && n_kind != .Constructor && !has_parse_errors { fail Unsupported { at: node_start(tree, child) } }
             if (ckind == .ImportEqualsDeclaration && type_alias(facts, tree, child)) ||
                 (ckind == .EnumDeclaration && omitted_enum(plan, tree, child)) {
-                erase(mut plan, node_start(tree, child), node_end(tree, child))
+                erase_or_empty_stmt(mut plan, tree, n, i, child)
                 i += 1
                 continue
+            }
+            if type_only_statement(tree, child, facts.preserve_enums) && is_control_body_child(tree, n, i) {
+                erase_or_empty_stmt(mut plan, tree, n, i, child)
+                i += 1
+                continue
+            }
+            if ckind == .ParenthesizedExpression && unwrap_paren_type_cast(tree, n, child, source, plan.downlevel_exponentiation) is .Some(inner) {
+                let c_start = node_start(tree, child)
+                let c_end = node_end(tree, child)
+                let i_start = node_start(tree, inner)
+                let i_end = node_end(tree, inner)
+                if c_start <= i_start && i_end <= c_end {
+                    erase(mut plan, c_start, i_start)
+                    erase(mut plan, i_end, c_end)
+                    to_push.push(inner)
+                    i += 1
+                    continue
+                }
             }
             if (is_block || (ckind == .EnumDeclaration && n_kind is .Block | .CaseClause | .DefaultClause)) &&
                 !type_only_statement(tree, child, facts.preserve_enums) {
@@ -467,7 +798,7 @@ priv fn transforms(source: str, tree: SyntaxTree, root: NodeId, bindings: Bindin
                     continue
                 }
             }
-            if erase_type_child(mut plan, source, tree, n, mut i, lower_jsx, true)? { continue }
+            if erase_type_child(mut plan, source, tree, n, mut i, lower_jsx, true, has_parse_errors)? { continue }
             to_push.push(child)
             i += 1
         }
@@ -489,7 +820,10 @@ priv fn transforms(source: str, tree: SyntaxTree, root: NodeId, bindings: Bindin
         object_spread_edits(mut plan, source, tree, root)
         plan.edits.sort_by_key { edit => edit_order(edit) }
     }
-    if plan.downlevel_exponentiation { exponentiation_edits(mut plan, source, tree, root, jsx, false)? }
+    if plan.downlevel_exponentiation {
+        if has_parse_errors { mark_malformed_exp_assigns(source, tree, root, mut plan.handled_exp_assigns) }
+        exponentiation_edits(mut plan, source, tree, root, jsx, false)?
+    }
     if !bindings.javascript { import_equals_edits(mut plan, source, tree, root, bindings, facts, commonjs)? }
     apply_class_alias_references(mut plan, source)
     if !ns.receivers.is_empty() {
@@ -502,6 +836,36 @@ priv fn transforms(source: str, tree: SyntaxTree, root: NodeId, bindings: Bindin
     hoist_file_vars(mut plan, tree, root)
     plan.edits.sort_by_key { edit => edit_order(edit) }
     move plan
+}
+
+priv fn has_valid_span_in(source: str, tree: SyntaxTree, n: NodeId) -> bool {
+    let s = node_start(tree, n)
+    let e = node_end(tree, n)
+    s < e && e <= source.len()
+}
+
+priv fn mark_malformed_exp_assigns(source: str, tree: SyntaxTree, root: NodeId, mut handled: Set<u64>) {
+    let stack: Vec<NodeId> = [root]
+    while !stack.is_empty() {
+        let n = stack.pop() ?? { break }
+        if is_exp_assign(tree, n) {
+            let lhs = unwrap_exp_lhs(tree, node_first_child(tree, n))
+            let right = node_child(tree, n, 2)
+            let bad = !has_valid_span_in(source, tree, n) ||
+                !has_valid_span_in(source, tree, lhs) ||
+                !has_valid_span_in(source, tree, right)
+            let bad_member = if !bad && node_kind(tree, lhs) is .PropertyAccessExpression | .ElementAccessExpression && node_child_count(tree, lhs) >= 2 {
+                !has_valid_span_in(source, tree, node_first_child(tree, lhs)) ||
+                !has_valid_span_in(source, tree, node_last_child(tree, lhs))
+            } else { false }
+            if bad || bad_member {
+                handled.insert(node_start(tree, n))
+            }
+        }
+        for i in 0..node_child_count(tree, n) {
+            stack.push(node_child(tree, n, i))
+        }
+    }
 }
 
 priv fn push_exp_assign_children(plan: Transform, tree: SyntaxTree, n: NodeId, mut pending: Vec<NodeId>) -> bool {

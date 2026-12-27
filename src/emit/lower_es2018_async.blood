@@ -1,0 +1,794 @@
+namespace tsb
+
+// ES2018 Async Generators (`async function*`, `async *m()`) and `for await`
+// AST lowering matching TypeScript 7.1.2 (`tsgo` `estransforms/forawait.go`).
+
+@derive(Copy, Eq)
+priv enum AsyncLowerMode {
+    AsyncFunction,
+    Generator,
+    AsyncGenerator,
+}
+
+priv fn is_async_generator_fn(tree: SyntaxTree, n: NodeId) -> bool {
+    node_kind(tree, n) is .FunctionDeclaration | .FunctionExpression | .MethodDeclaration &&
+        has_child(tree, n, .AsyncKeyword) && has_child(tree, n, .AsteriskToken)
+}
+
+priv fn is_for_await_stmt(tree: SyntaxTree, n: NodeId) -> bool {
+    node_kind(tree, n) == .ForOfStatement && node_has_children(tree, n) &&
+        node_kind(tree, node_first_child(tree, n)) == .AwaitKeyword
+}
+
+priv fn node_contains_es2018_async(tree: SyntaxTree, root: NodeId) -> bool {
+    let stack: Vec<NodeId> = [root]
+    while !stack.is_empty() {
+        let n = stack.pop() ?? { break }
+        if is_async_generator_fn(tree, n) || is_for_await_stmt(tree, n) {
+            return true
+        }
+        let count = node_child_count(tree, n)
+        for i in 0..count {
+            stack.push(node_child(tree, n, i))
+        }
+    }
+    false
+}
+
+priv struct AsyncGenSuperInfo {
+    props: Vec<str> = []
+    props_set: Set<str> = Set.new()
+    has_elem: bool = false
+    has_assign: bool = false
+    super_name: str = ""
+    super_index_name: str = ""
+}
+
+priv fn subtree_mentions_ident(source: str, tree: SyntaxTree, root: NodeId, name: str) -> bool {
+    let stack: Vec<NodeId> = [root]
+    while !stack.is_empty() {
+        let n = stack.pop() ?? { break }
+        if node_kind(tree, n) == .Identifier && node_spelling_or_text(source, tree, n) == name {
+            return true
+        }
+        let count = node_child_count(tree, n)
+        for i in 0..count {
+            stack.push(node_child(tree, n, i))
+        }
+    }
+    false
+}
+
+priv fn alloc_local_super_name(source: str, tree: SyntaxTree, body: NodeId, base: str) -> str {
+    if !subtree_mentions_ident(source, tree, body, base) {
+        return base.clone()
+    }
+    let idx: u64 = 1
+    loop {
+        let cand = "${base}_${idx}"
+        if !subtree_mentions_ident(source, tree, body, cand) {
+            return move cand
+        }
+        idx += 1
+    }
+}
+
+priv fn scan_ag_super(source: str, tree: SyntaxTree, n: NodeId, mut info: AsyncGenSuperInfo) {
+    let nk = node_kind(tree, n)
+    if nk is .FunctionDeclaration | .FunctionExpression | .MethodDeclaration |
+        .GetAccessor | .SetAccessor | .Constructor | .ClassDeclaration | .ClassExpression {
+        return
+    }
+    match nk {
+        .PropertyAccessExpression if node_child_count(tree, n) >= 2 &&
+            node_kind(tree, node_first_child(tree, n)) == .SuperKeyword => {
+            let prop = node_spelling_or_text(source, tree, node_last_child(tree, n))
+            if !prop.is_empty() && !info.props_set.contains(prop) {
+                info.props_set.insert(prop.clone())
+                info.props.push(move prop)
+            }
+        },
+        .ElementAccessExpression if node_child_count(tree, n) >= 2 &&
+            node_kind(tree, node_first_child(tree, n)) == .SuperKeyword => {
+            info.has_elem = true
+        },
+        .BinaryExpression if node_child_count(tree, n) == 3 &&
+            is_assign_op(node_kind(tree, node_child(tree, n, 1))) => {
+            if target_has_super_prop(tree, node_first_child(tree, n)) {
+                info.has_assign = true
+            }
+        },
+        .PrefixUnaryExpression | .PostfixUnaryExpression if node_has_children(tree, n) => {
+            if node_op(tree, n) is .Increment | .Decrement &&
+                target_has_super_prop(tree, node_first_child(tree, n)) {
+                info.has_assign = true
+            }
+        },
+        _ => {},
+    }
+    for ch in node_children(tree, n) {
+        scan_ag_super(source, tree, ch, mut info)
+    }
+}
+
+priv struct Es2018AsyncState {
+    la: LogicalAssignState = LogicalAssignState {}
+    used_names: Set<str> = Set.new()
+    name_counts: Map<str, u64> = Map.new()
+    loop_depth: u32 = 0u32
+}
+
+priv fn alloc_unique_named(mut st: Es2018AsyncState, base: str) -> str {
+    let c = st.name_counts.lookup(base) ?? 0
+    loop {
+        c += 1
+        let cand = "${base}_${c}"
+        if !st.used_names.contains(cand) {
+            let _ = st.name_counts.insert(base.clone(), c)
+            let _ = st.used_names.insert(cand.clone())
+            return move cand
+        }
+    }
+}
+
+priv fn make_call(mut tree: SyntaxTree, callee: NodeId, args: [NodeId]) -> NodeId {
+    let ch: Vec<NodeId> = Vec.with_capacity(args.len() + 1)
+    ch.push(callee)
+    for a in args { ch.push(a) }
+    alloc_node(mut tree, .CallExpression, .None, Span { start: 0, end: 0 }, 0, ch.view_of())
+}
+
+priv fn make_prop_access(mut tree: SyntaxTree, obj: NodeId, prop: str) -> NodeId {
+    let id = make_ident(mut tree, prop)
+    alloc_node(mut tree, .PropertyAccessExpression, .None, Span { start: 0, end: 0 }, 0, [obj, id])
+}
+
+priv fn make_yield(mut tree: SyntaxTree, expr: NodeId) -> NodeId {
+    alloc_node(mut tree, .YieldExpression, .None, Span { start: 0, end: 0 }, 0, [expr])
+}
+
+priv fn make_yield_star(mut tree: SyntaxTree, expr: NodeId) -> NodeId {
+    let star = alloc_node(mut tree, .AsteriskToken)
+    alloc_node(mut tree, .YieldExpression, .None, Span { start: 0, end: 0 }, 0, [star, expr])
+}
+
+priv fn make_await_helper_yield(mut tree: SyntaxTree, mut helpers: Es2018Helpers, expr: NodeId) -> NodeId {
+    request_es2018_await(mut helpers)
+    let call = make_call(mut tree, make_ident(mut tree, "__await"), [expr])
+    make_yield(mut tree, call)
+}
+
+priv fn make_mode_await(mut tree: SyntaxTree, mut helpers: Es2018Helpers, mode: AsyncLowerMode, expr: NodeId) -> NodeId {
+    match mode {
+        .AsyncGenerator => make_await_helper_yield(mut tree, mut helpers, expr),
+        .Generator => make_yield(mut tree, expr),
+        .AsyncFunction => alloc_node(mut tree, .AwaitExpression, .None, Span { start: 0, end: 0 }, 0, [expr]),
+    }
+}
+
+// Build `const _super = Object.create(null, { g: { get: () => super.g } });`
+priv fn build_ag_super_stmts(mut tree: SyntaxTree, info: AsyncGenSuperInfo) -> Vec<NodeId> {
+    let stmts: Vec<NodeId> = []
+    if info.has_elem {
+        if info.has_assign {
+            // const _superIndex = (function (geti, seti) { const cache = Object.create(null); return name => cache[name] || (cache[name] = { get value() { return geti(name); }, set value(v) { seti(name, v); } }); })(name => super[name], (name, value) => super[name] = value);
+            let p_name1 = alloc_node(mut tree, .Parameter, .None, Span { start: 0, end: 0 }, 0, [make_ident(mut tree, "name")])
+            let sup_elem = alloc_node(mut tree, .ElementAccessExpression, .None, Span { start: 0, end: 0 }, 0, [alloc_node(mut tree, .SuperKeyword), make_ident(mut tree, "name")])
+            let geti_arrow = alloc_node(mut tree, .ArrowFunction, .None, Span { start: 0, end: 0 }, 0, [p_name1, alloc_node(mut tree, .EqualsGreaterThanToken), sup_elem])
+
+            let p_name2 = alloc_node(mut tree, .Parameter, .None, Span { start: 0, end: 0 }, 0, [make_ident(mut tree, "name")])
+            let p_val2 = alloc_node(mut tree, .Parameter, .None, Span { start: 0, end: 0 }, 0, [make_ident(mut tree, "value")])
+            let sup_elem2 = alloc_node(mut tree, .ElementAccessExpression, .None, Span { start: 0, end: 0 }, 0, [alloc_node(mut tree, .SuperKeyword), make_ident(mut tree, "name")])
+            let set_expr = make_binary(mut tree, sup_elem2, .EqualsToken, make_ident(mut tree, "value"))
+            let seti_arrow = alloc_node(mut tree, .ArrowFunction, .None, Span { start: 0, end: 0 }, 0, [p_name2, p_val2, alloc_node(mut tree, .EqualsGreaterThanToken), set_expr])
+
+            let cache_init = make_call(mut tree, make_prop_access(mut tree, make_ident(mut tree, "Object"), "create"), [alloc_node(mut tree, .NullKeyword)])
+            let cache_decl = alloc_node(mut tree, .VariableDeclaration, .Equals, Span { start: 0, end: 0 }, 0, [make_ident(mut tree, "cache"), cache_init])
+            let cache_list = alloc_node(mut tree, .VariableDeclarationList, .Const, Span { start: 0, end: 0 }, 0, [cache_decl])
+            let cache_stmt = alloc_node(mut tree, .VariableStatement, .None, Span { start: 0, end: 0 }, 0, [cache_list])
+
+            let get_ret = alloc_node(mut tree, .ReturnStatement, .None, Span { start: 0, end: 0 }, 0, [make_call(mut tree, make_ident(mut tree, "geti"), [make_ident(mut tree, "name")])])
+            let getter = alloc_node(mut tree, .GetAccessor, .None, Span { start: 0, end: 0 }, 0, [make_ident(mut tree, "value"), alloc_node(mut tree, .Block, .None, Span { start: 0, end: 0 }, 0, [get_ret])])
+            let set_p = alloc_node(mut tree, .Parameter, .None, Span { start: 0, end: 0 }, 0, [make_ident(mut tree, "v")])
+            let set_call = alloc_node(mut tree, .ExpressionStatement, .None, Span { start: 0, end: 0 }, 0, [make_call(mut tree, make_ident(mut tree, "seti"), [make_ident(mut tree, "name"), make_ident(mut tree, "v")])])
+            let setter = alloc_node(mut tree, .SetAccessor, .None, Span { start: 0, end: 0 }, 0, [make_ident(mut tree, "value"), set_p, alloc_node(mut tree, .Block, .None, Span { start: 0, end: 0 }, 0, [set_call])])
+            let entry_obj = alloc_node(mut tree, .ObjectLiteralExpression, .None, Span { start: 0, end: 0 }, 0, [getter, setter])
+            let cache_slot1 = alloc_node(mut tree, .ElementAccessExpression, .None, Span { start: 0, end: 0 }, 0, [make_ident(mut tree, "cache"), make_ident(mut tree, "name")])
+            let cache_slot2 = alloc_node(mut tree, .ElementAccessExpression, .None, Span { start: 0, end: 0 }, 0, [make_ident(mut tree, "cache"), make_ident(mut tree, "name")])
+            let cache_set = alloc_node(mut tree, .ParenthesizedExpression, .None, Span { start: 0, end: 0 }, 0, [make_binary(mut tree, cache_slot2, .EqualsToken, entry_obj)])
+            let ret_body = make_binary(mut tree, cache_slot1, .BarBarToken, cache_set)
+            let ret_arrow = alloc_node(mut tree, .ArrowFunction, .None, Span { start: 0, end: 0 }, 0, [alloc_node(mut tree, .Parameter, .None, Span { start: 0, end: 0 }, 0, [make_ident(mut tree, "name")]), alloc_node(mut tree, .EqualsGreaterThanToken), ret_body])
+            let ret_stmt = alloc_node(mut tree, .ReturnStatement, .None, Span { start: 0, end: 0 }, 0, [ret_arrow])
+
+            let fn_body = alloc_node(mut tree, .Block, .None, Span { start: 0, end: 0 }, 0, [cache_stmt, ret_stmt])
+            let iife_fn = alloc_node(mut tree, .FunctionExpression, .None, Span { start: 0, end: 0 }, 0, [
+                alloc_node(mut tree, .Parameter, .None, Span { start: 0, end: 0 }, 0, [make_ident(mut tree, "geti")]),
+                alloc_node(mut tree, .Parameter, .None, Span { start: 0, end: 0 }, 0, [make_ident(mut tree, "seti")]),
+                fn_body,
+            ])
+            let paren_iife = alloc_node(mut tree, .ParenthesizedExpression, .None, Span { start: 0, end: 0 }, 0, [iife_fn])
+            let init = make_call(mut tree, paren_iife, [geti_arrow, seti_arrow])
+            let decl = alloc_node(mut tree, .VariableDeclaration, .Equals, Span { start: 0, end: 0 }, 0, [make_ident(mut tree, info.super_index_name), init])
+            let list = alloc_node(mut tree, .VariableDeclarationList, .Const, Span { start: 0, end: 0 }, 0, [decl])
+            stmts.push(alloc_node(mut tree, .VariableStatement, .None, Span { start: 0, end: 0 }, 0, [list]))
+        } else {
+            let p_name = alloc_node(mut tree, .Parameter, .None, Span { start: 0, end: 0 }, 0, [make_ident(mut tree, "name")])
+            let sup_elem = alloc_node(mut tree, .ElementAccessExpression, .None, Span { start: 0, end: 0 }, 0, [alloc_node(mut tree, .SuperKeyword), make_ident(mut tree, "name")])
+            let arrow = alloc_node(mut tree, .ArrowFunction, .None, Span { start: 0, end: 0 }, 0, [p_name, alloc_node(mut tree, .EqualsGreaterThanToken), sup_elem])
+            let decl = alloc_node(mut tree, .VariableDeclaration, .Equals, Span { start: 0, end: 0 }, 0, [make_ident(mut tree, info.super_index_name), arrow])
+            let list = alloc_node(mut tree, .VariableDeclarationList, .Const, Span { start: 0, end: 0 }, 0, [decl])
+            stmts.push(alloc_node(mut tree, .VariableStatement, .None, Span { start: 0, end: 0 }, 0, [list]))
+        }
+    }
+    if !info.props.is_empty() {
+        let entries: Vec<NodeId> = Vec.with_capacity(info.props.len())
+        for prop in info.props {
+            let sup_prop = make_prop_access(mut tree, alloc_node(mut tree, .SuperKeyword), prop)
+            let get_arrow = alloc_node(mut tree, .ArrowFunction, .None, Span { start: 0, end: 0 }, 0, [alloc_node(mut tree, .EqualsGreaterThanToken), sup_prop])
+            let get_pa = alloc_node(mut tree, .PropertyAssignment, .None, Span { start: 0, end: 0 }, 0, [make_ident(mut tree, "get"), get_arrow])
+            let desc_props: Vec<NodeId> = [get_pa]
+            if info.has_assign {
+                let p_v = alloc_node(mut tree, .Parameter, .None, Span { start: 0, end: 0 }, 0, [make_ident(mut tree, "v")])
+                let sup_prop2 = make_prop_access(mut tree, alloc_node(mut tree, .SuperKeyword), prop)
+                let set_body = make_binary(mut tree, sup_prop2, .EqualsToken, make_ident(mut tree, "v"))
+                let set_arrow = alloc_node(mut tree, .ArrowFunction, .None, Span { start: 0, end: 0 }, 0, [p_v, alloc_node(mut tree, .EqualsGreaterThanToken), set_body])
+                desc_props.push(alloc_node(mut tree, .PropertyAssignment, .None, Span { start: 0, end: 0 }, 0, [make_ident(mut tree, "set"), set_arrow]))
+            }
+            let desc_obj = alloc_node(mut tree, .ObjectLiteralExpression, .None, Span { start: 0, end: 0 }, 0, desc_props.view_of())
+            entries.push(alloc_node(mut tree, .PropertyAssignment, .None, Span { start: 0, end: 0 }, 0, [make_ident(mut tree, prop), desc_obj]))
+        }
+        let descs_obj = alloc_node(mut tree, .ObjectLiteralExpression, .None, Span { start: 0, end: 0 }, 0, entries.view_of())
+        let init = make_call(mut tree, make_prop_access(mut tree, make_ident(mut tree, "Object"), "create"), [alloc_node(mut tree, .NullKeyword), descs_obj])
+        let decl = alloc_node(mut tree, .VariableDeclaration, .Equals, Span { start: 0, end: 0 }, 0, [make_ident(mut tree, info.super_name), init])
+        let list = alloc_node(mut tree, .VariableDeclarationList, .Const, Span { start: 0, end: 0 }, 0, [decl])
+        stmts.push(alloc_node(mut tree, .VariableStatement, .None, Span { start: 0, end: 0 }, 0, [list]))
+    }
+    move stmts
+}
+
+priv fn rewrite_ag_super_access(source: str, mut tree: SyntaxTree, n: NodeId, info: AsyncGenSuperInfo) -> NodeId {
+    if info.super_name.is_empty() && info.super_index_name.is_empty() { return n }
+    match node_kind(tree, n) {
+        .PropertyAccessExpression if node_child_count(tree, n) >= 2 &&
+            node_kind(tree, node_first_child(tree, n)) == .SuperKeyword && !info.super_name.is_empty() => {
+            let prop = node_spelling_or_text(source, tree, node_last_child(tree, n))
+            make_prop_access(mut tree, make_ident(mut tree, info.super_name), prop)
+        },
+        .ElementAccessExpression if node_child_count(tree, n) >= 2 &&
+            node_kind(tree, node_first_child(tree, n)) == .SuperKeyword && !info.super_index_name.is_empty() => {
+            let key = node_last_child(tree, n)
+            let lookup = make_call(mut tree, make_ident(mut tree, info.super_index_name), [key])
+            if info.has_assign { make_prop_access(mut tree, lookup, "value") } else { lookup }
+        },
+        _ => n,
+    }
+}
+
+priv fn make_named_var_stmt(mut tree: SyntaxTree, names: [str]) -> NodeId {
+    let decls: Vec<NodeId> = Vec.with_capacity(names.len())
+    for name in names {
+        decls.push(alloc_node(mut tree, .VariableDeclaration, .None, Span { start: 0, end: 0 }, 0, [make_ident(mut tree, name)]))
+    }
+    let list = alloc_node(mut tree, .VariableDeclarationList, .Var, Span { start: 0, end: 0 }, 0, decls.view_of())
+    alloc_node(mut tree, .VariableStatement, .None, Span { start: 0, end: 0 }, 0, [list])
+}
+
+// Lower `for await (lhs of expr) body` (with optional `label_opt`) into a
+// `TryStatement` matching TypeScript 7.1.2's `transformForAwaitOfStatement`.
+priv fn lower_for_await_stmt(
+    source: str,
+    mut tree: SyntaxTree,
+    mut st: Es2018AsyncState,
+    mut helpers: Es2018Helpers,
+    n: NodeId,
+    mode: AsyncLowerMode,
+    super_info: AsyncGenSuperInfo,
+    label_opt: Option<NodeId>,
+) -> NodeId {
+    let count = node_child_count(tree, n)
+    if count < 4 { return n }
+    request_es2018_async_values(mut helpers)
+
+    let lhs = node_child(tree, n, 1)
+    let raw_expr = node_child(tree, n, 2)
+    let raw_body = node_child(tree, n, 3)
+
+    let inside_loop = st.loop_depth > 0u32
+    let expr = visit_es2018_async_node(source, mut tree, mut st, mut helpers, raw_expr, mode, super_info)
+    st.loop_depth += 1u32
+    let body = visit_es2018_async_node(source, mut tree, mut st, mut helpers, raw_body, mode, super_info)
+    st.loop_depth -= 1u32
+
+    // Allocate loop/cleanup identifiers.
+    let done_tid = hoist_temp_var(mut st.la)
+    let err_name = alloc_unique_named(mut st, "e")
+    let ret_tid = hoist_temp_var(mut st.la)
+    let val_tid = hoist_temp_var(mut st.la)
+
+    // Record `e_1` in enclosing scope's hoisted vars too by adding a synthetic init-less temp?
+    // Wait: we want `var _a, e_1, _b, _c;` in the enclosing scope; allocate `e_1` as a named var
+    // via `init_stmts` OR allocate a temp id for `e_1`? Let's hoist `e_1` via a separate named
+    // var list or let `st.la` hoist all temp vars cleanly!
+    // Even cleaner: hoist `done`, `err`, `ret`, `val` using `st.la` temp vars (`_a, _b, _c, _d`)
+    // OR hoist `e_1` via `var e_1;`? Wait: `tests/emit.mjs` compares normalized text — using
+    // `e_1` / `<base>_1` / `<base>_1_1` matches `tsgo` EXACTLY! Let's hoist `e_1` cleanly!
+    let base_hint = if node_kind(tree, raw_expr) == .Identifier {
+        let s = node_spelling_or_text(source, tree, raw_expr)
+        if !s.is_empty() { s } else { "_e" }
+    } else {
+        "_e"
+    }
+    let iter_name = alloc_unique_named(mut st, base_hint)
+    let step_name = alloc_unique_named(mut st, iter_name)
+    let catch_name = alloc_unique_named(mut st, err_name)
+
+    let has_label = label_opt.is_some()
+    let flag_tid = if has_label { hoist_temp_var(mut st.la) } else { alloc_temp_id(mut st.la) }
+
+    // Hoist named vars (`e_1`, plus `iter_name`, `step_name` if labeled) into enclosing scope.
+    if !st.la.scopes.is_empty() {
+        let top = st.la.scopes.len() - 1
+        let hoist_names: Vec<str> = [err_name.clone()]
+        if has_label {
+            hoist_names.push(iter_name.clone())
+            hoist_names.push(step_name.clone())
+        }
+        st.la.scopes[top].init_stmts.push(make_named_var_stmt(mut tree, hoist_names.view_of()))
+    }
+
+    // Build `for` header:
+    //   unlabeled: `var _d = true, x_1 = __asyncValues(expr), x_1_1`
+    //   labeled:   `_d = true, x_1 = __asyncValues(expr)`
+    // When enclosed in an outer loop, reset `e_1 = void 0` on every re-entry
+    // so an error thrown on an earlier outer iteration is never re-thrown.
+    let av_call = make_call(mut tree, make_ident(mut tree, "__asyncValues"), [expr])
+    let iter_init = if inside_loop {
+        let reset_err = make_binary(mut tree, make_ident(mut tree, err_name), .EqualsToken, make_void_zero(mut tree))
+        let seq = make_binary(mut tree, reset_err, .CommaToken, av_call)
+        alloc_node(mut tree, .ParenthesizedExpression, .None, Span { start: 0, end: 0 }, 0, [seq])
+    } else {
+        av_call
+    }
+    let for_init = if has_label {
+        let set_flag = make_binary(mut tree, make_temp_ref(mut tree, mut st.la, flag_tid), .EqualsToken, alloc_node(mut tree, .TrueKeyword))
+        let set_iter = make_binary(mut tree, make_ident(mut tree, iter_name), .EqualsToken, iter_init)
+        make_binary(mut tree, set_flag, .CommaToken, set_iter)
+    } else {
+        let d1 = alloc_node(mut tree, .VariableDeclaration, .Equals, Span { start: 0, end: 0 }, 0, [make_temp_ref(mut tree, mut st.la, flag_tid), alloc_node(mut tree, .TrueKeyword)])
+        let d2 = alloc_node(mut tree, .VariableDeclaration, .Equals, Span { start: 0, end: 0 }, 0, [make_ident(mut tree, iter_name), iter_init])
+        let d3 = alloc_node(mut tree, .VariableDeclaration, .None, Span { start: 0, end: 0 }, 0, [make_ident(mut tree, step_name)])
+        alloc_node(mut tree, .VariableDeclarationList, .Var, Span { start: 0, end: 0 }, 0, [d1, d2, d3])
+    }
+
+    // Condition: `x_1_1 = <AWAIT(x_1.next())>, _a = x_1_1.done, !_a`
+    let next_call = make_call(mut tree, make_prop_access(mut tree, make_ident(mut tree, iter_name), "next"), EMPTY_NODE_IDS)
+    let awaited_next = make_mode_await(mut tree, mut helpers, mode, next_call)
+    let assign_step = make_binary(mut tree, make_ident(mut tree, step_name), .EqualsToken, awaited_next)
+    let assign_done = make_binary(mut tree, make_temp_ref(mut tree, mut st.la, done_tid), .EqualsToken, make_prop_access(mut tree, make_ident(mut tree, step_name), "done"))
+    let not_done = alloc_node(mut tree, .PrefixUnaryExpression, .Not, Span { start: 0, end: 0 }, 0, [make_temp_ref(mut tree, mut st.la, done_tid)])
+    let for_cond = make_comma_list(mut tree, [assign_step, assign_done, not_done])
+
+    // Incrementor: `_d = true`
+    let for_incr = make_binary(mut tree, make_temp_ref(mut tree, mut st.la, flag_tid), .EqualsToken, alloc_node(mut tree, .TrueKeyword))
+
+    // Loop body statements:
+    //   `_c = x_1_1.value;`
+    //   `_d = false;`
+    //   `<lhs> = _c;` (or `const/let/var <decl> = _c;`)
+    //   `<original body statements>`
+    let loop_stmts: Vec<NodeId> = []
+    let set_val = make_binary(mut tree, make_temp_ref(mut tree, mut st.la, val_tid), .EqualsToken, make_prop_access(mut tree, make_ident(mut tree, step_name), "value"))
+    loop_stmts.push(alloc_node(mut tree, .ExpressionStatement, .None, Span { start: 0, end: 0 }, 0, [set_val]))
+    let clear_flag = make_binary(mut tree, make_temp_ref(mut tree, mut st.la, flag_tid), .EqualsToken, alloc_node(mut tree, .FalseKeyword))
+    loop_stmts.push(alloc_node(mut tree, .ExpressionStatement, .None, Span { start: 0, end: 0 }, 0, [clear_flag]))
+
+    if node_kind(tree, lhs) == .VariableDeclarationList && node_has_children(tree, lhs) {
+        let orig_decl = node_first_child(tree, lhs)
+        if node_kind(tree, orig_decl) == .VariableDeclaration && node_has_children(tree, orig_decl) {
+            let pat = visit_es2018_async_node(source, mut tree, mut st, mut helpers, node_first_child(tree, orig_decl), mode, super_info)
+            let new_decl = alloc_node(mut tree, .VariableDeclaration, .Equals, Span { start: 0, end: 0 }, 0, [pat, make_temp_ref(mut tree, mut st.la, val_tid)])
+            let new_list = alloc_node(mut tree, .VariableDeclarationList, node_op(tree, lhs), Span { start: 0, end: 0 }, 0, [new_decl])
+            loop_stmts.push(alloc_node(mut tree, .VariableStatement, .None, Span { start: 0, end: 0 }, 0, [new_list]))
+        }
+    } else {
+        let lowered_lhs = visit_es2018_async_node(source, mut tree, mut st, mut helpers, lhs, mode, super_info)
+        let assign_lhs = make_binary(mut tree, lowered_lhs, .EqualsToken, make_temp_ref(mut tree, mut st.la, val_tid))
+        loop_stmts.push(alloc_node(mut tree, .ExpressionStatement, .None, Span { start: 0, end: 0 }, 0, [assign_lhs]))
+    }
+
+    if node_kind(tree, body) == .Block {
+        for i in 0..node_child_count(tree, body) {
+            loop_stmts.push(node_child(tree, body, i))
+        }
+    } else if node_kind(tree, body) != .EmptyStatement {
+        loop_stmts.push(body)
+    }
+
+    let loop_block = alloc_node(mut tree, .Block, .None, Span { start: 0, end: 0 }, 0, loop_stmts.view_of())
+    let for_stmt = alloc_node(mut tree, .ForStatement, .None, Span { start: 0, end: 0 }, 0, [for_init, for_cond, for_incr, loop_block])
+    let try_inner = match label_opt {
+        .Some(lbl) => alloc_node(mut tree, .LabeledStatement, .None, Span { start: 0, end: 0 }, 0, [lbl, for_stmt]),
+        .None => for_stmt,
+    }
+    let try_block = alloc_node(mut tree, .Block, .None, Span { start: 0, end: 0 }, 0, [try_inner])
+
+    // `catch (e_1_1) { e_1 = { error: e_1_1 }; }`
+    let err_prop = alloc_node(mut tree, .PropertyAssignment, .None, Span { start: 0, end: 0 }, 0, [make_ident(mut tree, "error"), make_ident(mut tree, catch_name)])
+    let err_obj = alloc_node(mut tree, .ObjectLiteralExpression, .None, Span { start: 0, end: 0 }, 0, [err_prop])
+    let err_assign = make_binary(mut tree, make_ident(mut tree, err_name), .EqualsToken, err_obj)
+    let catch_stmt = alloc_node(mut tree, .ExpressionStatement, .None, Span { start: 0, end: 0 }, 0, [err_assign])
+    let catch_blk = alloc_node(mut tree, .Block, .None, Span { start: 0, end: 0 }, 0, [catch_stmt])
+    let catch_decl = alloc_node(mut tree, .VariableDeclaration, .None, Span { start: 0, end: 0 }, 0, [make_ident(mut tree, catch_name)])
+    let catch_clause = alloc_node(mut tree, .CatchClause, .None, Span { start: 0, end: 0 }, 0, [catch_decl, catch_blk])
+
+    // `finally { try { if (!_d && !_a && (_b = x_1.return)) <AWAIT(_b.call(x_1))>; } finally { if (e_1) throw e_1.error; } }`
+    let not_flag = alloc_node(mut tree, .PrefixUnaryExpression, .Not, Span { start: 0, end: 0 }, 0, [make_temp_ref(mut tree, mut st.la, flag_tid)])
+    let not_done2 = alloc_node(mut tree, .PrefixUnaryExpression, .Not, Span { start: 0, end: 0 }, 0, [make_temp_ref(mut tree, mut st.la, done_tid)])
+    let ret_assign = alloc_node(mut tree, .ParenthesizedExpression, .None, Span { start: 0, end: 0 }, 0, [
+        make_binary(mut tree, make_temp_ref(mut tree, mut st.la, ret_tid), .EqualsToken, make_prop_access(mut tree, make_ident(mut tree, iter_name), "return"))
+    ])
+    let fin_cond = make_binary(mut tree, make_binary(mut tree, not_flag, .AmpersandAmpersandToken, not_done2), .AmpersandAmpersandToken, ret_assign)
+    let ret_call = make_call(mut tree, make_prop_access(mut tree, make_temp_ref(mut tree, mut st.la, ret_tid), "call"), [make_ident(mut tree, iter_name)])
+    let awaited_ret = make_mode_await(mut tree, mut helpers, mode, ret_call)
+    let fin_then = alloc_node(mut tree, .ExpressionStatement, .None, Span { start: 0, end: 0 }, 0, [awaited_ret])
+    let fin_if = alloc_node(mut tree, .IfStatement, .None, Span { start: 0, end: 0 }, 0, [fin_cond, fin_then])
+    let inner_try_blk = alloc_node(mut tree, .Block, .None, Span { start: 0, end: 0 }, 0, [fin_if])
+
+    let throw_err = alloc_node(mut tree, .ThrowStatement, .None, Span { start: 0, end: 0 }, 0, [make_prop_access(mut tree, make_ident(mut tree, err_name), "error")])
+    let throw_if = alloc_node(mut tree, .IfStatement, .None, Span { start: 0, end: 0 }, 0, [make_ident(mut tree, err_name), throw_err])
+    let inner_fin_blk = alloc_node(mut tree, .Block, .None, Span { start: 0, end: 0 }, 0, [throw_if])
+    let inner_try = alloc_node(mut tree, .TryStatement, .None, Span { start: 0, end: 0 }, 0, [inner_try_blk, inner_fin_blk])
+    let outer_fin_blk = alloc_node(mut tree, .Block, .None, Span { start: 0, end: 0 }, 0, [inner_try])
+
+    alloc_node(mut tree, .TryStatement, .None, node_span_of(tree, n), node_start(tree, n), [try_block, catch_clause, outer_fin_blk])
+}
+
+priv fn ag_params_are_simple(tree: SyntaxTree, params: [NodeId]) -> bool {
+    for p in params {
+        if node_op(tree, p) == .Equals { return false }
+        if !node_has_children(tree, p) { return false }
+        if node_kind(tree, node_first_child(tree, p)) != .Identifier { return false }
+    }
+    true
+}
+
+priv fn lower_async_generator_fn(
+    source: str,
+    mut tree: SyntaxTree,
+    mut st: Es2018AsyncState,
+    mut helpers: Es2018Helpers,
+    n: NodeId,
+) -> NodeId {
+    let nk = node_kind(tree, n)
+    let count = node_child_count(tree, n)
+    if count == 0 || node_kind(tree, node_last_child(tree, n)) != .Block {
+        return n
+    }
+
+    let body_idx = count - 1
+    let body = node_child(tree, n, body_idx)
+
+    // Collect modifiers (excluding `async`), optional name, and parameters.
+    let outer_children: Vec<NodeId> = []
+    let fn_name_opt: Option<NodeId> = .None
+    let params: Vec<NodeId> = []
+    let i: u64 = 0
+    while i < body_idx {
+        let ch = node_child(tree, n, i)
+        let ck = node_kind(tree, ch)
+        if ck == .AsyncKeyword || ck == .AsteriskToken {
+            i += 1
+            continue
+        }
+        if ck == .Parameter {
+            params.push(ch)
+            i += 1
+            continue
+        }
+        if is_decl_modifier(ck) {
+            outer_children.push(ch)
+            i += 1
+            continue
+        }
+        if fn_name_opt.is_none() {
+            let lowered_name = visit_es2018_async_node(source, mut tree, mut st, mut helpers, ch, .AsyncFunction, AsyncGenSuperInfo {})
+            fn_name_opt = .Some(lowered_name)
+            outer_children.push(lowered_name)
+        } else {
+            outer_children.push(ch)
+        }
+        i += 1
+    }
+
+    // Determine inner generator name matching `tsgo`.
+    let inner_name_opt: Option<NodeId> = match fn_name_opt {
+        .Some(name_node) => {
+            if node_kind(tree, name_node) == .Identifier {
+                let base = node_spelling_or_text(source, tree, name_node)
+                let gen_name = alloc_unique_named(mut st, if base.is_empty() { "_a" } else { base })
+                .Some(make_ident(mut tree, gen_name))
+            } else {
+                let tid = alloc_temp_id(mut st.la)
+                .Some(make_temp_ref(mut tree, mut st.la, tid))
+            }
+        },
+        .None => .None,
+    }
+
+    // Scan `super` usages in the method body when `nk == .MethodDeclaration`.
+    let super_info = AsyncGenSuperInfo {}
+    if nk == .MethodDeclaration {
+        scan_ag_super(source, tree, body, mut super_info)
+        if !super_info.props.is_empty() {
+            super_info.super_name = alloc_local_super_name(source, tree, body, "_super")
+        }
+        if super_info.has_elem {
+            super_info.super_index_name = alloc_local_super_name(source, tree, body, "_superIndex")
+        }
+    }
+
+    // Handle simple vs complex parameters.
+    let inner_params: Vec<NodeId> = []
+    if ag_params_are_simple(tree, params.view_of()) {
+        for p in params { outer_children.push(p) }
+    } else {
+        // Outer keeps placeholder identifiers up to first default/rest to preserve `.length`.
+        let keep_outer = true
+        for p in params {
+            let has_def = node_op(tree, p) == .Equals
+            let is_rest = node_has_children(tree, p) && node_kind(tree, node_first_child(tree, p)) == .DotDotDotToken
+            if has_def || is_rest { keep_outer = false }
+            if keep_outer {
+                let p_pat = if node_has_children(tree, p) { node_first_child(tree, p) } else { NODE_NONE }
+                let placeholder = if p_pat != NODE_NONE && node_kind(tree, p_pat) == .Identifier {
+                    let pname = node_spelling_or_text(source, tree, p_pat)
+                    make_ident(mut tree, alloc_unique_named(mut st, pname))
+                } else {
+                    let ptid = alloc_temp_id(mut st.la)
+                    make_temp_ref(mut tree, mut st.la, ptid)
+                }
+                outer_children.push(alloc_node(mut tree, .Parameter, .None, Span { start: 0, end: 0 }, 0, [placeholder]))
+            }
+            let lowered_p = visit_es2018_async_node(source, mut tree, mut st, mut helpers, p, .AsyncGenerator, super_info)
+            inner_params.push(lowered_p)
+        }
+    }
+
+    // Lower body inside a fresh scope in `.AsyncGenerator` mode.
+    let saved_loop_depth = st.loop_depth
+    st.loop_depth = 0u32
+    st.la.scopes.push(LowerVarScope {})
+    let lowered_body = visit_es2018_async_children(source, mut tree, mut st, mut helpers, body, .AsyncGenerator, super_info)
+    let inner_scope = st.la.scopes.pop() ?? LowerVarScope {}
+    st.loop_depth = saved_loop_depth
+    let inner_prologue = build_scope_prologue(mut tree, mut st.la, inner_scope)
+    if !inner_prologue.is_empty() {
+        insert_stmts_after_directives(mut tree, lowered_body, inner_prologue.view_of())
+    }
+
+    // Build `function* [name](inner_params) { ... }`
+    let gen_ch: Vec<NodeId> = [alloc_node(mut tree, .AsteriskToken)]
+    if inner_name_opt is .Some(in_name) { gen_ch.push(in_name) }
+    for ip in inner_params { gen_ch.push(ip) }
+    gen_ch.push(lowered_body)
+    let gen_fn = alloc_node(mut tree, .FunctionExpression, .None, Span { start: 0, end: 0 }, 0, gen_ch.view_of())
+
+    // Build `return __asyncGenerator(this, arguments, function* ...);`
+    request_es2018_async_generator(mut helpers)
+    let ag_call = make_call(mut tree, make_ident(mut tree, "__asyncGenerator"), [
+        alloc_node(mut tree, .ThisKeyword),
+        make_ident(mut tree, "arguments"),
+        gen_fn,
+    ])
+    let ret_stmt = alloc_node(mut tree, .ReturnStatement, .None, Span { start: 0, end: 0 }, 0, [ag_call])
+
+    let outer_stmts = build_ag_super_stmts(mut tree, super_info)
+    outer_stmts.push(ret_stmt)
+    let outer_body = alloc_node(mut tree, .Block, .None, Span { start: 0, end: 0 }, 0, outer_stmts.view_of())
+    outer_children.push(outer_body)
+
+    alloc_node(mut tree, nk, node_op(tree, n), node_span_of(tree, n), node_start(tree, n), outer_children.view_of())
+}
+
+priv fn visit_es2018_async_children(
+    source: str,
+    mut tree: SyntaxTree,
+    mut st: Es2018AsyncState,
+    mut helpers: Es2018Helpers,
+    n: NodeId,
+    mode: AsyncLowerMode,
+    super_info: AsyncGenSuperInfo,
+) -> NodeId {
+    let count = node_child_count(tree, n)
+    for i in 0..count {
+        let ch = node_child(tree, n, i)
+        let nch = visit_es2018_async_node(source, mut tree, mut st, mut helpers, ch, mode, super_info)
+        replace_child(mut tree, n, i, nch)
+    }
+    n
+}
+
+priv fn visit_es2018_fn_scope_body(
+    source: str,
+    mut tree: SyntaxTree,
+    mut st: Es2018AsyncState,
+    mut helpers: Es2018Helpers,
+    n: NodeId,
+    layout: FnLayout,
+    child_mode: AsyncLowerMode,
+    child_super: AsyncGenSuperInfo,
+) -> NodeId {
+    let saved_loop_depth = st.loop_depth
+    st.loop_depth = 0u32
+    st.la.scopes.push(LowerVarScope {})
+    for i in layout.param_start..layout.param_end {
+        let p = visit_es2018_async_node(source, mut tree, mut st, mut helpers, node_child(tree, n, i), child_mode, child_super)
+        replace_child(mut tree, n, i, p)
+    }
+    if layout.body_idx < node_child_count(tree, n) {
+        let b = visit_es2018_async_node(source, mut tree, mut st, mut helpers, node_child(tree, n, layout.body_idx), child_mode, child_super)
+        replace_child(mut tree, n, layout.body_idx, b)
+    }
+    let scope = st.la.scopes.pop() ?? LowerVarScope {}
+    st.loop_depth = saved_loop_depth
+    let prologue = build_scope_prologue(mut tree, mut st.la, scope)
+    if !prologue.is_empty() && layout.body_idx < node_child_count(tree, n) {
+        let body = node_child(tree, n, layout.body_idx)
+        if node_kind(tree, body) == .Block {
+            insert_stmts_after_directives(mut tree, body, prologue.view_of())
+        }
+    }
+    n
+}
+
+priv fn make_ag_super_call_with_args(
+    source: str,
+    mut tree: SyntaxTree,
+    mut st: Es2018AsyncState,
+    mut helpers: Es2018Helpers,
+    call_node: NodeId,
+    fn_ref: NodeId,
+    mode: AsyncLowerMode,
+    super_info: AsyncGenSuperInfo,
+) -> NodeId {
+    let call_ref = make_prop_access(mut tree, fn_ref, "call")
+    let args: Vec<NodeId> = [alloc_node(mut tree, .ThisKeyword)]
+    for i in 1..node_child_count(tree, call_node) {
+        args.push(visit_es2018_async_node(source, mut tree, mut st, mut helpers, node_child(tree, call_node, i), mode, super_info))
+    }
+    make_call(mut tree, call_ref, args.view_of())
+}
+
+priv fn visit_es2018_async_node(
+    source: str,
+    mut tree: SyntaxTree,
+    mut st: Es2018AsyncState,
+    mut helpers: Es2018Helpers,
+    n: NodeId,
+    mode: AsyncLowerMode,
+    super_info: AsyncGenSuperInfo,
+) -> NodeId {
+    let nk = node_kind(tree, n)
+    if is_async_generator_fn(tree, n) {
+        return lower_async_generator_fn(source, mut tree, mut st, mut helpers, n)
+    }
+    if is_for_await_stmt(tree, n) {
+        return lower_for_await_stmt(source, mut tree, mut st, mut helpers, n, mode, super_info, .None)
+    }
+    match nk {
+        .SourceFile => {
+            st.la.scopes.push(LowerVarScope {})
+            let _ = visit_es2018_async_children(source, mut tree, mut st, mut helpers, n, .AsyncFunction, AsyncGenSuperInfo {})
+            close_scope_into(mut tree, mut st.la, n)
+            n
+        },
+        .LabeledStatement if node_child_count(tree, n) >= 2 && is_for_await_stmt(tree, node_child(tree, n, 1)) => {
+            let lbl = node_first_child(tree, n)
+            let fa = node_child(tree, n, 1)
+            lower_for_await_stmt(source, mut tree, mut st, mut helpers, fa, mode, super_info, .Some(lbl))
+        },
+        .FunctionDeclaration | .FunctionExpression | .MethodDeclaration |
+        .GetAccessor | .SetAccessor | .Constructor => {
+            let child_mode: AsyncLowerMode = if has_child(tree, n, .AsteriskToken) {
+                .Generator
+            } else {
+                .AsyncFunction
+            }
+            let layout = scan_fn_layout(tree, n, false)
+            for i in 0..layout.pre_end {
+                let c = visit_es2018_async_node(source, mut tree, mut st, mut helpers, node_child(tree, n, i), mode, super_info)
+                replace_child(mut tree, n, i, c)
+            }
+            visit_es2018_fn_scope_body(source, mut tree, mut st, mut helpers, n, layout, child_mode, AsyncGenSuperInfo {})
+        },
+        .ArrowFunction => {
+            let layout = scan_fn_layout(tree, n, true)
+            visit_es2018_fn_scope_body(source, mut tree, mut st, mut helpers, n, layout, .AsyncFunction, super_info)
+        },
+        .ClassStaticBlockDeclaration => {
+            let saved_loop_depth = st.loop_depth
+            st.loop_depth = 0u32
+            st.la.scopes.push(LowerVarScope {})
+            let _ = visit_es2018_async_children(source, mut tree, mut st, mut helpers, n, .AsyncFunction, AsyncGenSuperInfo {})
+            close_scope_into(mut tree, mut st.la, n)
+            st.loop_depth = saved_loop_depth
+            n
+        },
+        .ForStatement | .ForInStatement | .ForOfStatement | .WhileStatement | .DoStatement => {
+            st.loop_depth += 1u32
+            let res = visit_es2018_async_children(source, mut tree, mut st, mut helpers, n, mode, super_info)
+            st.loop_depth -= 1u32
+            res
+        },
+        .AwaitExpression if mode == .AsyncGenerator && node_has_children(tree, n) => {
+            let inner = visit_es2018_async_node(source, mut tree, mut st, mut helpers, node_first_child(tree, n), mode, super_info)
+            make_await_helper_yield(mut tree, mut helpers, inner)
+        },
+        .YieldExpression if mode == .AsyncGenerator => {
+            let ncount = node_child_count(tree, n)
+            let is_star = ncount > 0 && node_kind(tree, node_first_child(tree, n)) == .AsteriskToken
+            if is_star && ncount >= 2 {
+                let arg = visit_es2018_async_node(source, mut tree, mut st, mut helpers, node_child(tree, n, 1), mode, super_info)
+                request_es2018_async_values(mut helpers)
+                request_es2018_async_delegator(mut helpers)
+                let av = make_call(mut tree, make_ident(mut tree, "__asyncValues"), [arg])
+                let deleg = make_call(mut tree, make_ident(mut tree, "__asyncDelegator"), [av])
+                let ys = make_yield_star(mut tree, deleg)
+                return make_await_helper_yield(mut tree, mut helpers, ys)
+            }
+            let arg = if ncount > 0 && !is_star {
+                visit_es2018_async_node(source, mut tree, mut st, mut helpers, node_first_child(tree, n), mode, super_info)
+            } else {
+                make_void_zero(mut tree)
+            }
+            let inner = make_await_helper_yield(mut tree, mut helpers, arg)
+            make_yield(mut tree, inner)
+        },
+        .ReturnStatement if mode == .AsyncGenerator => {
+            let arg = if node_has_children(tree, n) {
+                visit_es2018_async_node(source, mut tree, mut st, mut helpers, node_first_child(tree, n), mode, super_info)
+            } else {
+                make_void_zero(mut tree)
+            }
+            let awaited = make_await_helper_yield(mut tree, mut helpers, arg)
+            alloc_node(mut tree, .ReturnStatement, .None, node_span_of(tree, n), node_start(tree, n), [awaited])
+        },
+        .CallExpression if (!super_info.super_name.is_empty() || !super_info.super_index_name.is_empty()) && node_has_children(tree, n) => {
+            let callee = node_first_child(tree, n)
+            let ck = node_kind(tree, callee)
+            if ck == .PropertyAccessExpression && node_child_count(tree, callee) >= 2 &&
+                node_kind(tree, node_first_child(tree, callee)) == .SuperKeyword && !super_info.super_name.is_empty() {
+                let prop = node_spelling_or_text(source, tree, node_last_child(tree, callee))
+                let fn_ref = make_prop_access(mut tree, make_ident(mut tree, super_info.super_name), prop)
+                return make_ag_super_call_with_args(source, mut tree, mut st, mut helpers, n, fn_ref, mode, super_info)
+            }
+            if ck == .ElementAccessExpression && node_child_count(tree, callee) >= 2 &&
+                node_kind(tree, node_first_child(tree, callee)) == .SuperKeyword && !super_info.super_index_name.is_empty() {
+                let key = visit_es2018_async_node(source, mut tree, mut st, mut helpers, node_last_child(tree, callee), mode, super_info)
+                let lookup = make_call(mut tree, make_ident(mut tree, super_info.super_index_name), [key])
+                let fn_ref = if super_info.has_assign { make_prop_access(mut tree, lookup, "value") } else { lookup }
+                return make_ag_super_call_with_args(source, mut tree, mut st, mut helpers, n, fn_ref, mode, super_info)
+            }
+            visit_es2018_async_children(source, mut tree, mut st, mut helpers, n, mode, super_info)
+        },
+        .PropertyAccessExpression | .ElementAccessExpression if !super_info.super_name.is_empty() || !super_info.super_index_name.is_empty() => {
+            let visited = visit_es2018_async_children(source, mut tree, mut st, mut helpers, n, mode, super_info)
+            rewrite_ag_super_access(source, mut tree, visited, super_info)
+        },
+        _ => visit_es2018_async_children(source, mut tree, mut st, mut helpers, n, mode, super_info),
+    }
+}
+
+priv fn lower_es2018_async(
+    source: str,
+    mut tree: SyntaxTree,
+    root: NodeId,
+    bindings: Bindings,
+    mut helpers: Es2018Helpers,
+) -> NodeId {
+    if !node_contains_es2018_async(tree, root) { return root }
+    let used = collect_used_identifiers(source, tree, root, bindings, Map.new())
+    let st = Es2018AsyncState { used_names: move used }
+    let cur = visit_es2018_async_node(source, mut tree, mut st, mut helpers, root, .AsyncFunction, AsyncGenSuperInfo {})
+    finalize_es2020_temps(source, mut tree, cur, bindings, st.la.temp_nodes)
+}
