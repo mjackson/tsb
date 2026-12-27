@@ -1,0 +1,286 @@
+namespace tsb
+
+// Cycle-safe 3-state memoization cache for `compatible` and `identical_types`.
+//
+// Cache entries store only settled, cycle-closed results (`REL_TRUE` or `REL_FALSE`).
+// Provisional results that depend on an active coinductive cycle ancestor, depth/heuristic
+// cutoffs, active binder substitutions (`PATH_BIND_*` / `PATH_SWAP_SIDES`), `demand_miss`,
+// unsettled/shell/lazy types, or tainted non-monotonic sub-checks are never written to the
+// cache (represented as "Maybe" via `rel.min_dep < frame_id`).
+
+priv const REL_UNKNOWN: u8 = 0u8
+priv const REL_TRUE: u8 = 1u8
+priv const REL_FALSE: u8 = 2u8
+
+priv const REL_ID_BITS: u64 = 28
+priv const REL_MAX_ID: u32 = 0x1000_0000u32
+
+priv const REL_FLAG_IDENTITY: u64 = 1u64 << 56
+priv const REL_FLAG_RESTRICTIVE: u64 = 1u64 << 57
+priv const REL_FLAG_METHOD_CB: u64 = 1u64 << 58
+priv const REL_FLAG_STRICT_ARITY: u64 = 1u64 << 59
+
+priv const REL_TAINTED: u32 = 0u32
+priv const REL_CLEAN: u32 = 0xffff_ffffu32
+
+priv const TF_UNSETTLED_RELATION: u32 =
+    TF_IS_SHELL | TF_DEFERRED_SHAPE | TF_LAZY_MEMBERS | TF_UNRESOLVED | TF_INSTANTIATING
+
+priv struct RelCtx {
+    cache: Map<u64, u64> = Map.new()
+    path: Vec<(u32, u32)> = []
+    epoch: u32 = 1u32
+    allow_shared: bool = false
+    read_store_cache: bool = false
+    read_body_cache: bool = false
+    persist: bool = true
+    min_dep: u32 = REL_CLEAN
+}
+
+@inline
+priv fn pack_rel_key(to: u32, from: u32, flags: u64) -> u64 {
+    to.to_u64() | (from.to_u64() << REL_ID_BITS) | flags
+}
+
+@inline
+priv fn rel_allow_shared(c: Checker) -> bool {
+    if c.shared is .Some(s) {
+        return c.body_arena.shadow_type_mask == 0 &&
+            c.body_arena.shadow_extra_mask == 0 &&
+            c.store.cache_epoch == s.arena.cache_epoch
+    }
+    false
+}
+
+priv fn checkout_rel_ctx(mut c: Checker) -> RelCtx {
+    let cache = if c.shared.is_some() {
+        std.mem.replace(mut c.body_arena.relation_cache, Map.new())
+    } else {
+        std.mem.replace(mut c.store.relation_cache, Map.new())
+    }
+    RelCtx {
+        cache: move cache,
+        epoch: c.store.cache_epoch,
+        allow_shared: rel_allow_shared(c),
+        read_store_cache: false,
+    }
+}
+
+priv fn checkin_rel_ctx(mut c: Checker, move rel: RelCtx) {
+    if c.shared.is_some() {
+        let _ = std.mem.replace(mut c.body_arena.relation_cache, move rel.cache)
+    } else {
+        let _ = std.mem.replace(mut c.store.relation_cache, move rel.cache)
+    }
+}
+
+priv fn scratch_rel_ctx(c: Checker) -> RelCtx {
+    RelCtx {
+        cache: Map.new(),
+        epoch: c.store.cache_epoch,
+        allow_shared: rel_allow_shared(c),
+        read_store_cache: c.shared.is_none(),
+        read_body_cache: c.shared.is_some(),
+        persist: false,
+    }
+}
+
+@inline
+priv fn rel_cache_lookup(c: Checker, rel: RelCtx, key: u64, to: u32, from: u32) -> u8 {
+    let want_epoch = rel.epoch.to_u64()
+    if !rel.cache.is_empty() {
+        if rel.cache.lookup(key) is .Some(raw) {
+            if (raw >> 8) == want_epoch { return (raw & 0xffu64).to_u8() }
+        }
+    }
+    if rel.read_store_cache && !c.store.relation_cache.is_empty() {
+        if c.store.relation_cache.lookup(key) is .Some(raw) {
+            if (raw >> 8) == want_epoch { return (raw & 0xffu64).to_u8() }
+        }
+    }
+    if rel.read_body_cache && !c.body_arena.relation_cache.is_empty() {
+        if c.body_arena.relation_cache.lookup(key) is .Some(raw) {
+            if (raw >> 8) == want_epoch { return (raw & 0xffu64).to_u8() }
+        }
+    }
+    if rel.allow_shared {
+        if c.shared is .Some(s) {
+            let base = s.base_type_id
+            if to < base && from < base && !s.arena.relation_cache.is_empty() {
+                if s.arena.relation_cache.lookup(key) is .Some(raw) {
+                    if (raw >> 8) == want_epoch { return (raw & 0xffu64).to_u8() }
+                }
+            }
+        }
+    }
+    REL_UNKNOWN
+}
+
+@inline
+priv fn rel_cache_store(mut rel: RelCtx, key: u64, ok: bool) {
+    let state: u64 = if ok { REL_TRUE.to_u64() } else { REL_FALSE.to_u64() }
+    rel.cache.insert(key, (rel.epoch.to_u64() << 8) | state)
+}
+
+@inline
+priv fn is_trivial_relation_pair(c: Checker, to: u32, from: u32) -> bool {
+    if to <= OBJECT && from <= OBJECT { return true }
+    let af = type_at(c, to).form
+    if !(af is .Intrinsic | .Literal) { return false }
+    let bf = type_at(c, from).form
+    bf is .Intrinsic | .Literal
+}
+
+priv fn has_unsettled_record_extra(c: Checker, id: u32, extra_idx: u32, depth: u64) -> bool {
+    if is_stale_record(c, id) { return true }
+    let te = extra_at(c, extra_idx)
+    let origin = te.generic_origin
+    if origin != BAD {
+        if !c.body.eval.instantiating_origins.is_empty() &&
+            c.body.eval.instantiating_origins.contains(origin) {
+            return true
+        }
+        let ot = type_at(c, origin)
+        if (ot.flags & TF_UNSETTLED_RELATION) != 0u32 { return true }
+        if type_flag(ot, TF_DECLARED_RECORD) && !completed_record(c, origin) { return true }
+        if type_fields(c, id).is_empty() && !type_fields(c, origin).is_empty() { return true }
+    }
+    if te.bases.len != 0u32 {
+        for base in extra_bases(c, id) {
+            if has_unsettled_surface_inner(c, base, depth + 1) { return true }
+        }
+    }
+    false
+}
+
+@inline
+priv fn has_unsettled_record(c: Checker, id: u32, t: TypeData, depth: u64) -> bool {
+    if t.extra == 0u32 {
+        return type_flag(t, TF_DECLARED_RECORD) && !completed_record(c, id)
+    }
+    if extra_at(c, t.extra).generic_origin == BAD &&
+        type_flag(t, TF_DECLARED_RECORD) && !completed_record(c, id) {
+        return true
+    }
+    has_unsettled_record_extra(c, id, t.extra, depth)
+}
+
+priv fn has_unsettled_surface_inner(c: Checker, raw_id: u32, depth: u64) -> bool {
+    if depth > 8 { return true }
+    if raw_id <= OBJECT { return false }
+    if c.store.known.global_object != BAD && raw_id == c.store.known.global_object { return true }
+    let t0 = type_at(c, raw_id)
+    if (t0.flags & TF_UNSETTLED_RELATION) != 0u32 { return true }
+    let id = if t0.form is .Alias | .SelfType { identity_type(c, raw_id) } else { raw_id }
+    if id == BAD { return true }
+    if id <= OBJECT { return false }
+    if c.store.known.global_object != BAD && id == c.store.known.global_object { return true }
+    let t = type_at(c, id)
+    if (t.flags & TF_UNSETTLED_RELATION) != 0u32 { return true }
+    match t.form {
+        .Record => has_unsettled_record(c, id, t, depth),
+        .Enum => !completed_record(c, id),
+        .Intersection => {
+            for part in type_parts(c, id) {
+                if has_unsettled_surface_inner(c, part, depth + 1) { return true }
+            }
+            false
+        }
+        .Parameter => t.base != BAD && has_unsettled_surface_inner(c, t.base, depth + 1),
+        .Mapped => {
+            if t.extra == 0u32 { return false }
+            let te = extra_at(c, t.extra)
+            if te.mapped_source != BAD && has_unsettled_surface_inner(c, te.mapped_source, depth + 1) { return true }
+            if te.mapped_apparent != BAD && te.mapped_apparent != id &&
+                has_unsettled_surface_inner(c, te.mapped_apparent, depth + 1) {
+                return true
+            }
+            false
+        }
+        .Indexed => {
+            let parts = type_parts(c, id)
+            !parts.is_empty() && has_unsettled_surface_inner(c, parts[0], depth + 1)
+        }
+        .ClassValue => {
+            if t.base != BAD && has_unsettled_surface_inner(c, t.base, depth + 1) { return true }
+            if t.extra != 0u32 && extra_at(c, t.extra).bases.len != 0u32 {
+                for base in extra_bases(c, id) {
+                    if has_unsettled_surface_inner(c, base, depth + 1) { return true }
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+@inline
+priv fn has_unsettled_surface(c: Checker, id: u32) -> bool {
+    if id <= OBJECT { return false }
+    if c.store.known.global_object != BAD && id == c.store.known.global_object { return true }
+    let t = type_at(c, id)
+    if (t.flags & TF_UNSETTLED_RELATION) != 0u32 { return true }
+    if t.form == .Record { return has_unsettled_record(c, id, t, 0) }
+    if t.form == .Enum { return !completed_record(c, id) }
+    if t.form is .Intersection | .Parameter | .Mapped | .Indexed | .Alias | .SelfType | .ClassValue {
+        return has_unsettled_surface_inner(c, id, 0)
+    }
+    false
+}
+
+@inline
+priv fn rel_cache_probe(c: Checker, rel: RelCtx, key_eligible: bool, key: u64, to: u32, from: u32) -> u8 {
+    if key_eligible { rel_cache_lookup(c, rel, key, to, from) } else { REL_UNKNOWN }
+}
+
+@inline
+priv fn rel_mark_unsettled(c: Checker, mut rel: RelCtx, to: u32, from: u32) -> bool {
+    let unsettled = has_unsettled_surface(c, to) || has_unsettled_surface(c, from)
+    if unsettled { rel.min_dep = REL_TAINTED }
+    unsettled
+}
+
+@inline
+priv fn compatible_root(c: Checker, mut rel: RelCtx, target: u32, source: u32) -> bool {
+    rel.min_dep = REL_CLEAN
+    compatible(c, mut rel, target, source, 0)
+}
+
+// Run a non-monotonic sub-check (e.g. negation, union filtering, binder inference):
+// if it depended on any active cycle or taint (`sub_dep != REL_CLEAN`), taint the caller.
+priv fn compatible_non_monotonic(c: Checker, mut rel: RelCtx, target: u32, source: u32, depth: u64, method_callback: bool = false) -> bool {
+    let saved_dep = rel.min_dep
+    rel.min_dep = REL_CLEAN
+    let ok = compatible(c, mut rel, target, source, depth, method_callback)
+    let sub_dep = rel.min_dep
+    rel.min_dep = if sub_dep != REL_CLEAN { REL_TAINTED } else { saved_dep }
+    ok
+}
+
+priv fn compatible_swapped_non_monotonic(c: Checker, mut rel: RelCtx, target: u32, source: u32, depth: u64, method_callback: bool = false) -> bool {
+    let saved_dep = rel.min_dep
+    rel.min_dep = REL_CLEAN
+    let ok = compatible_swapped(c, mut rel, target, source, depth, method_callback)
+    let sub_dep = rel.min_dep
+    rel.min_dep = if sub_dep != REL_CLEAN { REL_TAINTED } else { saved_dep }
+    ok
+}
+
+// Run an isolated sub-check with an empty path (no outer binder/cycle context),
+// reusing `rel.cache` while tainting the caller if the sub-check itself was tainted.
+priv fn compatible_isolated(c: Checker, mut rel: RelCtx, target: u32, source: u32, depth: u64, method_callback: bool = false) -> bool {
+    compatible_with_path(c, mut rel, [], target, source, depth, method_callback)
+}
+
+// Run an isolated sub-check with an explicit custom path (e.g. permissive or
+// restrictive conditional checks), reusing `rel.cache` and propagating any taint.
+priv fn compatible_with_path(c: Checker, mut rel: RelCtx, move custom_path: Vec<(u32, u32)>, target: u32, source: u32, depth: u64, method_callback: bool = false) -> bool {
+    let saved_path = std.mem.replace(mut rel.path, move custom_path)
+    let saved_dep = rel.min_dep
+    rel.min_dep = REL_CLEAN
+    let ok = compatible(c, mut rel, target, source, depth, method_callback)
+    let sub_dep = rel.min_dep
+    rel.path = move saved_path
+    rel.min_dep = if sub_dep != REL_CLEAN { REL_TAINTED } else { saved_dep }
+    ok
+}

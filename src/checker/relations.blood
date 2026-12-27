@@ -1,8 +1,15 @@
 namespace tsb
 
 priv fn accepts(c: Checker, target: u32, source: u32) -> bool {
-    let path: Vec<(u32,u32)> = []
-    compatible(c, mut path, target, source, 0)
+    let rel = scratch_rel_ctx(c)
+    compatible(c, mut rel, target, source, 0)
+}
+
+priv fn accepts_cached(mut c: Checker, target: u32, source: u32) -> bool {
+    let rel = checkout_rel_ctx(mut c)
+    let ok = compatible(c, mut rel, target, source, 0)
+    checkin_rel_ctx(mut c, move rel)
+    ok
 }
 
 priv fn fast_compatible_answer(c: Checker, to: u32, from: u32) -> Option<bool> {
@@ -183,28 +190,53 @@ priv fn push_source_param_pairs(mut path: Vec<(u32,u32)>, target_params: [u32], 
     }
 }
 
-priv fn compatible_swapped(c: Checker, mut path: Vec<(u32,u32)>, target: u32, source: u32, depth: u64, method_callback: bool = false) -> bool {
-    let saved = path.len()
-    if has_binder_entry(path) { path.push((PATH_SWAP_SIDES, 0u32)) }
-    let ok = compatible(c, mut path, target, source, depth, method_callback)
-    restore_path(mut path, saved)
+priv fn compatible_swapped(c: Checker, mut rel: RelCtx, target: u32, source: u32, depth: u64, method_callback: bool = false) -> bool {
+    let saved = rel.path.len()
+    if has_binder_entry(rel.path) { rel.path.push((PATH_SWAP_SIDES, 0u32)) }
+    let ok = compatible(c, mut rel, target, source, depth, method_callback)
+    restore_path(mut rel.path, saved)
     ok
 }
 
 // A repeated pair on this path is a recursive edge. The caller still checks
-// every other field. Do not reuse a provisional result in sibling branches.
-priv fn compatible(c: Checker, mut path: Vec<(u32,u32)>, target: u32, source: u32, depth: u64, method_callback: bool = false) -> bool {
-    if depth > 64 { return false }
+// every other field. Provisional results that depend on an active cycle
+// ancestor, binder substitution, depth/heuristic cutoff, demand_miss, or
+// unsettled surface are never stored in `rel.cache`.
+priv fn compatible(c: Checker, mut rel: RelCtx, target: u32, source: u32, depth: u64, method_callback: bool = false) -> bool {
+    if depth > 64 {
+        rel.min_dep = REL_TAINTED
+        return false
+    }
     if target == ANY || target == UNKNOWN || source == NEVER { return true }
-    let (to, from) = resolve_bound_pair(c, path, target, source)
+    let (to, from) = resolve_bound_pair(c, rel.path, target, source)
+    if (target != BAD && to == BAD) || (source != BAD && from == BAD) {
+        rel.min_dep = REL_TAINTED
+        return true
+    }
+    let has_binder = !rel.path.is_empty() && has_binder_entry(rel.path)
     if to == from {
-        if to <= OBJECT || path.is_empty() || !has_binder_entry(path) || !type_mentions_bound_param(c, path, to, 0) {
+        if to <= OBJECT || !has_binder || !type_mentions_bound_param(c, rel.path, to, 0) {
             return true
         }
     } else if fast_compatible_answer(c, to, from) is .Some(quick) {
         return quick
     }
-    if !path.is_empty() {
+    if is_trivial_relation_pair(c, to, from) {
+        return compare_types(c, mut rel, to, from, depth, method_callback)
+    }
+    let key_eligible = !has_binder && to < REL_MAX_ID && from < REL_MAX_ID
+    let key = if key_eligible {
+        let flags: u64 =
+            (if !rel.path.is_empty() && has_restrictive_entry(rel.path) { REL_FLAG_RESTRICTIVE } else { 0u64 }) |
+            (if method_callback { REL_FLAG_METHOD_CB } else { 0u64 }) |
+            (if c.body.eval.strict_arity { REL_FLAG_STRICT_ARITY } else { 0u64 })
+        pack_rel_key(to, from, flags)
+    } else { 0u64 }
+    let hit = rel_cache_probe(c, rel, key_eligible, key, to, from)
+    if hit != REL_UNKNOWN { return hit == REL_TRUE }
+    let unsettled = rel_mark_unsettled(c, mut rel, to, from)
+    let can_cache = key_eligible && !unsettled
+    if !rel.path.is_empty() {
         let a = type_at(c, to)
         let b = type_at(c, from)
         let both_records = a.form == .Record && b.form == .Record
@@ -214,25 +246,50 @@ priv fn compatible(c: Checker, mut path: Vec<(u32,u32)>, target: u32, source: u3
         let large_record = both_records && type_fields(c, to).len() >= 10 && type_fields(c, from).len() >= 10
         let origin_hits: u64 = 0
         let large_depth: u64 = 0
-        for pair in path {
+        for idx in 0..rel.path.len() {
+            let pair = rel.path[idx]
             if (pair.0 & PATH_TAG_MASK) != 0u32 { continue }
-            if pair.0 == to && pair.1 == from { return true }
+            if pair.0 == to && pair.1 == from {
+                if has_binder {
+                    rel.min_dep = REL_TAINTED
+                } else {
+                    let dep = (idx + 1).to_u32()
+                    if dep < rel.min_dep { rel.min_dep = dep }
+                }
+                return true
+            }
             if to_origin != BAD && from_origin != BAD &&
                 record_origin(c, pair.0) == to_origin &&
                 record_origin(c, pair.1) == from_origin {
                 origin_hits += 1
-                if origin_hits >= origin_limit { return true }
+                if origin_hits >= origin_limit {
+                    rel.min_dep = REL_TAINTED
+                    return true
+                }
             }
             if large_record && type_at(c, pair.0).form == .Record && type_at(c, pair.1).form == .Record &&
                 type_fields(c, pair.0).len() >= 10 && type_fields(c, pair.1).len() >= 10 {
                 large_depth += 1
-                if large_depth >= 2 { return true }
+                if large_depth >= 2 {
+                    rel.min_dep = REL_TAINTED
+                    return true
+                }
             }
         }
     }
-    path.push((to, from))
-    let result = compare_types(c, mut path, to, from, depth, method_callback)
-    path.pop() ?? { return false }
+    let frame_id = (rel.path.len() + 1).to_u32()
+    let parent_dep = rel.min_dep
+    rel.min_dep = REL_CLEAN
+    rel.path.push((to, from))
+    let result = compare_types(c, mut rel, to, from, depth, method_callback)
+    let _ = rel.path.pop() ?? (0u32, 0u32)
+    let frame_dep = rel.min_dep
+    if unsettled || demand_missed(c) { frame_dep = REL_TAINTED }
+    if can_cache && frame_dep >= frame_id && (rel.persist || depth > 0) {
+        rel_cache_store(mut rel, key, result)
+    }
+    let propagated = if frame_dep >= frame_id { REL_CLEAN } else { frame_dep }
+    rel.min_dep = std.num.min(parent_dep, propagated)
     result
 }
 
@@ -263,7 +320,7 @@ priv fn intersection_strip_mask(c: Checker, from: u32) -> u8 {
     mask
 }
 
-priv fn intersection_indexed_non_null_fits(c: Checker, mut path: Vec<(u32,u32)>, to: u32, from: u32, next_depth: u64) -> bool {
+priv fn intersection_indexed_non_null_fits(c: Checker, mut rel: RelCtx, to: u32, from: u32, next_depth: u64) -> bool {
     let b_parts = type_parts(c, from)
     if b_parts.len() < 2 { return false }
     let strip = intersection_strip_mask(c, from)
@@ -273,20 +330,20 @@ priv fn intersection_indexed_non_null_fits(c: Checker, mut path: Vec<(u32,u32)>,
         let ut = type_at(c, u)
         let ut_parts = type_parts(c, u)
         if ut.form == .Indexed && ut_parts.len() >= 2 &&
-            compare_indexed_pair(c, mut path, to, ut_parts[0], ut_parts[1], next_depth, 0, false, type_flag(ut, TF_INDEX_INCLUDE_UNDEFINED), strip) {
+            compare_indexed_pair(c, mut rel, to, ut_parts[0], ut_parts[1], next_depth, 0, false, type_flag(ut, TF_INDEX_INCLUDE_UNDEFINED), strip) {
             return true
         }
     }
     false
 }
 
-priv fn intersection_constraints_fit(c: Checker, mut path: Vec<(u32,u32)>, to: u32, from: u32, next_depth: u64) -> bool {
+priv fn intersection_constraints_fit(c: Checker, mut rel: RelCtx, to: u32, from: u32, next_depth: u64) -> bool {
     let b_parts = type_parts(c, from)
     if b_parts.len() < 2 { return false }
-    if intersection_indexed_non_null_fits(c, mut path, to, from, next_depth) { return true }
+    if intersection_indexed_non_null_fits(c, mut rel, to, from, next_depth) { return true }
     let constraints: Vec<u32> = []
     let union_idx: Option<u64> = .None
-    let restrictive = has_restrictive_entry(path)
+    let restrictive = has_restrictive_entry(rel.path)
     for pi in 0..b_parts.len() {
         let u = underlying(c, b_parts[pi])
         let eff = if !restrictive && type_at(c, u).form == .Parameter && type_at(c, u).base != BAD {
@@ -299,13 +356,13 @@ priv fn intersection_constraints_fit(c: Checker, mut path: Vec<(u32,u32)>, to: u
         let surviving: Vec<u32> = []
         for m in type_parts(c, constraints[ui]) {
             let ok = for ci in 0..constraints.len() {
-                if ci != ui && !compatible(c, mut path, constraints[ci], m, next_depth) { break false }
+                if ci != ui && !compatible_non_monotonic(c, mut rel, constraints[ci], m, next_depth) { break false }
             } else { true }
             if ok { surviving.push(m) }
         }
         if !surviving.is_empty() {
             return for m in surviving {
-                if !compatible(c, mut path, to, m, next_depth) { break false }
+                if !compatible(c, mut rel, to, m, next_depth) { break false }
             } else { true }
         }
     }
@@ -326,10 +383,10 @@ priv fn accepts_bool_unit(c: Checker, target: u32, want: str, depth: u64 = 0) ->
     false
 }
 
-priv fn unit_fits(c: Checker, mut path: Vec<(u32,u32)>, target: u32, unit: (u32,u8), next_depth: u64) -> bool {
+priv fn unit_fits(c: Checker, mut rel: RelCtx, target: u32, unit: (u32,u8), next_depth: u64) -> bool {
     if unit.1 == 1 { return accepts_bool_unit(c, target, "true") }
     if unit.1 == 2 { return accepts_bool_unit(c, target, "false") }
-    compatible(c, mut path, target, unit.0, next_depth)
+    compatible(c, mut rel, target, unit.0, next_depth)
 }
 
 priv fn discriminant_units(c: Checker, ty: u32) -> Vec<(u32,u8)> {
@@ -358,7 +415,7 @@ priv fn discriminant_units(c: Checker, ty: u32) -> Vec<(u32,u8)> {
 
 priv fn arm_accepts_record_combo(
     c: Checker,
-    mut path: Vec<(u32,u32)>,
+    mut rel: RelCtx,
     arm: u32,
     from: u32,
     disc_names: [str],
@@ -374,7 +431,7 @@ priv fn arm_accepts_record_combo(
         let bu = identity_type(c, base)
         if type_at(c, bu).form != .Record { return false }
         require_shape(c, bu)
-        if !arm_accepts_record_combo(c, mut path, bu, from, disc_names, chosen, next_depth, mut seen_arms) { return false }
+        if !arm_accepts_record_combo(c, mut rel, bu, from, disc_names, chosen, next_depth, mut seen_arms) { return false }
     }
     for af in type_fields(c, arm) {
         if af.name.is_empty() { return false }
@@ -383,13 +440,13 @@ priv fn arm_accepts_record_combo(
                 if af.name == "[number]" && member.name != "[number]" && !numeric_key(member.name) { continue }
                 if af.name == "[symbol]" && !is_symbol_field(member) { continue }
                 if af.name == "[string]" && is_symbol_field(member) { continue }
-                if af.name == "[number]" && member.optional && c.prog.options.strict_nulls && !accepts(c, af.ty, UNDEFINED) { return false }
+                if af.name == "[number]" && member.optional && c.prog.options.strict_nulls && !compatible_isolated(c, mut rel, af.ty, UNDEFINED, 0) { return false }
                 let disc_idx = for di in 0..disc_names.len() {
                     if disc_names[di] == member.name { break di }
                 } else { disc_names.len() }
                 if disc_idx < disc_names.len() {
-                    if !unit_fits(c, mut path, af.ty, chosen[disc_idx], next_depth) { return false }
-                } else if !compatible(c, mut path, af.ty, member.ty, next_depth) {
+                    if !unit_fits(c, mut rel, af.ty, chosen[disc_idx], next_depth) { return false }
+                } else if !compatible(c, mut rel, af.ty, member.ty, next_depth) {
                     return false
                 }
             }
@@ -404,12 +461,12 @@ priv fn arm_accepts_record_combo(
         }
         if (for dn in disc_names { if dn == af.name { break true } } else { false }) { continue }
         if bf.optional && !af.optional && c.prog.options.strict_nulls { return false }
-        if !compatible(c, mut path, af.ty, bf.ty, next_depth) { return false }
+        if !compatible(c, mut rel, af.ty, bf.ty, next_depth) { return false }
     }
     true
 }
 
-priv fn record_fits_discriminated_union(c: Checker, mut path: Vec<(u32,u32)>, to: u32, from: u32, next_depth: u64) -> bool {
+priv fn record_fits_discriminated_union(c: Checker, mut rel: RelCtx, to: u32, from: u32, next_depth: u64) -> bool {
     let b_fields = type_fields(c, from)
     if type_at(c, from).form != .Record || b_fields.is_empty() { return false }
     let a_parts = type_parts(c, to)
@@ -454,10 +511,10 @@ priv fn record_fits_discriminated_union(c: Checker, mut path: Vec<(u32,u32)>, to
             let ok = for k in 0..disc_names.len() {
                 let .Some(af) = field_of(c, au, disc_names[k]) else { break false }
                 if af.private_owner != 0 || af.protected_owner != 0 { break false }
-                if !unit_fits(c, mut path, af.ty, chosen[k], next_depth) { break false }
+                if !unit_fits(c, mut rel, af.ty, chosen[k], next_depth) { break false }
             } else { true }
             let seen_arms: Vec<u32> = []
-            if ok && arm_accepts_record_combo(c, mut path, au, from, disc_names, chosen, next_depth, mut seen_arms) {
+            if ok && arm_accepts_record_combo(c, mut rel, au, from, disc_names, chosen, next_depth, mut seen_arms) {
                 break true
             }
         } else { false }
@@ -465,37 +522,37 @@ priv fn record_fits_discriminated_union(c: Checker, mut path: Vec<(u32,u32)>, to
     }
     true
 }
-priv fn compare_union_target(c: Checker, mut path: Vec<(u32,u32)>, to: u32, from: u32, next_depth: u64) -> bool {
+priv fn compare_union_target(c: Checker, mut rel: RelCtx, to: u32, from: u32, next_depth: u64) -> bool {
     let a_parts = type_parts(c, to)
     let b = type_at(c, from)
     // An intersection retains every constituent, including a whole
     // union. Its constituents need not all fit the same target arm.
     if b.form == .Intersection {
         for part in type_parts(c, from) {
-            if compatible(c, mut path, to, part, next_depth) { return true }
+            if compatible(c, mut rel, to, part, next_depth) { return true }
         }
-        if intersection_constraints_fit(c, mut path, to, from, next_depth) { return true }
+        if intersection_constraints_fit(c, mut rel, to, from, next_depth) { return true }
     }
     if b.form == .KeySet && slice_contains_id(a_parts, STRING) && slice_contains_id(a_parts, NUMBER) && slice_contains_id(a_parts, SYMBOL) { return true }
-    if b.form == .Parameter && b.base != BAD && !has_restrictive_entry(path) &&
-        compatible(c, mut path, to, b.base, next_depth) { return true }
-    if is_mapping(b.form) && type_at(c, b.base).form == .Parameter && !has_restrictive_entry(path) {
+    if b.form == .Parameter && b.base != BAD && !has_restrictive_entry(rel.path) &&
+        compatible(c, mut rel, to, b.base, next_depth) { return true }
+    if is_mapping(b.form) && type_at(c, b.base).form == .Parameter && !has_restrictive_entry(rel.path) {
         let bound = underlying(c, type_at(c, b.base).base)
         if type_at(c, bound).form == .Union {
             return mapped_literals_fit(c, a_parts, b.form, type_parts(c, bound))
         }
     }
     if b.form == .Enum && !type_fields(c, from).is_empty() {
-        for member in type_fields(c, from) { if !compatible(c, mut path, to, member.ty, next_depth) { return false } }
+        for member in type_fields(c, from) { if !compatible(c, mut rel, to, member.ty, next_depth) { return false } }
         return true
     }
-    if !has_binder_entry(path) && slice_contains_id(a_parts, from) { return true }
-    for t in a_parts { if compatible(c, mut path, t, from, next_depth) { return true } }
-    if b.form == .Record && record_fits_discriminated_union(c, mut path, to, from, next_depth) { return true }
+    if !has_binder_entry(rel.path) && slice_contains_id(a_parts, from) { return true }
+    for t in a_parts { if compatible(c, mut rel, t, from, next_depth) { return true } }
+    if b.form == .Record && record_fits_discriminated_union(c, mut rel, to, from, next_depth) { return true }
     false
 }
 
-priv fn compare_enum_or_class_value(c: Checker, mut path: Vec<(u32,u32)>, to: u32, from: u32, next_depth: u64) -> Option<bool> {
+priv fn compare_enum_or_class_value(c: Checker, mut rel: RelCtx, to: u32, from: u32, next_depth: u64) -> Option<bool> {
     let a = type_at(c, to)
     let ae = type_extra(c, a)
     let b = type_at(c, from)
@@ -528,22 +585,22 @@ priv fn compare_enum_or_class_value(c: Checker, mut path: Vec<(u32,u32)>, to: u3
         if type_flag(a, TF_PRIVATE_CONSTRUCTOR) && a.base != b.base { return .Some(false) }
         let ag = extra_generics(c, a.base)
         let bg = extra_generics(c, b.base)
-        let mark = path.len()
+        let mark = rel.path.len()
         if !ag.is_empty() && ag.len() == bg.len() {
             for i in 0..ag.len() {
-                if bg[i] != ag[i] { path.push((PATH_BIND_SOURCE | bg[i], ag[i])) }
+                if bg[i] != ag[i] { rel.path.push((PATH_BIND_SOURCE | bg[i], ag[i])) }
             }
         }
-        let ok = compatible(c, mut path, a.base, b.base, next_depth)
-        path.truncate(mark)
+        let ok = compatible(c, mut rel, a.base, b.base, next_depth)
+        restore_path(mut rel.path, mark)
         return .Some(ok)
     }
     if a.form == .ClassValue && b.form == .Record {
         let ctor_sig = if b.base != BAD && type_at(c, b.base).construct { b.base } else { BAD }
         if ctor_sig == BAD { return .Some(false) }
         if !type_flag(a, TF_ABSTRACT_CONSTRUCTOR) && type_flag(type_at(c, ctor_sig), TF_ABSTRACT_CONSTRUCTOR) { return .Some(false) }
-        if !compatible(c, mut path, a.base, type_at(c, ctor_sig).base, next_depth) { return .Some(false) }
-        return .Some(named_fields_compatible(c, mut path, type_fields(c, to), from, next_depth))
+        if !compatible(c, mut rel, a.base, type_at(c, ctor_sig).base, next_depth) { return .Some(false) }
+        return .Some(named_fields_compatible(c, mut rel, type_fields(c, to), from, next_depth))
     }
     .None
 }
@@ -557,29 +614,29 @@ priv fn same_type_in_path(c: Checker, path: Vec<(u32,u32)>, to: u32, from: u32) 
     !type_mentions_bound_param(c, path, to, 0)
 }
 
-priv fn compare_types(c: Checker, mut path: Vec<(u32,u32)>, target: u32, source: u32, depth: u64, method_callback: bool) -> bool
+priv fn compare_types(c: Checker, mut rel: RelCtx, target: u32, source: u32, depth: u64, method_callback: bool) -> bool
     requires depth <= 64
 {
     let next_depth = depth + 1
-    let (to, from) = resolve_bound_pair(c, path, target, source)
+    let (to, from) = resolve_bound_pair(c, rel.path, target, source)
     if to == BAD || from == BAD || from == NEVER || to == ANY || to == UNKNOWN { return true }
-    if to == from && (to <= OBJECT || path.is_empty() || !has_binder_entry(path) || !type_mentions_bound_param(c, path, to, 0)) { return true }
+    if to == from && (to <= OBJECT || rel.path.is_empty() || !has_binder_entry(rel.path) || !type_mentions_bound_param(c, rel.path, to, 0)) { return true }
     if !type_flag(type_at(c, to), TF_DEFERRED_SHAPE) && !type_flag(type_at(c, from), TF_DEFERRED_SHAPE) &&
-        same_type_in_path(c, path, to, from) { return true }
+        same_type_in_path(c, rel.path, to, from) { return true }
     let a = type_at(c, to)
     let ae = type_extra(c, a)
     let b = type_at(c, from)
     let be = type_extra(c, b)
-    if a.form == .Awaited && b.form == .Awaited { return compatible(c, mut path, a.base, b.base, next_depth) }
+    if a.form == .Awaited && b.form == .Awaited { return compatible(c, mut rel, a.base, b.base, next_depth) }
     if b.form == .Awaited && a.form != .Awaited {
         let inner = identity_type(c, b.base)
-        if inner == to || same_type_in_path(c, path, to, inner) {
+        if inner == to || same_type_in_path(c, rel.path, to, inner) {
             return true
         }
         if type_at(c, inner).form == .Parameter {
             let bound = type_at(c, inner).base
-            if bound == BAD && compatible(c, mut path, to, inner, next_depth) { return true }
-            if bound != BAD && promise_payload(c, bound, true) is .Some(unwrapped) && compatible(c, mut path, to, unwrapped, next_depth) {
+            if bound == BAD && compatible(c, mut rel, to, inner, next_depth) { return true }
+            if bound != BAD && promise_payload(c, bound, true) is .Some(unwrapped) && compatible(c, mut rel, to, unwrapped, next_depth) {
                 return true
             }
         }
@@ -588,14 +645,14 @@ priv fn compare_types(c: Checker, mut path: Vec<(u32,u32)>, target: u32, source:
     if from == ANY { return true }
     if !c.prog.options.strict_nulls && nullable(from) { return true }
     if b.form == .Union {
-        for t in type_parts(c, from) { if !compatible(c, mut path, to, t, next_depth) { return false } }
+        for t in type_parts(c, from) { if !compatible(c, mut rel, to, t, next_depth) { return false } }
         return true
     }
-    if b.form == .Indexed && compare_indexed_source(c, mut path, to, from, next_depth) { return true }
-    if deferred_source_fits(c, mut path, to, from, next_depth) { return true }
+    if b.form == .Indexed && compare_indexed_source(c, mut rel, to, from, next_depth) { return true }
+    if deferred_source_fits(c, mut rel, to, from, next_depth) { return true }
     if b.form == .Mapped && a.form != .Mapped {
         if be.mapped_apparent != BAD && be.mapped_apparent != from &&
-            compatible(c, mut path, to, be.mapped_apparent, next_depth) {
+            compatible(c, mut rel, to, be.mapped_apparent, next_depth) {
             return true
         }
         if type_parts(c, from).is_empty() && be.mapped_source != BAD && b.optional_mode != 1 {
@@ -604,53 +661,53 @@ priv fn compare_types(c: Checker, mut path: Vec<(u32,u32)>, target: u32, source:
             } else {
                 be.mapped_source
             }
-            if compatible(c, mut path, to, unwrap_src, next_depth) {
+            if compatible(c, mut rel, to, unwrap_src, next_depth) {
                 return true
             }
         }
     }
-    if a.form == .Union { return compare_union_target(c, mut path, to, from, next_depth) }
+    if a.form == .Union { return compare_union_target(c, mut rel, to, from, next_depth) }
     if a.form == .Intersection {
-        for t in type_parts(c, to) { if !compatible(c, mut path, t, from, next_depth) { return false } }
+        for t in type_parts(c, to) { if !compatible(c, mut rel, t, from, next_depth) { return false } }
         return true
     }
     if b.form == .Intersection && a.form != .Record {
-        for part in type_parts(c, from) { if compatible(c, mut path, to, part, next_depth) { return true } }
-        if intersection_constraints_fit(c, mut path, to, from, next_depth) { return true }
+        for part in type_parts(c, from) { if compatible(c, mut rel, to, part, next_depth) { return true } }
+        if intersection_constraints_fit(c, mut rel, to, from, next_depth) { return true }
     }
     if b.form == .Intersection && a.form == .Record {
-        if intersection_indexed_non_null_fits(c, mut path, to, from, next_depth) { return true }
+        if intersection_indexed_non_null_fits(c, mut rel, to, from, next_depth) { return true }
         if ae.generic_origin != BAD {
             for part in type_parts(c, from) {
                 if extra_of(c, underlying(c, part)).generic_origin == ae.generic_origin &&
-                    compatible(c, mut path, to, part, next_depth) {
+                    compatible(c, mut rel, to, part, next_depth) {
                     return true
                 }
             }
         }
     }
     if to == VOID && from == UNDEFINED { return true }
-    if a.form == .Indexed && compare_indexed_target(c, mut path, to, from, next_depth) { return true }
+    if a.form == .Indexed && compare_indexed_target(c, mut rel, to, from, next_depth) { return true }
     if from == UNKNOWN || nullable(from) || from == VOID { return false }
     if b.form == .Literal && to == b.base { return true }
     if (to == STRING || a.name == "String") && (b.form == .Template || is_mapping(b.form)) { return true }
-    if compare_template_or_mapping(c, mut path, to, from, next_depth) is .Some(result) { return result }
-    if a.form == .Conditional && compare_conditional_target(c, mut path, to, from, next_depth) { return true }
+    if compare_template_or_mapping(c, mut rel, to, from, next_depth) is .Some(result) { return result }
+    if a.form == .Conditional && compare_conditional_target(c, mut rel, to, from, next_depth) { return true }
     if b.form == .Conditional { return false }
-    if b.form == .Parameter && b.base != 0 && !has_restrictive_entry(path) { return compatible(c, mut path, to, b.base, next_depth) }
+    if b.form == .Parameter && b.base != 0 && !has_restrictive_entry(rel.path) { return compatible(c, mut rel, to, b.base, next_depth) }
     if a.form == .Indexed { return false }
     if to == OBJECT { return b.form is .Record | .Array | .Tuple | .Function | .ClassValue | .Namespace | .Mapped }
     if a.form == .Intrinsic && b.form == .Record { return false }
     require_shape(c, to)
     require_shape(c, from)
-    if same_type_in_path(c, path, to, from) { return true }
-    if compare_enum_or_class_value(c, mut path, to, from, next_depth) is .Some(result) { return result }
-    if a.form == .Mapped { return compare_mapped_target(c, mut path, to, from, next_depth) }
-    if a.form == .Array { return compare_array_target(c, mut path, to, from, next_depth) }
-    if a.form == .Tuple { return compare_tuple_target(c, mut path, to, from, next_depth) }
-    if a.form == .Function { return compare_function_target(c, mut path, to, from, next_depth, method_callback) }
-    if a.form == .Record && weak_primitive(c, path, to, from) { return false }
-    if a.form == .Record { return compare_record_target(c, mut path, to, from, next_depth) }
+    if same_type_in_path(c, rel.path, to, from) { return true }
+    if compare_enum_or_class_value(c, mut rel, to, from, next_depth) is .Some(result) { return result }
+    if a.form == .Mapped { return compare_mapped_target(c, mut rel, to, from, next_depth) }
+    if a.form == .Array { return compare_array_target(c, mut rel, to, from, next_depth) }
+    if a.form == .Tuple { return compare_tuple_target(c, mut rel, to, from, next_depth) }
+    if a.form == .Function { return compare_function_target(c, mut rel, to, from, next_depth, method_callback) }
+    if a.form == .Record && weak_primitive(c, rel.path, to, from) { return false }
+    if a.form == .Record { return compare_record_target(c, mut rel, to, from, next_depth) }
     false
 }
 
@@ -691,20 +748,27 @@ priv fn resolve_mapped_apparent_pair(mut c: Checker, a: u32, b: u32) -> bool {
     ra || rb
 }
 
+priv fn equivalent_types_cached(mut c: Checker, a: u32, b: u32) -> bool {
+    let rel = checkout_rel_ctx(mut c)
+    let ok = equivalent_types_with_rel(c, mut rel, a, b)
+    checkin_rel_ctx(mut c, move rel)
+    ok
+}
+
 priv fn equivalent_types_demand(mut c: Checker, a: u32, b: u32) -> bool {
     materialize_for_relation(mut c, a, b)
     materialize_for_relation(mut c, b, a)
     let ok = if !c.prog.libraries_ready {
-        equivalent_types(c, a, b)
+        equivalent_types_cached(mut c, a, b)
     } else {
         if demand_missed(c) { let _ = try_load_missed(mut c) }
         for _ in 0..64 {
-            let res = equivalent_types(c, a, b)
+            let res = equivalent_types_cached(mut c, a, b)
             if !try_load_missed(mut c) { break res }
-        } else { equivalent_types(c, a, b) }
+        } else { equivalent_types_cached(mut c, a, b) }
     }
     if !ok && resolve_mapped_apparent_pair(mut c, a, b) {
-        ok = equivalent_types(c, a, b)
+        ok = equivalent_types_cached(mut c, a, b)
     }
     if !ok { return false }
     let lhs = underlying(c, a)
@@ -720,7 +784,7 @@ priv fn equivalent_types_demand(mut c: Checker, a: u32, b: u32) -> bool {
 // checked in the ordinary way.
 priv fn accepts_by_arity(mut c: Checker, target: u32, source: u32, strict_arity: bool) -> bool {
     c.body.eval.strict_arity = strict_arity
-    let ok = accepts(c, target, source)
+    let ok = accepts_cached(mut c, target, source)
     c.body.eval.strict_arity = false
     ok
 }
@@ -741,7 +805,7 @@ priv fn materialize_wide_members(mut c: Checker, target: u32, source: u32, depth
     let to = identity_type(c, target)
     let from = identity_type(c, source)
     if !c.store.has_shells || to <= OBJECT || from <= OBJECT || depth > 3 { return false }
-    let epoch = c.store.cache_epoch
+    let mat = c.store.materialized_count
     let walked = false
     if type_at(c, to).form != .Record || type_at(c, from).form != .Record {
         // The items of a union, an array or a tuple.
@@ -755,7 +819,7 @@ priv fn materialize_wide_members(mut c: Checker, target: u32, source: u32, depth
                     if lacks_required_member(c, want, item) { continue }
                     materialize_for_relation(mut c, want, item)
                 }
-                walked = materialize_wide_members(mut c, want, item, depth + 1) || walked || c.store.cache_epoch != epoch
+                walked = materialize_wide_members(mut c, want, item, depth + 1) || walked || c.store.materialized_count != mat
             }
         }
         return walked
@@ -763,7 +827,7 @@ priv fn materialize_wide_members(mut c: Checker, target: u32, source: u32, depth
     for pair in collect_record_walk_pairs(c, to, from) {
         if type_fields(c, identity_type(c, pair.0)).len() <= 16 { continue }
         materialize_for_relation(mut c, pair.0, pair.1)
-        walked = walked || c.store.cache_epoch != epoch
+        walked = walked || c.store.materialized_count != mat
     }
     walked
 }
@@ -839,23 +903,30 @@ priv fn overlaps_demand(mut c: Checker, a: u32, b: u32, strict: bool = false) ->
     if !c.store.has_shells { return false }
     // A generic instance whose members were not read yet shares none with the
     // other type. Read them before that counts as an answer.
-    let epoch = c.store.cache_epoch
+    let mat = c.store.materialized_count
     materialize_shells_in(mut c, a)
     materialize_shells_in(mut c, b)
     measure_shared_generics(mut c, a, b, true)
-    c.store.cache_epoch != epoch && comparable_members_loaded(mut c, a, b, strict)
+    c.store.materialized_count != mat && comparable_members_loaded(mut c, a, b, strict)
+}
+
+priv fn comparable_members_cached(mut c: Checker, a: u32, b: u32, strict: bool) -> bool {
+    let rel = checkout_rel_ctx(mut c)
+    let ok = comparable_members_with_rel(c, mut rel, a, b, strict)
+    checkin_rel_ctx(mut c, move rel)
+    ok
 }
 
 priv fn comparable_members_loaded(mut c: Checker, a: u32, b: u32, strict: bool) -> bool {
     if !c.prog.libraries_ready {
-        return comparable_members(c, a, b, strict)
+        return comparable_members_cached(mut c, a, b, strict)
     }
     if demand_missed(c) { let _ = try_load_missed(mut c) }
     for _ in 0..64 {
-        let ok = comparable_members(c, a, b, strict)
+        let ok = comparable_members_cached(mut c, a, b, strict)
         if !try_load_missed(mut c) { return ok }
     }
-    comparable_members(c, a, b, strict)
+    comparable_members_cached(mut c, a, b, strict)
 }
 
 // Two instances of one generic overlap by their type arguments. `load` also
@@ -886,25 +957,25 @@ priv fn union_records(c: Checker, id: u32) -> Vec<u32> {
 }
 
 // Whether one of two loaded types has every member that the other needs.
-priv fn comparable_members(c: Checker, a: u32, b: u32, strict: bool, depth: u64 = 0) -> bool {
+priv fn comparable_members_with_rel(c: Checker, mut rel: RelCtx, a: u32, b: u32, strict: bool, depth: u64 = 0) -> bool {
     let left = underlying(c, a)
     let right = underlying(c, b)
     if depth > 4 { return false }
     if type_at(c, left).form == .Union {
-        for part in type_parts(c, left) { if comparable_members(c, part, b, strict, depth + 1) { return true } }
+        for part in type_parts(c, left) { if comparable_members_with_rel(c, mut rel, part, b, strict, depth + 1) { return true } }
         return false
     }
     if type_at(c, right).form == .Union {
-        for part in type_parts(c, right) { if comparable_members(c, a, part, strict, depth + 1) { return true } }
+        for part in type_parts(c, right) { if comparable_members_with_rel(c, mut rel, a, part, strict, depth + 1) { return true } }
         return false
     }
-    if type_at(c, left).form != .Record || type_at(c, right).form != .Record { return overlaps(c, a, b, 0, strict) }
-    if accepts(c, a, b) || accepts(c, b, a) { return true }
-    if arguments_disjoint(c, left, right, 0, strict) { return false }
-    has_comparable_members(c, left, right, strict) || has_comparable_members(c, right, left, strict)
+    if type_at(c, left).form != .Record || type_at(c, right).form != .Record { return overlaps_with_rel(c, mut rel, a, b, 0, strict) }
+    if compatible_root(c, mut rel, a, b) || compatible_root(c, mut rel, b, a) { return true }
+    if arguments_disjoint_with_rel(c, mut rel, left, right, 0, strict) { return false }
+    has_comparable_members_with_rel(c, mut rel, left, right, strict) || has_comparable_members_with_rel(c, mut rel, right, left, strict)
 }
 
-priv fn has_comparable_members(c: Checker, target: u32, source: u32, strict: bool) -> bool {
+priv fn has_comparable_members_with_rel(c: Checker, mut rel: RelCtx, target: u32, source: u32, strict: bool) -> bool {
     for field in type_fields(c, target) {
         let .Some(other) = field_of(c, source, field.name) else {
             if field.optional { continue }
@@ -914,21 +985,28 @@ priv fn has_comparable_members(c: Checker, target: u32, source: u32, strict: boo
         let opt_undef = (field.optional && other.optional) ||
             (field.optional && underlying(c, other.ty) == UNDEFINED) ||
             (other.optional && underlying(c, field.ty) == UNDEFINED)
-        if !opt_undef && !overlaps(c, field.ty, other.ty, 1, strict) { return false }
+        if !opt_undef && !overlaps_with_rel(c, mut rel, field.ty, other.ty, 1, strict) { return false }
     }
     true
 }
 
+priv fn overlaps_cached(mut c: Checker, a: u32, b: u32, strict: bool) -> bool {
+    let rel = checkout_rel_ctx(mut c)
+    let ok = overlaps_with_rel(c, mut rel, a, b, 0, strict)
+    checkin_rel_ctx(mut c, move rel)
+    ok
+}
+
 priv fn overlaps_loaded(mut c: Checker, a: u32, b: u32, strict: bool) -> bool {
     if !c.prog.libraries_ready {
-        return overlaps(c, a, b, 0, strict)
+        return overlaps_cached(mut c, a, b, strict)
     }
     if demand_missed(c) { let _ = try_load_missed(mut c) }
     for _ in 0..64 {
-        let ok = overlaps(c, a, b, 0, strict)
+        let ok = overlaps_cached(mut c, a, b, strict)
         if !try_load_missed(mut c) { return ok }
     }
-    overlaps(c, a, b, 0, strict)
+    overlaps_cached(mut c, a, b, strict)
 }
 
 priv fn infer_arguments_demand(mut c: Checker, param: u32, actual: u32, generics: Vec<u32>,
