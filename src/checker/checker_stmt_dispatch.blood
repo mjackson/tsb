@@ -10,10 +10,621 @@ priv fn predicate_subject(tree: SyntaxTree, expr: NodeId, argument: u64) -> Opti
     .Some(key)
 }
 
+priv fn first_token_span(c: Checker, n: NodeId) -> Span {
+    let text = checker_text(c)
+    let start = c_start(c, n)
+    if start >= text.len() { return c_name_span(c, n) }
+    let s = Scanner { pos: start }
+    let tok = scan(mut s, text)
+    if tok.kind == .EndOfFile { return c_name_span(c, n) }
+    tok.span
+}
+
+priv fn current_file_root(c: Checker) -> NodeId {
+    let idx = current_file_index(c)
+    if c.shared is .Some(s) {
+        if idx < s.prog.files.len() { return s.prog.files[idx].root }
+        return NODE_NONE
+    }
+    if idx < c.prog.files.len() { c.prog.files[idx].root } else { NODE_NONE }
+}
+
+priv fn find_node_ancestors(tree: SyntaxTree, root: NodeId, target: NodeId) -> Vec<NodeId> {
+    if root == NODE_NONE || target == NODE_NONE { return [] }
+    let path: Vec<NodeId> = [root]
+    if root == target { return move path }
+    let td = node_data(tree, target)
+    let cur = root
+    for _step in 0..512 {
+        let cd = node_data(tree, cur)
+        let n_children = cd.child_len.to_u64()
+        if n_children == 0 { return [] }
+        let next = NODE_NONE
+        // Binary search by span_start for fast O(log N) descent on large blocks/files.
+        let lo: u64 = 0
+        let hi: u64 = n_children
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            let ch = node_child(tree, cur, mid)
+            if node_data(tree, ch).span_start <= td.span_start {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        // Check candidate at lo - 1 first (the rightmost child starting at or before target).
+        if lo > 0 {
+            let ch = node_child(tree, cur, lo - 1)
+            if ch == target {
+                path.push(ch)
+                return move path
+            }
+            let chd = node_data(tree, ch)
+            if chd.span_start <= td.span_start && td.span_end <= chd.span_end {
+                next = ch
+            }
+        }
+        // Fallback linear scan for overlapping/synthetic spans or zero-length nodes.
+        if next == NODE_NONE {
+            for ci in 0..n_children {
+                let ch = node_child(tree, cur, ci)
+                if ch == target {
+                    path.push(ch)
+                    return move path
+                }
+                let chd = node_data(tree, ch)
+                if chd.span_start <= td.span_start && td.span_end <= chd.span_end {
+                    next = ch
+                    break
+                }
+            }
+        }
+        if next == NODE_NONE { return [] }
+        path.push(next)
+        cur = next
+    }
+    []
+}
+
+priv fn find_parent_node(c: Checker, target: NodeId) -> NodeId {
+    let path = find_node_ancestors(checker_tree(c), current_file_root(c), target)
+    if path.len() >= 2 { path[path.len() - 2] } else { NODE_NONE }
+}
+
+priv fn is_ambient_disallowed_statement(kind: Syntax) -> bool {
+    kind is .EmptyStatement | .DebuggerStatement | .Block | .IfStatement | .DoStatement |
+        .WhileStatement | .ForStatement | .ForInStatement | .ForOfStatement | .BreakStatement |
+        .ContinueStatement | .ReturnStatement | .WithStatement | .SwitchStatement |
+        .LabeledStatement | .ThrowStatement | .TryStatement | .ExpressionStatement
+}
+
+priv fn check_grammar_statement_in_ambient_context(mut c: Checker, n: NodeId) -> bool {
+    if !is_ambient(c) || is_skip_decl_checks(c) { return false }
+    let path = find_node_ancestors(checker_tree(c), current_file_root(c), n)
+    if path.len() < 2 { return false }
+    let parent = path[path.len() - 2]
+    let pk = c_kind(c, parent)
+    if pk is .FunctionDeclaration | .FunctionExpression | .ArrowFunction | .MethodDeclaration |
+        .Constructor | .GetAccessor | .SetAccessor {
+        grammar_error_at(mut c, first_token_span(c, n), 1183, "An implementation cannot be declared in ambient contexts.")
+        return true
+    }
+    if pk == .Block && path.len() >= 3 {
+        let gp = path[path.len() - 3]
+        if c_kind(c, gp) is .FunctionDeclaration | .FunctionExpression | .ArrowFunction | .MethodDeclaration |
+            .Constructor | .GetAccessor | .SetAccessor {
+            // The enclosing Block itself reports TS1183; statements inside it do not also report TS1036.
+            return true
+        }
+    }
+    if pk is .Block | .ModuleBlock | .SourceFile {
+        // Report TS1036 only on the first disallowed statement in this containing block.
+        for ci in 0..c_child_count(c, parent) {
+            let ch = c_child(c, parent, ci)
+            if ch == n {
+                grammar_error_at(mut c, first_token_span(c, n), 1036, "Statements are not allowed in ambient contexts.")
+                return true
+            }
+            if is_ambient_disallowed_statement(c_kind(c, ch)) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn is_top_level_dts_exempt(c: Checker, n: NodeId) -> bool {
+    let nk = c_kind(c, n)
+    if nk is .InterfaceDeclaration | .TypeAliasDeclaration | .JSTypeAliasDeclaration |
+        .ImportDeclaration | .JSImportDeclaration | .ImportEqualsDeclaration |
+        .ExportDeclaration | .ExportAssignment | .NamespaceExportDeclaration { return true }
+    if !(nk is .ClassDeclaration | .FunctionDeclaration | .EnumDeclaration |
+        .ModuleDeclaration | .VariableStatement) { return true }
+    c_has_child(c, n, .DeclareKeyword) || c_has_child(c, n, .ExportKeyword) || c_has_child(c, n, .DefaultKeyword)
+}
+
+priv fn check_top_level_dts_declare_modifier(mut c: Checker, n: NodeId) {
+    if !current_file_is_ambient(c) || is_skip_decl_checks(c) || is_standard(c) { return }
+    if is_top_level_dts_exempt(c, n) { return }
+    let root = current_file_root(c)
+    if root == NODE_NONE { return }
+    // Check if n is a direct child of root AND the first offending declaration in root.
+    for ci in 0..c_child_count(c, root) {
+        let ch = c_child(c, root, ci)
+        if ch == n {
+            grammar_error_at(mut c, first_token_span(c, n), 1046,
+                "Top-level declarations in .d.ts files must start with either a 'declare' or 'export' modifier.")
+            return
+        }
+        if !is_top_level_dts_exempt(c, ch) { return }
+    }
+}
+
+priv fn check_ambient_initializer(mut c: Checker, rhs: NodeId, is_const_or_readonly: bool, annotated: bool) {
+    if is_skip_decl_checks(c) { return }
+    if is_const_or_readonly && !annotated {
+        let rk = c_kind(c, rhs)
+        let is_valid = rk is .StringLiteral | .NumericLiteral | .NoSubstitutionTemplateLiteral |
+            .BigIntLiteral | .TrueKeyword | .FalseKeyword
+        if !is_valid && rk == .PrefixUnaryExpression && c_op(c, rhs) == .Minus && c_has_children(c, rhs) {
+            let op_k = c_kind(c, c_first_child(c, rhs))
+            is_valid = op_k is .NumericLiteral | .BigIntLiteral
+        }
+        if !is_valid && rk is .PropertyAccessExpression | .ElementAccessExpression {
+            if known_enum_value(c, rhs) != BAD {
+                is_valid = true
+            } else {
+                let recv = const_receiver(c, c_first_child(c, rhs))
+                if type_at(c, recv).form == .ClassValue && type_at(c, type_at(c, recv).base).form == .Enum {
+                    is_valid = true
+                }
+            }
+        }
+        if !is_valid {
+            grammar_error(mut c, rhs, 1254, "A 'const' initializer in an ambient context must be a string or numeric literal or literal enum reference.")
+        }
+    } else {
+        grammar_error(mut c, rhs, 1039, "Initializers are not allowed in ambient contexts.")
+    }
+}
+
+priv fn container_allows_block_scoped_decl(tree: SyntaxTree, path: Vec<NodeId>) -> bool {
+    if path.len() < 2 { return true }
+    let idx = path.len() - 2
+    while true {
+        let pk = node_kind(tree, path[idx])
+        if pk is .IfStatement | .DoStatement | .WhileStatement | .WithStatement |
+            .ForStatement | .ForInStatement | .ForOfStatement {
+            return false
+        }
+        if pk == .LabeledStatement && idx > 0 {
+            idx -= 1
+            continue
+        }
+        break
+    }
+    true
+}
+
+priv fn check_statement_position_declaration(mut c: Checker, n: NodeId) {
+    if is_skip_decl_checks(c) { return }
+    let nk = c_kind(c, n)
+    let tree = checker_tree(c)
+    let path = find_node_ancestors(tree, current_file_root(c), n)
+    if container_allows_block_scoped_decl(tree, path) { return }
+    if nk == .VariableStatement {
+        for ci in 0..c_child_count(c, n) {
+            let list = c_child(c, n, ci)
+            if c_kind(c, list) != .VariableDeclarationList { continue }
+            let op = c_op(c, list)
+            let kw = match op {
+                .Let => "let",
+                .Const => "const",
+                .Using => "using",
+                .AwaitUsing => "await using",
+                _ => "",
+            }
+            if !kw.is_empty() {
+                problem(mut c, n, 1156, "'$kw' declarations can only be declared inside a block.")
+            }
+            return
+        }
+    } else if nk == .ClassDeclaration {
+        let ni = c_name_index(c, n)
+        let target = if ni < c_child_count(c, n) && name_syntax(checker_tree(c), c_child(c, n, ni)) { c_child(c, n, ni) } else { n }
+        grammar_error(mut c, target, 1156, "'class' declarations can only be declared inside a block.")
+    } else if nk == .InterfaceDeclaration {
+        let ni = c_name_index(c, n)
+        let target = if ni < c_child_count(c, n) && name_syntax(checker_tree(c), c_child(c, n, ni)) { c_child(c, n, ni) } else { n }
+        grammar_error(mut c, target, 1156, "'interface' declarations can only be declared inside a block.")
+    } else if nk == .TypeAliasDeclaration {
+        let ni = c_name_index(c, n)
+        let target = if ni < c_child_count(c, n) && name_syntax(checker_tree(c), c_child(c, n, ni)) { c_child(c, n, ni) } else { n }
+        grammar_error(mut c, target, 1156, "'type' declarations can only be declared inside a block.")
+    }
+}
+
+priv fn check_module_element_context(mut c: Checker, n: NodeId, code: u64, move message: str) -> bool {
+    if is_skip_decl_checks(c) { return false }
+    let p = find_parent_node(c, n)
+    if p == NODE_NONE { return false }
+    let pk = c_kind(c, p)
+    if pk is .SourceFile | .ModuleBlock | .ModuleDeclaration { return false }
+    grammar_error_at(mut c, first_token_span(c, n), code, move message)
+    true
+}
+
+priv fn check_import_context(mut c: Checker, n: NodeId) -> bool {
+    let code: u64 = if is_javascript(c) { 1473 } else { 1232 }
+    let msg = if is_javascript(c) {
+        "An import declaration can only be used at the top level of a module."
+    } else {
+        "An import declaration can only be used at the top level of a namespace or module."
+    }
+    check_module_element_context(mut c, n, code, move msg)
+}
+
+priv fn is_in_non_ambient_namespace(c: Checker, path: Vec<NodeId>) -> bool {
+    if path.len() < 3 { return false }
+    let parent = path[path.len() - 2]
+    if c_kind(c, parent) != .ModuleBlock { return false }
+    let gp = path[path.len() - 3]
+    if c_kind(c, gp) != .ModuleDeclaration { return false }
+    let gp_ni = c_name_index(c, gp)
+    let is_quoted = gp_ni < c_child_count(c, gp) && c_kind(c, c_child(c, gp, gp_ni)) == .StringLiteral
+    !is_quoted && gp_ni < c_child_count(c, gp) && c_op(c, gp) != .Global
+}
+
+priv fn check_statement_modifiers(mut c: Checker, n: NodeId) -> bool {
+    if is_skip_decl_checks(c) { return false }
+    let nd = c_data(c, n)
+    if nd.child_len == 0 || !is_modifier(c_kind(c, c_first_child(c, n))) { return false }
+    let nk = nd.kind
+    let path = find_node_ancestors(checker_tree(c), current_file_root(c), n)
+    let parent = if path.len() >= 2 { path[path.len() - 2] } else { NODE_NONE }
+    let pk = if parent != NODE_NONE { c_kind(c, parent) } else { Syntax.SourceFile }
+    // Obvious illegal modifiers (TS1184) when not in SourceFile or ModuleBlock.
+    if nk == .NamespaceExportDeclaration {
+        for ci in 0..nd.child_len.to_u64() {
+            let ch = c_child(c, n, ci)
+            let ck = c_kind(c, ch)
+            if ck is .Decorator | .AsteriskToken | .DotDotDotToken { continue }
+            if !is_modifier(ck) { break }
+            if ck != .AsyncKeyword {
+                grammar_error_at(mut c, first_token_span(c, ch), 1184, "Modifiers cannot appear here.")
+                return true
+            }
+        }
+    }
+    if !(nk is .ModuleDeclaration | .ImportDeclaration | .JSImportDeclaration | .ImportEqualsDeclaration |
+        .ExportDeclaration | .ExportAssignment | .JSTypeAliasDeclaration) &&
+        !(pk is .SourceFile | .ModuleBlock) {
+        let allowed: Syntax = match nk {
+            .FunctionDeclaration => .AsyncKeyword,
+            .ClassDeclaration => .AbstractKeyword,
+            .EnumDeclaration => .ConstKeyword,
+            _ => .EndOfFile,
+        }
+        for ci in 0..nd.child_len.to_u64() {
+            let ch = c_child(c, n, ci)
+            let ck = c_kind(c, ch)
+            if ck is .Decorator | .AsteriskToken | .DotDotDotToken { continue }
+            if !is_modifier(ck) { break }
+            if ck != allowed {
+                // AsyncKeyword on non-function statements was already reported by check_async_modifier in check_block.
+                if ck == .AsyncKeyword && pk == .Block { return true }
+                grammar_error_at(mut c, first_token_span(c, ch), 1184, "Modifiers cannot appear here.")
+                return true
+            }
+        }
+    }
+    let var_op = if nk == .VariableStatement {
+        let op = Operator.None
+        for ci in 0..nd.child_len.to_u64() {
+            let ch = c_child(c, n, ci)
+            if c_kind(c, ch) == .VariableDeclarationList { op = c_op(c, ch); break }
+        }
+        op
+    } else { Operator.None }
+    let seen_mods: Vec<Syntax> = []
+    let seen_access = false
+    let last_declare = NODE_NONE
+    for ci in 0..nd.child_len.to_u64() {
+        let ch = c_child(c, n, ci)
+        let ck = c_kind(c, ch)
+        if ck is .Decorator | .AsteriskToken | .DotDotDotToken { continue }
+        if !is_modifier(ck) { break }
+        let label = c_spelling(c, ch)
+        if ck == .ConstKeyword {
+            if nk != .EnumDeclaration {
+                grammar_error(mut c, n, 1248, "A class member cannot have the 'const' keyword.")
+                return true
+            }
+            if seen_mods.contains(ck) {
+                grammar_error(mut c, ch, 1030, "'const' modifier already seen.")
+                return true
+            }
+            seen_mods.push(ck)
+            continue
+        }
+        if ck is .InKeyword | .OutKeyword {
+            grammar_error(mut c, ch, 1274, "'$label' modifier can only appear on a type parameter of a class, interface or type alias")
+            return true
+        }
+        let is_access = ck is .PublicKeyword | .PrivateKeyword | .ProtectedKeyword
+        if check_duplicate_modifier(mut c, ch, ck, label, seen_mods, seen_access) { return true }
+        if is_access || ck == .StaticKeyword {
+            if pk == .SourceFile {
+                grammar_error(mut c, ch, 1044, "'$label' modifier cannot appear on a module or namespace element.")
+                return true
+            }
+            if pk == .ModuleBlock {
+                // Already emitted TS1044 in check_block.
+                return true
+            }
+            if is_access { seen_access = true }
+            seen_mods.push(ck)
+            continue
+        }
+        if ck == .ReadonlyKeyword {
+            grammar_error(mut c, ch, 1024, "'readonly' modifier can only appear on a property declaration or index signature.")
+            return true
+        }
+        if ck == .AccessorKeyword {
+            grammar_error(mut c, ch, 1275, "'accessor' modifier can only appear on a property declaration.")
+            return true
+        }
+        if ck == .ExportKeyword {
+            if has_any_modifier(seen_mods, [.DeclareKeyword, .AbstractKeyword, .AsyncKeyword]) {
+                grammar_error(mut c, ch, 1029, "'export' modifier must precede another modifier.")
+                return true
+            }
+            if var_op == .Using {
+                grammar_error(mut c, ch, 1491, "'export' modifier cannot appear on a 'using' declaration.")
+                return true
+            }
+            if var_op == .AwaitUsing {
+                grammar_error(mut c, ch, 1495, "'export' modifier cannot appear on an 'await using' declaration.")
+                return true
+            }
+            seen_mods.push(ck)
+            continue
+        }
+        if ck == .DefaultKeyword {
+            if is_in_non_ambient_namespace(c, path) {
+                grammar_error(mut c, ch, 1319, "A default export can only be used in an ECMAScript-style module.")
+                return true
+            }
+            if var_op == .Using {
+                grammar_error(mut c, ch, 1491, "'default' modifier cannot appear on a 'using' declaration.")
+                return true
+            }
+            if var_op == .AwaitUsing {
+                grammar_error(mut c, ch, 1495, "'default' modifier cannot appear on an 'await using' declaration.")
+                return true
+            }
+            if !seen_mods.contains(.ExportKeyword) {
+                grammar_error(mut c, ch, 1029, "'export' modifier must precede 'default' modifier.")
+                return true
+            }
+            seen_mods.push(ck)
+            continue
+        }
+        if ck == .DeclareKeyword {
+            if seen_mods.contains(.AbstractKeyword) {
+                grammar_error(mut c, ch, 1029, "'declare' modifier must precede 'abstract' modifier.")
+                return true
+            }
+            if seen_mods.contains(.AsyncKeyword) {
+                grammar_error(mut c, ch, 1040, "'async' modifier cannot be used in an ambient context.")
+                return true
+            }
+            if seen_mods.contains(.OverrideKeyword) {
+                grammar_error(mut c, ch, 1040, "'override' modifier cannot be used in an ambient context.")
+                return true
+            }
+            if var_op == .Using {
+                grammar_error(mut c, ch, 1491, "'declare' modifier cannot appear on a 'using' declaration.")
+                return true
+            }
+            if var_op == .AwaitUsing {
+                grammar_error(mut c, ch, 1495, "'declare' modifier cannot appear on an 'await using' declaration.")
+                return true
+            }
+            if pk == .ModuleBlock && is_ambient(c) {
+                grammar_error(mut c, ch, 1038, "A 'declare' modifier cannot be used in an already ambient context.")
+                return true
+            }
+            last_declare = ch
+            seen_mods.push(ck)
+            continue
+        }
+        if ck == .AbstractKeyword {
+            if nk != .ClassDeclaration {
+                grammar_error(mut c, ch, 1242, "'abstract' modifier can only appear on a class, method, or property declaration.")
+                return true
+            }
+            seen_mods.push(ck)
+            continue
+        }
+        seen_mods.push(ck)
+    }
+    if nk is .ImportDeclaration | .JSImportDeclaration | .ImportEqualsDeclaration && last_declare != NODE_NONE {
+        grammar_error(mut c, last_declare, 1079, "A 'declare' modifier cannot be used with an import declaration.")
+        return true
+    }
+    false
+}
+
+priv fn is_iteration_stmt_kind(kind: Syntax) -> bool {
+    kind is .DoStatement | .WhileStatement | .ForStatement | .ForInStatement | .ForOfStatement
+}
+
+priv fn labeled_targets_iteration(tree: SyntaxTree, stmt: NodeId) -> bool {
+    let cur = stmt
+    for _step in 0..64 {
+        let k = node_kind(tree, cur)
+        if is_iteration_stmt_kind(k) { return true }
+        if k == .LabeledStatement && node_child_count(tree, cur) > 1 {
+            cur = node_child(tree, cur, 1)
+            continue
+        }
+        return false
+    }
+    false
+}
+
+priv fn check_grammar_break_or_continue(mut c: Checker, n: NodeId) {
+    if is_skip_decl_checks(c) { return }
+    let nd = c_data(c, n)
+    let is_break = nd.kind == .BreakStatement
+    let has_label = nd.child_len > 0 && c_kind(c, c_first_child(c, n)) == .Identifier
+    let target_label = if has_label { c_spelling(c, c_first_child(c, n)) } else { "" }
+    if has_label {
+        // Keep unused-label tracking up to date.
+        let i = c.body.flow.labels.len()
+        while i > 0 {
+            i -= 1
+            if c.body.flow.labels[i].0 == target_label {
+                if i < c.body.flow.label_used.len() { c.body.flow.label_used[i] = true }
+                break
+            }
+        }
+    }
+    let tree = checker_tree(c)
+    let path = find_node_ancestors(tree, current_file_root(c), n)
+    if path.len() >= 2 {
+        let i = path.len() - 1
+        while i > 0 {
+            i -= 1
+            let anc = path[i]
+            let ak = node_kind(tree, anc)
+            if ak is .FunctionDeclaration | .FunctionExpression | .ArrowFunction | .MethodDeclaration |
+                .Constructor | .GetAccessor | .SetAccessor | .ClassStaticBlockDeclaration {
+                grammar_error(mut c, n, 1107, "Jump target cannot cross function boundary.")
+                return
+            }
+            if ak == .LabeledStatement && has_label && node_child_count(tree, anc) > 1 {
+                let lbl = spelling(checker_text(c), tree, node_first_child(tree, anc))
+                if lbl == target_label {
+                    if !is_break && !labeled_targets_iteration(tree, node_child(tree, anc, 1)) {
+                        grammar_error(mut c, n, 1115, "A 'continue' statement can only jump to a label of an enclosing iteration statement.")
+                    }
+                    return
+                }
+            } else if ak == .SwitchStatement && is_break && !has_label {
+                return
+            } else if is_iteration_stmt_kind(ak) && !has_label {
+                return
+            }
+        }
+    }
+    if has_label {
+        if is_break {
+            grammar_error(mut c, n, 1116, "A 'break' statement can only jump to a label of an enclosing statement.")
+        } else {
+            grammar_error(mut c, n, 1115, "A 'continue' statement can only jump to a label of an enclosing iteration statement.")
+        }
+    } else {
+        if is_break {
+            grammar_error(mut c, n, 1105, "A 'break' statement can only be used within an enclosing iteration or switch statement.")
+        } else {
+            grammar_error(mut c, n, 1104, "A 'continue' statement can only be used within an enclosing iteration statement.")
+        }
+    }
+}
+
+priv fn check_grammar_for_in_of(mut c: Checker, n: NodeId) {
+    if is_skip_decl_checks(c) { return }
+    let nd = c_data(c, n)
+    if nd.child_len == 0 { return }
+    let first = c_first_child(c, n)
+    let has_await = nd.kind == .ForOfStatement && c_kind(c, first) == .AwaitKeyword
+    if has_await {
+        let tree = checker_tree(c)
+        let path = find_node_ancestors(tree, current_file_root(c), n)
+        if path.len() >= 2 {
+            let i = path.len() - 1
+            while i > 0 {
+                i -= 1
+                let anc = path[i]
+                let ak = node_kind(tree, anc)
+                if ak is .FunctionDeclaration | .FunctionExpression | .ArrowFunction | .MethodDeclaration {
+                    if !has_child(tree, anc, .AsyncKeyword) {
+                        grammar_error(mut c, first, 1103, "'for await' loops are only allowed within async functions and at the top levels of modules.")
+                    }
+                    break
+                }
+                if ak == .ClassStaticBlockDeclaration {
+                    // Class static blocks report TS18038 elsewhere.
+                    break
+                }
+                if ak is .Constructor | .GetAccessor | .SetAccessor {
+                    grammar_error(mut c, first, 1103, "'for await' loops are only allowed within async functions and at the top levels of modules.")
+                    break
+                }
+            }
+        }
+    }
+    let init_idx: u64 = if has_await { 1 } else { 0 }
+    if init_idx >= nd.child_len.to_u64() { return }
+    let init = c_child(c, n, init_idx)
+    if c_kind(c, init) != .VariableDeclarationList { return }
+    let count = c_child_count(c, init)
+    if count == 0 {
+        let end_pos = c_end(c, init)
+        grammar_error_at(mut c, Span { start: end_pos, end: end_pos }, 1123, "Variable declaration list cannot be empty.")
+        return
+    }
+    let is_for_in = nd.kind == .ForInStatement
+    let list_op = c_op(c, init)
+    if is_for_in && list_op is .Using | .AwaitUsing {
+        if list_op == .AwaitUsing {
+            grammar_error(mut c, init, 1494, "The left-hand side of a 'for...in' statement cannot be an 'await using' declaration.")
+        } else {
+            grammar_error(mut c, init, 1493, "The left-hand side of a 'for...in' statement cannot be a 'using' declaration.")
+        }
+        return
+    }
+    if count > 1 {
+        let second = c_child(c, init, 1)
+        if is_for_in {
+            grammar_error_at(mut c, first_token_span(c, second), 1091, "Only a single variable declaration is allowed in a 'for...in' statement.")
+        } else {
+            grammar_error_at(mut c, first_token_span(c, second), 1188, "Only a single variable declaration is allowed in a 'for...of' statement.")
+        }
+        return
+    }
+    let first_decl = c_first_child(c, init)
+    if list_op is .Using | .AwaitUsing && c_has_children(c, first_decl) &&
+        c_kind(c, c_first_child(c, first_decl)) is .ObjectBindingPattern | .ArrayBindingPattern {
+        let kw = if list_op == .AwaitUsing { "await using" } else { "using" }
+        grammar_error(mut c, c_first_child(c, first_decl), 1492, "'$kw' declarations may not have binding patterns.")
+        return
+    }
+    if c_op(c, first_decl) == .Equals {
+        if is_for_in {
+            grammar_error(mut c, first_decl, 1189, "The variable declaration of a 'for...in' statement cannot have an initializer.")
+        } else {
+            grammar_error(mut c, first_decl, 1190, "The variable declaration of a 'for...of' statement cannot have an initializer.")
+        }
+    }
+}
+
 priv fn check_return_statement(mut c: Checker, n: NodeId) {
     let has_ch = c_has_children(c, n)
+    let in_amb = check_grammar_statement_in_ambient_context(mut c, n)
+    if in_amb {
+        if has_ch { let _ = infer(mut c, c_first_child(c, n), BAD) }
+        return
+    }
     if c.body.eval.await_context == .StaticBlock {
-        grammar_error(mut c, n, 18041, "A 'return' statement cannot be used inside a class static block.")
+        grammar_error_at(mut c, first_token_span(c, n), 18041, "A 'return' statement cannot be used inside a class static block.")
+        if has_ch { let _ = infer(mut c, c_first_child(c, n), BAD) }
+        return
+    }
+    if c.body.eval.function_depth == 0 {
+        grammar_error_at(mut c, first_token_span(c, n), 1108, "A 'return' statement can only be used within a function body.")
         if has_ch { let _ = infer(mut c, c_first_child(c, n), BAD) }
         return
     }
@@ -40,8 +651,23 @@ priv fn check_statement_type(mut c: Checker, n: NodeId) {
     let nd = c_data(c, n)
     let cur_file = current_file_index(c).to_u32()
     if is_named_type(nd.kind) {
+        check_top_level_dts_declare_modifier(mut c, n)
+        if nd.kind is .ClassDeclaration | .InterfaceDeclaration | .TypeAliasDeclaration {
+            check_statement_position_declaration(mut c, n)
+        }
         let sym = symbol_at(c, declared_name(checker_tree(c), n))
         if nd.kind == .ModuleDeclaration {
+            let ni = c_name_index(c, n)
+            let is_quoted = ni < nd.child_len.to_u64() && c_kind(c, c_child(c, n, ni)) == .StringLiteral
+            let is_amb_mod = is_quoted && (is_ambient(c) || c_has_child(c, n, .DeclareKeyword))
+            let ctx_err = if is_amb_mod {
+                check_module_element_context(mut c, n, 1234, "An ambient module declaration is only allowed at the top level in a file.")
+            } else {
+                check_module_element_context(mut c, n, 1235, "A namespace declaration is only allowed at the top level of a namespace or module.")
+            }
+            if !ctx_err && !check_statement_modifiers(mut c, n) && is_quoted && !is_ambient(c) && !c_has_child(c, n, .DeclareKeyword) {
+                grammar_error(mut c, c_child(c, n, ni), 1035, "Only ambient modules can use quoted names.")
+            }
             if nd.operator == .Global || sym == 0 {
                 if !is_decl_checked(c, cur_file, n) {
                     complete_module(mut c, n, c_name_index(c, n), sym)
@@ -57,6 +683,7 @@ priv fn check_statement_type(mut c: Checker, n: NodeId) {
             }
             return
         }
+        let _ = check_statement_modifiers(mut c, n)
         if sym != 0 {
             let _ = get_declared_type_of_symbol(mut c, sym)
         }
@@ -95,27 +722,28 @@ priv fn check_statement_type(mut c: Checker, n: NodeId) {
         return
     }
     match nd.kind {
-        .NamespaceExportDeclaration | .EmptyStatement | .EndOfFile | .DebuggerStatement => {},
+        .EndOfFile => {},
+        .NamespaceExportDeclaration => { let _ = check_statement_modifiers(mut c, n) },
+        .EmptyStatement | .DebuggerStatement => { let _ = check_grammar_statement_in_ambient_context(mut c, n) },
         .BreakStatement => {
-            if nd.child_len > 0 && c_kind(c, c_first_child(c, n)) == .Identifier {
-                check_jump_label(mut c, n)
-            } else if c.body.eval.await_context == .StaticBlock && c.body.eval.loop_depth == 0 && c.body.eval.switch_depth == 0 && c.body.eval.outer_loop_depth > 0 {
-                grammar_error(mut c, n, 1107, "Jump target cannot cross function boundary.")
+            if !check_grammar_statement_in_ambient_context(mut c, n) {
+                check_grammar_break_or_continue(mut c, n)
             }
             record_loop_break(mut c)
             record_break(mut c, if nd.child_len == 0 { "" } else { c_spelling(c, c_first_child(c, n)) })
         },
         .ContinueStatement => {
-            if nd.child_len > 0 && c_kind(c, c_first_child(c, n)) == .Identifier {
-                check_jump_label(mut c, n)
-            } else if c.body.eval.await_context == .StaticBlock && c.body.eval.loop_depth == 0 && c.body.eval.outer_loop_depth > 0 {
-                grammar_error(mut c, n, 1107, "Jump target cannot cross function boundary.")
+            if !check_grammar_statement_in_ambient_context(mut c, n) {
+                check_grammar_break_or_continue(mut c, n)
             }
             record_loop_continue(mut c)
             // The values can leave the labeled loop once its condition fails.
             if nd.child_len > 0 { record_break(mut c, c_spelling(c, c_first_child(c, n))) }
         },
         .VariableStatement => {
+            check_top_level_dts_declare_modifier(mut c, n)
+            let _ = check_statement_modifiers(mut c, n)
+            check_statement_position_declaration(mut c, n)
             let exported = c_has_child(c, n, .ExportKeyword)
             for ci in 0..nd.child_len.to_u64() {
                 let list = c_child(c, n, ci)
@@ -131,10 +759,22 @@ priv fn check_statement_type(mut c: Checker, n: NodeId) {
         },
         .VariableDeclarationList => check_variables(mut c, n, false),
         .FunctionDeclaration => {
+            check_top_level_dts_declare_modifier(mut c, n)
+            let _ = check_statement_modifiers(mut c, n)
+            let fn_ambient = is_ambient(c) || c_has_child(c, n, .DeclareKeyword)
+            if fn_ambient && !is_skip_decl_checks(c) {
+                for ci in 0..nd.child_len.to_u64() {
+                    let ch = c_child(c, n, ci)
+                    if c_kind(c, ch) == .Block {
+                        grammar_error_at(mut c, first_token_span(c, ch), 1183, "An implementation cannot be declared in ambient contexts.")
+                        break
+                    }
+                }
+            }
             let fn_sym = function_symbol(c, n)
             if fn_sym != 0 { let _ = get_type_of_symbol(mut c, fn_sym) }
             let ty = resolve_function_signature(mut c, n)
-            if !is_ambient(c) && c_has_child(c, n, .Block) && !is_decl_checked(c, cur_file, n) {
+            if !fn_ambient && c_has_child(c, n, .Block) && !is_decl_checked(c, cur_file, n) {
                 check_body(mut c, n, ty)
                 if fn_sym != 0 && !is_skip_decl_checks(c) {
                     check_function_overload_compat(mut c, fn_sym, cur_file, ty)
@@ -143,8 +783,32 @@ priv fn check_statement_type(mut c: Checker, n: NodeId) {
                 if fn_sym != 0 { set_value_type_state(mut c, fn_sym, RES_RESOLVED) }
             }
         },
-        .Block | .ModuleBlock => check_block(mut c, n),
+        .Block => {
+            let _ = check_grammar_statement_in_ambient_context(mut c, n)
+            check_block(mut c, n)
+        },
+        .ModuleBlock => check_block(mut c, n),
         .ExportAssignment => {
+            let is_export_equals = nd.operator == .ExportEquals
+            let path = find_node_ancestors(checker_tree(c), current_file_root(c), n)
+            let ctx_bad = if is_export_equals {
+                check_module_element_context(mut c, n, 1231, "An export assignment must be at the top level of a file or module declaration.")
+            } else {
+                check_module_element_context(mut c, n, 1258, "A default export must be at the top level of a file or module declaration.")
+            }
+            if !ctx_bad && is_in_non_ambient_namespace(c, path) {
+                if is_export_equals {
+                    problem(mut c, n, 1063, "An export assignment cannot be used in a namespace.")
+                } else {
+                    problem(mut c, n, 1319, "A default export can only be used in an ECMAScript-style module.")
+                }
+                return
+            }
+            if !ctx_bad && nd.child_len > 0 && is_modifier(c_kind(c, c_first_child(c, n))) {
+                if !check_statement_modifiers(mut c, n) {
+                    grammar_error_at(mut c, first_token_span(c, n), 1120, "An export assignment cannot have modifiers.")
+                }
+            }
             if is_decl_checked(c, current_file_index(c).to_u32(), n) { return }
             let idx = c_name_index(c, n)
             if idx < nd.child_len.to_u64() {
@@ -155,6 +819,7 @@ priv fn check_statement_type(mut c: Checker, n: NodeId) {
                 c.body.eval.type_only_allowed = kd.kind == .Identifier
                 let value = infer(mut c, key, BAD, true)
                 c.body.eval.type_only_allowed = false
+                if ctx_bad { return }
                 set_value(mut c, checker_export_value(c), value)
                 let sym = symbol_at(c, n)
                 if sym != 0 {
@@ -164,6 +829,7 @@ priv fn check_statement_type(mut c: Checker, n: NodeId) {
             }
         },
         .ExpressionStatement => {
+            let _ = check_grammar_statement_in_ambient_context(mut c, n)
             for ci in 0..nd.child_len.to_u64() {
                 let expr = c_child(c, n, ci)
                 let ed = c_data(c, expr)
@@ -179,6 +845,7 @@ priv fn check_statement_type(mut c: Checker, n: NodeId) {
             }
         },
         .ThrowStatement => {
+            let _ = check_grammar_statement_in_ambient_context(mut c, n)
             for ci in 0..nd.child_len.to_u64() {
                 let expr = c_child(c, n, ci)
                 if is_modifier(c_kind(c, expr)) { continue }
@@ -191,7 +858,19 @@ priv fn check_statement_type(mut c: Checker, n: NodeId) {
                 let first = c_first_child(c, n)
                 let second = c_child(c, n, 1)
                 let label = c_spelling(c, first)
-                c.body.flow.labels.push((label.clone(), c.body.eval.function_depth + c.body.eval.static_block_depth))
+                let cur_depth = c.body.eval.function_depth + c.body.eval.static_block_depth
+                if !check_grammar_statement_in_ambient_context(mut c, n) {
+                    let i = c.body.flow.labels.len()
+                    while i > 0 {
+                        i -= 1
+                        if c.body.flow.labels[i].1 != cur_depth { break }
+                        if c.body.flow.labels[i].0 == label {
+                            grammar_error(mut c, first, 1114, "Duplicate label '$label'.")
+                            break
+                        }
+                    }
+                }
+                c.body.flow.labels.push((label.clone(), cur_depth))
                 c.body.flow.label_used.push(false)
                 enter_break_target(mut c, n, move label)
                 check_statement_type(mut c, second)
@@ -203,14 +882,44 @@ priv fn check_statement_type(mut c: Checker, n: NodeId) {
                 }
             }
         },
-        .TryStatement => check_try(mut c, n),
-        .SwitchStatement => check_switch(mut c, n),
-        .IfStatement => check_if(mut c, n),
-        .ForInStatement | .ForOfStatement => check_iteration(mut c, n),
-        .ForStatement => check_for(mut c, n),
-        .WhileStatement => check_while(mut c, n),
-        .DoStatement => check_do(mut c, n),
+        .TryStatement => {
+            let _ = check_grammar_statement_in_ambient_context(mut c, n)
+            check_try(mut c, n)
+        },
+        .SwitchStatement => {
+            let _ = check_grammar_statement_in_ambient_context(mut c, n)
+            check_switch(mut c, n)
+        },
+        .IfStatement => {
+            let _ = check_grammar_statement_in_ambient_context(mut c, n)
+            check_if(mut c, n)
+        },
+        .ForInStatement | .ForOfStatement => {
+            if !check_grammar_statement_in_ambient_context(mut c, n) {
+                check_grammar_for_in_of(mut c, n)
+            }
+            check_iteration(mut c, n)
+        },
+        .ForStatement => {
+            if !check_grammar_statement_in_ambient_context(mut c, n) && nd.child_len > 0 {
+                let init = c_first_child(c, n)
+                if c_kind(c, init) == .VariableDeclarationList && c_child_count(c, init) == 0 && !is_skip_decl_checks(c) {
+                    let end_pos = c_end(c, init)
+                    grammar_error_at(mut c, Span { start: end_pos, end: end_pos }, 1123, "Variable declaration list cannot be empty.")
+                }
+            }
+            check_for(mut c, n)
+        },
+        .WhileStatement => {
+            let _ = check_grammar_statement_in_ambient_context(mut c, n)
+            check_while(mut c, n)
+        },
+        .DoStatement => {
+            let _ = check_grammar_statement_in_ambient_context(mut c, n)
+            check_do(mut c, n)
+        },
         .WithStatement => {
+            let _ = check_grammar_statement_in_ambient_context(mut c, n)
             let keyword = Span { start: nd.start.to_u64(), end: std.num.min(nd.start.to_u64() + 4, nd.span_end.to_u64()) }
             grammar_error_at(mut c, keyword, 2410,
                 "The 'with' statement is not supported. All symbols in a 'with' block will have type 'any'.")
@@ -224,28 +933,89 @@ priv fn check_statement_type(mut c: Checker, n: NodeId) {
                 truncate_errors(mut c, err_mark)
             }
         },
-        .ImportEqualsDeclaration => check_internal_alias(mut c, n),
-        .ImportDeclaration | .ExportDeclaration | .JSImportDeclaration => {
-            if !is_skip_decl_checks(c) { check_import_attributes(mut c, n) }
+        .ImportEqualsDeclaration => {
+            if check_import_context(mut c, n) { return }
+            let _ = check_statement_modifiers(mut c, n)
+            if !is_skip_decl_checks(c) {
+                let path = find_node_ancestors(checker_tree(c), current_file_root(c), n)
+                if is_in_non_ambient_namespace(c, path) {
+                    for ci in 0..nd.child_len.to_u64() {
+                        let ch = c_child(c, n, ci)
+                        if c_kind(c, ch) == .ExternalModuleReference && c_has_children(c, ch) {
+                            let spec = c_first_child(c, ch)
+                            if c_kind(c, spec) == .StringLiteral {
+                                problem(mut c, spec, 1147, "Import declarations in a namespace cannot reference a module.")
+                                break
+                            }
+                        } else if c_kind(c, ch) == .StringLiteral {
+                            problem(mut c, ch, 1147, "Import declarations in a namespace cannot reference a module.")
+                            break
+                        }
+                    }
+                }
+            }
+            check_internal_alias(mut c, n)
+        },
+        .ImportDeclaration | .JSImportDeclaration => {
+            if check_import_context(mut c, n) { return }
+            if nd.child_len > 0 && is_modifier(c_kind(c, c_first_child(c, n))) && !check_statement_modifiers(mut c, n) {
+                grammar_error_at(mut c, first_token_span(c, n), 1191, "An import declaration cannot have modifiers.")
+            }
+            if !is_skip_decl_checks(c) {
+                let path = find_node_ancestors(checker_tree(c), current_file_root(c), n)
+                if is_in_non_ambient_namespace(c, path) {
+                    for ci in 0..nd.child_len.to_u64() {
+                        let ch = c_child(c, n, ci)
+                        if c_kind(c, ch) == .StringLiteral {
+                            problem(mut c, ch, 1147, "Import declarations in a namespace cannot reference a module.")
+                            break
+                        }
+                    }
+                }
+                check_import_attributes(mut c, n)
+            }
+            if !c.prog.linked && c_has_child(c, n, .StringLiteral) { unsupported(mut c, n) }
+        },
+        .ExportDeclaration => {
+            let code: u64 = if is_javascript(c) { 1474 } else { 1233 }
+            let msg = if is_javascript(c) {
+                "An export declaration can only be used at the top level of a module."
+            } else {
+                "An export declaration can only be used at the top level of a namespace or module."
+            }
+            if check_module_element_context(mut c, n, code, move msg) { return }
+            if nd.child_len > 0 && is_modifier(c_kind(c, c_first_child(c, n))) && !check_statement_modifiers(mut c, n) {
+                grammar_error_at(mut c, first_token_span(c, n), 1193, "An export declaration cannot have modifiers.")
+            }
+            if !is_skip_decl_checks(c) {
+                let path = find_node_ancestors(checker_tree(c), current_file_root(c), n)
+                let parent_is_sf = path.len() >= 2 && c_kind(c, path[path.len() - 2]) == .SourceFile
+                let in_amb_ext_mod = path.len() >= 3 && c_kind(c, path[path.len() - 2]) == .ModuleBlock &&
+                    c_kind(c, path[path.len() - 3]) == .ModuleDeclaration && {
+                    let gp = path[path.len() - 3]
+                    let gp_ni = c_name_index(c, gp)
+                    gp_ni < c_child_count(c, gp) && c_kind(c, c_child(c, gp, gp_ni)) == .StringLiteral
+                }
+                let mod_spec = NODE_NONE
+                for ci in 0..nd.child_len.to_u64() {
+                    let ch = c_child(c, n, ci)
+                    if c_kind(c, ch) == .StringLiteral { mod_spec = ch; break }
+                }
+                if mod_spec != NODE_NONE {
+                    if !parent_is_sf && !in_amb_ext_mod {
+                        problem(mut c, mod_spec, 1194, "Export declarations are not permitted in a namespace.")
+                    }
+                } else {
+                    let in_amb_ns = !in_amb_ext_mod && path.len() >= 2 && c_kind(c, path[path.len() - 2]) == .ModuleBlock && is_ambient(c)
+                    if !parent_is_sf && !in_amb_ext_mod && !in_amb_ns {
+                        problem(mut c, n, 1194, "Export declarations are not permitted in a namespace.")
+                    }
+                }
+                check_import_attributes(mut c, n)
+            }
             if !c.prog.linked && c_has_child(c, n, .StringLiteral) { unsupported(mut c, n) }
         },
         _ => unsupported(mut c, n),
-    }
-}
-
-priv fn check_jump_label(mut c: Checker, n: NodeId) {
-    let target = c_spelling(c, c_first_child(c, n))
-    let cur_depth = c.body.eval.function_depth + c.body.eval.static_block_depth
-    let i = c.body.flow.labels.len()
-    while i > 0 {
-        i -= 1
-        if c.body.flow.labels[i].0 == target {
-            if i < c.body.flow.label_used.len() { c.body.flow.label_used[i] = true }
-            if c.body.flow.labels[i].1 != cur_depth {
-                grammar_error(mut c, n, 1107, "Jump target cannot cross function boundary.")
-            }
-            break
-        }
     }
 }
 
@@ -370,12 +1140,39 @@ priv fn check_variables(mut c: Checker, list: NodeId, ambient: bool, exported: b
     let ld = c_data(c, list)
     let is_using = ld.operator is .Using | .AwaitUsing
     let constant = ld.operator == .Const || is_using
+    if is_using && !is_skip_decl_checks(c) {
+        if ambient || is_ambient(c) {
+            if ld.operator == .AwaitUsing {
+                grammar_error(mut c, list, 1546, "'await using' declarations are not allowed in ambient contexts.")
+            } else {
+                grammar_error(mut c, list, 1545, "'using' declarations are not allowed in ambient contexts.")
+            }
+        } else {
+            let path = find_node_ancestors(checker_tree(c), current_file_root(c), list)
+            if path.len() >= 3 && c_kind(c, path[path.len() - 2]) == .VariableStatement &&
+                c_kind(c, path[path.len() - 3]) is .CaseClause | .DefaultClause {
+                if ld.operator == .AwaitUsing {
+                    grammar_error(mut c, list, 1548, "'await using' declarations are not allowed in 'case' or 'default' clauses unless contained within a block.")
+                } else {
+                    grammar_error(mut c, list, 1547, "'using' declarations are not allowed in 'case' or 'default' clauses unless contained within a block.")
+                }
+            }
+        }
+    }
     for di in 0..ld.child_len.to_u64() {
         let decl = c_child(c, list, di)
         let dd = c_data(c, decl)
         let key = c_first_child(c, decl)
         let kd = c_data(c, key)
         if kd.kind is .ObjectBindingPattern | .ArrayBindingPattern {
+            if !is_skip_decl_checks(c) {
+                if is_using {
+                    let kw = if ld.operator == .AwaitUsing { "await using" } else { "using" }
+                    grammar_error(mut c, key, 1492, "'$kw' declarations may not have binding patterns.")
+                } else if !(ambient || is_ambient(c)) && dd.operator != .Equals {
+                    grammar_error(mut c, decl, 1182, "A destructuring declaration must have an initializer.")
+                }
+            }
             let cur_file = current_file_index(c).to_u32()
             if !is_decl_checked(c, cur_file, decl) {
                 pattern_initializer(mut c, decl, constant)
@@ -432,6 +1229,9 @@ priv fn check_variables(mut c: Checker, list: NodeId, ambient: bool, exported: b
         let evolving = false
         if has_init {
             let rhs = c_last_child(c, decl)
+            if ambient || is_ambient(c) {
+                check_ambient_initializer(mut c, rhs, constant, annotated)
+            }
             let (inferred_actual, checked, was_circular) = infer_variable_initializer(mut c, key, sym, rhs, ty, annotated)
             actual = inferred_actual
             circular = was_circular
