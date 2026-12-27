@@ -1,387 +1,347 @@
 namespace tsb
 
-priv fn is_pure_barrel(file: SourceFile, tree: SyntaxTree) -> bool {
-    if file.library || declaration_file(file.path) || !file.bindings.module_file || file.path.ends_with(".json") { return false }
-    for stmt in node_children(tree, file.tree.root) {
-        if !(node_kind(tree, stmt) is .ImportDeclaration | .ExportDeclaration | .EmptyStatement | .EndOfFile) {
-            return false
-        }
-    }
-    true
+priv struct BodyCheckResult {
+    index: u64
+    result: Checked = Checked { diagnostics: [], trace: "", unsupported: .None }
+    demand_miss: bool = false
 }
 
-priv fn has_module_augmentation(file: SourceFile) -> bool {
-    for scope in file.bindings.scopes {
-        if scope.owner.kind == .ModuleDeclaration { return true }
+priv fn has_non_library_site(c: Checker, sym: u64) -> bool {
+    if sym == 0 || sym >= c.prog.decl_index.heads.len() { return false }
+    let cur = c.prog.decl_index.heads[sym]
+    while cur != 0u32 {
+        let site = c.prog.decl_index.sites[cur.to_u64() - 1]
+        if (site.flags & DS_LIBRARY) == 0u8 { return true }
+        cur = site.next
     }
     false
 }
 
-priv fn collect_exported_local_names(text: str, tree: SyntaxTree, root: NodeId) -> Set<str> {
-    let has_any = for stmt in node_children(tree, root) {
-        let sd = node_data(tree, stmt)
-        if (sd.kind == .ExportAssignment && sd.operator != .ExportEquals) ||
-            (sd.kind == .ExportDeclaration && !has_child(tree, stmt, .StringLiteral)) { break true }
-    } else { false }
-    let names: Set<str> = Set.new()
-    if !has_any { return move names }
-    for stmt in node_children(tree, root) {
-        let sd = node_data(tree, stmt)
-        if sd.kind == .ExportAssignment && sd.operator != .ExportEquals &&
-            node_child_count(tree, stmt) == 1 && node_kind(tree, node_first_child(tree, stmt)) == .Identifier {
-            names.insert(spelling(text, tree, node_first_child(tree, stmt)))
-            continue
-        }
-        if sd.kind != .ExportDeclaration || has_child(tree, stmt, .StringLiteral) { continue }
-        for ch in node_children(tree, stmt) {
-            if node_kind(tree, ch) != .NamedExports { continue }
-            for spec in node_children(tree, ch) {
-                if node_kind(tree, spec) != .ExportSpecifier || !node_has_children(tree, spec) { continue }
-                names.insert(spelling(text, tree, node_first_child(tree, spec)))
-            }
-        }
+priv fn symbol_first_file_rank(c: Checker, sym: u64, file_rank: [u64]) -> u64 {
+    let best = file_rank.len()
+    if sym == 0 || sym >= c.prog.decl_index.heads.len() { return best }
+    let cur = c.prog.decl_index.heads[sym]
+    while cur != 0u32 {
+        let site = c.prog.decl_index.sites[cur.to_u64() - 1]
+        let f = site.file.to_u64()
+        if f < file_rank.len() && file_rank[f] < best { best = file_rank[f] }
+        cur = site.next
     }
-    move names
+    best
 }
 
-priv fn fn_expr_has_annotated_sig(tree: SyntaxTree, rhs: NodeId) -> bool {
-    if !(node_kind(tree, rhs) is .ArrowFunction | .FunctionExpression) || node_child_count(tree, rhs) < 2 { return false }
-    let has_ret = false
-    for i in 0..node_child_count(tree, rhs) - 1 {
-        let ch = node_child(tree, rhs, i)
-        let cd = node_data(tree, ch)
-        if cd.kind == .Parameter {
-            if cd.operator != .Equals && !annotated_member(tree, ch) { return false }
-        } else if annotation_node(cd.kind) {
-            has_ret = true
-        }
-    }
-    has_ret
-}
-
-priv fn class_exports_annotated(tree: SyntaxTree, stmt: NodeId) -> bool {
-    for part in node_children(tree, stmt) {
-        let pd = node_data(tree, part)
-        if pd.kind is .Constructor | .SetAccessor | .ClassStaticBlockDeclaration | .IndexSignature { continue }
-        if pd.kind == .PropertyDeclaration {
-            if !annotated_member(tree, part) { return false }
-        } else if pd.kind is .MethodDeclaration | .GetAccessor {
-            if !annotated_member(tree, part) && !has_child(tree, part, .TypePredicate) { return false }
-        }
-    }
-    true
-}
-
-priv fn var_decl_statically_settled(
-    tree: SyntaxTree,
-    lf: LinkedFile,
-    decl: NodeId,
-    is_const: bool,
-    exported: bool,
-    exported_locals: Set<str>,
-    mut export_syms: Vec<u64>,
-) -> bool {
-    if !node_has_children(tree, decl) { return false }
-    let dd = node_data(tree, decl)
-    let key = node_first_child(tree, decl)
-    let kd = node_data(tree, key)
-    if kd.kind != .Identifier { return !exported }
-    if !exported && !exported_locals.contains(spelling(lf.text, tree, key)) { return true }
-    let sym = lookup_position(lf.symbols, kd.start.to_u64()) ?? 0
-    if sym == 0 { return false }
-    let ann_idx: u64 = if has_child(tree, decl, .ExclamationToken) { 2 } else { 1 }
-    let has_ann = (dd.operator == .Equals && node_child_count(tree, decl) > ann_idx + 1) ||
-        (dd.operator != .Equals && node_child_count(tree, decl) > ann_idx)
-    if has_ann && annotation_node(node_kind(tree, node_child(tree, decl, ann_idx))) {
-        export_syms.push(sym)
-        return true
-    }
-    if dd.operator != .Equals || node_child_count(tree, decl) < 2 { return false }
-    let rhs = node_last_child(tree, decl)
-    let rkind = node_kind(tree, rhs)
-    if is_const && rkind is .NumericLiteral | .StringLiteral | .FalseKeyword | .TrueKeyword | .NullKeyword {
-        export_syms.push(sym)
-        return true
-    }
-    if rkind == .AsExpression && node_child_count(tree, rhs) == 2 &&
-        node_kind(tree, node_child(tree, rhs, 1)) != .ConstKeyword && annotation_node(node_kind(tree, node_child(tree, rhs, 1))) {
-        export_syms.push(sym)
-        return true
-    }
-    if fn_expr_has_annotated_sig(tree, rhs) {
-        export_syms.push(sym)
-        return true
-    }
-    false
-}
-
-priv fn stmt_exports_statically_settled(
+priv fn add_tier1_symbol(
     c: Checker,
-    lf: LinkedFile,
-    stmt: NodeId,
-    exported_locals: Set<str>,
-    mut export_syms: Vec<u64>,
-) -> bool {
-    let tree = lf.tree
-    let skind = node_kind(tree, stmt)
-    if skind is .ImportEqualsDeclaration | .ExportAssignment { return false }
-    if skind == .ModuleDeclaration { return has_child(tree, stmt, .DeclareKeyword) }
-    if skind is .ExportDeclaration | .ImportDeclaration { return true }
-    let exported = has_child(tree, stmt, .ExportKeyword)
-    if skind is .InterfaceDeclaration | .TypeAliasDeclaration | .JSTypeAliasDeclaration {
-        let idx = name_index(tree, stmt)
-        if idx < node_child_count(tree, stmt) {
-            let key = node_child(tree, stmt, idx)
-            if exported || exported_locals.contains(spelling(lf.text, tree, key)) {
-                let sym = lookup_position(lf.symbols, node_start(tree, key)) ?? 0
-                if sym != 0 { export_syms.push(sym) }
+    sym: u64,
+    mut seen: Set<u64>,
+    mut syms: Vec<u64>,
+    mut files: Set<u64>,
+) {
+    if sym == 0 { return }
+    let (target, cyclic) = follow_alias_chain(c, sym)
+    if target == 0 || cyclic { return }
+    if !has_non_library_site(c, target) { return }
+    if !seen.insert(target) { return }
+    syms.push(target)
+    if target < c.prog.decl_index.heads.len() {
+        let cur = c.prog.decl_index.heads[target]
+        while cur != 0u32 {
+            let site = c.prog.decl_index.sites[cur.to_u64() - 1]
+            if (site.flags & DS_LIBRARY) == 0u8 {
+                let _ = files.insert(site.file.to_u64())
             }
+            cur = site.next
         }
-        return true
-    }
-    if !exported && exported_locals.is_empty() { return true }
-    match skind {
-        .EnumDeclaration => {
-            let idx = name_index(tree, stmt)
-            if idx >= node_child_count(tree, stmt) { return !exported }
-            let key = node_child(tree, stmt, idx)
-            if !exported && !exported_locals.contains(spelling(lf.text, tree, key)) { return true }
-            if !c.prog.computed_members.is_empty() {
-                for item in node_children(tree, stmt) {
-                    if node_kind(tree, item) == .EnumMember && node_has_children(tree, item) {
-                        if lookup_position(lf.symbols, node_start(tree, node_first_child(tree, item))) is .Some(msym) && c.prog.computed_members.contains(msym) {
-                            return false
-                        }
-                    }
-                }
-            }
-            let sym = lookup_position(lf.symbols, node_start(tree, key)) ?? 0
-            if sym != 0 { export_syms.push(sym) }
-            true
-        },
-        .FunctionDeclaration => {
-            let idx = name_index(tree, stmt)
-            if idx < node_child_count(tree, stmt) {
-                let key = node_child(tree, stmt, idx)
-                if !exported && !exported_locals.contains(spelling(lf.text, tree, key)) { return true }
-                if !annotated_member(tree, stmt) && !has_child(tree, stmt, .TypePredicate) { return false }
-                let sym = lookup_position(lf.symbols, node_start(tree, key)) ?? 0
-                if sym == 0 { return false }
-                export_syms.push(sym)
-                return true
-            }
-            if !exported { return true }
-            if !annotated_member(tree, stmt) && !has_child(tree, stmt, .TypePredicate) { return false }
-            let sym = lookup_position(lf.symbols, node_start(tree, stmt)) ?? 0
-            if sym == 0 { return false }
-            export_syms.push(sym)
-            true
-        },
-        .ClassDeclaration => {
-            let idx = name_index(tree, stmt)
-            if idx >= node_child_count(tree, stmt) { return !exported }
-            let key = node_child(tree, stmt, idx)
-            if !exported && !exported_locals.contains(spelling(lf.text, tree, key)) { return true }
-            if expression_base(tree, stmt, .Some(c), .Some(lf.symbols)) || !class_exports_annotated(tree, stmt) { return false }
-            let sym = lookup_position(lf.symbols, node_start(tree, key)) ?? 0
-            if sym != 0 { export_syms.push(sym) }
-            true
-        },
-        .VariableStatement => {
-            for li in 0..node_child_count(tree, stmt) {
-                let list = node_child(tree, stmt, li)
-                if node_kind(tree, list) != .VariableDeclarationList { continue }
-                let is_const = node_op(tree, list) == .Const
-                for di in 0..node_child_count(tree, list) {
-                    if !var_decl_statically_settled(tree, lf, node_child(tree, list, di), is_const, exported, exported_locals, mut export_syms) {
-                        return false
-                    }
-                }
-            }
-            true
-        },
-        _ => !exported,
     }
 }
 
-priv fn file_exports_statically_settled(c: Checker, file: SourceFile, lf: LinkedFile, mut export_syms: Vec<u64>) -> bool {
-    let tree = lf.tree
-    let exported_locals = collect_exported_local_names(lf.text, tree, file.tree.root)
-    for si in 0..node_child_count(tree, file.tree.root) {
-        if !stmt_exports_statically_settled(c, lf, node_child(tree, file.tree.root, si), exported_locals, mut export_syms) {
-            return false
-        }
-    }
-    true
-}
-
-priv fn find_parallel_files(program: Program, c: Checker, options: CheckOptions) -> (Vec<bool>, Vec<Vec<u64>>) {
+priv fn collect_tier1_symbols(
+    c: Checker,
+    program: Program,
+    order: [u64],
+    options: CheckOptions,
+) -> (Vec<u64>, Vec<u64>) {
     let n = program.files.len()
-    let is_barrel: Vec<bool> = Vec.filled(n, false)
+    let file_rank: Vec<u64> = Vec.filled(n, n)
+    for pos in 0..order.len() {
+        if order[pos] < n { file_rank[order[pos]] = pos }
+    }
     let is_imported: Vec<bool> = Vec.filled(n, false)
-    let barrel_queue: Vec<u64> = []
     for i in 0..n {
-        if !options.declaration && is_pure_barrel(program.files[i], c.prog.files[i].tree) {
-            is_barrel[i] = true
-            continue
-        }
         for dep in c.prog.files[i].depends {
-            if dep != i && !is_imported[dep] {
-                is_imported[dep] = true
-                barrel_queue.push(dep)
+            if dep != i && dep < n { is_imported[dep] = true }
+        }
+    }
+
+    let seen: Set<u64> = Set.new()
+    let syms: Vec<u64> = []
+    let files: Set<u64> = Set.new()
+
+    // 1. All cross-file import/re-export alias targets.
+    for k in c.prog.alias_targets.keys_view() {
+        if c.prog.alias_targets.lookup(k) is .Some(target) {
+            add_tier1_symbol(c, target, mut seen, mut syms, mut files)
+        }
+    }
+
+    // 2. All members of actually-linked namespaces/modules (skipping omitted library namespaces).
+    for ns in c.prog.module_members.keys_view() {
+        if c.prog.omitted_namespaces.contains(ns) { continue }
+        if c.prog.module_members.get_view(ns) is .Some(members) {
+            for mname in members.keys_view() {
+                if members.lookup(mname) is .Some(msym) {
+                    add_tier1_symbol(c, msym, mut seen, mut syms, mut files)
+                }
             }
         }
     }
-    while !barrel_queue.is_empty() {
-        let cur = barrel_queue.pop() ?? { break }
-        if !is_barrel[cur] { continue }
-        for dep in c.prog.files[cur].depends {
-            if dep != cur && !is_imported[dep] {
-                is_imported[dep] = true
-                barrel_queue.push(dep)
-            }
+    for mk in c.prog.member_types.keys_view() {
+        if c.prog.member_types.lookup(mk) is .Some(msym) {
+            add_tier1_symbol(c, msym, mut seen, mut syms, mut files)
         }
     }
-    let can_parallel: Vec<bool> = Vec.filled(n, false)
-    let exports_by_file: Vec<Vec<u64>> = Vec.with_capacity(n)
+    for nsym in c.prog.namespace_types.keys_view() {
+        add_tier1_symbol(c, nsym, mut seen, mut syms, mut files)
+    }
+
+    // 3. All global bindings with at least one non-library declaration (scripts, declare global, lib augmentations).
+    for gname in c.prog.globals.keys_view() {
+        if c.prog.globals.lookup(gname) is .Some(gb) {
+            add_tier1_symbol(c, gb.id, mut seen, mut syms, mut files)
+        }
+    }
+
+    // 4. Multi-file merged symbols and ambient module declarations in DeclIndex.
+    for sym in 1..c.prog.decl_index.heads.len() {
+        let cur = c.prog.decl_index.heads[sym]
+        if cur == 0u32 { continue }
+        let first_file = c.prog.decl_index.sites[cur.to_u64() - 1].file
+        let multi_file = false
+        let has_non_lib = false
+        let has_ambient_mod = false
+        while cur != 0u32 {
+            let site = c.prog.decl_index.sites[cur.to_u64() - 1]
+            if site.file != first_file { multi_file = true }
+            if (site.flags & DS_LIBRARY) == 0u8 {
+                has_non_lib = true
+                if site.kind == .ModuleDeclaration && (site.flags & DS_AMBIENT) != 0u8 {
+                    has_ambient_mod = true
+                }
+            }
+            cur = site.next
+        }
+        if has_non_lib && (multi_file || has_ambient_mod) {
+            add_tier1_symbol(c, sym, mut seen, mut syms, mut files)
+        }
+    }
+
+    // 5. Imported export-default / export= values and declaration-emit export tables.
+    let need_all_exports = options.declaration || options.declaration_errors
     for i in 0..n {
-        let base_ok = c.file_outputs[i].ready && !program.files[i].library &&
-            !declaration_file(program.files[i].path) && program.files[i].bindings.module_file &&
-            !program.files[i].path.ends_with(".json") && !has_module_augmentation(program.files[i])
-        let export_syms: Vec<u64> = []
-        if base_ok {
-            if !is_imported[i] {
-                can_parallel[i] = true
-            } else if file_exports_statically_settled(c, program.files[i], c.prog.files[i], mut export_syms) {
-                can_parallel[i] = true
-            } else {
-                export_syms.clear()
-            }
+        if program.files[i].library { continue }
+        let ev = c.prog.files[i].export_value
+        if ev != 0 && (is_imported[i] || need_all_exports) {
+            add_tier1_symbol(c, ev, mut seen, mut syms, mut files)
         }
-        exports_by_file.push(move export_syms)
     }
-    (move can_parallel, move exports_by_file)
+    if need_all_exports {
+        for es in c.prog.exported_symbols {
+            add_tier1_symbol(c, es.symbol, mut seen, mut syms, mut files)
+        }
+        for uc in c.prog.unnamed_classes {
+            add_tier1_symbol(c, uc.symbol, mut seen, mut syms, mut files)
+        }
+    }
+
+    syms.sort_by_key { s => (symbol_first_file_rank(c, s, file_rank.view_of()), s) }
+    let tier1_files: Vec<u64> = []
+    for fidx in order {
+        if files.contains(fidx) { tier1_files.push(fidx) }
+    }
+    (move tier1_files, move syms)
 }
 
-priv fn pre_resolve_leaf_exports(mut c: Checker, export_syms: [u64]) {
-    for sym in export_syms {
+priv fn prepare_file_unique_keys(mut c: Checker, fidx: u64) {
+    if !c.file_outputs[fidx].ready { return }
+    let root = c.prog.files[fidx].root
+    if root == NODE_NONE { return }
+    checkout_file_output(mut c, fidx)
+    declare_unique_keys(mut c, root)
+    checkin_file_output(mut c, fidx)
+}
+
+priv fn settle_tier1_classes(mut c: Checker, tier1_syms: [u64]) {
+    let class_sites: Vec<(u64, DeclSite)> = []
+    for sym in tier1_syms {
+        if sym == 0 || (decl_flags(c, sym) & TYPES) == 0 { continue }
+        for site in collect_decl_sites(c, sym) {
+            if site.kind == .ClassDeclaration && (site.flags & DS_LIBRARY) == 0 {
+                class_sites.push((sym, site))
+            }
+        }
+    }
+    if class_sites.is_empty() { return }
+    for entry in class_sites {
+        let sym = entry.0
+        let site = entry.1
+        let fidx = site.file.to_u64()
+        if !is_decl_checked(c, site.file, site.node) &&
+            expression_base(linked_file_tree(c, fidx), site.node, .Some(c), .Some(linked_file_symbols(c, fidx))) {
+            let saved = enter_file_context(mut c, fidx, (site.flags & DS_AMBIENT) != 0, (site.flags & DS_LOCAL) != 0)
+            if lookup_type(c, sym).is_none() { declare_type(mut c, site.node) }
+            complete_type(mut c, site.node)
+            mark_decl_checked(mut c, site.file, site.node)
+            exit_file_context(mut c, move saved)
+        }
+    }
+    for entry in class_sites {
+        let site = entry.1
+        let fidx = site.file.to_u64()
+        if c.file_outputs[fidx].deferred_members.is_empty() && !c.prog.files[fidx].javascript { continue }
+        let saved = enter_file_context(mut c, fidx, (site.flags & DS_AMBIENT) != 0, (site.flags & DS_LOCAL) != 0)
+        check_class_bodies(mut c, site.node, true)
+        exit_file_context(mut c, move saved)
+    }
+}
+
+priv fn settle_tier1_exports(mut c: Checker, program: Program, order: [u64], options: CheckOptions) {
+    let (tier1_files, tier1_syms) = collect_tier1_symbols(c, program, order, options)
+    for fidx in tier1_files {
+        prepare_file_unique_keys(mut c, fidx)
+    }
+    for sym in tier1_syms {
         if sym == 0 { continue }
         let flags = decl_flags(c, sym)
-        if (flags & TYPES) != 0 { let _ = get_declared_type_of_symbol(mut c, sym) }
-        if (flags & VALUES) != 0 { let _ = get_type_of_symbol(mut c, sym) }
         if (flags & MODULE) != 0 { let _ = resolve_namespace_of_symbol(mut c, sym) }
+        if (flags & (TYPES | ALIAS)) != 0 { let _ = get_declared_type_of_symbol(mut c, sym) }
+        if (flags & (VALUES | MODULE | ALIAS)) != 0 { let _ = get_type_of_symbol(mut c, sym) }
+    }
+    settle_tier1_classes(mut c, tier1_syms.view_of())
+    if options.declaration { populate_unnamed_types(mut c) }
+}
+
+priv fn seed_file_output(src: FileCheckOutput) -> FileCheckOutput {
+    FileCheckOutput {
+        file_index: src.file_index,
+        ready: src.ready,
+        errors: if src.errors.is_empty() { [] } else { src.errors.clone() },
+        observations: if src.observations.is_empty() { [] } else { src.observations.clone() },
+        expression_types: if src.expression_types.is_empty() { [] } else { src.expression_types.clone() },
+        expression_spans: if src.expression_spans.is_empty() { Map.new() } else { src.expression_spans.clone() },
+        unsupported: src.unsupported,
+        constraints: if src.constraints.is_empty() { [] } else { src.constraints.clone() },
+        deferred_unassigned_fields: if src.deferred_unassigned_fields.is_empty() { [] } else { src.deferred_unassigned_fields.clone() },
+        signatures: if src.signatures.is_empty() { Map.new() } else { src.signatures.clone() },
+        deferred_members: if src.deferred_members.is_empty() { Map.new() } else { src.deferred_members.clone() },
+        deferred_param_inits: if src.deferred_param_inits.is_empty() { Set.new() } else { src.deferred_param_inits.clone() },
+        predicates: if src.predicates.is_empty() { Map.new() } else { src.predicates.clone() },
+        instanceof_rhs: if src.instanceof_rhs.is_empty() { Map.new() } else { src.instanceof_rhs.clone() },
+        never_calls: if src.never_calls.is_empty() { Set.new() } else { src.never_calls.clone() },
+        captures: if src.captures.is_empty() { Map.new() } else { src.captures.clone() },
+        exhaustive_switches: if src.exhaustive_switches.is_empty() { Set.new() } else { src.exhaustive_switches.clone() },
+        equality_types: if src.equality_types.is_empty() { Map.new() } else { src.equality_types.clone() },
     }
 }
 
-priv struct LeafTaskItem {
-    index: u64
-    output: FileCheckOutput
-}
-
-priv struct LeafWorkQueue {
-    items: Vec<LeafTaskItem> = []
-}
-
-priv struct LeafCheckResult {
-    index: u64
-    result: Checked
-    fallback: bool = false
-    fallback_output: FileCheckOutput = FileCheckOutput {}
-}
-
-priv fn rollback_leaf_output(
-    mut out: FileCheckOutput,
-    prev_errs: u64,
-    prev_obs: u64,
-    move prev_constraints: Vec<DeferredConstraint>,
-    move prev_unassigned: Vec<(u32,Span,str)>,
-    prev_unsup: Option<u64>,
-    move prev_sigs: Map<u64,u32>,
-    move prev_def_mems: Map<u64,u32>,
-    move prev_def_params: Set<u64>,
-    move prev_preds: Map<u64,CallPredicate>,
-) {
-    while out.errors.len() > prev_errs { let _ = out.errors.pop() ?? { break } }
-    while out.observations.len() > prev_obs { let _ = out.observations.pop() ?? { break } }
-    out.constraints = move prev_constraints
-    out.deferred_unassigned_fields = move prev_unassigned
-    out.expression_types = []
-    out.expression_spans = Map.new()
-    out.signatures = move prev_sigs
-    out.deferred_members = move prev_def_mems
-    out.deferred_param_inits = move prev_def_params
-    out.predicates = move prev_preds
-    out.instanceof_rhs = Map.new()
-    out.never_calls = Set.new()
-    out.exhaustive_switches = Set.new()
-    out.equality_types = Map.new()
-    out.unsupported = prev_unsup
-}
-
-priv fn run_leaf_worker(
-    shared: view SharedTypeArena,
-    files: [SourceFile],
-    queue: view std.sync.Shared<std.sync.Mutex<LeafWorkQueue>>,
-    options: CheckOptions,
-    trace_types: bool,
-    collect_facts: bool,
-) -> Vec<LeafCheckResult> {
-    let out: Vec<LeafCheckResult> = []
-    let local = new_worker_checker(shared)
-    loop {
-        let next_item: Option<LeafTaskItem> = std.sync.Shared.with_mutex(queue) { mut q =>
-            if q.items.is_empty() { .None }
-            else if (try q.items.pop()) is .Ok(it) { .Some(move it) }
-            else { .None }
-        }
-        let .Some(item) = move next_item else { break }
-        let idx = item.index
-        let st = move item.output
-        reset_body_for_file(mut local, shared, idx)
-        st.file_index = idx
-        let prev_errs = st.errors.len()
-        let prev_obs = st.observations.len()
-        let prev_constraints = st.constraints.clone()
-        let prev_unassigned = st.deferred_unassigned_fields.clone()
-        let prev_unsup = st.unsupported
-        let prev_sigs = st.signatures.clone()
-        let prev_def_mems = st.deferred_members.clone()
-        let prev_def_params = st.deferred_param_inits.clone()
-        let prev_preds = st.predicates.clone()
-        check_leaf_file(mut local, files[idx], mut st)
-        let missed = demand_missed(local)
-        let res = if !missed {
-            let r = finalize_one_file(mut local, files[idx], mut st, options, trace_types, collect_facts)
-            if demand_missed(local) {
-                missed = true
-                Checked { diagnostics: [], trace: "", unsupported: .None }
-            } else { move r }
-        } else {
-            Checked { diagnostics: [], trace: "", unsupported: .None }
-        }
-        if missed {
-            rollback_leaf_output(
-                mut st, prev_errs, prev_obs, move prev_constraints, move prev_unassigned, prev_unsup,
-                move prev_sigs, move prev_def_mems, move prev_def_params,
-                move prev_preds,
-            )
-            out.push(LeafCheckResult {
-                index: idx,
-                result: move res,
-                fallback: true,
-                fallback_output: move st,
-            })
-        } else {
-            out.push(LeafCheckResult { index: idx, result: move res, fallback: false })
-        }
-    }
-    move out
-}
-
-priv fn check_leaf_file(mut c: Checker, file: SourceFile, mut out: FileCheckOutput) {
+priv fn check_body_file(mut c: Checker, file: SourceFile, mut out: FileCheckOutput) {
+    if !out.ready { return }
     std.mem.swap(mut c.body.out, mut out)
     check_block(mut c, file.tree.root)
     std.mem.swap(mut c.body.out, mut out)
+}
+
+priv fn compute_worker_count(task_count: u64, total_bytes: u64) -> u64 needs { std.tasks.Tasks } {
+    if task_count < 8 || total_bytes < 16384 { return 1 }
+    let hw = std.tasks.Tasks.width()
+    if hw <= 1 { return 1 }
+    let max_w = std.num.min(hw, 8)
+    let by_bytes = std.num.max(total_bytes / 32768, 2)
+    let by_files = std.num.max(task_count / 16, 2)
+    std.num.max(std.num.min(max_w, std.num.min(by_bytes, by_files)), 1)
+}
+
+priv fn build_lpt_tasks(c: Checker, program: Program, order: [u64]) -> (Vec<u64>, u64) {
+    let tasks: Vec<u64> = []
+    let total_bytes: u64 = 0
+    for i in order {
+        if program.files[i].library { continue }
+        tasks.push(i)
+        total_bytes += c.prog.files[i].text.len()
+    }
+    // Longest Processing Time (LPT) first: descending AST node count with deterministic index tiebreak.
+    tasks.sort_by_key { idx => (0xFFFF_FFFF_FFFF_FFFFu64 - c.prog.files[idx].tree.nodes.len(), idx) }
+    (move tasks, total_bytes)
+}
+
+priv fn prepare_parallel_tier1(
+    mut program: Program,
+    options: CheckOptions,
+    record_observations: bool,
+    record_expression_types: bool,
+    lazy: bool,
+) -> (Checker, Vec<u64>) needs { std.tasks.Tasks } {
+    let c = init_program_checker(program, options, record_observations, record_expression_types, lazy)
+    let (files, outputs, order, namespaces) = link_symbols_parallel(mut c, program)
+    if c.prog.real_lib && has_prunable_libraries(program, options) {
+        let reserved = select_declarations_parallel(mut c, program, mut files, lazy)
+        if apply_library_selection(mut c, program, mut files, namespaces, move reserved, lazy) {
+            order = dependency_order(files)
+        }
+    }
+    prepare_program_libraries(mut c, mut program, move files, move outputs, order.view_of(), lazy)
+    (move c, move order)
+}
+
+priv fn run_worker_body_file(
+    mut local: Checker,
+    shared: view SharedTypeArena,
+    file: SourceFile,
+    fidx: u64,
+    pre_out: FileCheckOutput,
+) -> FileCheckOutput {
+    reset_body_for_file(mut local, shared, fidx)
+    let st = seed_file_output(pre_out)
+    st.file_index = fidx
+    check_body_file(mut local, file, mut st)
+    move st
+}
+
+priv fn abort_parallel_miss(mut c: Checker, mut program: Program, lazy: bool) {
+    if lazy { restore_interfaces(mut c, mut program) }
+    c.file_outputs = []
+    detach_program_texts(mut c.prog, mut program)
+}
+
+priv fn run_body_worker(
+    shared: view SharedTypeArena,
+    files: [SourceFile],
+    tasks: [u64],
+    pre_outputs: [FileCheckOutput],
+    next_idx: std.sync.Atomic<u64>,
+    options: CheckOptions,
+    trace_types: bool,
+    collect_facts: bool,
+    lazy: bool,
+) -> Vec<BodyCheckResult> {
+    let done: Vec<BodyCheckResult> = []
+    let local = new_worker_checker(shared)
+    loop {
+        let slot = next_idx.fetch_add(1u64, .Relaxed)
+        if slot >= tasks.len() { break }
+        let fidx = tasks[slot]
+        let st = run_worker_body_file(mut local, shared, files[fidx], fidx, pre_outputs[fidx])
+        if lazy && demand_missed(local) {
+            done.push(BodyCheckResult { index: fidx, demand_miss: true })
+            break
+        }
+        let checked = finalize_one_file(mut local, files[fidx], mut st, options, trace_types, collect_facts)
+        if lazy && demand_missed(local) {
+            done.push(BodyCheckResult { index: fidx, demand_miss: true })
+            break
+        }
+        done.push(BodyCheckResult { index: fidx, result: move checked, demand_miss: false })
+    }
+    move done
 }
 
 priv fn check_program_parallel(
@@ -390,59 +350,12 @@ priv fn check_program_parallel(
     trace_types: bool,
     collect_facts: bool,
 ) -> Vec<Checked> needs { std.tasks.Tasks } {
-    if program.files.len() < 16 {
+    if program.files.len() < 8 {
         return check_program_with_facts(mut program, options, trace_types, collect_facts)
     }
     let lazy = has_prunable_libraries(program, options)
     let results = check_pass_parallel(mut program, options, trace_types, lazy, collect_facts)
     finish_program_results(program, options, trace_types, move results)
-}
-
-priv fn dispatch_leaf_batch(
-    mut c: Checker,
-    program: Program,
-    move work_items: Vec<LeafTaskItem>,
-    workers: u64,
-    options: CheckOptions,
-    trace_types: bool,
-    collect_facts: bool,
-) -> Vec<Vec<LeafCheckResult>> needs { std.tasks.Tasks } {
-    let queue = std.sync.Shared.new_mutex(LeafWorkQueue { items: move work_items })
-    let files = program.files.view_of()
-    let shared = freeze_shared_arena(mut c)
-    let worker_outs = std.tasks.run_workers(workers) { _ =>
-        run_leaf_worker(shared, files, queue, options, trace_types, collect_facts)
-    }
-    unfreeze_shared_arena(mut c, move shared)
-    match std.sync.Shared.try_unwrap_mutex(move queue) {
-        .Ok(_) => (),
-        .Err(s) => std.sync.Shared.release_mutex(move s),
-    }
-    move worker_outs
-}
-
-priv fn collect_worker_batch(
-    mut worker_outs: Vec<Vec<LeafCheckResult>>,
-    mut outputs: Vec<FileCheckOutput>,
-    mut is_done: Vec<bool>,
-    mut slots: Vec<(u64, u64)>,
-) -> Vec<u64> {
-    let fallbacks: Vec<u64> = []
-    for w in 0..worker_outs.len() {
-        for k in 0..worker_outs[w].len() {
-            let idx = worker_outs[w][k].index
-            if worker_outs[w][k].fallback {
-                outputs[idx] = std.mem.replace(mut worker_outs[w][k].fallback_output, FileCheckOutput { file_index: idx })
-                is_done[idx] = false
-                fallbacks.push(idx)
-            } else {
-                is_done[idx] = true
-                slots[idx] = (w, k)
-            }
-        }
-    }
-    fallbacks.sort()
-    move fallbacks
 }
 
 priv fn check_pass_parallel(
@@ -452,83 +365,75 @@ priv fn check_pass_parallel(
     lazy: bool,
     collect_facts: bool = true,
 ) -> Vec<Checked> needs { std.tasks.Tasks } {
-    let c = init_program_checker(program, options, trace_types, false, lazy)
-    let (files, outputs, order, namespaces) = link_symbols_parallel(mut c, program)
-    if c.prog.real_lib && has_prunable_libraries(program, options) {
-        let reserved = select_declarations_parallel(mut c, program, mut files, lazy)
-        if apply_library_selection(mut c, program, mut files, namespaces, move reserved, lazy) {
-            order = dependency_order(files)
-        }
+    let (results, missed) = check_pass_parallel_attempt(mut program, options, trace_types, lazy, collect_facts)
+    if missed && lazy {
+        let (retry, _) = check_pass_parallel_attempt(mut program, options, trace_types, false, collect_facts)
+        return move retry
     }
-    prepare_program_libraries(mut c, mut program, move files, move outputs, order.view_of(), lazy)
-    let (is_leaf, exports_by_file) = find_parallel_files(program, c, options)
-    let leaf_order: Vec<u64> = []
-    let leaf_bytes: u64 = 0
-    for i in order {
-        if is_leaf[i] {
-            leaf_order.push(i)
-            leaf_bytes += c.prog.files[i].text.len()
-        }
-    }
-    if leaf_order.len() < 4 || leaf_bytes < 8192 {
+    move results
+}
+
+priv fn check_pass_parallel_attempt(
+    mut program: Program,
+    options: CheckOptions,
+    trace_types: bool,
+    lazy: bool,
+    collect_facts: bool,
+) -> (Vec<Checked>, bool) needs { std.tasks.Tasks } {
+    let (c, order) = prepare_parallel_tier1(mut program, options, trace_types, false, lazy)
+    let (task_indices, total_bytes) = build_lpt_tasks(c, program, order.view_of())
+    let workers = compute_worker_count(task_indices.len(), total_bytes)
+    if workers <= 1 {
         for i in order {
             if program.files[i].library { continue }
             check_file_single_pass(mut c, program.files[i], i)
         }
         let results = finalize_check_results(mut c, mut program, options, trace_types, collect_facts, lazy)
         detach_program_texts(mut c.prog, mut program)
-        return move results
+        return (move results, false)
     }
-    // Check all non-leaf files sequentially first so every cross-file dependency is settled.
-    for i in order {
-        if program.files[i].library || is_leaf[i] { continue }
-        check_file_single_pass(mut c, program.files[i], i)
+
+    // Tier 1: Settle all cross-file-visible exports & globals into the shared arena before freezing.
+    settle_tier1_exports(mut c, program, order.view_of(), options)
+    check_casing_collisions(program, mut c.file_outputs, options)
+    let pre_outputs = std.mem.take(mut c.file_outputs)
+    check_import_helpers(program, c.prog.files.view_of(), mut pre_outputs, options)
+
+    // Tier 2: Lock-free Atomic<u64> LPT work-stealing across ALL non-library source files.
+    let next_idx = std.sync.Atomic.new(0u64)
+    let files_view = program.files.view_of()
+    let tasks_view = task_indices.view_of()
+    let outputs_view = pre_outputs.view_of()
+    let shared = freeze_shared_arena(mut c)
+    let worker_outs = std.tasks.run_workers(workers) { _ =>
+        run_body_worker(shared, files_view, tasks_view, outputs_view, next_idx, options, trace_types, collect_facts, lazy)
     }
-    // Pre-resolve settled exports of any leaf file referenced by other files before freezing.
-    for idx in leaf_order {
-        if !exports_by_file[idx].is_empty() {
-            pre_resolve_leaf_exports(mut c, exports_by_file[idx].view_of())
+    unfreeze_shared_arena(mut c, move shared)
+    c.file_outputs = move pre_outputs
+
+    let any_miss = false
+    for w in 0..worker_outs.len() {
+        for r in worker_outs[w] {
+            if r.demand_miss { any_miss = true }
         }
     }
-    check_casing_collisions(program, mut c.file_outputs, options)
-    let outs = std.mem.take(mut c.file_outputs)
-    check_import_helpers(program, c.prog.files.view_of(), mut outs, options)
-    c.file_outputs = move outs
-    // Sort ascending so pop() hands out largest files first (dynamic LPT work-stealing).
-    leaf_order.sort_by_key { idx => c.prog.files[idx].text.len() }
-    if options.declaration { populate_unnamed_types(mut c) }
-    let max_w = std.num.min(std.tasks.Tasks.width(), 8)
-    let by_bytes = std.num.max(leaf_bytes / 16384, 2)
-    let workers = std.num.max(std.num.min(std.num.min(max_w, by_bytes), leaf_order.len() / 2), 1)
-    let work_items: Vec<LeafTaskItem> = Vec.with_capacity(leaf_order.len())
-    for idx in leaf_order {
-        work_items.push(LeafTaskItem {
-            index: idx,
-            output: std.mem.replace(mut c.file_outputs[idx], FileCheckOutput { file_index: idx }),
-        })
+    if any_miss {
+        abort_parallel_miss(mut c, mut program, lazy)
+        return ([], true)
     }
-    let worker_outs = dispatch_leaf_batch(mut c, program, move work_items, workers, options, trace_types, collect_facts)
-    let leaf_slot: Vec<(u64, u64)> = Vec.filled(program.files.len(), (0, 0))
-    let fallbacks = collect_worker_batch(mut worker_outs, mut c.file_outputs, mut is_leaf, mut leaf_slot)
-    for idx in fallbacks {
-        check_file_single_pass(mut c, program.files[idx], idx)
-    }
+
     let results: Vec<Checked> = Vec.with_capacity(program.files.len())
     for _ in 0..program.files.len() {
         results.push(Checked { diagnostics: [], trace: "", unsupported: .None })
     }
-    // Collect parallel leaf results and finalize sequential non-library files while lazy interfaces remain loadable.
-    for i in 0..program.files.len() {
-        if program.files[i].library { continue }
-        if is_leaf[i] {
-            let slot = leaf_slot[i]
+    for w in 0..worker_outs.len() {
+        for k in 0..worker_outs[w].len() {
+            let idx = worker_outs[w][k].index
             let placeholder = Checked { diagnostics: [], trace: "", unsupported: .None }
-            results[i] = std.mem.replace(mut worker_outs[slot.0][slot.1].result, move placeholder)
-        } else {
-            results[i] = finalize_indexed_file(mut c, program.files[i], i, options, trace_types, collect_facts)
+            results[idx] = std.mem.replace(mut worker_outs[w][k].result, move placeholder)
         }
     }
     finalize_library_files(mut c, mut program, mut results, options, trace_types, collect_facts, lazy)
     detach_program_texts(mut c.prog, mut program)
-    move results
+    (move results, false)
 }
