@@ -398,7 +398,7 @@ iteration.
   `make verify && make realworld-ci` pass with zero diagnostic regressions.
 
 ### 1.5.2 Pooled `Map`-free `TypeMapper` & lazy concrete mapped-type shells
-- [ ] **Goal:** Stop allocating fresh `Map<u32, u32>` environments per
+- [x] **Goal:** Stop allocating fresh `Map<u32, u32>` environments per
   substitution/key and stop eagerly materializing every property of concrete
   mapped types (`Partial<T>`, `Pick<T, K>`, `Omit<T, K>`, recursive mapped
   schemas) when callers only inspect a subset of members.
