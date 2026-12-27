@@ -73,7 +73,8 @@ assert.equal(tsgoVersion, 'Version ' + version)
 assert.ok(tsrsVersion.startsWith('Version ' + version), `Unexpected tsrs version: ${tsrsVersion}`)
 
 function makeEngines(tsb, libOverride) {
-  const tsbEnv = libOverride ? { ...baseEnv, TSB_LIB_DIR: libOverride } : baseEnv
+  const extra = phase === 'check' ? { TSB_NO_CACHE: '1' } : {}
+  const tsbEnv = libOverride ? { ...baseEnv, ...extra, TSB_LIB_DIR: libOverride } : { ...baseEnv, ...extra }
   return {
     tsb: { bin: tsb, env: tsbEnv },
     tsgo: { bin: tsgo, env: baseEnv },

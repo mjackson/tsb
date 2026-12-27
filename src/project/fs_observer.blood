@@ -1,0 +1,516 @@
+namespace tsb
+
+priv const STAT_SETTLE_NS: i64 = 15_000_000
+priv const PAR_VALIDATE_THRESHOLD: u64 = 64
+
+@derive(Copy, Eq, bind.Pack)
+priv struct FileStatSig {
+    dev: u64 = 0, inode_hi: u64 = 0, inode: u64 = 0, len: u64 = 0
+    mtime_ns: i64 = 0, ctime_ns: i64 = 0, settled: bool = false
+}
+
+@derive(Copy, Eq, bind.Pack)
+priv enum ProbeKind { Missing, Dir, File(u64), Symlink, Other }
+
+@derive(Eq, bind.Pack)
+priv struct ReadObs { path: str, stat: FileStatSig, content_hash: Hash32 }
+
+@derive(Eq, bind.Pack)
+priv struct ProbeObs { path: str, follow: bool, kind: ProbeKind }
+
+@derive(Eq, bind.Pack)
+priv struct CanonObs { path: str, resolved: str, ok: bool, read_link: bool = false }
+
+@derive(Eq, bind.Pack)
+priv struct DirObs { path: str, listing_hash: Hash32, ok: bool }
+
+@derive(Eq, bind.Pack)
+priv struct ObservationSet {
+    reads: Vec<ReadObs> = [], probes: Vec<ProbeObs> = []
+    canons: Vec<CanonObs> = [], dirs: Vec<DirObs> = []
+}
+
+priv fn is_stat_settled(st: std.sys.Stat, now_ns: i64) -> bool {
+    if st.kind != .File || st.inode == 0 { return false }
+    if st.modified.ns <= 0 || st.changed.ns <= 0 { return false }
+    if st.modified.ns % 1_000_000 == 0 || st.changed.ns % 1_000_000 == 0 { return false }
+    if now_ns <= st.modified.ns || (now_ns - st.modified.ns) < STAT_SETTLE_NS { return false }
+    if now_ns <= st.changed.ns || (now_ns - st.changed.ns) < STAT_SETTLE_NS { return false }
+    true
+}
+
+priv fn make_stat_sig(st: std.sys.Stat, now_ns: i64) -> FileStatSig {
+    FileStatSig { dev: st.dev, inode_hi: st.inode_hi, inode: st.inode, len: st.len,
+        mtime_ns: st.modified.ns, ctime_ns: st.changed.ns, settled: is_stat_settled(st, now_ns) }
+}
+priv fn stat_sig_matches(sig: FileStatSig, st: std.sys.Stat) -> bool {
+    st.kind == .File && sig.dev == st.dev && sig.inode_hi == st.inode_hi && sig.inode == st.inode &&
+        sig.len == st.len && sig.mtime_ns == st.modified.ns && sig.ctime_ns == st.changed.ns
+}
+priv fn stat_to_probe_kind(st: std.sys.Stat) -> ProbeKind {
+    match st.kind { .File => .File(st.len), .Dir => .Dir, .Symlink => .Symlink, .Other => .Other }
+}
+priv fn file_kind_tag(k: std.sys.FileKind) -> u8 {
+    match k { .File => 0u8, .Dir => 1u8, .Symlink => 2u8, .Other => 3u8 }
+}
+
+priv fn hash_dir_entries(entries: [std.sys.DirEntry]) -> Hash32 {
+    let items: Vec<(str, u8)> = Vec.with_capacity(entries.len())
+    for e in entries { items.push((e.name.clone(), file_kind_tag(e.kind))) }
+    items.sort_by { a, b => a.0.cmp(b.0) }
+    let h = std.hash.Blake3.new()
+    for item in items {
+        h.update(item.0)
+        let sep: [u8; 3] = [0u8, item.1, 0u8]
+        h.update(sep)
+    }
+    hash32_from_bytes(h.finish())
+}
+
+priv fn abs_obs_path(cwd: str, path: str) -> str {
+    if path.is_empty() { return "" }
+    if std.path.is_abs(path) { return std.path.normalize(path) }
+    std.path.normalize(std.path.join(cwd, path))
+}
+
+priv struct OpenFdTrack {
+    path: str, follow: bool, stat: Option<std.sys.Stat> = .None, stat_now_ns: i64 = 0
+    hasher: std.hash.Blake3 = std.hash.Blake3.new(), bytes_seen: u64 = 0, used_read_at: bool = false
+}
+
+priv struct FsObservationLog {
+    cwd: str
+    reads: Vec<ReadObs> = []
+    reads_idx: Map<str, u64> = Map.new()
+    probes: Vec<ProbeObs> = []
+    probes_idx: Map<str, u64> = Map.new()
+    canons: Vec<CanonObs> = []
+    canons_idx: Map<str, u64> = Map.new()
+    dirs: Vec<DirObs> = []
+    dirs_idx: Map<str, u64> = Map.new()
+    open_fds: Vec<(i32, OpenFdTrack)> = []
+    uncacheable: bool = false
+}
+
+priv fn new_fs_observation_log(cwd: str) -> FsObservationLog { FsObservationLog { cwd: cwd.clone() } }
+priv fn log_cwd(log: view std.sync.Shared<std.sync.Mutex<FsObservationLog>>) -> str { std.sync.Shared.with_mutex(log) { l => l.cwd.clone() } }
+priv fn log_mark_uncacheable(log: view std.sync.Shared<std.sync.Mutex<FsObservationLog>>) { std.sync.Shared.with_mutex(log) { l => l.uncacheable = true } }
+priv fn log_record_read(log: view std.sync.Shared<std.sync.Mutex<FsObservationLog>>, obs: ReadObs) {
+    std.sync.Shared.with_mutex(log) { l =>
+        if l.reads_idx.lookup(obs.path) is .Some(idx) {
+            if l.reads[idx].content_hash != obs.content_hash { l.uncacheable = true }
+            else if l.reads[idx].stat.settled && !obs.stat.settled { l.reads[idx] = obs.clone() }
+        } else {
+            let idx = l.reads.len()
+            l.reads_idx.insert(obs.path.clone(), idx)
+            l.reads.push(obs.clone())
+        }
+    }
+}
+priv fn log_record_probe(log: view std.sync.Shared<std.sync.Mutex<FsObservationLog>>, path: str, follow: bool, kind: ProbeKind) {
+    let key = if follow { "F:$path" } else { "L:$path" }
+    std.sync.Shared.with_mutex(log) { l =>
+        if l.probes_idx.lookup(key) is .Some(idx) {
+            if l.probes[idx].kind != kind { l.uncacheable = true }
+        } else {
+            let idx = l.probes.len()
+            l.probes_idx.insert(move key, idx)
+            l.probes.push(ProbeObs { path: path.clone(), follow, kind })
+        }
+    }
+}
+priv fn log_record_canon(log: view std.sync.Shared<std.sync.Mutex<FsObservationLog>>, path: str, resolved: str, ok: bool, read_link: bool) {
+    let key = if read_link { "L:$path" } else { "R:$path" }
+    std.sync.Shared.with_mutex(log) { l =>
+        if l.canons_idx.lookup(key) is .Some(idx) {
+            if l.canons[idx].ok != ok || l.canons[idx].resolved != resolved { l.uncacheable = true }
+        } else {
+            let idx = l.canons.len()
+            l.canons_idx.insert(move key, idx)
+            l.canons.push(CanonObs { path: path.clone(), resolved: resolved.clone(), ok, read_link })
+        }
+    }
+}
+priv fn log_record_dir(log: view std.sync.Shared<std.sync.Mutex<FsObservationLog>>, path: str, listing_hash: Hash32, ok: bool) {
+    std.sync.Shared.with_mutex(log) { l =>
+        if l.dirs_idx.lookup(path) is .Some(idx) {
+            if l.dirs[idx].ok != ok || l.dirs[idx].listing_hash != listing_hash { l.uncacheable = true }
+        } else {
+            let idx = l.dirs.len()
+            l.dirs_idx.insert(path.clone(), idx)
+            l.dirs.push(DirObs { path: path.clone(), listing_hash, ok })
+        }
+    }
+}
+
+priv fn record_io_err_probe(log: view std.sync.Shared<std.sync.Mutex<FsObservationLog>>, abs: str, follow: bool, err: std.sys.IoError) {
+    if err.kind == .NotFound || err.kind == .NotDir { log_record_probe(log, abs, follow, .Missing) }
+    else if err.kind == .IsDir { log_record_probe(log, abs, follow, .Dir) }
+    else { log_mark_uncacheable(log) }
+}
+
+priv fn observe_os_read_bytes(log: view std.sync.Shared<std.sync.Mutex<FsObservationLog>>, path_str: str, bytes: [u8], read_start_ns: i64) needs { std.sys.Fs } {
+    if path_str.is_empty() { log_mark_uncacheable(log); return }
+    observe_read_bytes(log, abs_obs_path(log_cwd(log), path_str), bytes, read_start_ns)
+}
+
+priv fn observe_os_err(log: view std.sync.Shared<std.sync.Mutex<FsObservationLog>>, path_str: str, follow: bool, err: std.sys.IoError) {
+    if path_str.is_empty() { log_mark_uncacheable(log); return }
+    record_io_err_probe(log, abs_obs_path(log_cwd(log), path_str), follow, err)
+}
+
+priv fn observe_canon_res(log: view std.sync.Shared<std.sync.Mutex<FsObservationLog>>, path: str, read_link: bool, move res: Result<str, std.sys.IoError>) -> str fails { std.sys.IoError } {
+    let abs = abs_obs_path(log_cwd(log), path)
+    match move res {
+        .Ok(r) => { log_record_canon(log, abs, r, true, read_link); move r },
+        .Err(e) => { log_record_canon(log, abs, "", false, read_link); fail move e },
+    }
+}
+
+priv fn observe_read_bytes(log: view std.sync.Shared<std.sync.Mutex<FsObservationLog>>, abs: str, bytes: [u8], read_start_ns: i64) needs { std.sys.Fs } {
+    let .Ok(st) = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(abs)) else { log_mark_uncacheable(log); return }
+    if st.kind != .File || st.len != bytes.len() { log_mark_uncacheable(log); return }
+    log_record_read(log, ReadObs { path: abs.clone(), stat: make_stat_sig(st, read_start_ns), content_hash: hash32_from_bytes(std.hash.blake3(bytes)) })
+}
+
+priv fn observe_exists_result(log: view std.sync.Shared<std.sync.Mutex<FsObservationLog>>, path_str: str, ok: bool) needs { std.sys.Fs } {
+    if path_str.is_empty() { log_mark_uncacheable(log); return }
+    let abs = abs_obs_path(log_cwd(log), path_str)
+    if !ok { log_record_probe(log, abs, true, .Missing) }
+    else if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(abs))) is .Ok(st) { log_record_probe(log, abs, true, stat_to_probe_kind(st)) }
+    else { log_mark_uncacheable(log) }
+}
+
+priv fn observe_stat_result(log: view std.sync.Shared<std.sync.Mutex<FsObservationLog>>, path_str: str, follow: bool, move res: Result<std.sys.Stat, std.sys.IoError>) -> std.sys.Stat fails { std.sys.IoError } {
+    match move res {
+        .Ok(st) => {
+            if path_str.is_empty() { log_mark_uncacheable(log) }
+            else { log_record_probe(log, abs_obs_path(log_cwd(log), path_str), follow, stat_to_probe_kind(st)) }
+            st
+        },
+        .Err(e) => {
+            if path_str.is_empty() { log_mark_uncacheable(log) }
+            else { record_io_err_probe(log, abs_obs_path(log_cwd(log), path_str), follow, e) }
+            fail move e
+        },
+    }
+}
+
+priv fn is_follow_open(how: std.sys.OpenHow) -> bool {
+    !(how is .ReadNonBlockNoFollow | .WriteOnlyNoFollow | .ReadWriteNoFollow | .ReadWriteCreateNoFollow)
+}
+
+priv fn is_read_open(how: std.sys.OpenHow) -> bool {
+    how is .Read | .ReadNonBlock | .ReadNonBlockNoFollow | .ReadWrite | .ReadWriteNoFollow
+}
+
+priv fn remove_open_fd(mut open_fds: Vec<(i32, OpenFdTrack)>, raw: i32) -> Option<OpenFdTrack> {
+    for i in 0..open_fds.len() {
+        if open_fds[i].0 == raw {
+            let last = open_fds.len() - 1
+            if i != last { open_fds.swap(i, last) }
+            if (try open_fds.pop()) is .Ok((_, tr)) { return .Some(move tr) }
+            return .None
+        }
+    }
+    .None
+}
+
+priv fn track_opened_fd(log: view std.sync.Shared<std.sync.Mutex<FsObservationLog>>, path_str: str, how: std.sys.OpenHow, fd: view std.os.Fd, open_start_ns: i64) needs { std.sys.Fs } {
+    if !is_read_open(how) { return }
+    if path_str.is_empty() { log_mark_uncacheable(log); return }
+    let abs = abs_obs_path(log_cwd(log), path_str)
+    let raw = std.os.Fd.borrow(fd).raw_fd()
+    let st = (try std.sys.Fs.stat_fd(fd)).ok()
+    std.sync.Shared.with_mutex(log) { l =>
+        let _ = remove_open_fd(mut l.open_fds, raw)
+        l.open_fds.push((raw, OpenFdTrack { path: abs.clone(), follow: is_follow_open(how), stat: st, stat_now_ns: open_start_ns }))
+    }
+}
+
+priv fn feed_open_fd_chunk(log: view std.sync.Shared<std.sync.Mutex<FsObservationLog>>, fd: view std.os.Fd, chunk: [u8]) {
+    if chunk.is_empty() { return }
+    let raw = std.os.Fd.borrow(fd).raw_fd()
+    std.sync.Shared.with_mutex(log) { l =>
+        for i in 0..l.open_fds.len() {
+            if l.open_fds[i].0 == raw {
+                l.open_fds[i].1.hasher.update(chunk)
+                l.open_fds[i].1.bytes_seen += chunk.len()
+                break
+            }
+        }
+    }
+}
+
+priv fn pop_open_fd(log: view std.sync.Shared<std.sync.Mutex<FsObservationLog>>, raw: i32) -> Option<OpenFdTrack> {
+    std.sync.Shared.with_mutex(log) { l => remove_open_fd(mut l.open_fds, raw) }
+}
+
+priv fn finalize_closed_fd(log: view std.sync.Shared<std.sync.Mutex<FsObservationLog>>, move tr: OpenFdTrack) needs { std.sys.Fs } {
+    let .Some(st) = tr.stat else {
+        log_mark_uncacheable(log)
+        return
+    }
+    if st.kind == .File {
+        let open_sig = make_stat_sig(st, tr.stat_now_ns)
+        if !tr.used_read_at && tr.bytes_seen == st.len {
+            log_record_read(log, ReadObs { path: tr.path, stat: open_sig, content_hash: hash32_from_bytes(tr.hasher.finish()) })
+        } else if tr.bytes_seen > 0 || tr.used_read_at {
+            let .Ok(full) = try std.sys.Fs.read(tr.path) else { log_mark_uncacheable(log); return }
+            let .Ok(st_after) = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(tr.path)) else { log_mark_uncacheable(log); return }
+            if !stat_sig_matches(open_sig, st_after) || st_after.len != full.len() {
+                log_mark_uncacheable(log)
+                return
+            }
+            log_record_read(log, ReadObs { path: tr.path, stat: open_sig, content_hash: hash32_from_bytes(std.hash.blake3(full.view_of())) })
+        } else {
+            log_record_probe(log, tr.path, tr.follow, stat_to_probe_kind(st))
+        }
+    } else {
+        log_record_probe(log, tr.path, tr.follow, stat_to_probe_kind(st))
+    }
+}
+
+priv layer FsObserver(move log: std.sync.Shared<std.sync.Mutex<FsObservationLog>>): std.sys.Fs
+    needs { std.sys.Fs, std.sys.Clock } {
+    fn read(path: str) -> std.Vec<u8> fails { std.sys.IoError } {
+        let abs = abs_obs_path(log_cwd(log), path)
+        let read_start_ns = std.sys.Clock.wall().ns
+        match try std.sys.Fs.read(path) {
+            .Ok(bytes) => { observe_read_bytes(log, abs, bytes.view_of(), read_start_ns); move bytes },
+            .Err(e) => { record_io_err_probe(log, abs, true, e); fail move e },
+        }
+    }
+    fn read_into(path: str, mut into: std.bytes.Bytes) fails { std.sys.IoError } {
+        let abs = abs_obs_path(log_cwd(log), path)
+        let before = into.len()
+        let read_start_ns = std.sys.Clock.wall().ns
+        match try std.sys.Fs.read_into(path, mut into) {
+            .Ok(_) => observe_read_bytes(log, abs, into.view_of()[before..into.len()], read_start_ns),
+            .Err(e) => { record_io_err_probe(log, abs, true, e); fail move e },
+        }
+    }
+    fn read_into_os(path: std.path.OsPath, mut into: std.bytes.Bytes) fails { std.sys.IoError } {
+        let before = into.len()
+        let path_str = path.to_str() ?? ""
+        let read_start_ns = std.sys.Clock.wall().ns
+        match try std.sys.Fs.read_into_os(path, mut into) {
+            .Ok(_) => observe_os_read_bytes(log, path_str, into.view_of()[before..into.len()], read_start_ns),
+            .Err(e) => { observe_os_err(log, path_str, true, e); fail move e },
+        }
+    }
+    fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed } {
+        let abs = abs_obs_path(log_cwd(log), path)
+        let read_start_ns = std.sys.Clock.wall().ns
+        try {
+            let text = std.sys.Fs.read_text(path)?
+            observe_read_bytes(log, abs, text, read_start_ns)
+            move text
+        } catch {
+            std.sys.IoError { kind, path: ep } => {
+                let err = std.sys.IoError { kind, path: ep }
+                record_io_err_probe(log, abs, true, err)
+                fail move err
+            },
+            std.Malformed { at } => { log_mark_uncacheable(log); fail std.Malformed { at } },
+        }
+    }
+    fn exists(path: str) -> bool fails { std.sys.IoError } {
+        let ok = std.sys.Fs.exists(path)?
+        observe_exists_result(log, path, ok)
+        ok
+    }
+    fn exists_os(path: std.path.OsPath) -> bool fails { std.sys.IoError } {
+        let ok = std.sys.Fs.exists_os(path)?
+        observe_exists_result(log, path.to_str() ?? "", ok)
+        ok
+    }
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        observe_stat_result(log, path, false, try std.sys.Fs.stat(path))?
+    }
+    fn stat_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } {
+        observe_stat_result(log, path.to_str() ?? "", false, try std.sys.Fs.stat_os(path))?
+    }
+    fn stat_follow_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } {
+        observe_stat_result(log, path.to_str() ?? "", true, try std.sys.Fs.stat_follow_os(path))?
+    }
+    fn resolve(path: str) -> str fails { std.sys.IoError } {
+        observe_canon_res(log, path, false, try std.sys.Fs.resolve(path))?
+    }
+    fn read_link(path: str) -> str fails { std.sys.IoError } {
+        observe_canon_res(log, path, true, try std.sys.Fs.read_link(path))?
+    }
+    fn list(dir: str) -> std.Vec<std.sys.DirEntry> fails { std.sys.IoError } {
+        let abs = abs_obs_path(log_cwd(log), dir)
+        match try std.sys.Fs.list(dir) {
+            .Ok(entries) => { log_record_dir(log, abs, hash_dir_entries(entries.view_of()), true); move entries },
+            .Err(e) => { log_record_dir(log, abs, Hash32 {}, false); fail move e },
+        }
+    }
+    fn list_lossless(dir: str) -> std.os.DirListing fails { std.sys.IoError } {
+        let abs = abs_obs_path(log_cwd(log), dir)
+        match try std.sys.Fs.list_lossless(dir) {
+            .Ok(listing) => {
+                if !listing.invalid.is_empty() { log_mark_uncacheable(log) }
+                else { log_record_dir(log, abs, hash_dir_entries(listing.entries.view_of()), true) }
+                move listing
+            },
+            .Err(e) => { log_record_dir(log, abs, Hash32 {}, false); fail move e },
+        }
+    }
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        let open_start_ns = std.sys.Clock.wall().ns
+        match try std.sys.Fs.open(path, how) {
+            .Ok(fd) => { track_opened_fd(log, path, how, fd, open_start_ns); move fd },
+            .Err(e) => { record_io_err_probe(log, abs_obs_path(log_cwd(log), path), is_follow_open(how), e); fail move e },
+        }
+    }
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+        let open_start_ns = std.sys.Clock.wall().ns
+        let path_str = path.to_str() ?? ""
+        match try std.sys.Fs.open_mode_os(path, how, mode) {
+            .Ok(fd) => { track_opened_fd(log, path_str, how, fd, open_start_ns); move fd },
+            .Err(e) => { observe_os_err(log, path_str, is_follow_open(how), e); fail move e },
+        }
+    }
+    fn read_some(fd: std.os.Fd, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        let before = into.len()
+        let n = std.sys.Fs.read_some(fd, mut into)?
+        if n > 0 { feed_open_fd_chunk(log, fd, into.view_of()[before..before + n]) }
+        n
+    }
+    fn read_some_max(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        let before = into.len()
+        let n = std.sys.Fs.read_some_max(fd, mut into, max_bytes)?
+        if n > 0 { feed_open_fd_chunk(log, fd, into.view_of()[before..before + n]) }
+        n
+    }
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        let before = into.len()
+        let n = std.sys.Fs.read_at(fd, at, len, mut into)?
+        let raw = std.os.Fd.borrow(fd).raw_fd()
+        let chunk = into.view_of()[before..before + n]
+        std.sync.Shared.with_mutex(log) { l =>
+            for i in 0..l.open_fds.len() {
+                if l.open_fds[i].0 == raw {
+                    if !l.open_fds[i].1.used_read_at && at == l.open_fds[i].1.bytes_seen {
+                        if n > 0 {
+                            l.open_fds[i].1.hasher.update(chunk)
+                            l.open_fds[i].1.bytes_seen += n
+                        }
+                    } else {
+                        l.open_fds[i].1.used_read_at = true
+                    }
+                    break
+                }
+            }
+        }
+        n
+    }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        let raw = std.os.Fd.borrow(fd).raw_fd()
+        let tracked = pop_open_fd(log, raw)
+        let res = try std.sys.Fs.close(move fd)
+        if tracked is .Some(tr) { finalize_closed_fd(log, move tr) }
+        if res is .Err(e) { fail move e }
+    }
+    fn mmap_ro_os(path: std.path.OsPath) -> std.ReadMap fails { std.sys.IoError } {
+        let read_start_ns = std.sys.Clock.wall().ns
+        let path_str = path.to_str() ?? ""
+        match try std.sys.Fs.mmap_ro_os(path) {
+            .Ok(m) => { observe_os_read_bytes(log, path_str, m.view_of(), read_start_ns); move m },
+            .Err(e) => { observe_os_err(log, path_str, true, e); fail move e },
+        }
+    }
+    fn mmap_ro_fd(fd: std.os.Fd) -> std.ReadMap fails { std.sys.IoError } {
+        log_mark_uncacheable(log)
+        std.sys.Fs.mmap_ro_fd(fd)?
+    }
+    fn mmap_shm_ro_fd(fd: std.os.Fd) -> std.SharedReadMap fails { std.sys.IoError } {
+        log_mark_uncacheable(log)
+        std.sys.Fs.mmap_shm_ro_fd(fd)?
+    }
+    ..
+}
+
+priv fn restat_one_read(obs: ReadObs, now_ns: i64) -> Option<ReadObs> needs { std.sys.Fs } {
+    let .Ok(st) = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(obs.path)) else { return .None }
+    if !stat_sig_matches(obs.stat, st) { return .None }
+    let updated = obs.stat
+    updated.settled = obs.stat.settled && is_stat_settled(st, now_ns)
+    .Some(ReadObs { path: obs.path.clone(), stat: updated, content_hash: obs.content_hash })
+}
+
+priv fn finalize_observations(move log: FsObservationLog) -> Option<ObservationSet> needs { std.sys.Fs, std.sys.Clock } {
+    if log.uncacheable || !log.open_fds.is_empty() { return .None }
+    let raw_reads = move log.reads
+    raw_reads.sort_by { a, b => a.path.cmp(b.path) }
+    let now_ns = std.sys.Clock.wall().ns
+    let reads: Vec<ReadObs> = Vec.with_capacity(raw_reads.len())
+    for r in raw_reads {
+        let .Some(checked) = restat_one_read(r, now_ns) else { return .None }
+        reads.push(move checked)
+    }
+    let probes: Vec<ProbeObs> = []
+    for p in move log.probes {
+        if p.follow && (p.kind is .File(_)) && log.reads_idx.contains(p.path) { continue }
+        probes.push(move p)
+    }
+    probes.sort_by { a, b => let c = a.path.cmp(b.path); if c is .Equal { a.follow.cmp(b.follow) } else { c } }
+    let canons = move log.canons
+    canons.sort_by { a, b => let c = a.path.cmp(b.path); if c is .Equal { a.read_link.cmp(b.read_link) } else { c } }
+    let dirs = move log.dirs
+    dirs.sort_by { a, b => a.path.cmp(b.path) }
+    .Some(ObservationSet { reads: move reads, probes: move probes, canons: move canons, dirs: move dirs })
+}
+
+priv fn validate_one_dir(obs: DirObs) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.list(obs.path) {
+        .Ok(entries) => obs.ok && hash_dir_entries(entries.view_of()) == obs.listing_hash,
+        .Err(_) => !obs.ok,
+    }
+}
+
+priv fn validate_one_canon(obs: CanonObs) -> bool needs { std.sys.Fs } {
+    let res = if obs.read_link { try std.sys.Fs.read_link(obs.path) } else { try std.sys.Fs.resolve(obs.path) }
+    match res {
+        .Ok(r) => obs.ok && r == obs.resolved,
+        .Err(_) => !obs.ok,
+    }
+}
+
+priv fn validate_one_probe(obs: ProbeObs) -> bool needs { std.sys.Fs } {
+    let os = std.path.OsPath.from_str(obs.path)
+    let res = if obs.follow { try std.sys.Fs.stat_follow_os(os) } else { try std.sys.Fs.stat_os(os) }
+    match res {
+        .Ok(st) => stat_to_probe_kind(st) == obs.kind,
+        .Err(e) => (e.kind == .NotFound || e.kind == .NotDir) && obs.kind == .Missing,
+    }
+}
+
+priv fn validate_one_read(obs: ReadObs, now_ns: i64) -> bool needs { std.sys.Fs } {
+    let .Ok(st) = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(obs.path)) else { return false }
+    if st.kind != .File { return false }
+    if obs.stat.settled && is_stat_settled(st, now_ns) && stat_sig_matches(obs.stat, st) { return true }
+    let .Ok(bytes) = try std.sys.Fs.read_regular_bounded(obs.path, 128 * 1024 * 1024) else { return false }
+    hash32_from_bytes(std.hash.blake3(bytes.view_of())) == obs.content_hash
+}
+
+priv fn validate_observations(obs: ObservationSet) -> bool needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    for d in obs.dirs { if !validate_one_dir(d) { return false } }
+    for c in obs.canons { if !validate_one_canon(c) { return false } }
+    if obs.probes.len() >= PAR_VALIDATE_THRESHOLD {
+        let res = std.tasks.par_map(obs.probes.view_of()) { p => validate_one_probe(p) }
+        for ok in res { if !ok { return false } }
+    } else {
+        for p in obs.probes { if !validate_one_probe(p) { return false } }
+    }
+    let now_ns = std.sys.Clock.wall().ns
+    if obs.reads.len() >= PAR_VALIDATE_THRESHOLD {
+        let res = std.tasks.par_map(obs.reads.view_of()) { r => validate_one_read(r, now_ns) }
+        for ok in res { if !ok { return false } }
+    } else {
+        for r in obs.reads { if !validate_one_read(r, now_ns) { return false } }
+    }
+    true
+}

@@ -41,7 +41,7 @@ hooks: bandage-bin
 conformance: build
 	node tests/conformance.mjs
 
-.PHONY: oracle-bin tsrs-bin project
+.PHONY: oracle-bin tsrs-bin project cache
 oracle-bin:
 	@if [ ! -f .cache/oracle/node_modules/typescript/package.json ] || ! grep -q '"version": "7.1.2"' .cache/oracle/node_modules/typescript/package.json; then \
 		npm install --prefix .cache/oracle --ignore-scripts --no-audit --no-fund --no-save typescript@7.1.2; \
@@ -57,6 +57,9 @@ oracle: oracle-bin
 
 project: build oracle-bin libs
 	node tests/project.mjs
+
+cache: build libs
+	node tests/cache.mjs
 
 scanner: build
 	node tests/scanner.mjs
@@ -145,4 +148,4 @@ changes-validate:
 changes-preview:
 	node scripts/changes-preview.mjs
 
-verify: test bandage verify-blood libraries corpus corpus-semantics scanner diagnostics project program conformance emit declarations sourcemaps ecosystem fuzz package verify-bench
+verify: test bandage verify-blood libraries corpus corpus-semantics scanner diagnostics project cache program conformance emit declarations sourcemaps ecosystem fuzz package verify-bench
