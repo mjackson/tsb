@@ -334,6 +334,80 @@ priv fn pull_import_equals(mut c: Checker, site: DeclSite, alias: u64) {
     exit_file_context(mut c, move saved)
 }
 
+priv fn is_simple_nominal_default(tree: SyntaxTree, n: NodeId) -> bool {
+    let d = node_data(tree, n)
+    match d.kind {
+        .TypeReference => d.child_len == 1,
+        .UnionType | .IntersectionType | .ParenthesizedType | .ArrayType | .TupleType | .OptionalType | .RestType => {
+            for child in node_children(tree, n) {
+                if !is_simple_nominal_default(tree, child) { return false }
+            }
+            true
+        },
+        .NamedTupleMember => d.child_len > 0 && is_simple_nominal_default(tree, node_last_child(tree, n)),
+        .LiteralType | .AnyKeyword | .UnknownKeyword | .NeverKeyword | .VoidKeyword |
+        .UndefinedKeyword | .NullKeyword | .BooleanKeyword | .NumberKeyword | .StringKeyword |
+        .SymbolKeyword | .BigIntKeyword | .ObjectKeyword | .ThisType => true,
+        _ => false,
+    }
+}
+
+priv fn defaulted_type_param_id(c: Checker, param: NodeId) -> u32 {
+    if c_kind(c, param) != .TypeParameter || c_op(c, param) != .Equals || c_child_count(c, param) < 2 { return BAD }
+    let i = c_name_index(c, param)
+    if i >= c_child_count(c, param) { return BAD }
+    lookup_type(c, symbol_at(c, c_child(c, param, i))) ?? BAD
+}
+
+priv fn has_uncompleted_member(c: Checker, ty: u32, depth: u64 = 0) -> bool {
+    if depth > 6 || ty == BAD { return false }
+    let u = underlying(c, ty)
+    if u == BAD { return false }
+    let td = type_at(c, u)
+    if td.form == .Record && type_fields(c, u).is_empty() && !completed_record(c, u) { return true }
+    if td.form == .Alias && td.base == BAD { return true }
+    if td.form is .Union | .Intersection {
+        for p in type_parts(c, u) {
+            if has_uncompleted_member(c, p, depth + 1) { return true }
+        }
+    }
+    false
+}
+
+priv fn defer_uncompleted_default_constraints(mut c: Checker, n: NodeId, err_mark: u64) {
+    if !c.prog.linked || c.body.out.errors.len() <= err_mark { return }
+    let defer_spans: Vec<(Span, u32, u32)> = []
+    for ci in 0..c_child_count(c, n) {
+        let param = c_child(c, n, ci)
+        let pid = defaulted_type_param_id(c, param)
+        if pid == BAD { continue }
+        let bound = type_at(c, pid).base
+        if bound == BAD { continue }
+        let .Some(def_ty) = lookup_default(c, pid) else { continue }
+        if !has_uncompleted_member(c, def_ty) && !has_uncompleted_member(c, bound) { continue }
+        defer_spans.push((c_name_span(c, c_last_child(c, param)), bound, def_ty))
+    }
+    if defer_spans.is_empty() { return }
+    let kept: Vec<Diagnostic> = []
+    for ei in err_mark..c.body.out.errors.len() {
+        let code = c.body.out.errors[ei].code
+        let span = c.body.out.errors[ei].span
+        let matched = false
+        if code is 2344 | 2741 | 2739 | 2740 | 2559 {
+            for item in defer_spans {
+                if span.start == item.0.start && span.end == item.0.end {
+                    c.body.out.constraints.push(DeferredConstraint { bound: item.1, actual: item.2, span: item.0 })
+                    matched = true
+                    break
+                }
+            }
+        }
+        if !matched { kept.push(c.body.out.errors[ei].clone()) }
+    }
+    truncate_errors(mut c, err_mark)
+    for err in move kept { c.body.out.errors.push(move err) }
+}
+
 // Read generic type-parameter defaults for a declaration node, only committing
 // defaults that do not produce errors while resolving.
 priv fn read_defaults_safe(mut c: Checker, n: NodeId) {
@@ -341,14 +415,15 @@ priv fn read_defaults_safe(mut c: Checker, n: NodeId) {
     c.body.eval.in_read_defaults = true
     for ci in 0..c_child_count(c, n) {
         let param = c_child(c, n, ci)
-        if c_kind(c, param) != .TypeParameter || c_op(c, param) != .Equals || c_child_count(c, param) < 2 { continue }
-        let i = c_name_index(c, param)
-        if i >= c_child_count(c, param) { continue }
-        let pid = lookup_type(c, symbol_at(c, c_child(c, param, i))) ?? BAD
+        let pid = defaulted_type_param_id(c, param)
         if pid == BAD || lookup_default(c, pid).is_some() || c.store.reading_default_params.contains(pid) { continue }
+        let default_node = c_last_child(c, param)
+        let needs_full = !is_simple_nominal_default(checker_tree(c), default_node)
         c.store.reading_default_params.push(pid)
+        if needs_full { c.store.reading_default_params.push(BAD) }
         let err_mark = c.body.out.errors.len()
-        let value = read_type(mut c, c_last_child(c, param))
+        let value = read_type(mut c, default_node)
+        if needs_full { let _ = c.store.reading_default_params.pop() ?? BAD }
         let _ = c.store.reading_default_params.pop() ?? BAD
         if value != BAD && c.body.out.errors.len() == err_mark {
             c.store.defaults.insert(pid, value)
@@ -357,6 +432,14 @@ priv fn read_defaults_safe(mut c: Checker, n: NodeId) {
         }
     }
     c.body.eval.in_read_defaults = prev
+    if c.store.reading_default_params.is_empty() && !has_active_declared_type_frame(c) && !c.store.cycle_attempted.is_empty() {
+        let pending = std.mem.take(mut c.store.cycle_attempted)
+        for psym in pending {
+            if decl_type_state_of(c, psym) != RES_RESOLVED {
+                let _ = get_declared_type_of_symbol(mut c, psym)
+            }
+        }
+    }
 }
 
 // Read generic type-parameter defaults for a symbol on demand when referenced
@@ -606,6 +689,17 @@ priv fn get_declared_type_of_symbol(mut c: Checker, sym: u64) -> u32 {
             exit_file_context(mut c, move saved)
         }
     }
+    if !c.store.reading_default_params.is_empty() && !c.store.reading_default_params.contains(BAD) && !skipped_omitted {
+        let only_nominal = for s in sites {
+            if !(s.kind is .ClassDeclaration | .InterfaceDeclaration) { break false }
+        } else { true }
+        if only_nominal && lookup_type(c, sym) is .Some(shell) && extra_generics(c, shell).is_empty() {
+            pop_resolution(mut c)
+            set_decl_type_state(mut c, sym, RES_UNRESOLVED)
+            if !c.store.cycle_attempted.contains(sym) { c.store.cycle_attempted.push(sym) }
+            return shell
+        }
+    }
     if iface_count > 1 {
         for site in sites {
             if (site.flags & DS_OMITTED) != 0 && !linked_prog(c).libraries_ready { continue }
@@ -650,7 +744,13 @@ priv fn get_declared_type_of_symbol(mut c: Checker, sym: u64) -> u32 {
         read_defaults_safe(mut c, site.node)
         c.body.eval.saw_in_progress_dep = false
         c.body.eval.saw_in_progress_alias = false
+        let push_alias_full = is_alias && !c.store.reading_default_params.is_empty() &&
+            !c.store.reading_default_params.contains(BAD) &&
+            c_has_children(c, site.node) && !is_simple_nominal_default(checker_tree(c), c_last_child(c, site.node))
+        if push_alias_full { c.store.reading_default_params.push(BAD) }
         complete_type(mut c, site.node)
+        if push_alias_full { let _ = c.store.reading_default_params.pop() ?? BAD }
+        defer_uncompleted_default_constraints(mut c, site.node, err_mark)
         let saw_in_prog = c.body.eval.saw_in_progress_dep
         let saw_in_prog_alias = c.body.eval.saw_in_progress_alias
         let retry_site = false
@@ -1077,6 +1177,41 @@ priv fn check_function_overload_compat(mut c: Checker, sym: u64, impl_file: u32,
 }
 
 // Demand-driven pull for a symbol's value type (const/let/var, function, class ctor, enum, namespace).
+priv fn resolve_entity_namespace_leaf(mut c: Checker, n: NodeId, depth: u64) -> u64 {
+    if depth > 64 { return 0 }
+    let nk = c_kind(c, n)
+    if nk == .Identifier { return symbol_at(c, n) }
+    if nk != .PropertyAccessExpression || c_child_count(c, n) < 2 { return 0 }
+    let parent_sym = resolve_entity_namespace_leaf(mut c, c_first_child(c, n), depth + 1)
+    if parent_sym == 0 { return 0 }
+    let ns = resolve_namespace_of_symbol(mut c, parent_sym)
+    let exports = module_members_view(c, ns) ?? { return 0 }
+    exports.lookup(c_spelling(c, c_last_child(c, n))) ?? 0
+}
+
+priv fn eval_export_assignment_expr(mut c: Checker, key: NodeId) -> u32 {
+    let root = key
+    while c_kind(c, root) == .PropertyAccessExpression && c_has_children(c, root) {
+        root = c_first_child(c, root)
+    }
+    if c_kind(c, root) == .Identifier {
+        let target = symbol_at(c, root)
+        if target != 0 && namespace_only(c, target) {
+            if root == key { return resolve_namespace_of_symbol(mut c, target) }
+            let leaf = resolve_entity_namespace_leaf(mut c, key, 0)
+            return if leaf != 0 { resolve_namespace_of_symbol(mut c, leaf) } else { BAD }
+        }
+        if root == key {
+            // An exported name is itself an alias, not a value use.
+            c.body.eval.type_only_allowed = true
+            let value = infer(mut c, key, BAD, true)
+            c.body.eval.type_only_allowed = false
+            return value
+        }
+    }
+    infer(mut c, key, BAD, true)
+}
+
 priv fn get_type_of_symbol(mut c: Checker, sym: u64) -> u32 {
     if sym == 0 { return BAD }
     if value_type_state_of(c, sym) == RES_RESOLVED {
@@ -1163,10 +1298,9 @@ priv fn get_type_of_symbol(mut c: Checker, sym: u64) -> u32 {
                     let idx = c_name_index(c, n)
                     if idx < c_child_count(c, n) {
                         let key = c_child(c, n, idx)
-                        c.body.eval.type_only_allowed = c_kind(c, key) == .Identifier
-                        let v = infer(mut c, key, BAD, true)
-                        c.body.eval.type_only_allowed = false
+                        let v = eval_export_assignment_expr(mut c, key)
                         set_value(mut c, sym, v)
+                        if type_at(c, v).form == .Namespace { insert_namespace_type(mut c, sym, v) }
                     }
                     mark_decl_checked(mut c, site.file, site.node)
                     exit_file_context(mut c, move saved)
