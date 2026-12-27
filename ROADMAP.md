@@ -543,7 +543,7 @@ conformance work.
   `make verify` passes.
 
 ### 2.2 Zero-config sub-10ms warm checks for `tsb --noEmit`
-- [ ] **Goal:** Deliver persistent-`Session` incremental speed (<10 ms) on
+- [x] **Goal:** Deliver persistent-`Session` incremental speed (<10 ms) on
   ordinary stateless `tsb --noEmit` CLI runs, git hooks, CI caches, and coding
   agent loops — with zero `tsconfig.json` changes required.
 - **Scope:**

@@ -1,0 +1,557 @@
+namespace tsb
+
+@derive(bind.Pack)
+priv struct CachedModuleSummary {
+    path: str
+    api_hash: Hash32
+    api_decl: str
+    deps: Vec<str>
+    requests_hash: Hash32
+    reusable: bool
+    global_contributing: bool
+}
+
+@derive(bind.Pack)
+priv struct CachedSelectiveState {
+    cwd: str = ""
+    ordered_source_paths: Vec<str> = []
+    non_source_reads: Vec<str> = []
+    extra_libs: Vec<str> = []
+    tslib_paths: Vec<str> = []
+    modules: Vec<CachedModuleSummary> = []
+}
+
+priv fn file_requests_hash(file: SourceFile) -> Hash32 {
+    let items: Vec<(str, u8)> = Vec.with_capacity(file.requests.len() + file.directives.len())
+    for r in file.requests {
+        let rm_bits: u8 = match r.require_mode { .None => 0u8, .Some(false) => 8u8, .Some(true) => 16u8 }
+        let flags: u8 = (if r.side_effect { 1u8 } else { 0u8 }) |
+            (if r.type_only { 2u8 } else { 0u8 }) |
+            (if r.import_type { 4u8 } else { 0u8 }) |
+            rm_bits |
+            (if r.path_reference { 32u8 } else { 0u8 })
+        items.push((r.name.clone(), flags))
+    }
+    for d in file.directives {
+        let tag: u8 = match d.kind { .Lib => 64u8, .Types => 128u8 }
+        items.push((d.name.clone(), tag))
+    }
+    hash_tagged_strings(mut items)
+}
+
+priv fn extract_selective_state(program: Program, results: Vec<Checked>, cwd: str, import_helpers: bool = false) -> CachedSelectiveState {
+    let ordered_source_paths: Vec<str> = Vec.with_capacity(program.files.len())
+    let modules: Vec<CachedModuleSummary> = Vec.with_capacity(program.files.len() - program.libraries)
+    let seen_extra_libs: Set<str> = Set.new()
+    let extra_libs: Vec<str> = []
+    let seen_tslib: Set<str> = Set.new()
+    let tslib_paths: Vec<str> = []
+    for i in 0..program.files.len() {
+        let file = program.files[i]
+        ordered_source_paths.push(file.path.clone())
+        if file.library { continue }
+        for d in file.directives {
+            if d.kind == .Lib && !d.name.is_empty() && seen_extra_libs.insert(d.name.clone()) {
+                extra_libs.push(d.name.clone())
+            }
+        }
+        if import_helpers && !declaration_file(file.path) && !file.path.ends_with(".json") && file.bindings.module_file {
+            if resolve_specifier_id(program, file.path, "tslib") is .Some(tid) {
+                let tp = program.files[tid].path
+                if seen_tslib.insert(tp.clone()) {
+                    tslib_paths.push(tp.clone())
+                }
+            }
+        }
+        let global_contributing = is_global_contributing_file(file)
+        let clean = results[i].diagnostics.is_empty() && results[i].unsupported.is_none()
+        let reusable = !global_contributing && clean &&
+            module_reusable(file, results[i].facts, results[i].declaration)
+        let api_hash = Hash32 {}
+        let api_decl = ""
+        let deps: Vec<str> = []
+        let requests_hash = Hash32 {}
+        if reusable && results[i].declaration is .Some(decl) && !decl.text.is_empty() {
+            api_hash = hash32_from_bytes(std.hash.blake3(decl.text))
+            api_decl = decl.text.clone()
+            deps = file_resolved_deps(file, program)
+            requests_hash = file_requests_hash(file)
+        } else {
+            reusable = false
+        }
+        modules.push(CachedModuleSummary {
+            path: file.path.clone(),
+            api_hash,
+            api_decl: move api_decl,
+            deps: move deps,
+            requests_hash,
+            reusable,
+            global_contributing,
+        })
+    }
+    CachedSelectiveState {
+        cwd: cwd.clone(),
+        ordered_source_paths: move ordered_source_paths,
+        extra_libs: move extra_libs,
+        tslib_paths: move tslib_paths,
+        modules: move modules,
+    }
+}
+
+priv fn attach_non_source_reads(
+    move state_opt: Option<CachedSelectiveState>,
+    obs: ObservationSet,
+    cwd: str,
+) -> Option<CachedSelectiveState> {
+    let .Some(state) = move state_opt else { return .None }
+    let source_obs: Set<str> = Set.new()
+    for m in state.modules {
+        if !m.path.ends_with(".json") {
+            source_obs.insert(abs_obs_path(cwd, m.path))
+        }
+    }
+    let non_source: Vec<str> = []
+    for r in obs.reads {
+        if !source_obs.contains(r.path) {
+            non_source.push(r.path.clone())
+        }
+    }
+    state.non_source_reads = move non_source
+    .Some(move state)
+}
+
+priv fn find_module_for_obs_path(
+    state: CachedSelectiveState,
+    by_path: Map<str, u64>,
+    obs_p: str,
+) -> Option<u64> {
+    if by_path.lookup(obs_p) is .Some(idx) { return .Some(idx) }
+    let cwd = state.cwd
+    if !cwd.is_empty() && obs_p.len() > cwd.len() + 1 && obs_p.starts_with(cwd) && obs_p.byte(cwd.len()) == 47 {
+        let rel = obs_p[cwd.len() + 1..obs_p.len()]
+        if by_path.lookup(rel) is .Some(idx) { return .Some(idx) }
+    }
+    for i in 0..state.modules.len() {
+        if abs_obs_path(cwd, state.modules[i].path) == obs_p {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn unchanged_diags_reference_changed(
+    result: CachedCheckResult,
+    changed_prog_set: Set<str>,
+    changed_obs_set: Set<str>,
+    cwd: str,
+) -> bool {
+    for df in result.file_diags {
+        if changed_prog_set.contains(df.path) { continue }
+        for d in df.diagnostics {
+            for rel in d.related {
+                if rel.file.is_empty() { continue }
+                if changed_prog_set.contains(rel.file) || changed_obs_set.contains(abs_obs_path(cwd, rel.file)) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn load_and_precheck_changed_files(
+    changed_prog_paths: [str],
+    state: CachedSelectiveState,
+    by_path: Map<str, u64>,
+    resolution: ResolutionOptions,
+    cwd: str,
+    mut changed_reads: Vec<ReadObs>,
+) -> Option<Vec<SourceFile>> needs { std.sys.Fs, std.sys.Clock } {
+    let parsed: Vec<SourceFile> = Vec.with_capacity(changed_prog_paths.len())
+    for prog_path in changed_prog_paths {
+        let .Some(midx) = by_path.lookup(prog_path) else { return .None }
+        let prev = state.modules[midx]
+        let obs_path = abs_obs_path(cwd, prog_path)
+        let read_start_ns = std.sys.Clock.wall().ns
+        let .Ok(raw) = try std.sys.Fs.read_regular_bounded(obs_path, 128 * 1024 * 1024) else { return .None }
+        let .Ok(st) = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(obs_path)) else { return .None }
+        if st.kind != .File || st.len != raw.len() { return .None }
+        let content_hash = hash32_from_bytes(std.hash.blake3(raw.view_of()))
+        changed_reads.push(ReadObs {
+            path: move obs_path,
+            stat: make_stat_sig(st, read_start_ns),
+            content_hash,
+        })
+        let .Some(utf8) = (try std.text.from_utf8_slice(raw.view_of())).ok() else { return .None }
+        let text = without_byte_order_mark(utf8)
+        let file = try { parse_and_bind_source(prog_path, move text, resolution)? } catch {
+            Unsupported { .. } => { return .None },
+        }
+        if !file.tree.errors.is_empty() || !file.tree.javascript_errors.is_empty() { return .None }
+        if is_global_contributing_file(file) || has_non_reusable_top_level(file) { return .None }
+        if file_requests_hash(file) != prev.requests_hash { return .None }
+        parsed.push(move file)
+    }
+    .Some(move parsed)
+}
+
+priv fn load_cache_selective_deps(
+    mut small: Program,
+    index: u64,
+    state: CachedSelectiveState,
+    by_path: Map<str, u64>,
+    changed_prog_set: Set<str>,
+    mut stub_paths: Set<str>,
+    mut cache: Map<str, str>,
+    mut probes: ProbeCache,
+) -> bool needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    if small.files[index].library { return true }
+    let missing = collect_selective_missing(mut small, index, mut cache, mut probes)
+    let disk_wave: Vec<str> = []
+    for path in move missing {
+        let norm = norm_fast(path)
+        if small.paths.contains(norm) { continue }
+        if !changed_prog_set.contains(norm) && by_path.lookup(norm) is .Some(midx) {
+            let dep = state.modules[midx]
+            if dep.reusable && !dep.global_contributing && !dep.api_decl.is_empty() {
+                let file = try { parse_and_bind_source(norm, dep.api_decl.clone(), small.resolution)? } catch {
+                    Unsupported { .. } => { return false },
+                }
+                if !file.tree.errors.is_empty() || !file.tree.javascript_errors.is_empty() { return false }
+                file.bindings.module_file = true
+                let id = small.files.len()
+                small.paths.insert(norm.clone(), id)
+                stub_paths.insert(move norm)
+                small.files.push(move file)
+                continue
+            }
+        }
+        disk_wave.push(move norm)
+    }
+    disk_wave.is_empty() || load_source_wave(mut small, disk_wave.view_of()) == 0
+}
+
+priv fn load_cache_selective_program(
+    config: ProjectConfig,
+    state: CachedSelectiveState,
+    by_path: Map<str, u64>,
+    move changed_files: Vec<SourceFile>,
+    changed_prog_set: Set<str>,
+    mut stub_paths: Set<str>,
+) -> Option<Program> needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    provide { std.sys.Stdio.Capture } {
+        let small = new_program(config.lookup.clone())
+        if !config.lookup.jsx { small.directory = canonicalize_virtual_path(".") }
+        let indexes: Vec<IndexedLibrary> = []
+        let override_anchor = if config.lib_replacement { project_path(config.directory, "tsconfig.json") } else { "" }
+        if !config.libs.is_empty() {
+            let lib_status = load_libraries(mut small, config.library_dir, config.libs, !config.no_lib, mut indexes, override_anchor)?
+            if lib_status != 0 { return .None }
+        }
+        if !config.no_lib && !state.extra_libs.is_empty() {
+            let extra_lib_status = load_libraries(mut small, config.library_dir, state.extra_libs, true, mut indexes, override_anchor, true)?
+            if extra_lib_status != 0 { return .None }
+        }
+        for file in move changed_files {
+            let id = small.files.len()
+            small.paths.insert(file.path.clone(), id)
+            small.files.push(move file)
+        }
+        let extra_disk: Vec<str> = []
+        let extra_seen: Set<str> = Set.new()
+        for m in state.modules {
+            if changed_prog_set.contains(m.path) { continue }
+            if m.global_contributing && extra_seen.insert(m.path.clone()) {
+                extra_disk.push(m.path.clone())
+            }
+        }
+        if config.import_helpers {
+            for tp in state.tslib_paths {
+                if !changed_prog_set.contains(tp) && extra_seen.insert(tp.clone()) {
+                    extra_disk.push(tp.clone())
+                }
+            }
+        }
+        if !extra_disk.is_empty() && load_source_wave(mut small, extra_disk.view_of()) != 0 {
+            return .None
+        }
+        let cache: Map<str, str> = Map.new()
+        let type_pkg_cache: Map<str, str> = Map.new()
+        let probes = ProbeCache {}
+        if config.import_helpers && !state.tslib_paths.is_empty() {
+            let tslib_wave: Vec<str> = []
+            for i in 0..small.files.len() {
+                if !changed_prog_set.contains(small.files[i].path) { continue }
+                let from_path = small.files[i].path.clone()
+                if small.resolution.mode == "node16" || small.resolution.mode == "nodenext" {
+                    read_nearest_manifest(mut small, from_path)
+                }
+                collect_manifests(mut small, from_path, "tslib", mut probes)
+                let direct = module_candidates(from_path, "tslib", small.resolution)
+                let candidates = if !direct.is_empty() {
+                    move direct
+                } else {
+                    package_candidates(from_path, "tslib", small.manifests, .None, small.resolution) ?? []
+                }
+                let target = disk_target(small.paths, candidates, false, mut small.absent, mut probes, small.virtual_files)
+                if !target.is_empty() && !small.paths.contains(target) && extra_seen.insert(target.clone()) {
+                    tslib_wave.push(move target)
+                }
+            }
+            if !tslib_wave.is_empty() && load_source_wave(mut small, tslib_wave.view_of()) != 0 {
+                return .None
+            }
+        }
+        let index: u64 = 0
+        while index < small.files.len() {
+            let cur_is_lib = small.files[index].library
+            let cur_is_stub = stub_paths.contains(small.files[index].path)
+            if !cur_is_lib && !cur_is_stub && !small.files[index].directives.is_empty() {
+                let importer = small.files[index].path.clone()
+                let dir_wave: Vec<str> = []
+                let dstatus = process_file_directives(
+                    mut small, index, importer, config.library_dir, !config.no_lib, config.no_lib,
+                    override_anchor, Map.new(), mut indexes, mut dir_wave, mut type_pkg_cache, mut probes,
+                )?
+                if dstatus != 0 { return .None }
+                if !dir_wave.is_empty() && load_source_wave(mut small, dir_wave.view_of()) != 0 {
+                    return .None
+                }
+            }
+            if !load_cache_selective_deps(mut small, index, state, by_path, changed_prog_set, mut stub_paths, mut cache, mut probes) {
+                return .None
+            }
+            index += 1
+        }
+        finish_libraries(mut small, indexes) ?? { return .None }
+        .Some(move small)
+    }
+}
+
+priv fn verify_cache_selective_results(
+    small: Program,
+    results: Vec<Checked>,
+    state: CachedSelectiveState,
+    by_path: Map<str, u64>,
+    changed_prog_set: Set<str>,
+    stub_paths: Set<str>,
+) -> bool {
+    for i in 0..small.files.len() {
+        let file = small.files[i]
+        if !changed_prog_set.contains(file.path) { continue }
+        let .Some(midx) = by_path.lookup(file.path) else { return false }
+        let prev = state.modules[midx]
+        if is_global_contributing_file(file) { return false }
+        if !selective_file_matches_summary(file, small, results[i], prev.deps.view_of(), hash32_hex(prev.api_hash)) {
+            return false
+        }
+        for d in results[i].diagnostics {
+            for rel in d.related {
+                if !rel.file.is_empty() && stub_paths.contains(rel.file) {
+                    return false
+                }
+            }
+        }
+    }
+    true
+}
+
+priv fn merge_selective_check_result(
+    prev_result: CachedCheckResult,
+    state: CachedSelectiveState,
+    small: Program,
+    results: Vec<Checked>,
+    changed_prog_set: Set<str>,
+) -> Option<CachedCheckResult> needs { std.sys.Fs } {
+    let cached_by_path: Map<str, u64> = Map.new()
+    for i in 0..prev_result.file_diags.len() {
+        let p = prev_result.file_diags[i].path
+        if !changed_prog_set.contains(p) {
+            cached_by_path.insert(p.clone(), i)
+        }
+    }
+    let referenced: Set<str> = Set.new()
+    for df in prev_result.file_diags {
+        if changed_prog_set.contains(df.path) { continue }
+        for d in df.diagnostics {
+            for rel in d.related {
+                if !rel.file.is_empty() { referenced.insert(rel.file.clone()) }
+            }
+        }
+    }
+    for i in 0..small.files.len() {
+        if !changed_prog_set.contains(small.files[i].path) { continue }
+        for d in results[i].diagnostics {
+            for rel in d.related {
+                if !rel.file.is_empty() { referenced.insert(rel.file.clone()) }
+            }
+        }
+    }
+    let merged: Vec<CachedDiagFile> = []
+    let has_errors = false
+    for path in state.ordered_source_paths {
+        if changed_prog_set.contains(path) {
+            let .Some(sidx) = small.paths.lookup(path) else { return .None }
+            let diags = results[sidx].diagnostics
+            if !diags.is_empty() { has_errors = true }
+            if !diags.is_empty() || referenced.contains(path) {
+                merged.push(CachedDiagFile {
+                    path: path.clone(),
+                    source: small.files[sidx].text.clone(),
+                    diagnostics: diags.clone(),
+                })
+            }
+            continue
+        }
+        if cached_by_path.lookup(path) is .Some(cidx) {
+            let df = prev_result.file_diags[cidx]
+            if !df.diagnostics.is_empty() { has_errors = true }
+            if !df.diagnostics.is_empty() || referenced.contains(path) {
+                merged.push(df.clone())
+            }
+            continue
+        }
+        if referenced.contains(path) {
+            if small.paths.lookup(path) is .Some(sidx) {
+                merged.push(CachedDiagFile {
+                    path: path.clone(),
+                    source: small.files[sidx].text.clone(),
+                    diagnostics: [],
+                })
+            } else {
+                let text_opt: Option<str> = try read_source_text(path)
+                let .Some(text) = move text_opt else { return .None }
+                merged.push(CachedDiagFile {
+                    path: path.clone(),
+                    source: move text,
+                    diagnostics: [],
+                })
+            }
+        }
+    }
+    .Some(CachedCheckResult {
+        status: if has_errors { 2 } else { 0 },
+        default_pretty: prev_result.default_pretty,
+        file_diags: move merged,
+    })
+}
+
+priv fn update_observations_for_changed_reads(
+    move obs: ObservationSet,
+    updated_reads: Map<str, ReadObs>,
+) -> ObservationSet {
+    for i in 0..obs.reads.len() {
+        let p = obs.reads[i].path
+        if updated_reads.lookup(p) is .Some(fresh) {
+            obs.reads[i] = move fresh
+        }
+    }
+    for i in 0..obs.probes.len() {
+        let p = obs.probes[i].path
+        if (obs.probes[i].kind is .File(_)) && updated_reads.lookup(p) is .Some(fresh) {
+            obs.probes[i].kind = .File(fresh.stat.len)
+        }
+    }
+    move obs
+}
+
+priv fn try_selective_cached_check(
+    cache_root: str,
+    manifest_key: str,
+    args: Vec<str>,
+    cwd: str,
+    req: CacheRunRequest,
+    no_color: bool,
+    budget_bytes: u64,
+    force_evict_check: bool,
+    move cand: ManifestCandidate,
+    changed_obs_paths: Vec<str>,
+) -> Option<u8> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    if changed_obs_paths.is_empty() || changed_obs_paths.len() > MAX_SELECTIVE_CHANGED_FILES { return .None }
+    let .Some(shash) = cand.summary_hash else { return .None }
+    let rpath = result_file_path(cache_root, cand.result_hash)
+    let spath = summary_file_path(cache_root, shash)
+    let .Some(prev_result) = read_cache_envelope<CachedCheckResult>(rpath, CACHE_MAGIC_RESULT, CACHE_SCHEMA_V1) else {
+        return .None
+    }
+    let .Some(state) = read_cache_envelope<CachedSelectiveState>(spath, CACHE_MAGIC_SUMMARY, CACHE_SCHEMA_V1) else {
+        return .None
+    }
+    if !prev_result.global_diags.is_empty() || !prev_result.unsupported.is_empty() { return .None }
+    if state.modules.is_empty() || state.ordered_source_paths.is_empty() { return .None }
+
+    let non_source_set: Set<str> = Set.new()
+    for p in state.non_source_reads { non_source_set.insert(p.clone()) }
+    for obs_p in changed_obs_paths {
+        if non_source_set.contains(obs_p) { return .None }
+    }
+
+    let by_path: Map<str, u64> = Map.with_capacity(state.modules.len())
+    for i in 0..state.modules.len() { by_path.insert(state.modules[i].path.clone(), i) }
+
+    let changed_prog_paths: Vec<str> = Vec.with_capacity(changed_obs_paths.len())
+    let changed_prog_set: Set<str> = Set.new()
+    let changed_obs_set: Set<str> = Set.new()
+    for obs_p in changed_obs_paths {
+        let .Some(midx) = find_module_for_obs_path(state, by_path, obs_p) else { return .None }
+        let summary = state.modules[midx]
+        if !summary.reusable || summary.global_contributing || summary.api_decl.is_empty() { return .None }
+        changed_prog_paths.push(summary.path.clone())
+        changed_prog_set.insert(summary.path.clone())
+        changed_obs_set.insert(obs_p.clone())
+    }
+    if unchanged_diags_reference_changed(prev_result, changed_prog_set, changed_obs_set, cwd) {
+        return .None
+    }
+
+    let default_lib_dir = library_directory()?
+    let config = parse_project_args(args)?
+    if !is_cacheable_check_config(config) || config.no_lib || config.no_check { return .None }
+    if !config.references.is_empty() {
+        reference_redirects(mut config, Map.new())?
+        if !config.error.is_empty() { return .None }
+    }
+    if !config.no_lib && !config.explicit_libs { config.libs.push(default_lib(config.target)) }
+    if config.library_dir.is_empty() && !config.no_lib { config.library_dir = default_lib_dir.clone() }
+
+    let changed_reads: Vec<ReadObs> = Vec.with_capacity(changed_prog_paths.len())
+    let .Some(changed_files) = load_and_precheck_changed_files(
+        changed_prog_paths.view_of(), state, by_path, config.lookup, cwd, mut changed_reads,
+    ) else { return .None }
+
+    let stub_paths: Set<str> = Set.new()
+    let .Some(small) = load_cache_selective_program(
+        config, state, by_path, move changed_files, changed_prog_set, mut stub_paths,
+    )? else { return .None }
+
+    let (options, _, _) = project_check_options(config, small, "", true)
+    let results = check_program(mut small, options, false)
+    if !verify_cache_selective_results(small, results, state, by_path, changed_prog_set, stub_paths) {
+        return .None
+    }
+
+    let .Some(new_result) = merge_selective_check_result(prev_result, state, small, results, changed_prog_set) else {
+        return .None
+    }
+
+    let now_ns = std.sys.Clock.wall().ns
+    let updated_reads: Map<str, ReadObs> = Map.new()
+    let cacheable = for r in move changed_reads {
+        if restat_one_read(r, now_ns) is .Some(checked_read) {
+            updated_reads.insert(checked_read.path.clone(), move checked_read)
+        } else {
+            break false
+        }
+    } else { true }
+
+    let status = report_cached_check(new_result.clone(), req.cli_pretty, req.cli_diagnostics_format, no_color)?
+    if cacheable {
+        let next_obs = update_observations_for_changed_reads(move cand.observations, updated_reads)
+        let _ = touch_cache_entry(spath)
+        store_check_cache_with_summary_hash(
+            cache_root, manifest_key, move next_obs, move new_result, .Some(shash),
+            budget_bytes, force_evict_check,
+        )
+    }
+    .Some(status)
+}
