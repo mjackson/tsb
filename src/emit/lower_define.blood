@@ -1,0 +1,1766 @@
+namespace tsb
+
+/// A compile-time constant replacement entry (`--define KEY=VALUE`).
+@derive(Eq)
+pub struct DefineEntry {
+    pub key: str
+    pub value: str
+}
+
+priv struct CompiledDefine {
+    segments: Vec<str>
+    is_import_meta: bool
+    val_source: str
+    val_tree: SyntaxTree
+    val_expr: NodeId
+}
+
+priv struct DefineScope {
+    names: Set<str> = Set.new()
+}
+
+priv struct DefineState {
+    source: view str
+    defines: Vec<CompiledDefine> = []
+    root_idents: Set<str> = Set.new()
+    has_import_meta: bool = false
+    scopes: Vec<DefineScope> = []
+}
+
+priv enum ConstValue {
+    Bool(bool),
+    Num(f64),
+    Str(str),
+    Null,
+    Undefined,
+}
+
+@derive(Copy)
+priv struct ExprVisit {
+    node: NodeId
+    tainted: bool = false
+}
+
+priv fn valid_define_ident_name(part: str, allow_reserved: bool) -> bool {
+    if part.is_empty() { return false }
+    let s = Scanner {}
+    let tok = scan(mut s, part)
+    if !word_token(tok) || tok.span.start != 0 || tok.span.end != part.len() || !s.errors.is_empty() {
+        return false
+    }
+    if scan(mut s, part).kind != .EndOfFile { return false }
+    if !allow_reserved && is_reserved_word(part) { return false }
+    true
+}
+
+priv fn valid_define_key(key: str) -> bool {
+    if key.is_empty() { return false }
+    let parts = key.split(".")
+    if parts.is_empty() { return false }
+    if parts[0] == "import" {
+        if parts.len() < 2 || parts[1] != "meta" { return false }
+        for i in 2..parts.len() {
+            if !valid_define_ident_name(parts[i], true) { return false }
+        }
+        return true
+    }
+    if !valid_define_ident_name(parts[0], false) { return false }
+    for i in 1..parts.len() {
+        if !valid_define_ident_name(parts[i], true) { return false }
+    }
+    true
+}
+
+priv fn parse_define_value_expr(val: str) -> Option<(str, SyntaxTree, NodeId)> {
+    let trimmed = val.trim()
+    if trimmed.is_empty() { return .None }
+    let wrapped = "($trimmed)"
+    let parsed = (try parse_context(wrapped, ParseOptions { javascript: true }, false, false)).ok() ?? { return .None }
+    if !parsed.errors.is_empty() { return .None }
+    let root = parsed.root
+    let tree = parsed.tree
+    let stmt_count: u64 = 0
+    let stmt = NODE_NONE
+    for ch in node_children(tree, root) {
+        if node_kind(tree, ch) == .EndOfFile { continue }
+        stmt_count += 1
+        stmt = ch
+    }
+    if stmt_count != 1 || stmt == NODE_NONE || node_kind(tree, stmt) != .ExpressionStatement {
+        return .None
+    }
+    if node_child_count(tree, stmt) != 1 { return .None }
+    let outer = node_first_child(tree, stmt)
+    if node_kind(tree, outer) != .ParenthesizedExpression { return .None }
+    if node_start(tree, outer) != 0 || node_end(tree, outer) != wrapped.len() { return .None }
+    if node_child_count(tree, outer) != 1 { return .None }
+    let inner = node_first_child(tree, outer)
+    // Reject bare top-level comma sequences like `--define X=1,2`.
+    if node_kind(tree, inner) == .BinaryExpression && node_child_count(tree, inner) >= 2 &&
+        node_kind(tree, node_child(tree, inner, 1)) == .CommaToken {
+        return .None
+    }
+    .Some((move wrapped, move tree, inner))
+}
+
+/// Parse and validate a CLI `--define KEY=VALUE` argument.
+/// Returns `(entry, "")` on success or `(DefineEntry {}, error_message)` on failure.
+priv fn parse_define_arg(raw: str) -> (DefineEntry, str) {
+    let eq = raw.find("=") ?? {
+        return (DefineEntry { key: "", value: "" }, "Invalid --define argument '$raw'. Expected 'KEY=VALUE'.")
+    }
+    let key = raw[0..eq].clone()
+    let val = raw[eq + 1..raw.len()].trim()
+    if key.is_empty() || !valid_define_key(key) {
+        return (DefineEntry { key: "", value: "" }, "Invalid --define key '$key'. Expected a JavaScript identifier or dotted property chain.")
+    }
+    if val.is_empty() || parse_define_value_expr(val).is_none() {
+        return (DefineEntry { key: "", value: "" }, "Invalid --define value '$val' for '$key'. Expected a valid JavaScript expression.")
+    }
+    (DefineEntry { key: move key, value: move val }, "")
+}
+
+priv fn upsert_define_entry(mut defines: Vec<DefineEntry>, move entry: DefineEntry) {
+    for i in 0..defines.len() {
+        if defines[i].key == entry.key {
+            defines[i].value = move entry.value
+            return
+        }
+    }
+    defines.push(move entry)
+}
+
+priv fn ident_node_text(source: str, tree: SyntaxTree, n: NodeId) -> str {
+    if synthetic_node_text(tree, n) is .Some(syn) {
+        return syn.to_owned()
+    }
+    node_text(source, tree, n).to_owned()
+}
+
+priv fn is_import_meta_node(source: str, tree: SyntaxTree, n: NodeId) -> bool {
+    if node_kind(tree, n) != .MetaProperty { return false }
+    let raw = ident_node_text(source, tree, n)
+    if raw.starts_with("import") { return true }
+    if raw.starts_with("new") { return false }
+    node_has_children(tree, n) && ident_node_text(source, tree, node_first_child(tree, n)) == "meta"
+}
+
+/// Fast-path gate check: returns `true` only if `source`/`tree` actually
+/// mentions a defined root identifier (or `import.meta` for `import.meta.*`
+/// defines), keeping untouched files on the zero-copy fast path.
+priv fn tree_mentions_define_root(source: str, tree: SyntaxTree, root: NodeId, defines: [DefineEntry]) -> bool {
+    if defines.is_empty() || root == NODE_NONE || tree.nodes.is_empty() { return false }
+    let root_idents: Set<str> = Set.new()
+    let has_import_meta = false
+    let any_raw_hit = false
+    for d in defines {
+        if d.key == "import.meta" || d.key.starts_with("import.meta.") {
+            has_import_meta = true
+            if source.contains("import") && source.contains("meta") { any_raw_hit = true }
+        } else {
+            let root_name = match try d.key.find(".") {
+                .Ok(dot) => d.key[0..dot].clone(),
+                .Err(_) => d.key.clone(),
+            }
+            if source.contains(root_name) { any_raw_hit = true }
+            let _ = root_idents.insert(move root_name)
+        }
+    }
+    if !any_raw_hit { return false }
+
+    let stack: Vec<NodeId> = [root]
+    while !stack.is_empty() {
+        let n = stack.pop() ?? { break }
+        let nk = node_kind(tree, n)
+        if nk == .Identifier {
+            if root_idents.contains(ident_node_text(source, tree, n)) { return true }
+            continue
+        }
+        if has_import_meta && nk == .MetaProperty {
+            if is_import_meta_node(source, tree, n) { return true }
+            continue
+        }
+        let count = node_child_count(tree, n)
+        if nk == .PropertyAccessExpression && count >= 2 {
+            // Only the receiver can hold a root identifier; property name RHS cannot.
+            stack.push(node_first_child(tree, n))
+            continue
+        }
+        if nk == .PropertyAssignment && count >= 2 {
+            let key = node_first_child(tree, n)
+            if node_kind(tree, key) == .ComputedPropertyName {
+                stack.push(key)
+            }
+            stack.push(node_child(tree, n, 1))
+            continue
+        }
+        if nk is .ImportDeclaration | .ExportDeclaration {
+            continue
+        }
+        for i in 0..count {
+            stack.push(node_child(tree, n, i))
+        }
+    }
+    false
+}
+
+priv fn set_node_children(mut tree: SyntaxTree, parent: NodeId, new_children: [NodeId]) {
+    let new_lo = tree.children.len().to_u32()
+    for ch in new_children {
+        tree.children.push(ch)
+    }
+    let idx = parent.raw.to_u64()
+    tree.nodes[idx].first_child = new_lo
+    tree.nodes[idx].child_len = new_children.len().to_u32()
+}
+
+priv fn needs_synthetic_text(k: Syntax) -> bool {
+    k is .Identifier | .PrivateIdentifier | .NumericLiteral | .BigIntLiteral |
+        .StringLiteral | .RegularExpressionLiteral | .NoSubstitutionTemplateLiteral |
+        .TemplateHead | .TemplateMiddle | .TemplateTail | .MetaProperty
+}
+
+priv fn is_leaf_origin_kind(k: Syntax) -> bool {
+    k is .Identifier | .PrivateIdentifier | .NumericLiteral | .BigIntLiteral |
+        .StringLiteral | .RegularExpressionLiteral | .NoSubstitutionTemplateLiteral |
+        .ThisKeyword | .SuperKeyword | .TrueKeyword | .FalseKeyword | .NullKeyword
+}
+
+priv fn import_define_expr(
+    mut dst: SyntaxTree,
+    src_text: str,
+    src: SyntaxTree,
+    id: NodeId,
+    orig_span: Span,
+    orig_start: u64,
+) -> NodeId {
+    let d = src.nodes[id.raw.to_u64()]
+    let len = d.child_len.to_u64()
+    let children: Vec<NodeId> = Vec.with_capacity(len)
+    for i in 0..len {
+        let ch = src.children[d.first_child.to_u64() + i]
+        children.push(import_define_expr(mut dst, src_text, src, ch, orig_span, orig_start))
+    }
+    let text = if needs_synthetic_text(d.kind) {
+        node_text(src_text, src, id).to_owned()
+    } else {
+        ""
+    }
+    let use_origin = is_leaf_origin_kind(d.kind) && orig_span.start < orig_span.end
+    let span = if use_origin { Span { start: orig_start, end: orig_span.end } } else { Span { start: 0, end: 0 } }
+    let start = if use_origin { orig_start } else { 0 }
+    alloc_node(mut dst, d.kind, d.operator, span, start, children.view_of(), text)
+}
+
+priv fn is_shadowed(st: DefineState, name: str) -> bool {
+    let i = st.scopes.len()
+    while i > 0 {
+        i -= 1
+        if st.scopes[i].names.contains(name) { return true }
+    }
+    false
+}
+
+priv fn add_scope_name(mut scope: DefineScope, name: str) {
+    if !name.is_empty() {
+        let _ = scope.names.insert(name.clone())
+    }
+}
+
+priv fn collect_binding_names(source: str, tree: SyntaxTree, n: NodeId, mut names: Set<str>) {
+    match node_kind(tree, n) {
+        .Identifier => {
+            let name = ident_node_text(source, tree, n)
+            if !name.is_empty() { let _ = names.insert(move name) }
+        },
+        .ObjectBindingPattern | .ArrayBindingPattern => {
+            for ch in node_children(tree, n) {
+                collect_binding_names(source, tree, ch, mut names)
+            }
+        },
+        .BindingElement => {
+            let idx = name_index(tree, n)
+            if idx < node_child_count(tree, n) {
+                collect_binding_names(source, tree, node_child(tree, n, idx), mut names)
+            }
+        },
+        .VariableDeclaration => {
+            if node_has_children(tree, n) {
+                collect_binding_names(source, tree, node_first_child(tree, n), mut names)
+            }
+        },
+        _ => {},
+    }
+}
+
+priv fn collect_import_names(source: str, tree: SyntaxTree, stmt: NodeId, mut names: Set<str>) {
+    for ch in node_children(tree, stmt) {
+        if node_kind(tree, ch) != .ImportClause { continue }
+        for part in node_children(tree, ch) {
+            match node_kind(tree, part) {
+                .Identifier => {
+                    let nm = ident_node_text(source, tree, part)
+                    if !nm.is_empty() { let _ = names.insert(move nm) }
+                },
+                .NamespaceImport => {
+                    if node_has_children(tree, part) {
+                        let nm = ident_node_text(source, tree, node_first_child(tree, part))
+                        if !nm.is_empty() { let _ = names.insert(move nm) }
+                    }
+                },
+                .NamedImports => {
+                    for spec in node_children(tree, part) {
+                        let scount = node_child_count(tree, spec)
+                        if scount > 0 {
+                            let local = node_child(tree, spec, scount - 1)
+                            let nm = ident_node_text(source, tree, local)
+                            if !nm.is_empty() { let _ = names.insert(move nm) }
+                        }
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+}
+
+priv fn collect_decl_list_names(source: str, tree: SyntaxTree, list: NodeId, mut names: Set<str>) {
+    for decl in node_children(tree, list) {
+        if node_kind(tree, decl) == .VariableDeclaration && node_has_children(tree, decl) {
+            collect_binding_names(source, tree, node_first_child(tree, decl), mut names)
+        }
+    }
+}
+
+priv fn collect_direct_lexical_names(source: str, tree: SyntaxTree, container: NodeId, start_idx: u64, mut names: Set<str>) {
+    let count = node_child_count(tree, container)
+    for i in start_idx..count {
+        let stmt = node_child(tree, container, i)
+        match node_kind(tree, stmt) {
+            .VariableStatement => {
+                for ch in node_children(tree, stmt) {
+                    if node_kind(tree, ch) == .VariableDeclarationList && node_op(tree, ch) != .Var {
+                        collect_decl_list_names(source, tree, ch, mut names)
+                    }
+                }
+            },
+            .FunctionDeclaration | .ClassDeclaration => {
+                let idx = name_index(tree, stmt)
+                if idx < node_child_count(tree, stmt) && node_kind(tree, node_child(tree, stmt, idx)) == .Identifier {
+                    let nm = ident_node_text(source, tree, node_child(tree, stmt, idx))
+                    if !nm.is_empty() { let _ = names.insert(move nm) }
+                }
+            },
+            .ImportDeclaration => collect_import_names(source, tree, stmt, mut names),
+            _ => {},
+        }
+    }
+}
+
+// Collect hoisted `var` and `function` declarations within a function, script,
+// or class static block body without crossing nested function/class boundaries.
+priv fn collect_hoisted_var_and_fn_names(source: str, tree: SyntaxTree, root: NodeId, mut names: Set<str>) {
+    let stack: Vec<NodeId> = [root]
+    while !stack.is_empty() {
+        let n = stack.pop() ?? { break }
+        let nk = node_kind(tree, n)
+        if n != root && (nk is .FunctionDeclaration | .FunctionExpression | .ArrowFunction |
+            .MethodDeclaration | .GetAccessor | .SetAccessor | .Constructor |
+            .ClassDeclaration | .ClassExpression | .ClassStaticBlockDeclaration) {
+            if nk == .FunctionDeclaration {
+                let idx = name_index(tree, n)
+                if idx < node_child_count(tree, n) && node_kind(tree, node_child(tree, n, idx)) == .Identifier {
+                    let nm = ident_node_text(source, tree, node_child(tree, n, idx))
+                    if !nm.is_empty() { let _ = names.insert(move nm) }
+                }
+            }
+            continue
+        }
+        if nk == .VariableDeclarationList && node_op(tree, n) == .Var {
+            collect_decl_list_names(source, tree, n, mut names)
+            continue
+        }
+        let count = node_child_count(tree, n)
+        for i in 0..count {
+            stack.push(node_child(tree, n, i))
+        }
+    }
+}
+
+priv fn collect_param_names(source: str, tree: SyntaxTree, fn_node: NodeId, param_start: u64, param_end: u64, mut names: Set<str>) {
+    for i in param_start..param_end {
+        let param = node_child(tree, fn_node, i)
+        if node_kind(tree, param) != .Parameter { continue }
+        let idx = name_index(tree, param)
+        if idx < node_child_count(tree, param) {
+            collect_binding_names(source, tree, node_child(tree, param, idx), mut names)
+        }
+    }
+}
+
+// Extract a non-optional dotted member chain `a.b.c` or `import.meta.env.DEV`
+// into `(segments, is_import_meta)`. Returns `false` if not a plain dotted chain.
+priv fn extract_member_chain(source: str, tree: SyntaxTree, n: NodeId) -> (Vec<str>, bool, bool) {
+    let rev: Vec<str> = []
+    let cur = n
+    loop {
+        cur = skip_outer_parens(tree, cur)
+        let nk = node_kind(tree, cur)
+        if nk == .PropertyAccessExpression {
+            if node_child_count(tree, cur) != 2 { return ([], false, false) }
+            let prop = node_child(tree, cur, 1)
+            if node_kind(tree, prop) == .PrivateIdentifier { return ([], false, false) }
+            rev.push(ident_node_text(source, tree, prop))
+            cur = node_first_child(tree, cur)
+        } else if nk == .Identifier {
+            rev.push(ident_node_text(source, tree, cur))
+            let segs: Vec<str> = Vec.with_capacity(rev.len())
+            let i = rev.len()
+            while i > 0 {
+                i -= 1
+                segs.push(rev[i].clone())
+            }
+            return (move segs, false, true)
+        } else if nk == .MetaProperty {
+            if !is_import_meta_node(source, tree, cur) { return ([], false, false) }
+            rev.push("meta")
+            rev.push("import")
+            let segs: Vec<str> = Vec.with_capacity(rev.len())
+            let i = rev.len()
+            while i > 0 {
+                i -= 1
+                segs.push(rev[i].clone())
+            }
+            return (move segs, true, true)
+        } else {
+            return ([], false, false)
+        }
+    }
+}
+
+priv fn match_compiled_define(st: DefineState, segments: [str], is_import_meta: bool) -> Option<u64> {
+    if segments.is_empty() { return .None }
+    if !is_import_meta {
+        if !st.root_idents.contains(segments[0]) { return .None }
+        if is_shadowed(st, segments[0]) { return .None }
+    } else if !st.has_import_meta {
+        return .None
+    }
+    for i in 0..st.defines.len() {
+        let d = st.defines[i]
+        if d.is_import_meta != is_import_meta || d.segments.len() != segments.len() { continue }
+        let matched = for j in 0..segments.len() {
+            if d.segments[j] != segments[j] { break false }
+        } else { true }
+        if matched { return .Some(i) }
+    }
+    .None
+}
+
+priv fn decode_js_string_literal(raw: str) -> Option<str> {
+    if raw.len() < 2 { return .Some("") }
+    if !has_backslash(raw) && !(raw.byte(0) == '`' && raw.contains("\r")) {
+        return .Some(unquoted(raw).to_owned())
+    }
+    let s = Scanner { decode_units: true }
+    let _ = quoted(mut s, raw, raw.byte(0), false)
+    let out = ""
+    let i: u64 = 0
+    while i < s.units.len() {
+        let u = s.units[i].to_u32()
+        if u >= 0xd800 && u <= 0xdbff && i + 1 < s.units.len() {
+            let lo = s.units[i + 1].to_u32()
+            if lo >= 0xdc00 && lo <= 0xdfff {
+                let cp = 0x10000 + ((u - 0xd800) * 1024) + (lo - 0xdc00)
+                std.text.push_scalar(mut out, cp)
+                i += 2
+                continue
+            }
+        }
+        if u >= 0xd800 && u <= 0xdfff {
+            return .None
+        }
+        std.text.push_scalar(mut out, u)
+        i += 1
+    }
+    .Some(move out)
+}
+
+priv fn define_eval_const(st: DefineState, tree: SyntaxTree, n: NodeId) -> Option<ConstValue> {
+    let cur = skip_outer_parens(tree, n)
+    match node_kind(tree, cur) {
+        .TrueKeyword => .Some(.Bool(true)),
+        .FalseKeyword => .Some(.Bool(false)),
+        .NullKeyword => .Some(.Null),
+        .StringLiteral | .NoSubstitutionTemplateLiteral => {
+            if decode_js_string_literal(ident_node_text(st.source, tree, cur)) is .Some(decoded) {
+                .Some(.Str(move decoded))
+            } else {
+                .None
+            }
+        },
+        .NumericLiteral => .Some(.Num(numeric_value(ident_node_text(st.source, tree, cur)))),
+        .Identifier => {
+            let nm = ident_node_text(st.source, tree, cur)
+            if nm == "undefined" && !is_shadowed(st, "undefined") { .Some(.Undefined) } else { .None }
+        },
+        .PrefixUnaryExpression if node_has_children(tree, cur) => {
+            let op = node_op(tree, cur)
+            let inner = skip_outer_parens(tree, node_first_child(tree, cur))
+            if op == .Minus && node_kind(tree, inner) == .NumericLiteral {
+                .Some(.Num(-numeric_value(ident_node_text(st.source, tree, inner))))
+            } else if op == .Plus && node_kind(tree, inner) == .NumericLiteral {
+                .Some(.Num(numeric_value(ident_node_text(st.source, tree, inner))))
+            } else {
+                .None
+            }
+        },
+        .VoidExpression if node_has_children(tree, cur) => {
+            if define_eval_const(st, tree, node_first_child(tree, cur)).is_some() { .Some(.Undefined) } else { .None }
+        },
+        _ => .None,
+    }
+}
+
+priv fn define_const_truthy(v: ConstValue) -> bool {
+    match v {
+        .Bool(b) => b,
+        .Num(x) => x != 0.0 && x == x,
+        .Str(s) => !s.is_empty(),
+        .Null | .Undefined => false,
+    }
+}
+
+priv fn const_strict_eq(a: ConstValue, b: ConstValue) -> bool {
+    match (a, b) {
+        (.Bool(x), .Bool(y)) => x == y,
+        (.Num(x), .Num(y)) => x == y,
+        (.Str(x), .Str(y)) => x == y,
+        (.Null, .Null) => true,
+        (.Undefined, .Undefined) => true,
+        _ => false,
+    }
+}
+
+priv fn const_loose_eq(a: ConstValue, b: ConstValue) -> Option<bool> {
+    match (a, b) {
+        (.Bool(x), .Bool(y)) => .Some(x == y),
+        (.Num(x), .Num(y)) => .Some(x == y),
+        (.Str(x), .Str(y)) => .Some(x == y),
+        (.Null, .Null) | (.Undefined, .Undefined) | (.Null, .Undefined) | (.Undefined, .Null) => .Some(true),
+        (.Null, _) | (_, .Null) | (.Undefined, _) | (_, .Undefined) => .Some(false),
+        (.Bool(x), .Num(y)) => {
+            let xn: f64 = if x { 1.0 } else { 0.0 }
+            .Some(xn == y)
+        },
+        (.Num(x), .Bool(y)) => {
+            let yn: f64 = if y { 1.0 } else { 0.0 }
+            .Some(x == yn)
+        },
+        _ => .None,
+    }
+}
+
+priv fn const_typeof_str(v: ConstValue) -> str {
+    match v {
+        .Bool(_) => "boolean",
+        .Num(_) => "number",
+        .Str(_) => "string",
+        .Null => "object",
+        .Undefined => "undefined",
+    }
+}
+
+priv fn is_assignment_op(op: Syntax) -> bool {
+    op is .EqualsToken | .PlusEqualsToken | .MinusEqualsToken | .AsteriskEqualsToken |
+        .SlashEqualsToken | .PercentEqualsToken | .AsteriskAsteriskEqualsToken |
+        .AmpersandEqualsToken | .BarEqualsToken | .CaretEqualsToken |
+        .LessThanLessThanEqualsToken | .GreaterThanGreaterThanEqualsToken |
+        .GreaterThanGreaterThanGreaterThanEqualsToken |
+        .AmpersandAmpersandEqualsToken | .BarBarEqualsToken | .QuestionQuestionEqualsToken
+}
+
+// Whether unwrapping `true && expr` or `true ? expr : other` directly into a
+// `CallExpression` / `TaggedTemplateExpression` callee position would change
+// `this`-binding (member call) or turn an indirect `eval` into a direct `eval`.
+priv fn callee_unwrap_unsafe(source: str, tree: SyntaxTree, n: NodeId) -> bool {
+    let cur = skip_outer_parens(tree, n)
+    let nk = node_kind(tree, cur)
+    if nk is .PropertyAccessExpression | .ElementAccessExpression { return true }
+    nk == .Identifier && ident_node_text(source, tree, cur) == "eval"
+}
+
+priv fn make_bool_node(mut tree: SyntaxTree, val: bool, span: Span, start: u64) -> NodeId {
+    let k: Syntax = if val { .TrueKeyword } else { .FalseKeyword }
+    alloc_node(mut tree, k, .None, span, start)
+}
+
+priv fn make_string_node(mut tree: SyntaxTree, text: str, span: Span, start: u64) -> NodeId {
+    alloc_node(mut tree, .StringLiteral, .None, span, start, EMPTY_NODE_IDS, std.json.encode(text))
+}
+
+// Fold pure constant subexpressions inside an already-imported replacement tree
+// (for example `--define FLAG="!false"`).
+priv fn fold_imported_expr(mut tree: SyntaxTree, st: DefineState, n: NodeId, in_callee: bool) -> NodeId {
+    let orig_start = node_start(tree, n)
+    let orig_span = Span { start: orig_start, end: node_end(tree, n) }
+    match node_kind(tree, n) {
+        .ParenthesizedExpression if node_has_children(tree, n) => {
+            let ch = node_first_child(tree, n)
+            let folded = fold_imported_expr(mut tree, st, ch, in_callee)
+            if folded != ch { replace_child(mut tree, n, 0, folded) }
+            n
+        },
+        .PrefixUnaryExpression if node_op(tree, n) == .Not && node_has_children(tree, n) => {
+            let ch = node_first_child(tree, n)
+            let folded = fold_imported_expr(mut tree, st, ch, false)
+            if folded != ch { replace_child(mut tree, n, 0, folded) }
+            if define_eval_const(st, tree, folded) is .Some(v) {
+                return make_bool_node(mut tree, !define_const_truthy(v), orig_span, orig_start)
+            }
+            n
+        },
+        .BinaryExpression if node_child_count(tree, n) >= 3 => {
+            let op = node_kind(tree, node_child(tree, n, 1))
+            let l0 = node_first_child(tree, n)
+            let r0 = node_child(tree, n, 2)
+            let l = fold_imported_expr(mut tree, st, l0, false)
+            let r_in_callee = in_callee && (op is .AmpersandAmpersandToken | .BarBarToken | .QuestionQuestionToken)
+            let r = fold_imported_expr(mut tree, st, r0, r_in_callee)
+            if l != l0 { replace_child(mut tree, n, 0, l) }
+            if r != r0 { replace_child(mut tree, n, 2, r) }
+            fold_binary_const(mut tree, st, n, op, l, r, in_callee).node
+        },
+        .ConditionalExpression if node_child_count(tree, n) >= 5 => {
+            let c0 = node_first_child(tree, n)
+            let c = fold_imported_expr(mut tree, st, c0, false)
+            if c != c0 { replace_child(mut tree, n, 0, c) }
+            if define_eval_const(st, tree, c) is .Some(cv) {
+                let branch_idx: u64 = if define_const_truthy(cv) { 2 } else { 4 }
+                let b0 = node_child(tree, n, branch_idx)
+                let folded_branch = fold_imported_expr(mut tree, st, b0, in_callee)
+                if folded_branch != b0 { replace_child(mut tree, n, branch_idx, folded_branch) }
+                if !in_callee || !callee_unwrap_unsafe(st.source, tree, folded_branch) {
+                    return folded_branch
+                }
+            }
+            n
+        },
+        _ => n,
+    }
+}
+
+priv fn fold_binary_const(
+    mut tree: SyntaxTree,
+    st: DefineState,
+    n: NodeId,
+    op: Syntax,
+    left: NodeId,
+    right: NodeId,
+    in_callee: bool,
+) -> ExprVisit {
+    let orig_start = node_start(tree, n)
+    let orig_span = Span { start: orig_start, end: node_end(tree, n) }
+    match op {
+        .EqualsEqualsEqualsToken | .ExclamationEqualsEqualsToken => {
+            if define_eval_const(st, tree, left) is .Some(lv) && define_eval_const(st, tree, right) is .Some(rv) {
+                let eq = const_strict_eq(lv, rv)
+                let res = if op == .EqualsEqualsEqualsToken { eq } else { !eq }
+                return ExprVisit { node: make_bool_node(mut tree, res, orig_span, orig_start), tainted: true }
+            }
+        },
+        .EqualsEqualsToken | .ExclamationEqualsToken => {
+            if define_eval_const(st, tree, left) is .Some(lv) && define_eval_const(st, tree, right) is .Some(rv) {
+                if const_loose_eq(lv, rv) is .Some(eq) {
+                    let res = if op == .EqualsEqualsToken { eq } else { !eq }
+                    return ExprVisit { node: make_bool_node(mut tree, res, orig_span, orig_start), tainted: true }
+                }
+            }
+        },
+        .AmpersandAmpersandToken => {
+            if define_eval_const(st, tree, left) is .Some(lv) {
+                if define_const_truthy(lv) {
+                    if !in_callee || !callee_unwrap_unsafe(st.source, tree, right) {
+                        return ExprVisit { node: right, tainted: true }
+                    }
+                } else {
+                    return ExprVisit { node: left, tainted: true }
+                }
+            }
+        },
+        .BarBarToken => {
+            if define_eval_const(st, tree, left) is .Some(lv) {
+                if define_const_truthy(lv) {
+                    return ExprVisit { node: left, tainted: true }
+                } else if !in_callee || !callee_unwrap_unsafe(st.source, tree, right) {
+                    return ExprVisit { node: right, tainted: true }
+                }
+            }
+        },
+        .QuestionQuestionToken => {
+            if define_eval_const(st, tree, left) is .Some(lv) {
+                if lv is .Null | .Undefined {
+                    if !in_callee || !callee_unwrap_unsafe(st.source, tree, right) {
+                        return ExprVisit { node: right, tainted: true }
+                    }
+                } else {
+                    return ExprVisit { node: left, tainted: true }
+                }
+            }
+        },
+        _ => {},
+    }
+    ExprVisit { node: n, tainted: true }
+}
+
+priv fn replace_with_define(mut tree: SyntaxTree, st: DefineState, orig: NodeId, def_idx: u64, in_callee: bool) -> ExprVisit {
+    let orig_start = node_start(tree, orig)
+    let orig_end = node_end(tree, orig)
+    let orig_span = Span { start: orig_start, end: orig_end }
+    let d = st.defines[def_idx]
+    let imported = import_define_expr(mut tree, d.val_source, d.val_tree, d.val_expr, orig_span, orig_start)
+    let folded = fold_imported_expr(mut tree, st, imported, in_callee)
+    ExprVisit { node: folded, tainted: true }
+}
+
+// Visit a binding pattern (`const { [__KEY__]: a = __DEF__ } = ...`):
+// NEVER replace binding identifier targets; DO replace computed keys and default expressions.
+priv fn visit_binding_pattern(mut tree: SyntaxTree, mut st: DefineState, n: NodeId) {
+    match node_kind(tree, n) {
+        .ObjectBindingPattern | .ArrayBindingPattern => {
+            for i in 0..node_child_count(tree, n) {
+                visit_binding_pattern(mut tree, mut st, node_child(tree, n, i))
+            }
+        },
+        .BindingElement => {
+            let count = node_child_count(tree, n)
+            let name_idx = name_index(tree, n)
+            // Property key before `:` (if computed, visit its expression).
+            if node_op(tree, n) == .Colon && name_idx > 0 {
+                let key = node_child(tree, n, name_idx - 1)
+                if node_kind(tree, key) == .ComputedPropertyName {
+                    visit_computed_property_name(mut tree, mut st, key)
+                }
+            }
+            if name_idx < count {
+                let target = node_child(tree, n, name_idx)
+                if node_kind(tree, target) is .ObjectBindingPattern | .ArrayBindingPattern {
+                    visit_binding_pattern(mut tree, mut st, target)
+                }
+            }
+            // Default initializer expression after binding target.
+            for i in (name_idx + 1)..count {
+                let ch = node_child(tree, n, i)
+                let res = visit_expr(mut tree, mut st, ch, false)
+                if res.node != ch { replace_child(mut tree, n, i, res.node) }
+            }
+        },
+        _ => {},
+    }
+}
+
+priv fn visit_computed_property_name(mut tree: SyntaxTree, mut st: DefineState, n: NodeId) {
+    if node_has_children(tree, n) {
+        let expr = node_first_child(tree, n)
+        let res = visit_expr(mut tree, mut st, expr, false)
+        if res.node != expr { replace_child(mut tree, n, 0, res.node) }
+    }
+}
+
+priv fn visit_assignment_receiver(mut tree: SyntaxTree, mut st: DefineState, n: NodeId) {
+    let recv = node_first_child(tree, n)
+    let rk = node_kind(tree, recv)
+    if rk is .Identifier | .PropertyAccessExpression | .MetaProperty | .ParenthesizedExpression {
+        visit_assignment_target(mut tree, mut st, recv)
+    } else {
+        let res = visit_expr(mut tree, mut st, recv, false)
+        if res.node != recv { replace_child(mut tree, n, 0, res.node) }
+    }
+}
+
+// Visit an assignment / update / delete / for-in-of LHS target:
+// NEVER replace the target identifier or member chain itself, while still
+// visiting computed bracket indices, destructuring defaults, and nested calls.
+priv fn visit_assignment_target(mut tree: SyntaxTree, mut st: DefineState, n: NodeId) {
+    let nk = node_kind(tree, n)
+    match nk {
+        .Identifier | .MetaProperty => {},
+        .ParenthesizedExpression if node_has_children(tree, n) => {
+            visit_assignment_target(mut tree, mut st, node_first_child(tree, n))
+        },
+        .PropertyAccessExpression if node_has_children(tree, n) => {
+            visit_assignment_receiver(mut tree, mut st, n)
+        },
+        .ElementAccessExpression if node_child_count(tree, n) >= 2 => {
+            visit_assignment_receiver(mut tree, mut st, n)
+            let idx_pos: u64 = if node_child_count(tree, n) >= 3 && node_kind(tree, node_child(tree, n, 1)) == .QuestionDotToken { 2 } else { 1 }
+            let idx_expr = node_child(tree, n, idx_pos)
+            let res = visit_expr(mut tree, mut st, idx_expr, false)
+            if res.node != idx_expr { replace_child(mut tree, n, idx_pos, res.node) }
+        },
+        .ObjectLiteralExpression => {
+            for i in 0..node_child_count(tree, n) {
+                let prop = node_child(tree, n, i)
+                match node_kind(tree, prop) {
+                    .PropertyAssignment if node_child_count(tree, prop) >= 2 => {
+                        let key = node_first_child(tree, prop)
+                        if node_kind(tree, key) == .ComputedPropertyName {
+                            visit_computed_property_name(mut tree, mut st, key)
+                        }
+                        let val = node_child(tree, prop, 1)
+                        if node_kind(tree, val) == .BinaryExpression && node_child_count(tree, val) >= 3 &&
+                            node_kind(tree, node_child(tree, val, 1)) == .EqualsToken {
+                            visit_assignment_target(mut tree, mut st, node_first_child(tree, val))
+                            let def_expr = node_child(tree, val, 2)
+                            let r = visit_expr(mut tree, mut st, def_expr, false)
+                            if r.node != def_expr { replace_child(mut tree, val, 2, r.node) }
+                        } else {
+                            visit_assignment_target(mut tree, mut st, val)
+                        }
+                    },
+                    .ShorthandPropertyAssignment => {
+                        // In destructuring assignment `{ a = __DEV__ } = obj`, only visit default value.
+                        if node_child_count(tree, prop) >= 3 {
+                            let def_expr = node_child(tree, prop, 2)
+                            let r = visit_expr(mut tree, mut st, def_expr, false)
+                            if r.node != def_expr { replace_child(mut tree, prop, 2, r.node) }
+                        }
+                    },
+                    .SpreadAssignment if node_has_children(tree, prop) => {
+                        visit_assignment_target(mut tree, mut st, node_first_child(tree, prop))
+                    },
+                    _ => {},
+                }
+            }
+        },
+        .ArrayLiteralExpression => {
+            for i in 0..node_child_count(tree, n) {
+                let elem = node_child(tree, n, i)
+                let ek = node_kind(tree, elem)
+                if ek == .OmittedExpression { continue }
+                if ek == .SpreadElement && node_has_children(tree, elem) {
+                    visit_assignment_target(mut tree, mut st, node_first_child(tree, elem))
+                } else if ek == .BinaryExpression && node_child_count(tree, elem) >= 3 &&
+                    node_kind(tree, node_child(tree, elem, 1)) == .EqualsToken {
+                    visit_assignment_target(mut tree, mut st, node_first_child(tree, elem))
+                    let def_expr = node_child(tree, elem, 2)
+                    let r = visit_expr(mut tree, mut st, def_expr, false)
+                    if r.node != def_expr { replace_child(mut tree, elem, 2, r.node) }
+                } else {
+                    visit_assignment_target(mut tree, mut st, elem)
+                }
+            }
+        },
+        _ => {
+            let _ = visit_expr_children(mut tree, mut st, n)
+        },
+    }
+}
+
+priv fn visit_expr_children(mut tree: SyntaxTree, mut st: DefineState, n: NodeId) -> bool {
+    let tainted = false
+    for i in 0..node_child_count(tree, n) {
+        let ch = node_child(tree, n, i)
+        let res = visit_expr(mut tree, mut st, ch, false)
+        if res.node != ch { replace_child(mut tree, n, i, res.node) }
+        if res.tainted { tainted = true }
+    }
+    tainted
+}
+
+priv fn visit_object_literal(mut tree: SyntaxTree, mut st: DefineState, n: NodeId) -> ExprVisit {
+    let tainted = false
+    for i in 0..node_child_count(tree, n) {
+        let member = node_child(tree, n, i)
+        match node_kind(tree, member) {
+            .PropertyAssignment if node_child_count(tree, member) >= 2 => {
+                let key = node_first_child(tree, member)
+                if node_kind(tree, key) == .ComputedPropertyName {
+                    visit_computed_property_name(mut tree, mut st, key)
+                }
+                let val = node_child(tree, member, 1)
+                let r = visit_expr(mut tree, mut st, val, false)
+                if r.node != val { replace_child(mut tree, member, 1, r.node) }
+                if r.tainted { tainted = true }
+            },
+            .ShorthandPropertyAssignment if node_has_children(tree, member) => {
+                let id_node = node_first_child(tree, member)
+                if node_kind(tree, id_node) == .Identifier {
+                    let name = ident_node_text(st.source, tree, id_node)
+                    if match_compiled_define(st, [name.clone()], false) is .Some(def_idx) {
+                        let repl = replace_with_define(mut tree, st, id_node, def_idx, false)
+                        let mspan = Span { start: node_start(tree, member), end: node_end(tree, member) }
+                        let mstart = node_start(tree, member)
+                        let prop = alloc_node(mut tree, .PropertyAssignment, .None, mspan, mstart, [id_node, repl.node])
+                        replace_child(mut tree, n, i, prop)
+                        tainted = true
+                    }
+                }
+            },
+            .SpreadAssignment if node_has_children(tree, member) => {
+                let expr = node_first_child(tree, member)
+                let r = visit_expr(mut tree, mut st, expr, false)
+                if r.node != expr { replace_child(mut tree, member, 0, r.node) }
+                if r.tainted { tainted = true }
+            },
+            .MethodDeclaration | .GetAccessor | .SetAccessor => {
+                visit_function_like_define(mut tree, mut st, member, false, false)
+            },
+            _ => {},
+        }
+    }
+    ExprVisit { node: n, tainted }
+}
+
+priv fn visit_jsx_node(mut tree: SyntaxTree, mut st: DefineState, n: NodeId) {
+    match node_kind(tree, n) {
+        .JsxOpeningElement | .JsxSelfClosingElement => {
+            // Skip tag name (child 0); visit attributes (and type args if any).
+            for i in 1..node_child_count(tree, n) {
+                visit_jsx_node(mut tree, mut st, node_child(tree, n, i))
+            }
+        },
+        .JsxClosingElement => {},
+        .JsxAttributes => {
+            for i in 0..node_child_count(tree, n) {
+                visit_jsx_node(mut tree, mut st, node_child(tree, n, i))
+            }
+        },
+        .JsxAttribute => {
+            // Skip attribute name (child 0); visit value expression (child 1).
+            if node_child_count(tree, n) >= 2 {
+                visit_jsx_node(mut tree, mut st, node_child(tree, n, 1))
+            }
+        },
+        .JsxSpreadAttribute | .JsxExpression => {
+            for i in 0..node_child_count(tree, n) {
+                let ch = node_child(tree, n, i)
+                let r = visit_expr(mut tree, mut st, ch, false)
+                if r.node != ch { replace_child(mut tree, n, i, r.node) }
+            }
+        },
+        .JsxElement | .JsxFragment => {
+            for i in 0..node_child_count(tree, n) {
+                visit_jsx_node(mut tree, mut st, node_child(tree, n, i))
+            }
+        },
+        _ => {},
+    }
+}
+
+priv fn visit_expr(mut tree: SyntaxTree, mut st: DefineState, n: NodeId, in_callee: bool) -> ExprVisit {
+    let nk = node_kind(tree, n)
+    match nk {
+        .Identifier => {
+            let name = ident_node_text(st.source, tree, n)
+            if match_compiled_define(st, [name], false) is .Some(def_idx) {
+                return replace_with_define(mut tree, st, n, def_idx, in_callee)
+            }
+            ExprVisit { node: n, tainted: false }
+        },
+        .MetaProperty => {
+            if st.has_import_meta && is_import_meta_node(st.source, tree, n) {
+                if match_compiled_define(st, ["import", "meta"], true) is .Some(def_idx) {
+                    return replace_with_define(mut tree, st, n, def_idx, in_callee)
+                }
+            }
+            ExprVisit { node: n, tainted: false }
+        },
+        .PropertyAccessExpression => {
+            let (segs, is_im, ok) = extract_member_chain(st.source, tree, n)
+            if ok {
+                if match_compiled_define(st, segs.view_of(), is_im) is .Some(def_idx) {
+                    return replace_with_define(mut tree, st, n, def_idx, in_callee)
+                }
+            }
+            // Only visit the receiver (child 0); NEVER replace property name RHS!
+            if node_has_children(tree, n) {
+                let recv = node_first_child(tree, n)
+                let r = visit_expr(mut tree, mut st, recv, false)
+                if r.node != recv { replace_child(mut tree, n, 0, r.node) }
+                return ExprVisit { node: n, tainted: r.tainted }
+            }
+            ExprVisit { node: n, tainted: false }
+        },
+        .ElementAccessExpression => {
+            let tainted = false
+            if node_has_children(tree, n) {
+                let recv = node_first_child(tree, n)
+                let r = visit_expr(mut tree, mut st, recv, false)
+                if r.node != recv { replace_child(mut tree, n, 0, r.node) }
+                if r.tainted { tainted = true }
+            }
+            let count = node_child_count(tree, n)
+            if count >= 2 {
+                let idx_pos: u64 = if count >= 3 && node_kind(tree, node_child(tree, n, 1)) == .QuestionDotToken { 2 } else { 1 }
+                let idx_expr = node_child(tree, n, idx_pos)
+                let r = visit_expr(mut tree, mut st, idx_expr, false)
+                if r.node != idx_expr { replace_child(mut tree, n, idx_pos, r.node) }
+                if r.tainted { tainted = true }
+            }
+            ExprVisit { node: n, tainted }
+        },
+        .ParenthesizedExpression if node_has_children(tree, n) => {
+            let inner = node_first_child(tree, n)
+            let r = visit_expr(mut tree, mut st, inner, in_callee)
+            if r.node != inner { replace_child(mut tree, n, 0, r.node) }
+            ExprVisit { node: n, tainted: r.tainted }
+        },
+        .CallExpression | .TaggedTemplateExpression => {
+            let tainted = false
+            let count = node_child_count(tree, n)
+            if count > 0 {
+                let callee = node_first_child(tree, n)
+                let r = visit_expr(mut tree, mut st, callee, true)
+                if r.node != callee { replace_child(mut tree, n, 0, r.node) }
+                if r.tainted { tainted = true }
+            }
+            for i in 1..count {
+                let ch = node_child(tree, n, i)
+                if node_kind(tree, ch) == .QuestionDotToken { continue }
+                let r = visit_expr(mut tree, mut st, ch, false)
+                if r.node != ch { replace_child(mut tree, n, i, r.node) }
+                if r.tainted { tainted = true }
+            }
+            ExprVisit { node: n, tainted }
+        },
+        .PrefixUnaryExpression if node_has_children(tree, n) => {
+            let op = node_op(tree, n)
+            let operand = node_first_child(tree, n)
+            if op is .Increment | .Decrement {
+                visit_assignment_target(mut tree, mut st, operand)
+                return ExprVisit { node: n, tainted: false }
+            }
+            let r = visit_expr(mut tree, mut st, operand, false)
+            if r.node != operand { replace_child(mut tree, n, 0, r.node) }
+            if op == .Not && r.tainted {
+                if define_eval_const(st, tree, r.node) is .Some(v) {
+                    let orig_start = node_start(tree, n)
+                    let orig_span = Span { start: orig_start, end: node_end(tree, n) }
+                    return ExprVisit { node: make_bool_node(mut tree, !define_const_truthy(v), orig_span, orig_start), tainted: true }
+                }
+            }
+            ExprVisit { node: n, tainted: r.tainted }
+        },
+        .PostfixUnaryExpression if node_has_children(tree, n) => {
+            visit_assignment_target(mut tree, mut st, node_first_child(tree, n))
+            ExprVisit { node: n, tainted: false }
+        },
+        .DeleteExpression if node_has_children(tree, n) => {
+            visit_assignment_target(mut tree, mut st, node_first_child(tree, n))
+            ExprVisit { node: n, tainted: false }
+        },
+        .TypeOfExpression if node_has_children(tree, n) => {
+            let operand = node_first_child(tree, n)
+            let r = visit_expr(mut tree, mut st, operand, false)
+            if r.node != operand { replace_child(mut tree, n, 0, r.node) }
+            if r.tainted {
+                let orig_start = node_start(tree, n)
+                let orig_span = Span { start: orig_start, end: node_end(tree, n) }
+                if define_eval_const(st, tree, r.node) is .Some(v) {
+                    return ExprVisit { node: make_string_node(mut tree, const_typeof_str(v), orig_span, orig_start), tainted: true }
+                }
+                let unwrapped = skip_outer_parens(tree, r.node)
+                if node_kind(tree, unwrapped) == .BigIntLiteral {
+                    return ExprVisit { node: make_string_node(mut tree, "bigint", orig_span, orig_start), tainted: true }
+                }
+            }
+            ExprVisit { node: n, tainted: r.tainted }
+        },
+        .BinaryExpression if node_child_count(tree, n) >= 3 => {
+            let op = node_kind(tree, node_child(tree, n, 1))
+            let orig_left = node_first_child(tree, n)
+            let orig_right = node_child(tree, n, 2)
+            if is_assignment_op(op) {
+                visit_assignment_target(mut tree, mut st, orig_left)
+                let rr = visit_expr(mut tree, mut st, orig_right, false)
+                if rr.node != orig_right { replace_child(mut tree, n, 2, rr.node) }
+                return ExprVisit { node: n, tainted: false }
+            }
+            let lr = visit_expr(mut tree, mut st, orig_left, false)
+            if lr.node != orig_left { replace_child(mut tree, n, 0, lr.node) }
+            // Short-circuit constant logical ops BEFORE visiting dead RHS!
+            if lr.tainted && (op is .AmpersandAmpersandToken | .BarBarToken | .QuestionQuestionToken) {
+                if define_eval_const(st, tree, lr.node) is .Some(lv) {
+                    let take_left = match op {
+                        .AmpersandAmpersandToken => !define_const_truthy(lv),
+                        .BarBarToken => define_const_truthy(lv),
+                        _ => !(lv is .Null | .Undefined),
+                    }
+                    if take_left {
+                        return ExprVisit { node: lr.node, tainted: true }
+                    }
+                    let rr = visit_expr(mut tree, mut st, orig_right, in_callee)
+                    if rr.node != orig_right { replace_child(mut tree, n, 2, rr.node) }
+                    if !in_callee || !callee_unwrap_unsafe(st.source, tree, rr.node) {
+                        return ExprVisit { node: rr.node, tainted: true }
+                    }
+                    return ExprVisit { node: n, tainted: true }
+                }
+            }
+            let rr = visit_expr(mut tree, mut st, orig_right, false)
+            if rr.node != orig_right { replace_child(mut tree, n, 2, rr.node) }
+            let tainted = lr.tainted || rr.tainted
+            if tainted {
+                return fold_binary_const(mut tree, st, n, op, lr.node, rr.node, in_callee)
+            }
+            ExprVisit { node: n, tainted: false }
+        },
+        .ConditionalExpression if node_child_count(tree, n) >= 5 => {
+            let orig_cond = node_first_child(tree, n)
+            let cr = visit_expr(mut tree, mut st, orig_cond, false)
+            if cr.node != orig_cond { replace_child(mut tree, n, 0, cr.node) }
+            if cr.tainted {
+                if define_eval_const(st, tree, cr.node) is .Some(cv) {
+                    let live_idx: u64 = if define_const_truthy(cv) { 2 } else { 4 }
+                    let orig_live = node_child(tree, n, live_idx)
+                    let live_res = visit_expr(mut tree, mut st, orig_live, in_callee)
+                    if live_res.node != orig_live { replace_child(mut tree, n, live_idx, live_res.node) }
+                    if !in_callee || !callee_unwrap_unsafe(st.source, tree, live_res.node) {
+                        return ExprVisit { node: live_res.node, tainted: true }
+                    }
+                    return ExprVisit { node: n, tainted: true }
+                }
+            }
+            let orig_then = node_child(tree, n, 2)
+            let orig_else = node_child(tree, n, 4)
+            let tr = visit_expr(mut tree, mut st, orig_then, false)
+            let er = visit_expr(mut tree, mut st, orig_else, false)
+            if tr.node != orig_then { replace_child(mut tree, n, 2, tr.node) }
+            if er.node != orig_else { replace_child(mut tree, n, 4, er.node) }
+            ExprVisit { node: n, tainted: cr.tainted || tr.tainted || er.tainted }
+        },
+        .ObjectLiteralExpression => visit_object_literal(mut tree, mut st, n),
+        .FunctionExpression => {
+            visit_function_like_define(mut tree, mut st, n, false, true)
+            ExprVisit { node: n, tainted: false }
+        },
+        .ArrowFunction => {
+            visit_function_like_define(mut tree, mut st, n, true, false)
+            ExprVisit { node: n, tainted: false }
+        },
+        .ClassExpression => {
+            visit_class_define(mut tree, mut st, n, true)
+            ExprVisit { node: n, tainted: false }
+        },
+        .TemplateExpression => {
+            let tainted = false
+            for i in 1..node_child_count(tree, n) {
+                let span_node = node_child(tree, n, i)
+                if node_has_children(tree, span_node) {
+                    let expr = node_first_child(tree, span_node)
+                    let r = visit_expr(mut tree, mut st, expr, false)
+                    if r.node != expr { replace_child(mut tree, span_node, 0, r.node) }
+                    if r.tainted { tainted = true }
+                }
+            }
+            ExprVisit { node: n, tainted }
+        },
+        .JsxElement | .JsxSelfClosingElement | .JsxFragment => {
+            visit_jsx_node(mut tree, mut st, n)
+            ExprVisit { node: n, tainted: false }
+        },
+        .StringLiteral | .NumericLiteral | .BigIntLiteral | .RegularExpressionLiteral |
+        .NoSubstitutionTemplateLiteral | .TrueKeyword | .FalseKeyword | .NullKeyword |
+        .ThisKeyword | .SuperKeyword | .OmittedExpression | .ImportKeyword => {
+            ExprVisit { node: n, tainted: false }
+        },
+        _ => {
+            let tainted = visit_expr_children(mut tree, mut st, n)
+            ExprVisit { node: n, tainted }
+        },
+    }
+}
+
+priv fn visit_function_like_define(mut tree: SyntaxTree, mut st: DefineState, n: NodeId, is_arrow: bool, bind_self_name: bool) {
+    let layout = scan_fn_layout(tree, n, is_arrow)
+    // Visit computed method/accessor property name in enclosing scope.
+    if !is_arrow && layout.pre_end > 0 {
+        for i in 0..layout.pre_end {
+            let ch = node_child(tree, n, i)
+            if node_kind(tree, ch) == .ComputedPropertyName {
+                visit_computed_property_name(mut tree, mut st, ch)
+            }
+        }
+    }
+
+    let param_scope = DefineScope {}
+    if bind_self_name {
+        let idx = name_index(tree, n)
+        if idx < layout.pre_end && node_kind(tree, node_child(tree, n, idx)) == .Identifier {
+            add_scope_name(mut param_scope, ident_node_text(st.source, tree, node_child(tree, n, idx)))
+        }
+    }
+    if layout.param_start < layout.param_end {
+        collect_param_names(st.source, tree, n, layout.param_start, layout.param_end, mut param_scope.names)
+    }
+    st.scopes.push(move param_scope)
+
+    // Visit parameter binding patterns (computed keys & default expressions) and parameter default initializers.
+    if layout.param_start < layout.param_end {
+        for i in layout.param_start..layout.param_end {
+            let param = node_child(tree, n, i)
+            if node_kind(tree, param) != .Parameter { continue }
+            let idx = name_index(tree, param)
+            let pcount = node_child_count(tree, param)
+            if idx < pcount {
+                let target = node_child(tree, param, idx)
+                if node_kind(tree, target) is .ObjectBindingPattern | .ArrayBindingPattern {
+                    visit_binding_pattern(mut tree, mut st, target)
+                }
+            }
+            if node_op(tree, param) == .Equals && pcount > 0 {
+                let init_idx = pcount - 1
+                let init_expr = node_child(tree, param, init_idx)
+                let r = visit_expr(mut tree, mut st, init_expr, false)
+                if r.node != init_expr { replace_child(mut tree, param, init_idx, r.node) }
+            }
+        }
+    }
+
+    let count = node_child_count(tree, n)
+    if layout.body_idx < count {
+        let body = node_child(tree, n, layout.body_idx)
+        if node_kind(tree, body) == .Block {
+            let body_scope = DefineScope {}
+            collect_hoisted_var_and_fn_names(st.source, tree, body, mut body_scope.names)
+            collect_direct_lexical_names(st.source, tree, body, 0, mut body_scope.names)
+            st.scopes.push(move body_scope)
+            visit_statement_list(mut tree, mut st, body, 0)
+            let _ = st.scopes.pop() ?? DefineScope {}
+        } else {
+            let r = visit_expr(mut tree, mut st, body, false)
+            if r.node != body { replace_child(mut tree, n, layout.body_idx, r.node) }
+        }
+    }
+
+    let _ = st.scopes.pop() ?? DefineScope {}
+}
+
+priv fn visit_class_define(mut tree: SyntaxTree, mut st: DefineState, n: NodeId, bind_self_name: bool) {
+    let pushed = false
+    if bind_self_name {
+        let idx = name_index(tree, n)
+        if idx < node_child_count(tree, n) && node_kind(tree, node_child(tree, n, idx)) == .Identifier {
+            let sc = DefineScope {}
+            add_scope_name(mut sc, ident_node_text(st.source, tree, node_child(tree, n, idx)))
+            st.scopes.push(move sc)
+            pushed = true
+        }
+    }
+    for i in 0..node_child_count(tree, n) {
+        let ch = node_child(tree, n, i)
+        match node_kind(tree, ch) {
+            .HeritageClause => {
+                for j in 0..node_child_count(tree, ch) {
+                    let hc = node_child(tree, ch, j)
+                    if node_kind(tree, hc) == .ExpressionWithTypeArguments && node_has_children(tree, hc) {
+                        let base = node_first_child(tree, hc)
+                        let r = visit_expr(mut tree, mut st, base, false)
+                        if r.node != base { replace_child(mut tree, hc, 0, r.node) }
+                    }
+                }
+            },
+            .Decorator if node_has_children(tree, ch) => {
+                let d = node_first_child(tree, ch)
+                let r = visit_expr(mut tree, mut st, d, false)
+                if r.node != d { replace_child(mut tree, ch, 0, r.node) }
+            },
+            .PropertyDeclaration => {
+                let nidx = name_index(tree, ch)
+                let pcount = node_child_count(tree, ch)
+                if nidx < pcount && node_kind(tree, node_child(tree, ch, nidx)) == .ComputedPropertyName {
+                    visit_computed_property_name(mut tree, mut st, node_child(tree, ch, nidx))
+                }
+                if node_op(tree, ch) == .Equals && pcount > 0 {
+                    let init_idx = pcount - 1
+                    let init = node_child(tree, ch, init_idx)
+                    let r = visit_expr(mut tree, mut st, init, false)
+                    if r.node != init { replace_child(mut tree, ch, init_idx, r.node) }
+                }
+            },
+            .MethodDeclaration | .GetAccessor | .SetAccessor | .Constructor => {
+                visit_function_like_define(mut tree, mut st, ch, false, false)
+            },
+            .ClassStaticBlockDeclaration => {
+                for j in 0..node_child_count(tree, ch) {
+                    let blk = node_child(tree, ch, j)
+                    if node_kind(tree, blk) == .Block {
+                        let blk_scope = DefineScope {}
+                        collect_hoisted_var_and_fn_names(st.source, tree, blk, mut blk_scope.names)
+                        collect_direct_lexical_names(st.source, tree, blk, 0, mut blk_scope.names)
+                        st.scopes.push(move blk_scope)
+                        visit_statement_list(mut tree, mut st, blk, 0)
+                        let _ = st.scopes.pop() ?? DefineScope {}
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    if pushed {
+        let _ = st.scopes.pop() ?? DefineScope {}
+    }
+}
+
+// Inspect a dead branch for hoisted `var` and `function` declarations
+// (without descending into nested function/class/static-block scopes).
+// Returns `(has_fn_decl, ordered_unique_var_names)`.
+priv fn inspect_dead_branch_hoisting(source: str, tree: SyntaxTree, branch: NodeId) -> (bool, Vec<str>) {
+    let has_fn = false
+    let vars: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    let stack: Vec<NodeId> = [branch]
+    while !stack.is_empty() {
+        let n = stack.pop() ?? { break }
+        let nk = node_kind(tree, n)
+        if nk == .FunctionDeclaration {
+            has_fn = true
+            return (true, move vars)
+        }
+        if nk is .FunctionExpression | .ArrowFunction | .MethodDeclaration |
+            .GetAccessor | .SetAccessor | .Constructor |
+            .ClassDeclaration | .ClassExpression | .ClassStaticBlockDeclaration {
+            continue
+        }
+        if nk == .VariableDeclarationList && node_op(tree, n) == .Var {
+            collect_var_names_ordered(source, tree, n, mut seen, mut vars)
+            continue
+        }
+        let count = node_child_count(tree, n)
+        let i = count
+        while i > 0 {
+            i -= 1
+            stack.push(node_child(tree, n, i))
+        }
+    }
+    (has_fn, move vars)
+}
+
+priv fn collect_binding_names_ordered(source: str, tree: SyntaxTree, n: NodeId, mut seen: Set<str>, mut out: Vec<str>) {
+    match node_kind(tree, n) {
+        .Identifier => {
+            let nm = ident_node_text(source, tree, n)
+            if !nm.is_empty() && seen.insert(nm.clone()) {
+                out.push(move nm)
+            }
+        },
+        .ObjectBindingPattern | .ArrayBindingPattern => {
+            for ch in node_children(tree, n) {
+                collect_binding_names_ordered(source, tree, ch, mut seen, mut out)
+            }
+        },
+        .BindingElement => {
+            let idx = name_index(tree, n)
+            if idx < node_child_count(tree, n) {
+                collect_binding_names_ordered(source, tree, node_child(tree, n, idx), mut seen, mut out)
+            }
+        },
+        _ => {},
+    }
+}
+
+priv fn collect_var_names_ordered(source: str, tree: SyntaxTree, list: NodeId, mut seen: Set<str>, mut out: Vec<str>) {
+    for decl in node_children(tree, list) {
+        if node_kind(tree, decl) == .VariableDeclaration && node_has_children(tree, decl) {
+            collect_binding_names_ordered(source, tree, node_first_child(tree, decl), mut seen, mut out)
+        }
+    }
+}
+
+priv fn make_hoisted_var_stmt(mut tree: SyntaxTree, names: [str]) -> NodeId {
+    let decls: Vec<NodeId> = Vec.with_capacity(names.len())
+    for nm in names {
+        let id = alloc_node(mut tree, .Identifier, .None, Span { start: 0, end: 0 }, 0, EMPTY_NODE_IDS, nm)
+        decls.push(alloc_node(mut tree, .VariableDeclaration, .None, Span { start: 0, end: 0 }, 0, [id]))
+    }
+    let list = alloc_node(mut tree, .VariableDeclarationList, .Var, Span { start: 0, end: 0 }, 0, decls.view_of())
+    alloc_node(mut tree, .VariableStatement, .None, Span { start: 0, end: 0 }, 0, [list])
+}
+
+priv fn visit_var_decl_list(mut tree: SyntaxTree, mut st: DefineState, list: NodeId) {
+    for i in 0..node_child_count(tree, list) {
+        let decl = node_child(tree, list, i)
+        if node_kind(tree, decl) != .VariableDeclaration { continue }
+        let dcount = node_child_count(tree, decl)
+        if dcount > 0 {
+            let target = node_first_child(tree, decl)
+            if node_kind(tree, target) is .ObjectBindingPattern | .ArrayBindingPattern {
+                visit_binding_pattern(mut tree, mut st, target)
+            }
+        }
+        if node_op(tree, decl) == .Equals && dcount > 0 {
+            let init_idx = dcount - 1
+            let init = node_child(tree, decl, init_idx)
+            let r = visit_expr(mut tree, mut st, init, false)
+            if r.node != init { replace_child(mut tree, decl, init_idx, r.node) }
+        }
+    }
+}
+
+// Visit a statement and push 0, 1, or more replacement statements into `out`.
+// When `in_list` is `false` (single-statement slot such as `while (c) <stmt>`),
+// returns a single valid statement (wrapping in `Block` or `EmptyStatement` if needed).
+priv fn visit_stmt_into(mut tree: SyntaxTree, mut st: DefineState, stmt: NodeId, in_list: bool, mut out: Vec<NodeId>) {
+    match node_kind(tree, stmt) {
+        .Block => {
+            let sc = DefineScope {}
+            collect_direct_lexical_names(st.source, tree, stmt, 0, mut sc.names)
+            st.scopes.push(move sc)
+            visit_statement_list(mut tree, mut st, stmt, 0)
+            let _ = st.scopes.pop() ?? DefineScope {}
+            out.push(stmt)
+        },
+        .VariableStatement => {
+            for i in 0..node_child_count(tree, stmt) {
+                let ch = node_child(tree, stmt, i)
+                if node_kind(tree, ch) == .VariableDeclarationList {
+                    visit_var_decl_list(mut tree, mut st, ch)
+                }
+            }
+            out.push(stmt)
+        },
+        .ExpressionStatement | .ReturnStatement | .ThrowStatement | .ExportAssignment => {
+            if node_has_children(tree, stmt) {
+                let expr = node_first_child(tree, stmt)
+                let r = visit_expr(mut tree, mut st, expr, false)
+                if r.node != expr { replace_child(mut tree, stmt, 0, r.node) }
+            }
+            out.push(stmt)
+        },
+        .IfStatement => {
+            let count = node_child_count(tree, stmt)
+            if count < 2 {
+                out.push(stmt)
+                return
+            }
+            let orig_cond = node_first_child(tree, stmt)
+            let cr = visit_expr(mut tree, mut st, orig_cond, false)
+            if cr.node != orig_cond { replace_child(mut tree, stmt, 0, cr.node) }
+
+            let then_stmt = node_child(tree, stmt, 1)
+            let else_stmt = if count >= 3 { node_child(tree, stmt, 2) } else { NODE_NONE }
+
+            if cr.tainted {
+                if define_eval_const(st, tree, cr.node) is .Some(cv) {
+                    let take_then = define_const_truthy(cv)
+                    let live = if take_then { then_stmt } else { else_stmt }
+                    let dead = if take_then { else_stmt } else { then_stmt }
+
+                    let dead_has_fn = false
+                    let dead_vars: Vec<str> = []
+                    if dead != NODE_NONE {
+                        let (hfn, hvars) = inspect_dead_branch_hoisting(st.source, tree, dead)
+                        dead_has_fn = hfn
+                        dead_vars = move hvars
+                    }
+
+                    if !dead_has_fn {
+                        let emitted: Vec<NodeId> = []
+                        if !dead_vars.is_empty() {
+                            emitted.push(make_hoisted_var_stmt(mut tree, dead_vars.view_of()))
+                        }
+                        if live != NODE_NONE {
+                            visit_stmt_into(mut tree, mut st, live, in_list && dead_vars.is_empty(), mut emitted)
+                        }
+                        if in_list {
+                            for s in emitted { out.push(s) }
+                        } else if emitted.is_empty() {
+                            out.push(alloc_node(mut tree, .EmptyStatement))
+                        } else if emitted.len() == 1 {
+                            out.push(emitted[0])
+                        } else {
+                            out.push(alloc_node(mut tree, .Block, .None, Span { start: 0, end: 0 }, 0, emitted.view_of()))
+                        }
+                        return
+                    }
+                }
+            }
+
+            let new_then = visit_single_stmt(mut tree, mut st, then_stmt)
+            if new_then != then_stmt { replace_child(mut tree, stmt, 1, new_then) }
+            if else_stmt != NODE_NONE {
+                let new_else = visit_single_stmt(mut tree, mut st, else_stmt)
+                if new_else != else_stmt { replace_child(mut tree, stmt, 2, new_else) }
+            }
+            out.push(stmt)
+        },
+        .WhileStatement | .WithStatement => {
+            if node_child_count(tree, stmt) >= 2 {
+                let cond = node_first_child(tree, stmt)
+                let cr = visit_expr(mut tree, mut st, cond, false)
+                if cr.node != cond { replace_child(mut tree, stmt, 0, cr.node) }
+                let body = node_child(tree, stmt, 1)
+                let nb = visit_single_stmt(mut tree, mut st, body)
+                if nb != body { replace_child(mut tree, stmt, 1, nb) }
+            }
+            out.push(stmt)
+        },
+        .DoStatement => {
+            if node_child_count(tree, stmt) >= 2 {
+                let body = node_first_child(tree, stmt)
+                let nb = visit_single_stmt(mut tree, mut st, body)
+                if nb != body { replace_child(mut tree, stmt, 0, nb) }
+                let cond = node_child(tree, stmt, 1)
+                let cr = visit_expr(mut tree, mut st, cond, false)
+                if cr.node != cond { replace_child(mut tree, stmt, 1, cr.node) }
+            }
+            out.push(stmt)
+        },
+        .ForStatement => {
+            let count = node_child_count(tree, stmt)
+            let for_scope = DefineScope {}
+            if count > 0 {
+                let first = node_first_child(tree, stmt)
+                if node_kind(tree, first) == .VariableDeclarationList && node_op(tree, first) != .Var {
+                    collect_decl_list_names(st.source, tree, first, mut for_scope.names)
+                }
+            }
+            st.scopes.push(move for_scope)
+            for i in 0..count {
+                let ch = node_child(tree, stmt, i)
+                let ck = node_kind(tree, ch)
+                if i + 1 == count {
+                    let nb = visit_single_stmt(mut tree, mut st, ch)
+                    if nb != ch { replace_child(mut tree, stmt, i, nb) }
+                } else if ck == .VariableDeclarationList {
+                    visit_var_decl_list(mut tree, mut st, ch)
+                } else if ck != .EmptyStatement {
+                    let r = visit_expr(mut tree, mut st, ch, false)
+                    if r.node != ch { replace_child(mut tree, stmt, i, r.node) }
+                }
+            }
+            let _ = st.scopes.pop() ?? DefineScope {}
+            out.push(stmt)
+        },
+        .ForInStatement | .ForOfStatement => {
+            let count = node_child_count(tree, stmt)
+            let head: u64 = if count > 0 && node_kind(tree, node_first_child(tree, stmt)) == .AwaitKeyword { 1 } else { 0 }
+            let for_scope = DefineScope {}
+            if head < count {
+                let lhs = node_child(tree, stmt, head)
+                if node_kind(tree, lhs) == .VariableDeclarationList && node_op(tree, lhs) != .Var {
+                    collect_decl_list_names(st.source, tree, lhs, mut for_scope.names)
+                }
+            }
+            st.scopes.push(move for_scope)
+            if head < count {
+                let lhs = node_child(tree, stmt, head)
+                if node_kind(tree, lhs) == .VariableDeclarationList {
+                    visit_var_decl_list(mut tree, mut st, lhs)
+                } else {
+                    visit_assignment_target(mut tree, mut st, lhs)
+                }
+            }
+            if head + 1 < count {
+                let rhs = node_child(tree, stmt, head + 1)
+                let r = visit_expr(mut tree, mut st, rhs, false)
+                if r.node != rhs { replace_child(mut tree, stmt, head + 1, r.node) }
+            }
+            if head + 2 < count {
+                let body = node_child(tree, stmt, head + 2)
+                let nb = visit_single_stmt(mut tree, mut st, body)
+                if nb != body { replace_child(mut tree, stmt, head + 2, nb) }
+            }
+            let _ = st.scopes.pop() ?? DefineScope {}
+            out.push(stmt)
+        },
+        .SwitchStatement => {
+            if node_child_count(tree, stmt) >= 2 {
+                let expr = node_first_child(tree, stmt)
+                let r = visit_expr(mut tree, mut st, expr, false)
+                if r.node != expr { replace_child(mut tree, stmt, 0, r.node) }
+                let case_block = node_child(tree, stmt, 1)
+                if node_kind(tree, case_block) == .CaseBlock {
+                    let cb_scope = DefineScope {}
+                    for clause in node_children(tree, case_block) {
+                        let start: u64 = if node_kind(tree, clause) == .CaseClause { 1 } else { 0 }
+                        collect_direct_lexical_names(st.source, tree, clause, start, mut cb_scope.names)
+                    }
+                    st.scopes.push(move cb_scope)
+                    for j in 0..node_child_count(tree, case_block) {
+                        let clause = node_child(tree, case_block, j)
+                        let ck = node_kind(tree, clause)
+                        if ck == .CaseClause {
+                            if node_has_children(tree, clause) {
+                                let test_expr = node_first_child(tree, clause)
+                                let tr = visit_expr(mut tree, mut st, test_expr, false)
+                                if tr.node != test_expr { replace_child(mut tree, clause, 0, tr.node) }
+                            }
+                            visit_statement_list(mut tree, mut st, clause, 1)
+                        } else if ck == .DefaultClause {
+                            visit_statement_list(mut tree, mut st, clause, 0)
+                        }
+                    }
+                    let _ = st.scopes.pop() ?? DefineScope {}
+                }
+            }
+            out.push(stmt)
+        },
+        .TryStatement => {
+            for i in 0..node_child_count(tree, stmt) {
+                let ch = node_child(tree, stmt, i)
+                match node_kind(tree, ch) {
+                    .Block => {
+                        let sc = DefineScope {}
+                        collect_direct_lexical_names(st.source, tree, ch, 0, mut sc.names)
+                        st.scopes.push(move sc)
+                        visit_statement_list(mut tree, mut st, ch, 0)
+                        let _ = st.scopes.pop() ?? DefineScope {}
+                    },
+                    .CatchClause => {
+                        let ccount = node_child_count(tree, ch)
+                        let cscope = DefineScope {}
+                        let block_idx: u64 = 0
+                        if ccount >= 2 && node_kind(tree, node_first_child(tree, ch)) != .Block {
+                            let param = node_first_child(tree, ch)
+                            collect_binding_names(st.source, tree, param, mut cscope.names)
+                            block_idx = 1
+                        }
+                        st.scopes.push(move cscope)
+                        if block_idx == 1 {
+                            let param = node_first_child(tree, ch)
+                            let target = if node_kind(tree, param) == .VariableDeclaration && node_has_children(tree, param) {
+                                node_first_child(tree, param)
+                            } else {
+                                param
+                            }
+                            if node_kind(tree, target) is .ObjectBindingPattern | .ArrayBindingPattern {
+                                visit_binding_pattern(mut tree, mut st, target)
+                            }
+                        }
+                        if block_idx < ccount && node_kind(tree, node_child(tree, ch, block_idx)) == .Block {
+                            let cblk = node_child(tree, ch, block_idx)
+                            let bscope = DefineScope {}
+                            collect_direct_lexical_names(st.source, tree, cblk, 0, mut bscope.names)
+                            st.scopes.push(move bscope)
+                            visit_statement_list(mut tree, mut st, cblk, 0)
+                            let _ = st.scopes.pop() ?? DefineScope {}
+                        }
+                        let _ = st.scopes.pop() ?? DefineScope {}
+                    },
+                    _ => {},
+                }
+            }
+            out.push(stmt)
+        },
+        .LabeledStatement => {
+            // Skip label identifier (child 0); visit labeled body (child 1).
+            if node_child_count(tree, stmt) >= 2 {
+                let body = node_child(tree, stmt, 1)
+                let nb = visit_single_stmt(mut tree, mut st, body)
+                if nb != body { replace_child(mut tree, stmt, 1, nb) }
+            }
+            out.push(stmt)
+        },
+        .FunctionDeclaration => {
+            visit_function_like_define(mut tree, mut st, stmt, false, false)
+            out.push(stmt)
+        },
+        .ClassDeclaration => {
+            visit_class_define(mut tree, mut st, stmt, false)
+            out.push(stmt)
+        },
+        .ImportDeclaration | .ExportDeclaration | .BreakStatement | .ContinueStatement |
+        .EmptyStatement | .DebuggerStatement | .EndOfFile => {
+            out.push(stmt)
+        },
+        _ => {
+            let _ = visit_expr_children(mut tree, mut st, stmt)
+            out.push(stmt)
+        },
+    }
+}
+
+priv fn visit_single_stmt(mut tree: SyntaxTree, mut st: DefineState, stmt: NodeId) -> NodeId {
+    let out: Vec<NodeId> = []
+    visit_stmt_into(mut tree, mut st, stmt, false, mut out)
+    if out.is_empty() { alloc_node(mut tree, .EmptyStatement) } else { out[0] }
+}
+
+priv fn visit_statement_list(mut tree: SyntaxTree, mut st: DefineState, container: NodeId, start_idx: u64) {
+    let count = node_child_count(tree, container)
+    let next_children: Vec<NodeId> = Vec.with_capacity(count)
+    for i in 0..start_idx {
+        next_children.push(node_child(tree, container, i))
+    }
+    let changed = false
+    for i in start_idx..count {
+        let ch = node_child(tree, container, i)
+        if node_kind(tree, ch) == .EndOfFile {
+            next_children.push(ch)
+            continue
+        }
+        let before_len = next_children.len()
+        visit_stmt_into(mut tree, mut st, ch, true, mut next_children)
+        if next_children.len() != before_len + 1 || next_children[before_len] != ch {
+            changed = true
+        }
+    }
+    if changed {
+        set_node_children(mut tree, container, next_children.view_of())
+    }
+}
+
+/// Stage-2 AST lowering pass applying `--define K=V` compile-time constant
+/// replacement, constant folding, and dead-branch pruning with lexical
+/// shadowing safety.
+priv fn lower_defines(
+    source: str,
+    mut tree: SyntaxTree,
+    root: NodeId,
+    defines: [DefineEntry],
+) -> NodeId {
+    if defines.is_empty() || root == NODE_NONE || tree.nodes.is_empty() {
+        return root
+    }
+    if !tree_mentions_define_root(source, tree, root, defines) {
+        return root
+    }
+
+    let compiled: Vec<CompiledDefine> = []
+    let root_idents: Set<str> = Set.new()
+    let has_import_meta = false
+    for entry in defines {
+        if !valid_define_key(entry.key) { continue }
+        let .Some((val_source, val_tree, val_expr)) = parse_define_value_expr(entry.value) else { continue }
+        let segs = entry.key.split(".")
+        let is_im = segs.len() >= 2 && segs[0] == "import" && segs[1] == "meta"
+        if is_im {
+            has_import_meta = true
+        } else {
+            let _ = root_idents.insert(segs[0].clone())
+        }
+        compiled.push(CompiledDefine {
+            segments: move segs,
+            is_import_meta: is_im,
+            val_source: move val_source,
+            val_tree: move val_tree,
+            val_expr,
+        })
+    }
+    if compiled.is_empty() { return root }
+
+    // Sort longest chains first for deterministic longest-match priority.
+    compiled.sort_by_key { d => -(d.segments.len().to_i64()) }
+
+    let st = DefineState {
+        source,
+        defines: move compiled,
+        root_idents: move root_idents,
+        has_import_meta,
+    }
+
+    let top_scope = DefineScope {}
+    collect_hoisted_var_and_fn_names(source, tree, root, mut top_scope.names)
+    collect_direct_lexical_names(source, tree, root, 0, mut top_scope.names)
+    st.scopes.push(move top_scope)
+
+    if node_kind(tree, root) == .SourceFile {
+        visit_statement_list(mut tree, mut st, root, 0)
+    } else {
+        let _ = visit_single_stmt(mut tree, mut st, root)
+    }
+    let _ = st.scopes.pop() ?? DefineScope {}
+    root
+}
