@@ -1,0 +1,502 @@
+namespace tsb
+
+// ES2020 Nullish Coalescing (`??`) and Optional Chaining (`?.`) AST lowering
+// matching TypeScript 7.1.2 (`tsgo` `estransforms/nullishcoalescing.go` and
+// `estransforms/optionalchain.go`).
+
+priv fn has_question_dot(tree: SyntaxTree, n: NodeId) -> bool {
+    let nk = node_kind(tree, n)
+    if nk is .PropertyAccessExpression | .ElementAccessExpression {
+        return node_child_count(tree, n) >= 3 && node_kind(tree, node_child(tree, n, 1)) == .QuestionDotToken
+    }
+    if nk == .CallExpression {
+        return node_child_count(tree, n) >= 2 && node_kind(tree, node_child(tree, n, 1)) == .QuestionDotToken
+    }
+    false
+}
+
+priv fn node_contains_nullish_coalescing(tree: SyntaxTree, root: NodeId) -> bool {
+    let stack: Vec<NodeId> = [root]
+    while !stack.is_empty() {
+        let n = stack.pop() ?? { break }
+        if node_kind(tree, n) == .BinaryExpression && node_child_count(tree, n) >= 3 &&
+            node_kind(tree, node_child(tree, n, 1)) == .QuestionQuestionToken {
+            return true
+        }
+        let count = node_child_count(tree, n)
+        for i in 0..count {
+            stack.push(node_child(tree, n, i))
+        }
+    }
+    false
+}
+
+priv fn node_contains_optional_chaining(tree: SyntaxTree, root: NodeId) -> bool {
+    let stack: Vec<NodeId> = [root]
+    while !stack.is_empty() {
+        let n = stack.pop() ?? { break }
+        if has_question_dot(tree, n) {
+            return true
+        }
+        let count = node_child_count(tree, n)
+        for i in 0..count {
+            stack.push(node_child(tree, n, i))
+        }
+    }
+    false
+}
+
+// Whether `n` belongs to an optional chain (either carries `?.` itself or
+// continues an unparenthesized optional chain receiver/callee). Parentheses
+// terminate an optional chain so `(a?.b).c` returns `false`.
+priv fn is_optional_chain(tree: SyntaxTree, n: NodeId) -> bool {
+    let cur = n
+    loop {
+        let nk = node_kind(tree, cur)
+        if !(nk is .PropertyAccessExpression | .ElementAccessExpression | .CallExpression) {
+            return false
+        }
+        if has_question_dot(tree, cur) {
+            return true
+        }
+        if !node_has_children(tree, cur) {
+            return false
+        }
+        cur = node_first_child(tree, cur)
+    }
+}
+
+// Split an optional chain at its rightmost `?.` link into `(base_expr, links)`.
+priv fn flatten_optional_chain(tree: SyntaxTree, chain: NodeId) -> (NodeId, Vec<NodeId>) {
+    let rev: Vec<NodeId> = [chain]
+    let cur = chain
+    while !has_question_dot(tree, cur) {
+        if !node_has_children(tree, cur) { break }
+        cur = node_first_child(tree, cur)
+        rev.push(cur)
+    }
+    let expr = if node_has_children(tree, cur) { node_first_child(tree, cur) } else { NODE_NONE }
+    let links: Vec<NodeId> = Vec.with_capacity(rev.len())
+    let i = rev.len()
+    while i > 0 {
+        i -= 1
+        links.push(rev[i])
+    }
+    (expr, move links)
+}
+
+@derive(Copy, Eq)
+priv enum Es2020Pass {
+    Nullish,
+    Optional,
+}
+
+@derive(Copy)
+priv struct OptExprResult {
+    expr: NodeId
+    this_arg: NodeId = NODE_NONE
+}
+
+@derive(Copy)
+priv struct FnLayout {
+    param_start: u64
+    param_end: u64
+    body_idx: u64
+    pre_end: u64
+}
+
+priv fn scan_fn_layout(tree: SyntaxTree, n: NodeId, is_arrow: bool) -> FnLayout {
+    let count = node_child_count(tree, n)
+    let param_start = count
+    let param_end = count
+    let body_idx = count
+    let limit = count
+    if !is_arrow && count > 0 && node_kind(tree, node_last_child(tree, n)) == .Block {
+        body_idx = count - 1
+        limit = body_idx
+    }
+    for i in 0..limit {
+        let ck = node_kind(tree, node_child(tree, n, i))
+        if ck == .Parameter {
+            if param_start == count { param_start = i }
+            param_end = i + 1
+        } else if is_arrow && ck == .EqualsGreaterThanToken {
+            if i + 1 < count { body_idx = i + 1 }
+            break
+        }
+    }
+    let pre_end = if is_arrow { 0 } else if param_start < count { param_start } else { limit }
+    FnLayout { param_start, param_end, body_idx, pre_end }
+}
+
+priv fn make_null_check_condition(mut tree: SyntaxTree, left: NodeId, right: NodeId, invert: bool) -> NodeId {
+    let cmp_op: Syntax = if invert { .EqualsEqualsEqualsToken } else { .ExclamationEqualsEqualsToken }
+    let log_op: Syntax = if invert { .BarBarToken } else { .AmpersandAmpersandToken }
+    let null_kw = alloc_node(mut tree, .NullKeyword)
+    let void_zero = make_void_zero(mut tree)
+    let cmp_null = make_binary(mut tree, left, cmp_op, null_kw)
+    let cmp_void0 = make_binary(mut tree, right, cmp_op, void_zero)
+    make_binary(mut tree, cmp_null, log_op, cmp_void0)
+}
+
+priv fn make_function_call_call(
+    mut tree: SyntaxTree,
+    target: NodeId,
+    this_arg: NodeId,
+    args: [NodeId],
+    span: Span = Span { start: 0, end: 0 },
+    start: u64 = 0,
+) -> NodeId {
+    let call_id = alloc_node(mut tree, .Identifier, .None, Span { start: 0, end: 0 }, 0, EMPTY_NODE_IDS, "call")
+    let callee = alloc_node(mut tree, .PropertyAccessExpression, .None, Span { start: 0, end: 0 }, 0, [target, call_id])
+    let call_children: Vec<NodeId> = Vec.with_capacity(args.len() + 2)
+    call_children.push(callee)
+    call_children.push(this_arg)
+    for a in args {
+        call_children.push(a)
+    }
+    alloc_node(mut tree, .CallExpression, .None, span, start, call_children.view_of())
+}
+
+// Capture `expr` into a hoisted temp when not simple-copiable, returning
+// `(eval_expr, cached_ref)` where `eval_expr` initializes the temp (or is
+// `expr`) and `cached_ref` is a fresh copy/temp reference for reuse.
+priv fn capture_expr_if_needed(mut tree: SyntaxTree, mut st: LogicalAssignState, expr: NodeId) -> (NodeId, NodeId) {
+    if is_simple_copiable_expr(tree, expr) {
+        return (expr, clone_subtree_preserving_temps(mut tree, mut st, expr))
+    }
+    let tid = hoist_temp_var(mut st)
+    let assign_ref = make_temp_ref(mut tree, mut st, tid)
+    let reuse_ref = make_temp_ref(mut tree, mut st, tid)
+    (make_binary(mut tree, assign_ref, .EqualsToken, expr), reuse_ref)
+}
+
+priv fn es2020_visit_child_range(mut tree: SyntaxTree, mut st: LogicalAssignState, pass: Es2020Pass, n: NodeId, start: u64, end: u64) {
+    for i in start..end {
+        let ch = node_child(tree, n, i)
+        let updated = visit_es2020_node(mut tree, mut st, pass, ch)
+        if updated != ch {
+            replace_child(mut tree, n, i, updated)
+        }
+    }
+}
+
+priv fn es2020_visit_children(mut tree: SyntaxTree, mut st: LogicalAssignState, pass: Es2020Pass, n: NodeId) -> NodeId {
+    es2020_visit_child_range(mut tree, mut st, pass, n, 0, node_child_count(tree, n))
+    n
+}
+
+priv fn es2020_visit_function_like(mut tree: SyntaxTree, mut st: LogicalAssignState, pass: Es2020Pass, n: NodeId, is_arrow: bool) -> NodeId {
+    let layout = scan_fn_layout(tree, n, is_arrow)
+    // Modifiers and computed property names evaluate in the enclosing scope.
+    if !is_arrow && layout.pre_end > 0 {
+        es2020_visit_child_range(mut tree, mut st, pass, n, 0, layout.pre_end)
+    }
+    let count = node_child_count(tree, n)
+    if layout.body_idx >= count {
+        if layout.param_start < layout.param_end {
+            es2020_visit_child_range(mut tree, mut st, pass, n, layout.param_start, layout.param_end)
+        }
+        return n
+    }
+
+    st.scopes.push(LowerVarScope { in_parameters: true })
+    if layout.param_start < layout.param_end {
+        es2020_visit_child_range(mut tree, mut st, pass, n, layout.param_start, layout.param_end)
+    }
+    let top = st.scopes.len() - 1
+    st.scopes[top].in_parameters = false
+    if st.scopes[top].hoisted_in_parameters && layout.param_start < layout.param_end {
+        hoist_parameter_defaults(mut tree, mut st, n, layout.param_start, layout.param_end)
+    }
+
+    let orig_body = node_child(tree, n, layout.body_idx)
+    let body = visit_es2020_node(mut tree, mut st, pass, orig_body)
+    if body != orig_body {
+        replace_child(mut tree, n, layout.body_idx, body)
+    }
+
+    let scope = st.scopes.pop() ?? LowerVarScope {}
+    let prologue = build_scope_prologue(mut tree, mut st, scope)
+    if prologue.is_empty() { return n }
+
+    if node_kind(tree, body) == .Block {
+        insert_stmts_after_directives(mut tree, body, prologue.view_of())
+        return n
+    }
+    // Concise arrow expression body -> `{ var ...; return expr; }`.
+    prologue.push(alloc_node(mut tree, .ReturnStatement, .None, Span { start: 0, end: 0 }, 0, [body]))
+    let block = alloc_node(mut tree, .Block, .None, Span { start: 0, end: 0 }, 0, prologue.view_of())
+    replace_child(mut tree, n, layout.body_idx, block)
+    n
+}
+
+priv fn close_scope_into(mut tree: SyntaxTree, mut st: LogicalAssignState, container: NodeId) {
+    let scope = st.scopes.pop() ?? LowerVarScope {}
+    let prologue = build_scope_prologue(mut tree, mut st, scope)
+    if !prologue.is_empty() && container != NODE_NONE {
+        insert_stmts_after_directives(mut tree, container, prologue.view_of())
+    }
+}
+
+priv fn es2020_visit_static_block(mut tree: SyntaxTree, mut st: LogicalAssignState, pass: Es2020Pass, n: NodeId) -> NodeId {
+    st.scopes.push(LowerVarScope {})
+    let block_node = NODE_NONE
+    for i in 0..node_child_count(tree, n) {
+        let ch = node_child(tree, n, i)
+        let updated = visit_es2020_node(mut tree, mut st, pass, ch)
+        if updated != ch { replace_child(mut tree, n, i, updated) }
+        if node_kind(tree, updated) == .Block { block_node = updated }
+    }
+    close_scope_into(mut tree, mut st, block_node)
+    n
+}
+
+priv fn lower_es2020_nullish_binary(mut tree: SyntaxTree, mut st: LogicalAssignState, n: NodeId) -> NodeId {
+    let orig_start = node_start(tree, n)
+    let orig_span = Span { start: orig_start, end: node_end(tree, n) }
+
+    let left = visit_es2020_node(mut tree, mut st, .Nullish, node_first_child(tree, n))
+    let right = visit_es2020_node(mut tree, mut st, .Nullish, node_child(tree, n, 2))
+
+    let (check_left, check_right) = capture_expr_if_needed(mut tree, mut st, left)
+    let result_left = clone_subtree_preserving_temps(mut tree, mut st, check_right)
+    let cond = make_null_check_condition(mut tree, check_left, check_right, false)
+    let q_tok = alloc_node(mut tree, .QuestionToken)
+    let c_tok = alloc_node(mut tree, .ColonToken)
+    alloc_node(mut tree, .ConditionalExpression, .None, orig_span, orig_start, [cond, q_tok, result_left, c_tok, right])
+}
+
+priv fn visit_opt_non_optional(mut tree: SyntaxTree, mut st: LogicalAssignState, n: NodeId, capture_this: bool, is_delete: bool) -> OptExprResult {
+    match node_kind(tree, n) {
+        .ParenthesizedExpression => visit_opt_paren(mut tree, mut st, n, capture_this, is_delete),
+        .PropertyAccessExpression | .ElementAccessExpression => visit_opt_prop_or_elem(mut tree, mut st, n, capture_this, is_delete),
+        .CallExpression => visit_opt_call(mut tree, mut st, n, capture_this),
+        _ => OptExprResult { expr: visit_es2020_node(mut tree, mut st, .Optional, n) },
+    }
+}
+
+priv fn visit_opt_paren(mut tree: SyntaxTree, mut st: LogicalAssignState, n: NodeId, capture_this: bool, is_delete: bool) -> OptExprResult {
+    if !node_has_children(tree, n) { return OptExprResult { expr: n } }
+    let inner = node_first_child(tree, n)
+    let res = visit_opt_non_optional(mut tree, mut st, inner, capture_this, is_delete)
+    if res.expr != inner {
+        replace_child(mut tree, n, 0, res.expr)
+    }
+    OptExprResult { expr: n, this_arg: res.this_arg }
+}
+
+priv fn visit_opt_prop_or_elem(mut tree: SyntaxTree, mut st: LogicalAssignState, n: NodeId, capture_this: bool, is_delete: bool) -> OptExprResult {
+    if is_optional_chain(tree, n) {
+        return visit_opt_chain(mut tree, mut st, n, capture_this, is_delete)
+    }
+    if node_child_count(tree, n) < 2 {
+        return OptExprResult { expr: es2020_visit_children(mut tree, mut st, .Optional, n) }
+    }
+    let orig_obj = node_first_child(tree, n)
+    let obj = visit_es2020_node(mut tree, mut st, .Optional, orig_obj)
+    let this_arg = NODE_NONE
+    if capture_this {
+        let (eval_obj, captured_this) = capture_expr_if_needed(mut tree, mut st, obj)
+        obj = eval_obj
+        this_arg = captured_this
+    }
+    if obj != orig_obj {
+        replace_child(mut tree, n, 0, obj)
+    }
+    if node_kind(tree, n) == .ElementAccessExpression {
+        let orig_arg = node_child(tree, n, 1)
+        let arg = visit_es2020_node(mut tree, mut st, .Optional, orig_arg)
+        if arg != orig_arg {
+            replace_child(mut tree, n, 1, arg)
+        }
+    }
+    OptExprResult { expr: n, this_arg }
+}
+
+priv fn call_this_expr(mut tree: SyntaxTree, this_arg: NodeId) -> NodeId {
+    if node_kind(tree, this_arg) == .SuperKeyword {
+        alloc_node(mut tree, .ThisKeyword)
+    } else {
+        this_arg
+    }
+}
+
+priv fn visit_opt_call(mut tree: SyntaxTree, mut st: LogicalAssignState, n: NodeId, capture_this: bool) -> OptExprResult {
+    if is_optional_chain(tree, n) {
+        return visit_opt_chain(mut tree, mut st, n, capture_this, false)
+    }
+    let count = node_child_count(tree, n)
+    if count > 0 && node_kind(tree, node_first_child(tree, n)) == .ParenthesizedExpression {
+        let callee = node_first_child(tree, n)
+        if is_optional_chain(tree, skip_outer_parens(tree, callee)) {
+            // Preserve `this` binding for calls of parenthesized optional chains like `(foo?.bar)()`.
+            let res = visit_opt_paren(mut tree, mut st, callee, true, false)
+            let args: Vec<NodeId> = Vec.with_capacity(if count > 1 { count - 1 } else { 0 })
+            for i in 1..count {
+                args.push(visit_es2020_node(mut tree, mut st, .Optional, node_child(tree, n, i)))
+            }
+            if res.this_arg != NODE_NONE {
+                let orig_start = node_start(tree, n)
+                let orig_span = Span { start: orig_start, end: node_end(tree, n) }
+                let call_this = call_this_expr(mut tree, res.this_arg)
+                return OptExprResult { expr: make_function_call_call(mut tree, res.expr, call_this, args.view_of(), orig_span, orig_start) }
+            }
+            if res.expr != callee { replace_child(mut tree, n, 0, res.expr) }
+            for i in 1..count {
+                if args[i - 1] != node_child(tree, n, i) {
+                    replace_child(mut tree, n, i, args[i - 1])
+                }
+            }
+            return OptExprResult { expr: n }
+        }
+    }
+    OptExprResult { expr: es2020_visit_children(mut tree, mut st, .Optional, n) }
+}
+
+priv fn visit_opt_delete(mut tree: SyntaxTree, mut st: LogicalAssignState, n: NodeId) -> NodeId {
+    if !node_has_children(tree, n) { return n }
+    let operand = node_first_child(tree, n)
+    if is_optional_chain(tree, skip_outer_parens(tree, operand)) {
+        return visit_opt_non_optional(mut tree, mut st, operand, false, true).expr
+    }
+    es2020_visit_children(mut tree, mut st, .Optional, n)
+}
+
+priv fn visit_opt_chain(mut tree: SyntaxTree, mut st: LogicalAssignState, n: NodeId, capture_this: bool, is_delete: bool) -> OptExprResult {
+    let orig_start = node_start(tree, n)
+    let orig_span = Span { start: orig_start, end: node_end(tree, n) }
+
+    let (base_expr, links) = flatten_optional_chain(tree, n)
+    if base_expr == NODE_NONE || links.is_empty() {
+        return OptExprResult { expr: es2020_visit_children(mut tree, mut st, .Optional, n) }
+    }
+
+    let first_is_call = node_kind(tree, links[0]) == .CallExpression
+    let left_res = visit_opt_non_optional(mut tree, mut st, base_expr, first_is_call, false)
+    let left_this_arg = left_res.this_arg
+
+    let (cond_left, cond_right) = capture_expr_if_needed(mut tree, mut st, left_res.expr)
+    let right_expr = clone_subtree_preserving_temps(mut tree, mut st, cond_right)
+
+    let this_arg = NODE_NONE
+    let link_count = links.len()
+    for i in 0..link_count {
+        let seg = links[i]
+        let seg_kind = node_kind(tree, seg)
+        let seg_start = node_start(tree, seg)
+        let seg_span = Span { start: seg_start, end: node_end(tree, seg) }
+        let seg_opt = has_question_dot(tree, seg)
+
+        if seg_kind is .PropertyAccessExpression | .ElementAccessExpression {
+            if i + 1 == link_count && capture_this {
+                let (eval_right, captured_this) = capture_expr_if_needed(mut tree, mut st, right_expr)
+                right_expr = eval_right
+                this_arg = captured_this
+            }
+            let rhs_idx: u64 = if seg_opt { 2 } else { 1 }
+            if seg_kind == .PropertyAccessExpression {
+                let prop = node_child(tree, seg, rhs_idx)
+                right_expr = alloc_node(mut tree, .PropertyAccessExpression, .None, seg_span, seg_start, [right_expr, prop])
+            } else {
+                let arg = visit_es2020_node(mut tree, mut st, .Optional, node_child(tree, seg, rhs_idx))
+                right_expr = alloc_node(mut tree, .ElementAccessExpression, .None, seg_span, seg_start, [right_expr, arg])
+            }
+        } else if seg_kind == .CallExpression {
+            let arg_start: u64 = if seg_opt { 2 } else { 1 }
+            let scount = node_child_count(tree, seg)
+            let visited_args: Vec<NodeId> = Vec.with_capacity(if scount > arg_start { scount - arg_start } else { 0 })
+            for j in arg_start..scount {
+                visited_args.push(visit_es2020_node(mut tree, mut st, .Optional, node_child(tree, seg, j)))
+            }
+            if i == 0 && left_this_arg != NODE_NONE {
+                let call_this = call_this_expr(mut tree, left_this_arg)
+                right_expr = make_function_call_call(mut tree, right_expr, call_this, visited_args.view_of(), seg_span, seg_start)
+            } else {
+                let call_children: Vec<NodeId> = Vec.with_capacity(visited_args.len() + 1)
+                call_children.push(right_expr)
+                for a in visited_args {
+                    call_children.push(a)
+                }
+                right_expr = alloc_node(mut tree, .CallExpression, .None, seg_span, seg_start, call_children.view_of())
+            }
+        }
+    }
+
+    let cond = make_null_check_condition(mut tree, cond_left, cond_right, true)
+    let q_tok = alloc_node(mut tree, .QuestionToken)
+    let c_tok = alloc_node(mut tree, .ColonToken)
+    let target = if is_delete {
+        let true_kw = alloc_node(mut tree, .TrueKeyword)
+        let del_expr = alloc_node(mut tree, .DeleteExpression, .None, Span { start: 0, end: 0 }, 0, [right_expr])
+        alloc_node(mut tree, .ConditionalExpression, .None, orig_span, orig_start, [cond, q_tok, true_kw, c_tok, del_expr])
+    } else {
+        let void_zero = make_void_zero(mut tree)
+        alloc_node(mut tree, .ConditionalExpression, .None, orig_span, orig_start, [cond, q_tok, void_zero, c_tok, right_expr])
+    }
+    OptExprResult { expr: target, this_arg }
+}
+
+priv fn visit_es2020_node(mut tree: SyntaxTree, mut st: LogicalAssignState, pass: Es2020Pass, n: NodeId) -> NodeId {
+    match node_kind(tree, n) {
+        .SourceFile => {
+            st.scopes.push(LowerVarScope {})
+            let _ = es2020_visit_children(mut tree, mut st, pass, n)
+            close_scope_into(mut tree, mut st, n)
+            n
+        },
+        .ArrowFunction => es2020_visit_function_like(mut tree, mut st, pass, n, true),
+        .FunctionDeclaration | .FunctionExpression | .MethodDeclaration |
+        .GetAccessor | .SetAccessor | .Constructor => es2020_visit_function_like(mut tree, mut st, pass, n, false),
+        .ClassStaticBlockDeclaration => es2020_visit_static_block(mut tree, mut st, pass, n),
+        .BinaryExpression if pass == .Nullish && node_child_count(tree, n) >= 3 => {
+            if node_kind(tree, node_child(tree, n, 1)) == .QuestionQuestionToken {
+                lower_es2020_nullish_binary(mut tree, mut st, n)
+            } else {
+                es2020_visit_children(mut tree, mut st, pass, n)
+            }
+        },
+        .CallExpression if pass == .Optional => visit_opt_call(mut tree, mut st, n, false).expr,
+        .PropertyAccessExpression | .ElementAccessExpression if pass == .Optional => {
+            if is_optional_chain(tree, n) {
+                visit_opt_chain(mut tree, mut st, n, false, false).expr
+            } else {
+                es2020_visit_children(mut tree, mut st, pass, n)
+            }
+        },
+        .DeleteExpression if pass == .Optional => visit_opt_delete(mut tree, mut st, n),
+        _ => es2020_visit_children(mut tree, mut st, pass, n),
+    }
+}
+
+priv fn finalize_es2020_temps(source: str, mut tree: SyntaxTree, root: NodeId, bindings: Bindings, temp_nodes: Map<u32, u32>) -> NodeId {
+    if temp_nodes.is_empty() { return root }
+    let used = collect_used_identifiers(source, tree, root, bindings, temp_nodes)
+    let assigned: Map<u32, str> = Map.new()
+    let counter: u64 = 0
+    resolve_temps_in_node(mut tree, root, used, temp_nodes, mut assigned, mut counter)
+}
+
+priv fn lower_es2020(
+    source: str,
+    mut tree: SyntaxTree,
+    root: NodeId,
+    bindings: Bindings,
+    downlevel_nullish: bool,
+    downlevel_optional: bool,
+) -> NodeId {
+    let do_nullish = downlevel_nullish && node_contains_nullish_coalescing(tree, root)
+    let do_optional = downlevel_optional && node_contains_optional_chaining(tree, root)
+    if !do_nullish && !do_optional {
+        return root
+    }
+    let st = LogicalAssignState {}
+    let cur = root
+    if do_nullish {
+        cur = visit_es2020_node(mut tree, mut st, .Nullish, cur)
+    }
+    if do_optional {
+        cur = visit_es2020_node(mut tree, mut st, .Optional, cur)
+    }
+    finalize_es2020_temps(source, mut tree, cur, bindings, st.temp_nodes)
+}
