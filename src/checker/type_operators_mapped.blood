@@ -100,6 +100,30 @@ priv fn collect_mapped_source_fields(
     true
 }
 
+priv fn push_mapped_key_parts(c: Checker, id: u32, mut out: Vec<u32>, depth: u64) {
+    if depth > 8 || id == BAD || id == NEVER { return }
+    let u = underlying(c, id)
+    if u == BAD || u == NEVER { return }
+    if u == ANY {
+        out.push(STRING)
+        out.push(NUMBER)
+        out.push(SYMBOL)
+        return
+    }
+    let form = type_at(c, u).form
+    if form == .Union {
+        for p in type_parts_owned(c, u) {
+            push_mapped_key_parts(c, p, mut out, depth + 1)
+        }
+        return
+    }
+    if form == .Enum {
+        for field in type_fields(c, u) { out.push(field.ty) }
+        return
+    }
+    out.push(u)
+}
+
 priv fn collect_mapped_keys(mut c: Checker, keys: u32, mapped_source: u32) -> Vec<u32> {
     let names: Vec<u32> = []
     if keys == NEVER { return move names }
@@ -112,16 +136,7 @@ priv fn collect_mapped_keys(mut c: Checker, keys: u32, mapped_source: u32) -> Ve
         }
         names.clear()
     }
-    let items: Vec<u32> = if type_at(c, keys).form == .Union { type_parts_owned(c, keys) } else { [keys] }
-    for id in items {
-        if id == ANY {
-            names.push(STRING)
-            names.push(NUMBER)
-            names.push(SYMBOL)
-        } else if type_at(c, id).form == .Enum {
-            for field in type_fields(c, id) { names.push(field.ty) }
-        } else { names.push(id) }
-    }
+    push_mapped_key_parts(c, keys, mut names, 0)
     move names
 }
 
@@ -132,12 +147,14 @@ priv fn remap_keys(mut c: Checker, parts: [u32], names: Vec<u32>, depth: u64) ->
     let by_key: Map<str,u32> = Map.new()
     for part in names {
         if part == NEVER { continue }
-        let mapped = part
-        if parts.len() == 3 {
+        let mapped = if parts.len() == 3 {
             let raw_mapped = substitute(mut c, parts[1], mapper_single(parts[0], part), depth + 1)
-            mapped = underlying(c, raw_mapped)
+            underlying(c, raw_mapped)
+        } else {
+            underlying(c, part)
         }
-        let targets: Vec<u32> = if type_at(c, mapped).form == .Union { type_parts_owned(c, mapped) } else { [mapped] }
+        let targets: Vec<u32> = []
+        push_mapped_key_parts(c, mapped, mut targets, 0)
         for target in targets {
             if target == NEVER { continue }
             let name = if target == STRING { "[string]" } else if target == NUMBER { "[number]" }
@@ -157,6 +174,62 @@ priv fn remap_keys(mut c: Checker, parts: [u32], names: Vec<u32>, depth: u64) ->
     (move order, move by_key)
 }
 
+priv fn mapped_modifier_meta(mut c: Checker, mod_source: u32, key: str, depth: u64 = 0) -> Option<FieldMeta> {
+    if depth > 8 || mod_source == BAD { return .None }
+    let src = underlying(c, mod_source)
+    if src <= OBJECT { return .None }
+    let st = type_at(c, src)
+    if st.form == .Union {
+        let parts = type_parts_owned(c, src)
+        let tys: Vec<u32> = []
+        let optional = false
+        let readonly = false
+        let any = false
+        for p in parts {
+            let pu = identity_type(c, p)
+            if pu == NEVER { continue }
+            any = true
+            let .Some(m) = mapped_modifier_meta(mut c, pu, key, depth + 1) else { return .None }
+            tys.push(m.ty)
+            if m.optional { optional = true }
+            if m.readonly { readonly = true }
+        }
+        if !any { return .None }
+        let ty = if tys.len() == 1 { tys[0] } else { union_of(mut c, tys) }
+        return .Some(FieldMeta { ty, optional, readonly })
+    }
+    if st.form == .Intersection {
+        let parts = type_parts_owned(c, src)
+        let tys: Vec<u32> = []
+        let optional = true
+        let readonly = true
+        let any = false
+        for p in parts {
+            if mapped_modifier_meta(mut c, p, key, depth + 1) is .Some(m) {
+                any = true
+                tys.push(m.ty)
+                if !m.optional { optional = false }
+                if !m.readonly { readonly = false }
+            }
+        }
+        if !any { return .None }
+        let ty = if tys.len() == 1 { tys[0] } else { intersection_of(mut c, tys) }
+        return .Some(FieldMeta { ty, optional, readonly })
+    }
+    if st.form == .Record {
+        if type_flag(st, TF_IS_SHELL) {
+            return match shell_member(mut c, src, key) {
+                .Some(f) => .Some(field_to_meta(f)),
+                .None => .None,
+            }
+        }
+        if type_flag(st, TF_LAZY_MEMBERS | TF_DEFERRED_SHAPE) {
+            load_all_members(mut c, src)
+        }
+    }
+    field_meta_of(c, mod_source, key)
+}
+
 // `modifiers` is the type whose properties give `readonly` and `?` when the keys
 // come from a type parameter `K extends keyof T`, as in getModifiersTypeFromMappedType.
 priv fn mapped_result(mut c: Checker, move t: Type, mapped_source: u32, depth: u64 = 0, modifiers: u32 = BAD) -> u32 {
@@ -170,7 +243,7 @@ priv fn mapped_result(mut c: Checker, move t: Type, mapped_source: u32, depth: u
             }
             return source
         }
-        if source == ANY && t.parts.len() == 2 {
+        if source == ANY && t.parts.len() == 2 && !t.name.starts_with("Omit<") && !t.name.starts_with("Pick<") {
             let ty = substitute(mut c, t.parts[1], mapper_single(t.parts[0], STRING), depth + 1)
             let result = Type { form: .Record }
             result.fields.push(Field { name: "[string]", ty, optional: t.optional_mode == 1,
@@ -203,7 +276,7 @@ priv fn mapped_result(mut c: Checker, move t: Type, mapped_source: u32, depth: u
         let optional = t.optional_mode == 1
         let readonly = t.readonly_mode == 1
         let mod_source = if mapped_source != BAD { mapped_source } else { modifiers }
-        if field_meta_of(c, mod_source, original_name) is .Some(original) {
+        if mapped_modifier_meta(mut c, mod_source, original_name) is .Some(original) {
             if t.optional_mode == 0 { optional = original.optional }
             if t.readonly_mode == 0 { readonly = original.readonly }
             if original.optional && type_at(c, body).form == .Indexed &&
@@ -708,11 +781,20 @@ priv fn apply_utility_modifiers(mut c: Checker, ty: u32, optional: u8, readonly:
         return shell
     }
     materialize_shells_in(mut c, ty)
+    let rec_name = if mentions_parameter(c, ty, 6) { "" } else { move display }
     let result = if form == .Intersection {
-        Type { form: .Record, name: move display, fields: record_fields(c, ty) }
+        Type { form: .Record, name: move rec_name, fields: member_fields_combined(mut c, record_fields(c, ty), true, true) }
     } else {
-        let copy = clone_type(mut c, ty)
-        copy.name = move display
+        let copy = type_to_builder(c, ty)
+        copy.flags = copy.flags & (~(TF_COMPLETED_RECORD | TF_MERGED_ORIGIN))
+        copy.name = move rec_name
+        if copy.extra != 0u32 {
+            let ecopy = extra_to_builder(c, copy.extra)
+            ecopy.generic_origin = BAD
+            ecopy.arguments = []
+            ecopy.generics = []
+            copy.extra = add_extra(mut c, move ecopy)
+        }
         move copy
     }
     for f in mut result.fields {
@@ -748,16 +830,107 @@ priv fn utility_type(mut c: Checker, name: str, source: u32) -> u32 {
     apply_name(mut c, out, name, [source])
 }
 
-priv fn union_common_fields(mut c: Checker, id: u32) -> Vec<Field> {
-    let parts = type_parts_owned(c, id)
-    let members: Vec<Vec<Field>> = []
-    for p in parts {
-        let pu = identity_type(c, p)
-        if pu == NEVER { continue }
-        if !(type_at(c, pu).form is .Record | .Intersection) { return [] }
-        members.push(record_fields(c, pu))
+priv fn member_fields_combined(mut c: Checker, move fields: Vec<Field>, is_intersection: bool, keep_unnamed: bool = false) -> Vec<Field> {
+    if !is_intersection { return move fields }
+    let order: Vec<str> = []
+    let unnamed: Vec<Field> = []
+    let grouped: Map<str, Vec<Field>> = Map.new()
+    for f in move fields {
+        if f.name.is_empty() {
+            if keep_unnamed { unnamed.push(move f) }
+            continue
+        }
+        if f.private_owner != 0 || f.protected_owner != 0 { continue }
+        if grouped.remove(f.name) is .Some(list) {
+            list.push(move f)
+            grouped.insert(list[0].name.clone(), move list)
+        } else {
+            let k = f.name.clone()
+            order.push(k.clone())
+            grouped.insert(move k, [move f])
+        }
     }
-    if members.is_empty() { return [] }
+    let out: Vec<Field> = Vec.with_capacity(unnamed.len() + order.len())
+    for u in move unnamed { out.push(move u) }
+    for name in move order {
+        let .Some(list) = grouped.remove(name) else { continue }
+        if list.len() == 1 {
+            out.push(list[0].clone())
+            continue
+        }
+        let all_fn_same_mods = for item in list {
+            if !item.method || type_at(c, identity_type(c, item.ty)).form != .Function ||
+                item.optional != list[0].optional || item.readonly != list[0].readonly {
+                break false
+            }
+        } else { true }
+        if all_fn_same_mods {
+            for item in move list { out.push(move item) }
+            continue
+        }
+        let tys: Vec<u32> = Vec.with_capacity(list.len())
+        let optional = true
+        let readonly = true
+        let method = true
+        for item in list {
+            tys.push(item.ty)
+            if !item.optional { optional = false }
+            if !item.readonly { readonly = false }
+            if !item.method { method = false }
+        }
+        let ty = intersection_of(mut c, tys)
+        out.push(Field {
+            name: list[0].name.clone(),
+            ty,
+            optional,
+            readonly,
+            method,
+            index_signature: list[0].index_signature,
+            symbol_key: list[0].symbol_key,
+        })
+    }
+    move out
+}
+
+priv fn union_members_are_records(mut c: Checker, id: u32, depth: u64) -> bool {
+    if depth > 8 || id == BAD { return false }
+    if c.prog.libraries_ready { load_all_members(mut c, id) }
+    let pu = identity_type(c, id)
+    if pu == NEVER { return true }
+    let pform = type_at(c, pu).form
+    if pform == .Union {
+        for p in type_parts_owned(c, pu) {
+            if !union_members_are_records(mut c, p, depth + 1) { return false }
+        }
+        return true
+    }
+    pform is .Record | .Intersection
+}
+
+priv fn collect_union_record_members(mut c: Checker, id: u32, mut members: Vec<Vec<Field>>, depth: u64) -> bool {
+    if depth > 8 || id == BAD { return false }
+    if c.prog.libraries_ready { load_all_members(mut c, id) }
+    materialize_shells_in(mut c, id)
+    let pu = identity_type(c, id)
+    if pu == NEVER { return true }
+    let pform = type_at(c, pu).form
+    if pform == .Union {
+        for p in type_parts_owned(c, pu) {
+            if !collect_union_record_members(mut c, p, mut members, depth + 1) { return false }
+        }
+        return true
+    }
+    if !(pform is .Record | .Intersection) { return false }
+    members.push(member_fields_combined(mut c, record_fields(c, pu), pform == .Intersection))
+    true
+}
+
+priv fn union_common_fields(mut c: Checker, id: u32) -> Vec<Field> {
+    if !union_members_are_records(mut c, id, 0) { return [] }
+    let members: Vec<Vec<Field>> = []
+    if !collect_union_record_members(mut c, id, mut members, 0) || members.is_empty() {
+        return []
+    }
     let out: Vec<Field> = []
     let seen: Set<str> = Set.new()
     for f0 in members[0] {
@@ -806,16 +979,33 @@ priv fn select_keys(mut c: Checker, name: str, source: u32, keys: u32) -> u32 {
         } else { keys }
         let param = add_type(mut c, Type { form: .Parameter, name: "P", base: key_domain })
         let value = add_type(mut c, Type { form: .Indexed, parts: [source, param] })
-        let out = add_type_extra(mut c, Type { form: .Mapped, name: move display,
-            base: key_domain, parts: [param, value] }, TypeExtra { mapped_source: source })
+        let out = add_type_extra(mut c, Type { form: .Mapped, name: move display, base: key_domain,
+            parts: [param, value] }, TypeExtra { mapped_source: source })
+        return apply_name(mut c, out, name, [source, keys])
+    }
+    if id == ANY {
+        let key_domain = if name == "Omit" {
+            let ks = key_set(mut c, ANY)
+            filter_union(mut c, ks, keys, false)
+        } else { keys }
+        let param = add_type(mut c, Type { form: .Parameter, name: "P", base: key_domain })
+        let out = mapped_result(mut c, Type { form: .Mapped, name: move display, base: key_domain, parts: [param, ANY] }, BAD)
         return apply_name(mut c, out, name, [source, keys])
     }
     if try_make_select_mapped_shell(mut c, name == "Pick", id, keys, display) is .Some(shell) {
         return apply_name(mut c, shell, name, [source, keys])
     }
-    let result = Type { form: .Record, name: move display }
+    let rec_name = if mentions_parameter(c, id, 6) || mentions_parameter(c, keys, 6) { "" } else { move display }
+    let result = Type { form: .Record, name: move rec_name }
     materialize_shells_in(mut c, id)
-    let fields = if type_at(c, id).form == .Union { union_common_fields(mut c, id) } else { record_fields(c, id) }
+    let id_form = type_at(c, id).form
+    let fields = if id_form == .Union {
+        union_common_fields(mut c, id)
+    } else if id_form == .Intersection {
+        member_fields_combined(mut c, record_fields(c, id), true)
+    } else {
+        record_fields(c, id)
+    }
     let seen_names: Set<str> = Set.new()
     let has_index = false
     for field in move fields {
@@ -836,8 +1026,8 @@ priv fn select_keys(mut c: Checker, name: str, source: u32, keys: u32) -> u32 {
         }
     }
     if name == "Pick" && has_index {
-        let ku = underlying(c, keys)
-        let key_parts: Vec<u32> = if type_at(c, ku).form == .Union { type_parts_owned(c, ku) } else { [ku] }
+        let key_parts: Vec<u32> = []
+        push_mapped_key_parts(c, keys, mut key_parts, 0)
         for kp in key_parts {
             let kpu = underlying(c, kp)
             if type_at(c, kpu).form == .Literal && type_at(c, kpu).base is STRING | NUMBER {
