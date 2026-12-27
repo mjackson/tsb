@@ -654,20 +654,306 @@ priv fn too_many_parameters(c: Checker, want: u32, callback: NodeId) -> bool {
     type_at(c, want).form == .Function && !effective_rest(c, want) && leading_parameters(c, callback) > parameter_count(c, want)
 }
 
+priv fn object_prop_name(c: Checker, prop: NodeId) -> Option<str> {
+    let pk = c_kind(c, prop)
+    if pk == .ShorthandPropertyAssignment {
+        if !c_has_children(c, prop) { return .None }
+        let name_node = c_first_child(c, prop)
+        return if c_kind(c, name_node) == .Identifier { .Some(c_spelling(c, name_node)) } else { .None }
+    }
+    if pk is .PropertyAssignment | .MethodDeclaration | .GetAccessor | .SetAccessor {
+        let idx = c_name_index(c, prop)
+        if idx >= c_child_count(c, prop) { return .None }
+        let name_node = c_child(c, prop, idx)
+        let nk = c_kind(c, name_node)
+        if nk is .Identifier | .StringLiteral | .NumericLiteral | .NoSubstitutionTemplateLiteral {
+            return .Some(c_spelling(c, name_node))
+        }
+        if nk == .ComputedPropertyName && c_has_children(c, name_node) {
+            let inner = c_first_child(c, name_node)
+            if c_kind(c, inner) is .StringLiteral | .NumericLiteral | .NoSubstitutionTemplateLiteral {
+                return .Some(c_spelling(c, inner))
+            }
+        }
+    }
+    .None
+}
+
+priv fn ensure_record_members_loaded(mut c: Checker, id: u32) {
+    if type_flag(type_at(c, id), TF_IS_SHELL) { materialize_shell(mut c, id) }
+    else if type_flag(type_at(c, id), TF_LAZY_MEMBERS) || type_flag(type_at(c, id), TF_DEFERRED_SHAPE) {
+        load_all_members(mut c, id)
+    }
+}
+
+priv fn record_allows_arbitrary_props(c: Checker, id: u32, sig_generics: [u32], env: Map<u32, u32>) -> bool {
+    if type_at(c, id).base != 0 { return true }
+    if !sig_generics.is_empty() && mentions_unbound_generic(c, id, sig_generics, env) { return true }
+    if field_meta_of(c, id, "[string]").is_some() || field_meta_of(c, id, "[number]").is_some() { return true }
+    let has_any_named_field = !extra_bases(c, id).is_empty() || (for f in type_fields(c, id) {
+        if !f.name.is_empty() && f.name != "[string]" && f.name != "[number]" && f.name != "[symbol]" { break true }
+    } else { false })
+    !has_any_named_field
+}
+
+priv fn object_target_param_bound(c: Checker, id: u32, sig_generics: [u32], env: Map<u32, u32>) -> u32 {
+    if !sig_generics.is_empty() && slice_contains_id(sig_generics, id) && !env.contains(id) {
+        let base = type_at(c, id).base
+        if base != BAD && !deferred(c, base) && !unsettled_constraint(c, id) &&
+            !mentions_unbound_generic(c, base, sig_generics, env) {
+            return base
+        }
+    }
+    BAD
+}
+
+priv fn object_literal_has_required_fields(mut c: Checker, id: u32, prop_names: [str], depth: u64 = 0) -> bool {
+    if depth > 6 { return true }
+    ensure_record_members_loaded(mut c, id)
+    for f in type_fields_owned(c, id) {
+        if f.name.is_empty() || f.name == "[string]" || f.name == "[number]" || f.name == "[symbol]" { continue }
+        if f.optional { continue }
+        if f.private_owner != 0 { return false }
+        let found = for pname in prop_names { if pname == f.name { break true } } else { false }
+        if !found { return false }
+    }
+    for base_id in extra_bases_owned(c, id) {
+        let bu = underlying(c, base_id)
+        if type_at(c, bu).form == .Record && !object_literal_has_required_fields(mut c, bu, prop_names, depth + 1) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn target_accepts_property_name(mut c: Checker, target: u32, pname: str, sig_generics: [u32],
+    env: Map<u32, u32>, depth: u64 = 0) -> bool {
+    if depth > 6 || target == BAD { return true }
+    let id = underlying(c, target)
+    if id <= OBJECT { return id == BAD || id == ANY || id == UNKNOWN || id == OBJECT }
+    let form = type_at(c, id).form
+    if form is .Literal | .Array | .Tuple | .Template | .Enum | .Function { return false }
+    if form == .Parameter {
+        let bound = object_target_param_bound(c, id, sig_generics, env)
+        return bound == BAD || target_accepts_property_name(mut c, bound, pname, sig_generics, env, depth + 1)
+    }
+    if form is .Union | .Intersection {
+        let parts = type_parts_owned(c, id)
+        if parts.is_empty() { return true }
+        return for part in parts {
+            if target_accepts_property_name(mut c, part, pname, sig_generics, env, depth + 1) { break true }
+        } else { false }
+    }
+    if form != .Record { return true }
+    ensure_record_members_loaded(mut c, id)
+    if record_allows_arbitrary_props(c, id, sig_generics, env) { return true }
+    field_meta_of(c, id, pname).is_some()
+}
+
+priv fn object_literal_no_excess_props(mut c: Checker, target: u32, cur: NodeId, sig_generics: [u32],
+    env: Map<u32, u32>, depth: u64 = 0) -> bool {
+    let names: Vec<str> = []
+    for pi in 0..c_child_count(c, cur) {
+        let prop = c_child(c, cur, pi)
+        if c_kind(c, prop) == .SpreadAssignment { return true }
+        let .Some(pname) = object_prop_name(c, prop) else { return true }
+        names.push(move pname)
+    }
+    for pname in names {
+        if !target_accepts_property_name(mut c, target, pname, sig_generics, env, depth) { return false }
+    }
+    true
+}
+
+priv fn object_literal_fits_target(mut c: Checker, target: u32, node: NodeId, sig_generics: Vec<u32>,
+    env: Map<u32, u32>, depth: u64 = 0, check_excess: bool = true) -> bool {
+    if depth > 4 || target == BAD { return true }
+    let cur = node
+    while c_kind(c, cur) == .ParenthesizedExpression && c_has_children(c, cur) { cur = c_first_child(c, cur) }
+    if c_kind(c, cur) != .ObjectLiteralExpression { return true }
+    let id = underlying(c, target)
+    if id <= OBJECT { return id == BAD || id == ANY || id == UNKNOWN || id == OBJECT }
+    let form = type_at(c, id).form
+    if form is .Literal | .Array | .Tuple | .Template | .Enum | .Function { return false }
+    if form == .Parameter {
+        let bound = object_target_param_bound(c, id, sig_generics.view_of(), env)
+        return bound == BAD || object_literal_fits_target(mut c, bound, cur, sig_generics, env, depth + 1, check_excess)
+    }
+    if form == .Union {
+        let parts = type_parts_owned(c, id)
+        if parts.is_empty() { return true }
+        let matched = for part in parts {
+            if object_literal_fits_target(mut c, part, cur, sig_generics, env, depth + 1, false) { break true }
+        } else { false }
+        if !matched { return false }
+        return !check_excess || object_literal_no_excess_props(mut c, id, cur, sig_generics.view_of(), env, depth)
+    }
+    if form == .Intersection {
+        let parts = type_parts_owned(c, id)
+        let all_match = for part in parts {
+            if !object_literal_fits_target(mut c, part, cur, sig_generics, env, depth + 1, false) { break false }
+        } else { true }
+        if !all_match { return false }
+        return !check_excess || object_literal_no_excess_props(mut c, id, cur, sig_generics.view_of(), env, depth)
+    }
+    if form != .Record { return true }
+    ensure_record_members_loaded(mut c, id)
+    let has_spread_or_dynamic = false
+    let prop_names: Vec<str> = []
+    let prop_nodes: Vec<(str, NodeId)> = []
+    for pi in 0..c_child_count(c, cur) {
+        let prop = c_child(c, cur, pi)
+        if c_kind(c, prop) == .SpreadAssignment {
+            has_spread_or_dynamic = true
+            continue
+        }
+        if object_prop_name(c, prop) is .Some(pname) {
+            prop_names.push(pname.clone())
+            prop_nodes.push((move pname, prop))
+        } else {
+            has_spread_or_dynamic = true
+        }
+    }
+    if !has_spread_or_dynamic && !object_literal_has_required_fields(mut c, id, prop_names.view_of()) {
+        return false
+    }
+    let can_check_excess = check_excess && !has_spread_or_dynamic && !record_allows_arbitrary_props(c, id, sig_generics.view_of(), env)
+    for entry in prop_nodes {
+        let pname = entry.0
+        let prop = entry.1
+        let field = field_meta_of(c, id, pname)
+        let .Some(f) = field else {
+            if can_check_excess { return false }
+            continue
+        }
+        let pk = c_kind(c, prop)
+        let target_fty = if !env.is_empty() { substitute_map(mut c, f.ty, env, 0) } else { f.ty }
+        if pk == .MethodDeclaration {
+            let fty_u = underlying(c, target_fty)
+            if cannot_accept_function(c, fty_u) || too_many_parameters(c, fty_u, prop) { return false }
+            continue
+        }
+        if !(pk is .PropertyAssignment | .ShorthandPropertyAssignment) { continue }
+        let val_node = if pk == .ShorthandPropertyAssignment { c_first_child(c, prop) } else { c_last_child(c, prop) }
+        let val_cur = val_node
+        while c_kind(c, val_cur) == .ParenthesizedExpression && c_has_children(c, val_cur) { val_cur = c_first_child(c, val_cur) }
+        let vk = c_kind(c, val_cur)
+        if vk == .ObjectLiteralExpression {
+            if !object_literal_fits_target(mut c, target_fty, val_cur, sig_generics, env, depth + 1, true) { return false }
+            continue
+        }
+        if vk is .ArrowFunction | .FunctionExpression {
+            let cb_hint = annotated_callback(mut c, val_cur)
+            if cb_hint != BAD {
+                if sig_generics.is_empty() || !mentions_unbound_generic(c, target_fty, sig_generics, env) {
+                    if !signature_fits(mut c, target_fty, cb_hint) { return false }
+                }
+            } else {
+                let fty_u = underlying(c, target_fty)
+                if cannot_accept_function(c, fty_u) || too_many_parameters(c, fty_u, val_cur) { return false }
+            }
+            continue
+        }
+        let val_hint = overload_arg_hint(mut c, val_cur, 1)
+        if val_hint != BAD {
+            if val_hint == UNDEFINED && f.optional { continue }
+            let check_val = if f.optional { optional_argument(mut c, val_hint) } else { val_hint }
+            if sig_generics.is_empty() || !mentions_unbound_generic(c, target_fty, sig_generics, env) {
+                if !signature_fits(mut c, target_fty, check_val) { return false }
+            }
+        }
+    }
+    true
+}
+
 priv fn candidate_matches_args(mut c: Checker, id: u32, n: NodeId, first: u64,
-    known: Vec<u32>, expected: u32, infer_rest: bool, mut fixed_callbacks: Map<u64,u32>, mut failing: u64) -> Option<bool> {
+    known: Vec<u32>, explicit: [u32], actual_receiver: u32, expected: u32, infer_rest: bool, mut fixed_callbacks: Map<u64,u32>, mut failing: u64) -> Option<bool> {
     let sig_rest = type_at(c, id).rest
     let sig_base = type_at(c, id).base
+    let sig_construct = type_at(c, id).construct
+    let sig_receiver = extra_of(c, id).receiver
     let sig_param_len = type_params(c, id).len()
     let sig_generics = extra_generics_owned(c, id)
     let needs_any = false
     // The first untyped callback with more parameters than this overload passes.
     let crowded = known.len()
     let env: Map<u32,u32> = Map.new()
-    if infer_rest && passes_untyped_callback(checker_tree(c), n, first) { infer_rest_arguments(mut c, id, sig_generics, known, mut env) }
+    let has_explicit = !explicit.is_empty()
+    if has_explicit {
+        for gi in 0..std.num.min(explicit.len(), sig_generics.len()) {
+            env.insert(sig_generics[gi], explicit[gi])
+        }
+        for gi in explicit.len()..sig_generics.len() {
+            let g = sig_generics[gi]
+            if lookup_default(c, g) is .Some(fallback) {
+                env.insert(g, substitute_map(mut c, fallback, env, 0))
+            }
+        }
+        for gi in 0..std.num.min(explicit.len(), sig_generics.len()) {
+            let constraint = type_at(c, sig_generics[gi]).base
+            if constraint != BAD && !deferred(c, constraint) {
+                let bound = substitute_map(mut c, constraint, env, 0)
+                if !meets_constraint(mut c, bound, explicit[gi]) {
+                    failing = known.len()
+                    return .None
+                }
+            }
+        }
+    }
+    if !sig_construct && sig_receiver != BAD && actual_receiver != BAD {
+        if !has_explicit && !sig_generics.is_empty() {
+            let cache: Map<u32, u32> = Map.new()
+            if mentions_any_generic(c, sig_receiver, sig_generics, mut cache) {
+                infer_call_argument(mut c, sig_receiver, actual_receiver, sig_generics, mut env, true)
+                restrict_inferred_types(mut c, id, sig_generics.len(), sig_receiver, mut env)
+                if sig_generics.contains(sig_receiver) && type_at(c, sig_receiver).base != BAD &&
+                    !mentions_unbound_generic(c, type_at(c, sig_receiver).base, sig_generics, env) {
+                    if env.lookup(sig_receiver) is .Some(inferred) {
+                        let bound = inferred_constraint(mut c, id, sig_generics.len(), sig_receiver, env)
+                        if breaks_constraint(mut c, sig_receiver, bound, inferred) {
+                            env.insert(sig_receiver, bound)
+                        }
+                    }
+                }
+            }
+        }
+        if sig_generics.is_empty() || !mentions_unbound_generic(c, sig_receiver, sig_generics, env) {
+            let expected_recv = substitute_map(mut c, sig_receiver, env, 0)
+            if underlying(c, expected_recv) != VOID && !signature_fits(mut c, expected_recv, actual_receiver) {
+                failing = known.len()
+                return .None
+            }
+        }
+    }
+    if infer_rest && !has_explicit && passes_untyped_callback(checker_tree(c), n, first) { infer_rest_arguments(mut c, id, sig_generics, known, mut env) }
+    // Pass 1 for overloaded generic calls: infer from non-context-sensitive
+    // fixed-position arguments before checking context-sensitive callbacks/object literals.
+    // Rest positions are handled by `infer_rest_arguments` / `rest_argument_type`.
+    if !has_explicit && !sig_generics.is_empty() && known.len() > 1 && known.contains(BAD) {
+        for j in 0..known.len() {
+            if known[j] == BAD || (sig_rest && j + 1 >= sig_param_len) { continue }
+            let .Some(slot) = argument_slot(c, id, j) else { continue }
+            if known[j] == UNDEFINED && slot.optional { continue }
+            let value = if slot.optional { optional_argument(mut c, known[j]) } else { known[j] }
+            if sig_generics.contains(slot.ty) {
+                let bound = type_at(c, slot.ty).base
+                if bound != BAD && !deferred(c, bound) {
+                    if mentions_unbound_generic(c, bound, sig_generics, env) {
+                        bound = inferred_constraint(mut c, id, sig_generics.len(), slot.ty, env)
+                    }
+                    if !meets_constraint(mut c, bound, value) {
+                        failing = j
+                        return .None
+                    }
+                }
+            }
+            infer_arguments_demand(mut c, slot.ty, value, sig_generics, mut env, true)
+            restrict_inferred_types(mut c, id, sig_generics.len(), slot.ty, mut env)
+        }
+    }
     for i in 0..known.len() {
         let .Some(slot) = argument_slot(c, id, i) else { return .None }
-        if infer_rest && sig_rest && i + 1 >= sig_param_len {
+        if infer_rest && !has_explicit && sig_rest && i + 1 >= sig_param_len {
             let .Some(ty) = rest_argument_type(mut c, id, sig_generics, i, known, mut env) else {
                 failing = i
                 return .None
@@ -686,7 +972,7 @@ priv fn candidate_matches_args(mut c: Checker, id: u32, n: NodeId, first: u64,
             // tsc first looks for an overload whose types are subtypes, which `A[0]` prevents.
             if type_at(c, underlying(c, slot.ty)).form == .Function { needs_any = true }
         }
-        if !sig_generics.is_empty() {
+        if !sig_generics.is_empty() && !has_explicit {
             if sig_generics.contains(slot.ty) {
                 let bound = type_at(c, slot.ty).base
                 if bound != BAD && !deferred(c, bound) {
@@ -715,13 +1001,23 @@ priv fn candidate_matches_args(mut c: Checker, id: u32, n: NodeId, first: u64,
             restrict_inferred_types(mut c, id, sig_generics.len(), slot.ty, mut env)
         }
         let want = substitute_map(mut c, slot.ty, env, 0)
-        let arg_kind = c_kind(c, arg_node)
+        let arg_unwrapped = arg_node
+        while c_kind(c, arg_unwrapped) == .ParenthesizedExpression && c_has_children(c, arg_unwrapped) {
+            arg_unwrapped = c_first_child(c, arg_unwrapped)
+        }
+        let arg_kind = c_kind(c, arg_unwrapped)
         // The type of a name or a call has already met the constraint above.
         let settled = known[i] != BAD && sig_generics.contains(slot.ty) &&
             arg_kind is .Identifier | .PropertyAccessExpression | .CallExpression | .AwaitExpression
-        if !sig_generics.is_empty() && !settled && literal_breaks_constraint(mut c, slot.ty, arg_node) {
+        if !sig_generics.is_empty() && !has_explicit && !settled && literal_breaks_constraint(mut c, slot.ty, arg_node) {
             failing = i
             return .None
+        }
+        if value == BAD && arg_kind == .ObjectLiteralExpression {
+            if !object_literal_fits_target(mut c, want, arg_unwrapped, sig_generics, env) {
+                failing = i
+                return .None
+            }
         }
         if arg_kind is .ArrowFunction | .FunctionExpression {
             if value == BAD && !sig_generics.is_empty() && !sig_generics.contains(identity_type(c, want)) {
@@ -745,7 +1041,7 @@ priv fn candidate_matches_args(mut c: Checker, id: u32, n: NodeId, first: u64,
                 failing = i
                 return .None
             }
-            if value == BAD && too_many_parameters(c, want_u, arg_node) {
+            if value == BAD && too_many_parameters(c, want_u, arg_unwrapped) {
                 if crowded == known.len() { crowded = i }
                 continue
             }
@@ -753,19 +1049,19 @@ priv fn candidate_matches_args(mut c: Checker, id: u32, n: NodeId, first: u64,
                 let pred_idx = extra_of(c, want_u).predicate_index
                 let param_is_any = pred_idx > 0 && pred_idx <= type_params(c, want_u).len() &&
                     underlying(c, type_params(c, want_u)[pred_idx - 1].ty) == ANY
-                if !maybe_predicate_callback(checker_text(c), checker_tree(c), arg_node, param_is_any) {
+                if !maybe_predicate_callback(checker_text(c), checker_tree(c), arg_unwrapped, param_is_any) {
                     failing = i
                     return .None
                 }
             }
             if value == BAD && sig_generics.is_empty() && type_at(c, want_u).form == .Function &&
-                !c_has_child(c, arg_node, .Parameter) {
+                !c_has_child(c, arg_unwrapped, .Parameter) {
                 let ret_u = underlying(c, type_at(c, want_u).base)
                 if ret_u != BAD && ret_u != VOID && ret_u != ANY && ret_u != UNKNOWN {
-                    let hint_ret = if c_has_child(c, arg_node, .AsyncKeyword) {
+                    let hint_ret = if c_has_child(c, arg_unwrapped, .AsyncKeyword) {
                         promise_of(mut c, ANY)
-                    } else if !c_has_child(c, arg_node, .Block) && c_has_children(c, arg_node) {
-                        overload_arg_hint(mut c, c_last_child(c, arg_node), 1)
+                    } else if !c_has_child(c, arg_unwrapped, .Block) && c_has_children(c, arg_unwrapped) {
+                        overload_arg_hint(mut c, c_last_child(c, arg_unwrapped), 1)
                     } else { BAD }
                     if hint_ret != BAD {
                         let probed = add_type(mut c, Type { form: .Function, base: hint_ret })
@@ -908,22 +1204,22 @@ priv fn rest_argument_type(mut c: Checker, sig_id: u32, generics: Vec<u32>, i: u
 
 // Select the candidate before checking context-sensitive expressions. Avoid
 // evaluating an argument twice or reporting errors from rejected candidates.
-priv fn select_signature(mut c: Checker, group: u32, n: NodeId, first: u64, explicit: u64, mut fixed_callbacks: Map<u64,u32>, expected: u32 = BAD) -> u32 {
+priv fn select_signature(mut c: Checker, group: u32, n: NodeId, first: u64, explicit: [u32], actual_receiver: u32, mut fixed_callbacks: Map<u64,u32>, expected: u32 = BAD) -> u32 {
     // A call's hint chooses between the candidates. When none takes it, the
     // choice is made without it, and checking the argument reports on it.
     let before = c.body.out.errors.len()
-    let chosen = choose_signature(mut c, group, n, first, explicit, mut fixed_callbacks, expected, true)
+    let chosen = choose_signature(mut c, group, n, first, explicit, actual_receiver, mut fixed_callbacks, expected, true)
     if chosen != BAD { return chosen }
     fixed_callbacks = Map.new()
     while c.body.out.errors.len() > before { let _ = c.body.out.errors.pop() ?? { break } }
     let prev = c.body.eval.open_call_hints
     c.body.eval.open_call_hints = true
-    chosen = choose_signature(mut c, group, n, first, explicit, mut fixed_callbacks, expected, false)
+    chosen = choose_signature(mut c, group, n, first, explicit, actual_receiver, mut fixed_callbacks, expected, false)
     c.body.eval.open_call_hints = prev
     chosen
 }
 
-priv fn choose_signature(mut c: Checker, group: u32, n: NodeId, first: u64, explicit: u64, mut fixed_callbacks: Map<u64,u32>, expected: u32, must_match: bool) -> u32 {
+priv fn choose_signature(mut c: Checker, group: u32, n: NodeId, first: u64, explicit: [u32], actual_receiver: u32, mut fixed_callbacks: Map<u64,u32>, expected: u32, must_match: bool) -> u32 {
     let construct = c_kind(c, n) == .NewExpression || c_kind(c, c_first_child(c, n)) == .SuperKeyword
     let choices: Vec<u32> = []
     let starts: Vec<u64> = []
@@ -940,7 +1236,8 @@ priv fn choose_signature(mut c: Checker, group: u32, n: NodeId, first: u64, expl
     if choices.len() == 1 { return choices[0] }
     let count = c_child_count(c, n) - first
     let known = overload_arg_hints(mut c, n, first)
-    let infer_rest = explicit == 0
+    let explicit_len = explicit.len()
+    let infer_rest = explicit_len == 0
     // Literal overloads precede the general signatures, retaining source
     // order within each group. The overloads of a later file are tried first.
     let specialized: Vec<u32> = []
@@ -958,10 +1255,10 @@ priv fn choose_signature(mut c: Checker, group: u32, n: NodeId, first: u64, expl
     let failing: u64 = 0
     for id in specialized {
         let sig = type_at(c, id)
-        if sig.construct != construct || (explicit != 0 && (explicit < min_generic_arity(c, id) || explicit > extra_generics(c, id).len())) { continue }
+        if sig.construct != construct || (explicit_len != 0 && (explicit_len < min_generic_arity(c, id) || explicit_len > extra_generics(c, id).len())) { continue }
         if count < min_arguments(c, id) || (!sig.rest && count > type_params(c, id).len()) { continue }
         let mismatch: u64 = 0
-        if candidate_matches_args(mut c, id, n, first, known, expected, infer_rest, mut fixed_callbacks, mut mismatch) is .Some(needs_any) {
+        if candidate_matches_args(mut c, id, n, first, known, explicit, actual_receiver, expected, infer_rest, mut fixed_callbacks, mut mismatch) is .Some(needs_any) {
             if !needs_any { return id }
             if loose == BAD { loose = id }
         } else if mismatch == count {
@@ -1092,7 +1389,7 @@ priv fn union_call(mut c: Checker, n: NodeId, id: u32, first: u64, explicit: Vec
         if type_at(c, sig).form == .Record && type_at(c, sig).base != BAD {
             let err_before = c.body.out.errors.len()
             let ignored_callbacks: Map<u64,u32> = Map.new()
-            sig = select_signature(mut c, sig, n, first, explicit.len(), mut ignored_callbacks)
+            sig = select_signature(mut c, sig, n, first, explicit.view_of(), BAD, mut ignored_callbacks)
             if c.body.out.errors.len() > err_before && c.body.out.errors[c.body.out.errors.len() - 1].code == 2769 {
                 if overload_failed { while c.body.out.errors.len() > err_before { let _ = c.body.out.errors.pop() ?? { break } } } else { overload_failed = true }
             }
@@ -1282,7 +1579,7 @@ priv fn call_result_hint(mut c: Checker, call: NodeId, depth: u64) -> u32 {
         if known.len() < required_args(c, id) || (!sig_rest && known.len() > type_params(c, id).len()) { continue }
         if !explicit.is_empty() && explicit.len() != generics.len() { continue }
         let failing: u64 = 0
-        let .Some(needs_any) = candidate_matches_args(mut c, id, call, first, known, BAD, explicit.is_empty(), mut ignored_callbacks, mut failing) else { continue }
+        let .Some(needs_any) = candidate_matches_args(mut c, id, call, first, known, explicit.view_of(), BAD, BAD, explicit.is_empty(), mut ignored_callbacks, mut failing) else { continue }
         let env: Map<u32,u32> = Map.new()
         for i in 0..explicit.len() { env.insert(generics[i], explicit[i]) }
         if explicit.is_empty() && !generics.is_empty() {
