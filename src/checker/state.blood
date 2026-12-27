@@ -3,7 +3,8 @@ namespace tsb
 // Three-tier Checker state decomposition:
 //   Tier 1: LinkedProgram (+ LinkedFile) — immutable post-link program/symbol/module metadata
 //   Tier 2: TypeArena (+ WellKnownTypes) — canonical types, interning, resolved symbols
-//   Overlay: ArenaOverlay — temporary parallel worker overlay over FrozenChecker (removed in Phase 1.4)
+//   Shared: SharedTypeArena — frozen read-only Tier 1+2 snapshot shared lock-free across workers
+//   Worker: BodyArena — disposable bump-allocated per-worker overlay over SharedTypeArena
 //   Tier 3: BodyCheckCtx (FileCheckOutput + FlowState + EvalCursor) — per-file mutable checking state
 
 // Declaration site flags for demand-driven symbol resolution.
@@ -61,6 +62,8 @@ priv struct LinkedFile {
     tree: SyntaxTree = SyntaxTree {}
     root: NodeId = NODE_NONE
     library: bool = false
+    sym_start: u64 = 0
+    sym_end: u64 = 0
     ids: Vec<u32> = []
     depends: Vec<u64> = []
     imports: Map<u64,TypeOnly> = Map.new()
@@ -151,6 +154,7 @@ priv struct LinkedProgram {
 }
 
 // Reserved / well-known library type IDs stored in TypeArena.
+@derive(Copy)
 priv struct WellKnownTypes {
     jsx_namespace: u32 = BAD
     builtin_promise: u32 = BAD
@@ -216,7 +220,6 @@ priv struct TypeArena {
     template_sites: Map<u32,Span> = Map.new()
     guards: Map<u64,TypeofGuard> = Map.new()
     pending_abstract: Map<u32,u32> = Map.new()
-    property_slots: Map<(u64,str),u64> = Map.new()
     field_displays: Map<(u32,str),str> = Map.new()
     field_display_names: Map<u32,Vec<str>> = Map.new()
     unique: UniqueSymbols = UniqueSymbols {}
@@ -227,7 +230,6 @@ priv struct TypeArena {
     completed_records: Set<u32> = Set.new()
     merged_origins: Set<u32> = Set.new()
     key_sets: Map<u32,(u64,u32)> = Map.new()
-    truthy: Set<u64> = Set.new()
     field_key_types: Map<(u32,str),u32> = Map.new()
     completed_nodes: Set<(u64,u64)> = Set.new()
     published_overloads: Set<u64> = Set.new()
@@ -245,30 +247,80 @@ priv struct TypeArena {
     checked_decls: Set<(u32,u32)> = Set.new()
 }
 
-// Shared read-only snapshot used by parallel leaf workers.
-priv struct FrozenChecker {
+// Tier 1: Frozen, read-only post-link + post-signature-resolution snapshot shared
+// lock-free across all Tier 2 body workers via `view SharedTypeArena`.
+// Zero mutexes, zero interior mutability, zero worker mutations.
+priv struct SharedTypeArena {
     prog: LinkedProgram
     arena: TypeArena
+    base_type_id: u32
+    base_extra_id: u32
+    base_sym_id: u64
 }
 
-// Temporary parallel worker overlay over FrozenChecker (deleted in Phase 1.4).
-priv struct ArenaOverlay {
-    base: Option<view FrozenChecker> = .None
-    arena_base: u32 = 0u32
-    extras_base: u32 = 0u32
-    values_base: u64 = 0
-    decls_base: u64 = 0
-    arena_overlay: Map<u32,TypeData> = Map.new()
-    extras_overlay: Map<u32,TypeExtraData> = Map.new()
-    values_overlay: Map<u64,u32> = Map.new()
-    decls_overlay: Map<u64,DeclarationInfo> = Map.new()
-    arena_overlay_bits: Vec<u64> = []
-    extras_overlay_bits: Vec<u64> = []
-    values_overlay_bits: Vec<u64> = []
-    decls_overlay_bits: Vec<u64> = []
-    leaf_worker: bool = false
-    // Pure relation queries can discover a missing body without owning
-    // the checker. A miss invalidates the whole attempt, including caches.
+// Tier 2: Per-worker disposable bump-allocated overlay over `SharedTypeArena`.
+// Contiguous pools start at `base_type_id`, `base_extra_id`, `base_sym_id`.
+// Reset in O(1) via `.clear()` between files while keeping backing capacities warm.
+priv struct BodyArena {
+    base_type_id: u32 = 0u32
+    base_extra_id: u32 = 0u32
+    base_sym_id: u64 = 0
+
+    // Contiguous local bump pools (id >= base -> index = id - base)
+    types: Vec<TypeData> = []
+    extras: Vec<TypeExtraData> = []
+    id_pool: Vec<u32> = []
+    field_pool: Vec<Field> = []
+    tuple_slot_pool: Vec<TupleSlot> = []
+
+    // Copy-on-write shadow redirects ONLY for mutations to shared IDs < base.
+    // Empty on ~99% of files -> gated by `!is_empty()`.
+    shadow_types: Map<u32,u32> = Map.new()
+    shadow_extras: Map<u32,u32> = Map.new()
+
+    // Dense 3-region symbol storage (zero HashMap on 99.9% of ops!)
+    // Region 1: Current file's contiguous symbol slice [file_sym_start .. file_sym_end)
+    file_sym_start: u64 = 0
+    file_sym_end: u64 = 0
+    file_values: Vec<u32> = []
+    file_decls: Vec<DeclarationInfo> = []
+    // Region 2: Synthetic worker-local symbols >= base_sym_id (property_slots, lazy lib params)
+    extra_values: Vec<u32> = []
+    extra_decls: Vec<DeclarationInfo> = []
+    // Region 3: Rare writes to external symbols (< base_sym_id outside [file_sym_start..file_sym_end))
+    external_values: Map<u64,u32> = Map.new()
+    external_decls: Map<u64,DeclarationInfo> = Map.new()
+
+    // Dense 3-region demand-driven resolution states
+    file_decl_type_state: Vec<u8> = []
+    file_value_type_state: Vec<u8> = []
+    file_ns_state: Vec<u8> = []
+    extra_decl_type_state: Vec<u8> = []
+    extra_value_type_state: Vec<u8> = []
+    extra_ns_state: Vec<u8> = []
+    external_decl_type_state: Map<u64,u8> = Map.new()
+    external_value_type_state: Map<u64,u8> = Map.new()
+    external_ns_state: Map<u64,u8> = Map.new()
+
+    // Worker-local overlays for LinkedProgram side tables written during body checking
+    member_spans: Map<(u32,str),Span> = Map.new()
+    param_spans: Map<(u32,u64),Span> = Map.new()
+    namespace_types: Map<u64,u32> = Map.new()
+    merged_namespaces: Map<u32,u32> = Map.new()
+    implicit_enum_starts: Set<u64> = Set.new()
+    computed_members: Set<u64> = Set.new()
+
+    // Worker-local lazy interface_bodies materialization tables (zero SharedTypeArena mutation!)
+    indexed_ranges: Set<(u64,u64)> = Set.new()
+    interface_pos_symbols: Map<(u64,u64),u64> = Map.new()
+    interface_sym_ids: Map<(u64,u32),u64> = Map.new()
+    loaded_interfaces: Set<u32> = Set.new()
+    loaded_omitted_types: Set<u64> = Set.new()
+    local_interface_bodies: Map<u32,InterfaceBody> = Map.new()
+    missing_members: Set<(u32,str)> = Set.new()
+    interface_scratch_out: FileCheckOutput = FileCheckOutput {}
+
+    // Pure relation queries can discover a lazy/missing body without owning `mut Checker`.
     demand_miss: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
     demand_miss_id: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
 }
@@ -312,6 +364,8 @@ priv struct FlowState {
     break_targets: Vec<BreakTarget> = []
     this_writes: Map<u64,u32> = Map.new()
     constructor_flow: Map<(u32,str),u32> = Map.new()
+    property_slots: Map<(u64,str),u64> = Map.new()
+    truthy: Set<u64> = Set.new()
     // How many enclosing classes are being checked only for assigned types.
     evaluating_writes: u64 = 0
     // Counts reads of namespace exports whose values are not known yet.
@@ -323,6 +377,7 @@ priv struct EvalCursor {
     // Scoped overrides for per-file flags
     in_library_context: bool = false
     ambient_override: bool = false
+    suppress_observations: bool = false
     // Scoped local declarations pushed on block entry and popped on block exit.
     local_decls: Vec<LocalDeclEntry> = []
 
@@ -418,7 +473,8 @@ priv struct BodyCheckCtx {
 priv struct Checker {
     prog: LinkedProgram = LinkedProgram {}
     store: TypeArena = TypeArena {}
-    overlay: ArenaOverlay = ArenaOverlay {}
+    shared: Option<view SharedTypeArena> = .None
+    body_arena: BodyArena = BodyArena {}
     body: BodyCheckCtx = BodyCheckCtx {}
     file_outputs: Vec<FileCheckOutput> = []
     active_file_out: Option<u64> = .None
@@ -426,61 +482,78 @@ priv struct Checker {
 
 @inline(always)
 priv fn linked_prog(c: Checker) -> view LinkedProgram from { c } {
-    if c.overlay.base is .Some(b) { return b.prog }
+    if c.shared is .Some(s) { return s.prog }
     c.prog
 }
 
 @inline(always)
 priv fn linked_file_count(c: Checker) -> u64 {
-    if c.overlay.base is .Some(b) { return b.prog.files.len() }
+    if c.shared is .Some(s) { return s.prog.files.len() }
     c.prog.files.len()
 }
 
 @inline(always)
 priv fn linked_file_is_library(c: Checker, idx: u64) -> bool {
-    if c.overlay.base is .Some(b) { return b.prog.files[idx].library }
+    if c.shared is .Some(s) { return s.prog.files[idx].library }
     c.prog.files[idx].library
 }
 
 @inline(always)
 priv fn linked_file_tree(c: Checker, idx: u64) -> view SyntaxTree from { c } {
-    if c.overlay.base is .Some(b) { return b.prog.files[idx].tree }
+    if c.shared is .Some(s) { return s.prog.files[idx].tree }
     c.prog.files[idx].tree
 }
 
 @inline(always)
+priv fn linked_file_text(c: Checker, idx: u64) -> view str from { c } {
+    if c.shared is .Some(s) { return s.prog.files[idx].text }
+    c.prog.files[idx].text
+}
+
+@inline(always)
 priv fn linked_file_symbols(c: Checker, idx: u64) -> view SourceSymbols from { c } {
-    if c.overlay.base is .Some(b) { return b.prog.files[idx].symbols }
+    if c.shared is .Some(s) { return s.prog.files[idx].symbols }
     c.prog.files[idx].symbols
+}
+
+@inline(always)
+priv fn interface_source_file_index(c: Checker, src: u64) -> u64 {
+    if c.shared is .Some(s) { return s.prog.interface_sources[src].index }
+    c.prog.interface_sources[src].index
+}
+
+@inline(always)
+priv fn earlier_interface_at(c: Checker, idx: u64) -> InterfaceBody {
+    if c.shared is .Some(s) { return s.prog.earlier_interfaces[idx] }
+    c.prog.earlier_interfaces[idx]
 }
 
 @inline(always)
 priv fn current_file_index(c: Checker) -> u64 {
     if c.body.out.active_interface_source is .Some(src) {
-        if c.overlay.base is .Some(b) { return b.prog.interface_sources[src].index }
-        return c.prog.interface_sources[src].index
+        return interface_source_file_index(c, src)
     }
     c.body.out.file_index
 }
 
 @inline(always)
-priv fn current_linked_file(c: Checker) -> view LinkedFile from { c } {
+priv fn current_file_is_ambient(c: Checker) -> bool {
     let idx = current_file_index(c)
-    if c.overlay.base is .Some(b) { return b.prog.files[idx] }
-    c.prog.files[idx]
+    if c.shared is .Some(s) { return s.prog.files[idx].ambient }
+    c.prog.files[idx].ambient
 }
 
 @inline(always)
 priv fn checker_text(c: Checker) -> view str from { c } {
     let idx = current_file_index(c)
-    if c.overlay.base is .Some(b) { return b.prog.files[idx].text }
+    if c.shared is .Some(s) { return s.prog.files[idx].text }
     c.prog.files[idx].text
 }
 
 @inline(always)
 priv fn checker_tree(c: Checker) -> view SyntaxTree from { c } {
     let idx = current_file_index(c)
-    if c.overlay.base is .Some(b) { return b.prog.files[idx].tree }
+    if c.shared is .Some(s) { return s.prog.files[idx].tree }
     c.prog.files[idx].tree
 }
 
@@ -504,7 +577,7 @@ priv fn checker_tree(c: Checker) -> view SyntaxTree from { c } {
 
 @inline(always)
 priv fn record_expression_type(mut c: Checker, n: NodeId, ty: u32) {
-    if !c.prog.record_expression_types || n == NODE_NONE || c.body.out.active_interface_source.is_some() { return }
+    if !linked_prog(c).record_expression_types || n == NODE_NONE || c.body.out.active_interface_source.is_some() { return }
     let idx = n.raw.to_u64()
     if idx < c.body.out.expression_types.len() {
         c.body.out.expression_types[idx] = ty
@@ -518,90 +591,110 @@ priv fn record_expression_type(mut c: Checker, n: NodeId, ty: u32) {
 @inline(always)
 priv fn checker_symbols(c: Checker) -> view SourceSymbols from { c } {
     let idx = current_file_index(c)
-    if c.overlay.base is .Some(b) { return b.prog.files[idx].symbols }
+    if c.shared is .Some(s) { return s.prog.files[idx].symbols }
     c.prog.files[idx].symbols
 }
 
 @inline(always)
 priv fn checker_imports(c: Checker) -> view Map<u64,TypeOnly> from { c } {
     let idx = current_file_index(c)
-    if c.overlay.base is .Some(b) { return b.prog.files[idx].imports }
+    if c.shared is .Some(s) { return s.prog.files[idx].imports }
     c.prog.files[idx].imports
 }
 
 @inline(always)
 priv fn checker_omitted(c: Checker) -> view Set<u64> from { c } {
     let idx = current_file_index(c)
-    if c.overlay.base is .Some(b) { return b.prog.files[idx].omitted }
+    if c.shared is .Some(s) { return s.prog.files[idx].omitted }
     c.prog.files[idx].omitted
 }
 
 @inline(always)
 priv fn checker_import_types(c: Checker) -> view Map<u64,u32> from { c } {
     let idx = current_file_index(c)
-    if c.overlay.base is .Some(b) { return b.prog.files[idx].import_types }
+    if c.shared is .Some(s) { return s.prog.files[idx].import_types }
     c.prog.files[idx].import_types
 }
 
 @inline(always)
 priv fn checker_type_only(c: Checker) -> view Set<u64> from { c } {
     let idx = current_file_index(c)
-    if c.overlay.base is .Some(b) { return b.prog.files[idx].type_only }
+    if c.shared is .Some(s) { return s.prog.files[idx].type_only }
     c.prog.files[idx].type_only
 }
 
 @inline(always)
 priv fn checker_constructor_conflicts(c: Checker) -> view Map<u64,ConstructorConflict> from { c } {
     let idx = current_file_index(c)
-    if c.overlay.base is .Some(b) { return b.prog.files[idx].constructor_conflicts }
+    if c.shared is .Some(s) { return s.prog.files[idx].constructor_conflicts }
     c.prog.files[idx].constructor_conflicts
 }
 
 @inline(always)
 priv fn checker_export_value(c: Checker) -> u64 {
-    current_linked_file(c).export_value
+    let idx = current_file_index(c)
+    if c.shared is .Some(s) { return s.prog.files[idx].export_value }
+    c.prog.files[idx].export_value
 }
 
 @inline(always)
 priv fn checker_class_names(c: Checker) -> view ClassNames from { c } {
     let idx = current_file_index(c)
-    if c.overlay.base is .Some(b) { return b.prog.files[idx].class_names }
+    if c.shared is .Some(s) { return s.prog.files[idx].class_names }
     c.prog.files[idx].class_names
 }
 
 @inline(always)
 priv fn is_javascript(c: Checker) -> bool {
-    !c.body.eval.in_library_context && current_linked_file(c).javascript
+    if c.body.eval.in_library_context { return false }
+    let idx = current_file_index(c)
+    if c.shared is .Some(s) { return s.prog.files[idx].javascript }
+    c.prog.files[idx].javascript
 }
 
 @inline(always)
 priv fn is_module_file(c: Checker) -> bool {
-    current_linked_file(c).module_file
+    let idx = current_file_index(c)
+    if c.shared is .Some(s) { return s.prog.files[idx].module_file }
+    c.prog.files[idx].module_file
 }
 
 @inline(always)
 priv fn is_json_module(c: Checker) -> bool {
-    current_linked_file(c).json_module
+    let idx = current_file_index(c)
+    if c.shared is .Some(s) { return s.prog.files[idx].json_module }
+    c.prog.files[idx].json_module
 }
 
 @inline(always)
 priv fn is_standard(c: Checker) -> bool {
-    c.body.eval.in_library_context || current_linked_file(c).standard
+    if c.body.eval.in_library_context { return true }
+    let idx = current_file_index(c)
+    if c.shared is .Some(s) { return s.prog.files[idx].standard }
+    c.prog.files[idx].standard
 }
 
 @inline(always)
 priv fn is_ambient(c: Checker) -> bool {
-    c.body.eval.in_library_context || c.body.eval.ambient_override || current_linked_file(c).ambient
+    if c.body.eval.in_library_context || c.body.eval.ambient_override { return true }
+    let idx = current_file_index(c)
+    if c.shared is .Some(s) { return s.prog.files[idx].ambient }
+    c.prog.files[idx].ambient
 }
 
 @inline(always)
 priv fn is_skip_decl_checks(c: Checker) -> bool {
-    c.body.eval.in_library_context || current_linked_file(c).skip_declaration_checks
+    if c.body.eval.in_library_context { return true }
+    let idx = current_file_index(c)
+    if c.shared is .Some(s) { return s.prog.files[idx].skip_declaration_checks }
+    c.prog.files[idx].skip_declaration_checks
 }
 
 @inline(always)
 priv fn has_file_syntax_errors(c: Checker) -> bool {
-    current_linked_file(c).syntax_errors
+    let idx = current_file_index(c)
+    if c.shared is .Some(s) { return s.prog.files[idx].syntax_errors }
+    c.prog.files[idx].syntax_errors
 }
 
 @inline(always)
