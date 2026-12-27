@@ -97,13 +97,13 @@ try {
   copyFileSync('package.blood',join(build,'package.blood'))
   cpSync('src',join(build,'src'),{recursive:true})
   if (process.env.TSB_PGO_PROFILE) {
-    execFileSync(realpathSync(tool),['build','--release','--lto','thin','--opt','3','--pgo','use='+resolve(process.env.TSB_PGO_PROFILE),'-o',bin],
+    execFileSync(realpathSync(tool),['build','--release','--lto','full','--opt','s','--strip-blame','--pgo','use='+resolve(process.env.TSB_PGO_PROFILE),'-o',bin],
       {...buildOptions,cwd:build,stdio:'inherit'})
   } else if (process.env.TSB_PGO === '1') {
     execFileSync(process.execPath,[resolve('tools/pgo.mjs'),'--source-dir',build,'--lib-dir',join(root,'lib','tsb'),'--out',bin],
       {...pgoOptions,env:{...process.env,BLOOD:realpathSync(tool)},stdio:'inherit'})
   } else {
-    execFileSync(realpathSync(tool),['build','--release','--lto','thin','--opt','3','-o',bin],
+    execFileSync(realpathSync(tool),['build','--release','--lto','full','--opt','s','--strip-blame','-o',bin],
       {...buildOptions,cwd:build,stdio:'inherit'})
   }
   for (const file of indexTargets) {

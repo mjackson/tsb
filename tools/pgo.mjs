@@ -2,7 +2,8 @@
 // Build a profile-guided optimized (PGO) native `tsb` binary.
 //
 // Usage:
-//   node tools/pgo.mjs [--out tsb] [--lto thin|full] [--opt 3]
+//   node tools/pgo.mjs [--out tsb] [--lto thin|full] [--opt s]
+//                      [--strip-blame|--no-strip-blame]
 //                      [--profile path/to/tsb.profdata] [--use path/to/tsb.profdata]
 //                      [--source-dir path/to/source] [--lib-dir path/to/tsb-lib]
 //
@@ -19,8 +20,9 @@ import { delimiter, dirname, join, resolve } from 'node:path'
 function parseArgs(argv) {
   const opts = {
     out: resolve('tsb'),
-    lto: 'thin',
-    opt: '3',
+    lto: 'full',
+    opt: 's',
+    stripBlame: true,
     profile: null,
     use: null,
     sourceDir: process.cwd(),
@@ -32,6 +34,8 @@ function parseArgs(argv) {
     if (arg === '--out' || arg === '-o') opts.out = resolve(argv[++i])
     else if (arg === '--lto') opts.lto = argv[++i]
     else if (arg === '--opt') opts.opt = argv[++i]
+    else if (arg === '--strip-blame') opts.stripBlame = true
+    else if (arg === '--no-strip-blame') opts.stripBlame = false
     else if (arg === '--profile') opts.profile = resolve(argv[++i])
     else if (arg === '--use') opts.use = resolve(argv[++i])
     else if (arg === '--source-dir') opts.sourceDir = resolve(argv[++i])
@@ -469,11 +473,12 @@ function main() {
   const opts = parseArgs(process.argv.slice(2))
   const blood = findBlood()
   const baseBuildArgs = ['build', '--release', '--lto', opts.lto, '--opt', opts.opt]
+  const finalBuildArgs = opts.stripBlame ? [...baseBuildArgs, '--strip-blame'] : baseBuildArgs
 
   if (opts.use) {
     assert.ok(existsSync(opts.use), `PGO profile not found: ${opts.use}`)
     mkdirSync(dirname(opts.out), { recursive: true })
-    execFileSync(blood, [...baseBuildArgs, '--pgo', `use=${opts.use}`, '-o', opts.out], {
+    execFileSync(blood, [...finalBuildArgs, '--pgo', `use=${opts.use}`, '-o', opts.out], {
       cwd: opts.sourceDir,
       stdio: 'inherit',
     })
@@ -552,7 +557,7 @@ function main() {
 
     console.log(`[pgo] 4/4 Building PGO-optimized binary -> ${opts.out}...`)
     mkdirSync(dirname(opts.out), { recursive: true })
-    execFileSync(blood, [...baseBuildArgs, '--pgo', `use=${mergedProfile}`, '-o', opts.out], {
+    execFileSync(blood, [...finalBuildArgs, '--pgo', `use=${mergedProfile}`, '-o', opts.out], {
       cwd: opts.sourceDir,
       stdio: 'inherit',
     })

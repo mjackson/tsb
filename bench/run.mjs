@@ -178,7 +178,7 @@ function build(dir) {
   const providedCli = smoke && process.env.TSB_BIN && existsSync(process.env.TSB_BIN) ? resolve(process.env.TSB_BIN) : null
   const cli = providedCli ?? join(dir, 'cli')
   const tsb = join(dir, 'timed')
-  const buildFlags = smoke ? ['build', '--release'] : ['build', '--release', '--lto', 'thin', '--opt', '3']
+  const buildFlags = smoke ? ['build', '--release'] : ['build', '--release', '--lto', 'full', '--opt', 's', '--strip-blame']
   if (!providedCli) run(compiler, [...buildFlags, '-o', cli], dir, [0], 600_000)
   writeFileSync(join(dir, 'src/main.blood'), driver)
   run(compiler, [...buildFlags, '-o', tsb], dir, [0], 600_000)

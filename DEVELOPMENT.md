@@ -157,11 +157,11 @@ make build-pgo
 
 `tools/pgo.mjs` synthesizes a self-contained, offline TypeScript/TSX/generic/emit
 training workload, instruments and profiles `tsb`, merges profiles with
-`llvm-profdata`, and builds a ThinLTO `-O3` binary at `./tsb`. Pass custom
-flags directly when needed:
+`llvm-profdata`, and builds a FullLTO `-Os` (`--strip-blame`) binary at `./tsb`.
+Pass custom flags directly when needed:
 
 ```sh
-node tools/pgo.mjs --out tsb --lto thin --opt 3 --profile .cache/tsb.profdata
+node tools/pgo.mjs --out tsb --lto full --opt s --profile .cache/tsb.profdata
 ```
 
 ### Running differential and verification suites
