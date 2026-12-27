@@ -29,6 +29,10 @@ priv struct DeclarationWriter {
     value_params: Vec<str> = []
     scoped_labels: Map<str, Map<u32, str>> = Map.new()
     used_types: Vec<UsedType> = []
+    local_classes: Set<u32> = Set.new()
+    local_instances: Set<u32> = Set.new()
+    declared_classes: Set<u32> = Set.new()
+    top_scope_names: Set<str> = Set.new()
 }
 
 priv struct DeclarationPass {
@@ -169,7 +173,11 @@ priv fn declared_type(mut w: DeclarationWriter, c: Checker, n: NodeId, inferred:
 priv fn inferred_declaration_type(mut w: DeclarationWriter, c: Checker, inferred: u32) -> Option<str> {
     if inferred == BAD { return .None }
     record_used_type(mut w, inferred)
-    let text = declaration_type_name(c, inferred)
+    let text = if type_needs_dts_printer(w, c, inferred) {
+        print_dts_type(mut w, c, inferred) ?? { return .None }
+    } else {
+        declaration_type_name(c, inferred)
+    }
     if text == "..." { return .None }
     if text.contains("typeof import(\"/") {
         if w.defer_import_check { w.had_deferred_import = true }
@@ -259,6 +267,174 @@ priv fn declaration_namespace(mut w: DeclarationWriter, mut c: Checker, n: NodeI
     }
 }
 
+priv fn record_local_class(c: Checker, v: u32, mut local_classes: Set<u32>, mut local_instances: Set<u32>) {
+    let _ = local_classes.insert(v)
+    let inst = type_at(c, v).base
+    if inst != BAD && inst > OBJECT { let _ = local_instances.insert(inst) }
+}
+
+priv fn collect_declaration_class_scopes(c: Checker, n: NodeId, in_body: bool, module_file: bool,
+    exported: Set<str>, mut local_classes: Set<u32>, mut local_instances: Set<u32>, mut declared_classes: Set<u32>) {
+    let tree = checker_tree(c)
+    let kind = node_kind(tree, n)
+    if kind == .ClassDeclaration {
+        let sym = symbol_at(c, declared_name(tree, n))
+        if sym != 0 && value_at(c, sym) is .Some(v) && type_at(c, v).form == .ClassValue {
+            if in_body { record_local_class(c, v, mut local_classes, mut local_instances) }
+            else { declared_classes.insert(v) }
+        }
+        for child in node_children(tree, n) {
+            collect_declaration_class_scopes(c, child, true, module_file, exported, mut local_classes, mut local_instances, mut declared_classes)
+        }
+        return
+    }
+    if kind == .ClassExpression {
+        let idx = name_index(tree, n)
+        if idx < node_child_count(tree, n) && node_kind(tree, node_child(tree, n, idx)) == .Identifier {
+            let sym = symbol_at(c, node_child(tree, n, idx))
+            if sym != 0 && value_at(c, sym) is .Some(v) && type_at(c, v).form == .ClassValue {
+                record_local_class(c, v, mut local_classes, mut local_instances)
+            }
+        }
+        for child in node_children(tree, n) {
+            collect_declaration_class_scopes(c, child, true, module_file, exported, mut local_classes, mut local_instances, mut declared_classes)
+        }
+        return
+    }
+    if kind == .VariableStatement && !in_body && module_file {
+        let public = has_child(tree, n, .ExportKeyword) || declaration_variable_exported(c, n, exported)
+        if !public {
+            for list in node_children(tree, n) {
+                if node_kind(tree, list) != .VariableDeclarationList { continue }
+                for decl in node_children(tree, list) {
+                    if node_kind(tree, decl) != .VariableDeclaration || node_op(tree, decl) != .Equals { continue }
+                    let init = unwrap_isolated_parens(tree, node_last_child(tree, decl))
+                    if node_kind(tree, init) != .ClassExpression { continue }
+                    let key = node_first_child(tree, decl)
+                    if node_kind(tree, key) != .Identifier { continue }
+                    let sym = symbol_at(c, key)
+                    if sym != 0 && value_at(c, sym) is .Some(v) && type_at(c, v).form == .ClassValue {
+                        record_local_class(c, v, mut local_classes, mut local_instances)
+                    }
+                }
+            }
+        }
+    }
+    let child_in_body = if in_body { true }
+        else { !(kind is .SourceFile | .ModuleDeclaration | .ModuleBlock) }
+    for child in node_children(tree, n) {
+        collect_declaration_class_scopes(c, child, child_in_body, module_file, exported, mut local_classes, mut local_instances, mut declared_classes)
+    }
+}
+
+priv fn collect_top_binding_names(text: view str, tree: SyntaxTree, key: NodeId, mut names: Set<str>) {
+    match node_kind(tree, key) {
+        .Identifier => {
+            let name = spelling(text, tree, key)
+            if !name.is_empty() { let _ = names.insert(move name) }
+        },
+        .ObjectBindingPattern | .ArrayBindingPattern => {
+            for child in node_children(tree, key) {
+                if node_kind(tree, child) != .BindingElement { continue }
+                if binding_element_target(tree, child) is .Some(target) {
+                    collect_top_binding_names(text, tree, target, mut names)
+                }
+            }
+        },
+        _ => {},
+    }
+}
+
+priv fn collect_top_scope_names(c: Checker, root: NodeId, b: Bindings, exported: Set<str>) -> Set<str> {
+    let names: Set<str> = Set.new()
+    if b.scopes.is_empty() { return move names }
+    if !b.module_file {
+        for table in [b.scopes[0].locals, scope_exports(b, b.scopes[0])] {
+            for id in symbol_ids(b, table) {
+                let name = b.symbols[id.to_u64()].name
+                if !name.is_empty() { names.insert(name.clone()) }
+            }
+        }
+        return move names
+    }
+    for id in symbol_ids(b, scope_exports(b, b.scopes[0])) {
+        let name = b.symbols[id.to_u64()].name
+        if !name.is_empty() { let _ = names.insert(name.clone()) }
+    }
+    let text = checker_text(c)
+    let tree = checker_tree(c)
+    for n in node_children(tree, root) {
+        collect_exported_names(text, tree, n, mut names)
+    }
+    for n in node_children(tree, root) {
+        let kind = node_kind(tree, n)
+        match kind {
+            .ClassDeclaration | .InterfaceDeclaration | .TypeAliasDeclaration |
+            .EnumDeclaration | .ModuleDeclaration => {
+                let i = name_index(tree, n)
+                if i < node_child_count(tree, n) && node_kind(tree, node_child(tree, n, i)) == .Identifier {
+                    names.insert(spelling(text, tree, node_child(tree, n, i)))
+                }
+            },
+            .JSTypeAliasDeclaration => {
+                if node_child_count(tree, n) >= 1 && node_kind(tree, node_first_child(tree, n)) == .Identifier {
+                    names.insert(spelling(text, tree, node_first_child(tree, n)))
+                }
+            },
+            .ImportDeclaration => {
+                for child in node_children(tree, n) {
+                    if node_kind(tree, child) != .ImportClause { continue }
+                    for part in node_children(tree, child) {
+                        match node_kind(tree, part) {
+                            .Identifier => names.insert(spelling(text, tree, part)),
+                            .NamespaceImport => {
+                                let last = node_last_child(tree, part)
+                                if node_kind(tree, last) == .Identifier { names.insert(spelling(text, tree, last)) }
+                            },
+                            .NamedImports => {
+                                for spec in node_children(tree, part) {
+                                    if node_kind(tree, spec) != .ImportSpecifier { continue }
+                                    let last = node_last_child(tree, spec)
+                                    if node_kind(tree, last) == .Identifier { names.insert(spelling(text, tree, last)) }
+                                }
+                            },
+                            _ => {},
+                        }
+                    }
+                }
+            },
+            .ImportEqualsDeclaration => {
+                let i = name_index(tree, n)
+                if i < node_child_count(tree, n) && node_kind(tree, node_child(tree, n, i)) == .Identifier {
+                    names.insert(spelling(text, tree, node_child(tree, n, i)))
+                }
+            },
+            .FunctionDeclaration => {
+                if has_child(tree, n, .ExportKeyword) || private_self_naming(c, n) {
+                    let i = name_index(tree, n)
+                    if i < node_child_count(tree, n) && node_kind(tree, node_child(tree, n, i)) == .Identifier {
+                        names.insert(spelling(text, tree, node_child(tree, n, i)))
+                    }
+                }
+            },
+            .VariableStatement => {
+                if has_child(tree, n, .ExportKeyword) || declaration_variable_exported(c, n, exported) {
+                    for list in node_children(tree, n) {
+                        if node_kind(tree, list) != .VariableDeclarationList { continue }
+                        for decl in node_children(tree, list) {
+                            if node_kind(tree, decl) == .VariableDeclaration && node_child_count(tree, decl) > 0 {
+                                collect_top_binding_names(text, tree, node_first_child(tree, decl), mut names)
+                            }
+                        }
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    move names
+}
+
 // Only public overloads belong in the surface. Body-local declarations and
 // initializers have already contributed their types to the shared checker.
 priv fn declaration_output_with_types(
@@ -271,7 +447,20 @@ priv fn declaration_output_with_types(
     scoped_labels: Map<str, Map<u32, str>> = Map.new(),
 ) -> Option<DeclarationPass> {
     let saved_root = swap_scope_labels(mut c, scoped_labels, "")
-    let w = DeclarationWriter { maps, strip_internal, defer_import_check, scoped_labels: scoped_labels.clone() }
+    let exported_names: Set<str> = Set.new()
+    for child in node_children(checker_tree(c), root) {
+        collect_exported_names(checker_text(c), checker_tree(c), child, mut exported_names)
+    }
+    let local_classes: Set<u32> = Set.new()
+    let local_instances: Set<u32> = Set.new()
+    let declared_classes: Set<u32> = Set.new()
+    collect_declaration_class_scopes(c, root, false, b.module_file, exported_names, mut local_classes, mut local_instances, mut declared_classes)
+    let top_scope_names = collect_top_scope_names(c, root, b, exported_names)
+    let w = DeclarationWriter {
+        maps, strip_internal, defer_import_check, scoped_labels: scoped_labels.clone(),
+        local_classes: local_classes.clone(), local_instances: local_instances.clone(),
+        declared_classes: declared_classes.clone(), top_scope_names: top_scope_names.clone(),
+    }
     if b.module_file { w.prunable.insert("") }
     if !declaration_block(mut w, mut c, root, b.module_file) {
         restore_scope_labels(mut c, move saved_root)
@@ -290,7 +479,11 @@ priv fn declaration_output_with_types(
         if !omitted.is_empty() {
             // Reprint the retained surface so map offsets and the ambient
             // export marker agree with the reduced declaration file.
-            w = DeclarationWriter { maps, strip_internal, defer_import_check, omitted: move omitted, scoped_labels: scoped_labels.clone() }
+            w = DeclarationWriter {
+                maps, strip_internal, defer_import_check, omitted: move omitted, scoped_labels: scoped_labels.clone(),
+                local_classes: move local_classes, local_instances: move local_instances,
+                declared_classes: move declared_classes, top_scope_names: move top_scope_names,
+            }
             if !declaration_block(mut w, mut c, root, b.module_file) {
                 restore_scope_labels(mut c, move saved_root)
                 return .None
@@ -594,10 +787,19 @@ priv fn has_type_annotation(tree: SyntaxTree, n: NodeId) -> bool {
     false
 }
 
+priv fn unwrap_isolated_parens(tree: SyntaxTree, n: NodeId) -> NodeId {
+    let cur = n
+    while node_kind(tree, cur) == .ParenthesizedExpression && node_has_children(tree, cur) {
+        cur = node_first_child(tree, cur)
+    }
+    cur
+}
+
 priv fn isolated_trivial_expr(text: str, tree: SyntaxTree, n: NodeId) -> bool {
     match node_kind(tree, n) {
         .NumericLiteral | .StringLiteral | .NoSubstitutionTemplateLiteral |
         .TrueKeyword | .FalseKeyword | .NullKeyword | .BigIntLiteral => true,
+        .Identifier if spelling(text, tree, n) == "undefined" => true,
         .ParenthesizedExpression if node_has_children(tree, n) => isolated_trivial_expr(text, tree, node_first_child(tree, n)),
         .PrefixUnaryExpression if node_has_children(tree, n) && node_kind(tree, node_first_child(tree, n)) == .NumericLiteral => true,
         .AsExpression if node_child_count(tree, n) >= 2 => !is_const_assertion(text, tree, n),
@@ -655,7 +857,7 @@ priv fn check_isolated_variable_decl(text: str, tree: SyntaxTree, decl: NodeId, 
             message: "Variable must have an explicit type annotation with --isolatedDeclarations." })
         return
     }
-    let init = node_last_child(tree, decl)
+    let init = unwrap_isolated_parens(tree, node_last_child(tree, decl))
     if isolated_trivial_expr(text, tree, init) || is_const_assertion(text, tree, init) { return }
     let init_kind = node_kind(tree, init)
     if init_kind == .ArrayLiteralExpression {
@@ -708,16 +910,26 @@ priv fn check_isolated_class_member(text: str, tree: SyntaxTree, part: NodeId, t
         .Constructor => check_isolated_params(text, tree, part, mut errors),
         .PropertyDeclaration => {
             if has_type_annotation(tree, part) || midx >= node_child_count(tree, part) { return }
+            let mkey = node_child(tree, part, midx)
             if node_op(tree, part) == .Equals {
-                let init = node_last_child(tree, part)
+                let init = unwrap_isolated_parens(tree, node_last_child(tree, part))
                 if isolated_trivial_expr(text, tree, init) || is_const_assertion(text, tree, init) { return }
-                if node_kind(tree, init) == .ArrayLiteralExpression {
+                let init_kind = node_kind(tree, init)
+                if init_kind == .ArrayLiteralExpression {
                     errors.push(Diagnostic { code: 9017, span: name_span(tree, init),
                         message: "Only const arrays can be inferred with --isolatedDeclarations." })
                     return
                 }
+                if init_kind is .ArrowFunction | .FunctionExpression {
+                    check_isolated_params(text, tree, init, mut errors)
+                    if !has_type_annotation(tree, init) {
+                        errors.push(Diagnostic { code: 9007, span: name_span(tree, mkey),
+                            message: "Function must have an explicit return type annotation with --isolatedDeclarations." })
+                    }
+                    return
+                }
             }
-            errors.push(Diagnostic { code: 9012, span: name_span(tree, node_child(tree, part, midx)),
+            errors.push(Diagnostic { code: 9012, span: name_span(tree, mkey),
                 message: "Property must have an explicit type annotation with --isolatedDeclarations." })
         },
         .MethodDeclaration => {

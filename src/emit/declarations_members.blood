@@ -8,20 +8,27 @@ priv fn full_parameter_type(mut w: DeclarationWriter, c: Checker, sig: u32, p: N
     if node_kind(tree, key) == .Identifier {
         let ty = declared_type_of(c, symbol_at(c, key))
         record_used_type(mut w, ty)
+        if type_needs_dts_printer(w, c, ty) {
+            return print_dts_type(mut w, c, ty) ?? declaration_type_name(c, ty)
+        }
         return declaration_type_name(c, ty)
     }
     let slot = argument_slot(c, sig, index) ?? { return "any" }
     record_used_type(mut w, slot.ty)
+    if type_needs_dts_printer(w, c, slot.ty) {
+        return print_dts_type(mut w, c, slot.ty) ?? declaration_type_name(c, slot.ty)
+    }
     declaration_type_name(c, slot.ty)
 }
 
-priv fn type_includes_undefined(c: Checker, id: u32) -> bool {
+priv fn type_includes_undefined(c: Checker, id: u32, depth: u64 = 0) -> bool {
     if id == BAD || id == ANY || id == UNKNOWN || id == UNDEFINED { return true }
+    if depth >= 8 { return false }
     let u = underlying(c, id)
     if u == BAD || u == ANY || u == UNKNOWN || u == UNDEFINED { return true }
     if type_at(c, u).form == .Union {
         for part in type_parts(c, u) {
-            if part == UNDEFINED || part == ANY || part == UNKNOWN { return true }
+            if type_includes_undefined(c, part, depth + 1) { return true }
         }
     }
     false
@@ -329,11 +336,15 @@ priv fn declaration_class_base(mut w: DeclarationWriter, c: Checker, n: NodeId, 
     let sbases = extra_bases(c, static_ty)
     if sbases.is_empty() { return .None }
     let constructor = sbases[0]
-    let ty = if type_at(c, constructor).name.is_empty() {
-        declared_constructor(mut w, c, constructor) ?? { return .None }
-    } else {
+    let ty = if type_at(c, constructor).form == .ClassValue {
         record_used_type(mut w, constructor)
-        type_name(c, constructor)
+        if class_value_needs_expansion(w, c, constructor) {
+            declared_constructor(mut w, c, constructor) ?? { return .None }
+        } else {
+            declaration_type_name(c, constructor)
+        }
+    } else {
+        inferred_declaration_type(mut w, c, constructor) ?? { return .None }
     }
     if ty.contains("unique symbol") { w.unresolved_unique_symbols = true }
     let tree = checker_tree(c)
@@ -540,7 +551,9 @@ priv fn declaration_class(mut w: DeclarationWriter, c: Checker, n: NodeId) -> bo
     let (index, sym, anonymous_default) = declaration_symbol(c, n) ?? { return false }
     let owner = lookup_type(c, sym) ?? { return false }
     let static_ty = value_at(c, sym) ?? BAD
-    let base_name = if expression_base(tree, n) {
+    let sbases = extra_bases(c, static_ty)
+    let needs_synth_base = expression_base(tree, n) || (!sbases.is_empty() && w.local_classes.contains(sbases[0]))
+    let base_name = if needs_synth_base {
         declaration_class_base(mut w, c, n, static_ty, anonymous_default, index) ?? { return false }
     } else { "" }
     mark_declaration(mut w, c, n)
@@ -687,39 +700,419 @@ priv fn declaration_enum(mut w: DeclarationWriter, c: Checker, n: NodeId, mut sc
     true
 }
 
-priv fn declared_constructor(mut w: DeclarationWriter, c: Checker, value: u32, anonymous: bool = false) -> Option<str> {
-    let class_type = type_at(c, value)
-    let inst_id = class_type.base
-    let instance = type_at(c, inst_id)
-    if type_flag(class_type, TF_PRIVATE_CONSTRUCTOR) || type_flag(class_type, TF_PROTECTED_CONSTRUCTOR) ||
-        !extra_generics(c, inst_id).is_empty() || (!anonymous && !instance.name.is_empty()) { return .None }
-    for field in type_fields(c, inst_id) {
-        if field.private_owner != 0 || field.protected_owner != 0 { return .None }
-    }
-    record_used_type(mut w, inst_id)
-    for field in type_fields(c, inst_id) { record_used_type(mut w, field.ty) }
-    let budget: u64 = 65536
-    let shape = describe_type_budgeted(c, inst_id, 0, false, anonymous, BAD, mut budget)
-    let text = "{ "
-    let cparts = type_parts(c, value)
-    if cparts.is_empty() { text.push("new (): $shape; ") }
-    for id in cparts {
-        let params: Vec<str> = []
-        for p in type_params(c, id) {
-            record_used_type(mut w, p.ty)
-            let optional = if p.optional { "?" } else { "" }
-            params.push("${p.name}$optional: ${type_name(c,p.ty)}")
+priv fn is_rest_param(sig: TypeData, params: [Field], idx: u64) -> bool {
+    params[idx].name.starts_with("...") || (sig.rest && idx + 1 == params.len())
+}
+
+priv fn last_required_param_index(sig: TypeData, params: [Field]) -> Option<u64> {
+    let last: Option<u64> = .None
+    for i in 0..params.len() {
+        if !is_rest_param(sig, params, i) && !params[i].optional {
+            last = .Some(i)
         }
-        text.push("new (${std.text.join(params, ", ")}): $shape; ")
     }
+    last
+}
+
+priv fn function_has_ts1016_params(c: Checker, id: u32) -> bool {
+    let t = type_at(c, id)
+    if t.form != .Function { return false }
+    let params = type_params(c, id)
+    let .Some(last_req) = last_required_param_index(t, params) else { return false }
+    for i in 0..last_req {
+        if params[i].optional && !is_rest_param(t, params, i) { return true }
+    }
+    false
+}
+
+priv fn class_value_needs_expansion(w: DeclarationWriter, c: Checker, id: u32) -> bool {
+    let t = type_at(c, id)
+    if t.form != .ClassValue { return false }
+    if type_label(c, id) is .Some(label) {
+        if !label.is_empty() && !label.contains("(Anonymous class)") { return false }
+    }
+    if t.name.is_empty() || t.name.contains("(Anonymous class)") { return true }
+    if w.local_classes.contains(id) { return true }
+    if w.declared_classes.contains(id) { return false }
+    let bare = if t.name.starts_with("typeof ") { t.name[7..].clone() } else { t.name.clone() }
+    let root = root_type_ident(bare)
+    if root.is_empty() || root == "default" { return false }
+    if w.top_scope_names.contains(root) { return false }
+    if lookup_global(c, root).is_some() || builtin_type_name(root) { return false }
+    true
+}
+
+priv fn is_local_class_instance(w: DeclarationWriter, c: Checker, id: u32) -> bool {
+    if w.local_instances.contains(id) { return true }
+    let origin = extra_of(c, id).generic_origin
+    origin != BAD && w.local_instances.contains(origin)
+}
+
+priv fn type_needs_dts_printer_inner(w: DeclarationWriter, c: Checker, id: u32, depth: u64, mut visited: Set<u32>) -> bool {
+    if id <= OBJECT || depth > 12 || !visited.insert(id) { return false }
+    let t = type_at(c, id)
+    if t.form == .ClassValue { return class_value_needs_expansion(w, c, id) }
+    if is_local_class_instance(w, c, id) { return true }
+    if t.form == .Function && function_has_ts1016_params(c, id) { return true }
+    if t.name.contains("(Anonymous class)") { return true }
+    if !t.name.is_empty() && t.form != .Alias {
+        for arg in extra_arguments(c, id) {
+            if type_needs_dts_printer_inner(w, c, arg, depth + 1, mut visited) { return true }
+        }
+        return false
+    }
+    if t.base > OBJECT && type_needs_dts_printer_inner(w, c, t.base, depth + 1, mut visited) { return true }
+    let te = extra_of(c, id)
+    if te.receiver > OBJECT && type_needs_dts_printer_inner(w, c, te.receiver, depth + 1, mut visited) { return true }
+    if te.predicate > OBJECT && type_needs_dts_printer_inner(w, c, te.predicate, depth + 1, mut visited) { return true }
+    for part in type_parts(c, id) {
+        if type_needs_dts_printer_inner(w, c, part, depth + 1, mut visited) { return true }
+    }
+    for p in type_params(c, id) {
+        if type_needs_dts_printer_inner(w, c, p.ty, depth + 1, mut visited) { return true }
+    }
+    for f in type_fields(c, id) {
+        if type_needs_dts_printer_inner(w, c, f.ty, depth + 1, mut visited) { return true }
+        if f.write_type != 0 && type_needs_dts_printer_inner(w, c, f.write_type, depth + 1, mut visited) { return true }
+    }
+    false
+}
+
+priv fn type_needs_dts_printer(w: DeclarationWriter, c: Checker, id: u32) -> bool {
+    let visited: Set<u32> = Set.new()
+    type_needs_dts_printer_inner(w, c, id, 0, mut visited)
+}
+
+priv fn print_dts_params(mut w: DeclarationWriter, c: Checker, sig_id: u32, method: bool, depth: u64, mut active: Set<u32>) -> Option<str> {
+    let sig = type_at(c, sig_id)
+    let params = type_params(c, sig_id)
+    let last_req = last_required_param_index(sig, params)
+    let items: Vec<str> = []
+    let te = extra_of(c, sig_id)
+    if te.receiver != BAD {
+        record_used_type(mut w, te.receiver)
+        let rty = print_dts_type_inner(mut w, c, te.receiver, depth + 1, mut active)?
+        items.push("this: $rty")
+    }
+    for i in 0..params.len() {
+        let p = params[i]
+        record_used_type(mut w, p.ty)
+        let rest = is_rest_param(sig, params, i)
+        let is_opt = p.optional && !rest && (last_req is .None || (last_req is .Some(lr) && i > lr))
+        let req_opt = p.optional && !rest && !is_opt
+        let pty = print_dts_type_inner(mut w, c, p.ty, depth + 1, mut active)?
+        let add_undef = c.prog.options.strict_nulls && (req_opt || (is_opt && method && is_javascript(c))) && !type_includes_undefined(c, p.ty)
+        if add_undef {
+            pty = append_undefined_type(move pty)
+        }
+        let mark = if is_opt { "?" } else { "" }
+        let pname = if rest && !p.name.starts_with("...") { "...${p.name}" } else { p.name.clone() }
+        items.push("$pname$mark: $pty")
+    }
+    .Some(std.text.join(items, ", "))
+}
+
+priv fn print_dts_function(mut w: DeclarationWriter, c: Checker, id: u32, method: bool, depth: u64, mut active: Set<u32>) -> Option<str> {
+    let t = type_at(c, id)
+    let te = extra_of(c, id)
+    let prefix = if method { "" }
+        else if type_flag(t, TF_ABSTRACT_CONSTRUCTOR) { "abstract new " }
+        else if t.construct { "new " }
+        else { "" }
+    let gens = extra_generics(c, id)
+    if !gens.is_empty() { prefix.push(describe_generics(c, gens)) }
+    let args = print_dts_params(mut w, c, id, method, depth, mut active)?
+    let sep = if method { ": " } else { " => " }
+    let ret = if te.predicate != BAD || type_flag(t, TF_ASSERTS_PREDICATE) {
+        if te.predicate != BAD { record_used_type(mut w, te.predicate) }
+        predicate_text(c, id, depth)
+    } else {
+        record_used_type(mut w, t.base)
+        print_dts_type_inner(mut w, c, t.base, depth + 1, mut active)?
+    }
+    .Some("$prefix($args)$sep$ret")
+}
+
+priv fn dts_member_key(c: Checker, owner: u32, f: Field, has_displays: bool) -> str {
+    let custom: Option<str> = if has_displays { lookup_field_display(c, (owner, f.name.clone())) } else { .None }
+    if custom is .Some(display) && !display.is_empty() { return move display }
+    if f.method && f.name.is_empty() { return "" }
+    if f.index_signature { return f.name.clone() }
+    if f.symbol_key { return member_label(c, owner, f.name) }
+    if f.method && f.name == "new" { return "\"new\"" }
+    if needs_property_quotes(f.name) { return std.json.encode(f.name) }
+    f.name.clone()
+}
+
+priv fn print_dts_field(mut w: DeclarationWriter, c: Checker, owner: u32, f: Field, has_displays: bool,
+    depth: u64, mut active: Set<u32>) -> Option<str> {
+    let key = dts_member_key(c, owner, f, has_displays)
+    let mark = if f.optional { "?" } else { "" }
+    let assigned_text: Option<str> = if f.assigned != .No { c.body.eval.assigned_types.lookup((owner, f.name.clone())) } else { .None }
+    if !is_javascript(c) && f.setter_only {
+        record_used_type(mut w, f.ty)
+        let vty = assigned_text ?? print_dts_type_inner(mut w, c, f.ty, depth + 1, mut active)?
+        return .Some("set $key(value: $vty); ")
+    }
+    if !is_javascript(c) && f.getter {
+        record_used_type(mut w, f.ty)
+        let gty = assigned_text ?? print_dts_type_inner(mut w, c, f.ty, depth + 1, mut active)?
+        let out = "get $key(): $gty; "
+        if !f.readonly {
+            let sty_id = if f.write_type != 0 { f.write_type } else { f.ty }
+            record_used_type(mut w, sty_id)
+            let sty = print_dts_type_inner(mut w, c, sty_id, depth + 1, mut active)?
+            out.push("set $key(value: $sty); ")
+        }
+        return .Some(move out)
+    }
+    record_used_type(mut w, f.ty)
+    if f.method && type_at(c, f.ty).form == .Function && assigned_text.is_none() {
+        let sig_str = print_dts_function(mut w, c, f.ty, true, depth + 1, mut active)?
+        let ro = if f.readonly { "readonly " } else { "" }
+        return .Some("$ro$key$mark$sig_str; ")
+    }
+    let val = assigned_text ?? print_dts_type_inner(mut w, c, f.ty, depth + 1, mut active)?
+    let ro = if f.readonly { "readonly " } else { "" }
+    let opt_undef = f.optional && c.prog.options.strict_nulls && !c.prog.options.exact_optional && !type_includes_undefined(c, f.ty)
+    let printed_val = if opt_undef { append_undefined_type(move val) } else { move val }
+    .Some("$ro$key$mark: $printed_val; ")
+}
+
+priv fn print_dts_record(mut w: DeclarationWriter, c: Checker, id: u32, skip_private: bool,
+    depth: u64, mut active: Set<u32>) -> Option<str> {
+    let fields = type_fields(c, id)
+    if fields.is_empty() { return .Some("{}") }
+    let has_displays = has_field_display_owner(c, id)
+    let seen: Set<str> = Set.new()
+    let out = "{ "
+    let count: u64 = 0
+    for f in fields {
+        if f.assigned != .No && c.body.eval.omitted_members.contains((id, f.name.clone())) { continue }
+        if skip_private && (f.private_owner != 0 || f.protected_owner != 0 ||
+            f.name.starts_with("#") || f.name.starts_with("@#")) { continue }
+        if f.symbol_key && repeated_member_label(c, id, f) { continue }
+        if !f.method && !f.index_signature && !f.name.is_empty() && !seen.insert(f.name.clone()) { continue }
+        let piece = print_dts_field(mut w, c, id, f, has_displays, depth, mut active)?
+        out.push(piece)
+        count += 1
+    }
+    if count == 0 { return .Some("{}") }
+    out.push("}")
+    .Some(move out)
+}
+
+priv fn alias_kept_name(c: Checker, id: u32, printed: str) -> bool {
+    let t = type_at(c, id)
+    if t.form != .Alias || t.name.is_empty() { return false }
+    if printed == t.name { return true }
+    if type_label(c, id) is .Some(label) && printed == label { return true }
+    false
+}
+
+priv fn print_dts_type_inner(mut w: DeclarationWriter, c: Checker, id: u32, depth: u64, mut active: Set<u32>) -> Option<str> {
+    if id == BAD { return .Some("any") }
+    if active.contains(id) { return .Some("any") }
+    if depth > 12 { return .Some("any") }
+    if type_label(c, id) is .Some(label) && !label.is_empty() && !label.contains("(Anonymous class)") {
+        return .Some(move label)
+    }
+    let t = type_at(c, id)
+    if t.form == .SelfType {
+        let base_origin = extra_of(c, t.base).generic_origin
+        if active.contains(t.base) || (base_origin != BAD && active.contains(base_origin)) {
+            return .Some("any")
+        }
+    }
+    if t.form == .ClassValue {
+        record_used_type(mut w, id)
+        if class_value_needs_expansion(w, c, id) {
+            return declared_constructor_inner(mut w, c, id, depth, mut active)
+        }
+        return .Some(declaration_type_name(c, id))
+    }
+    if is_local_class_instance(w, c, id) {
+        let origin = extra_of(c, id).generic_origin
+        if origin != BAD && active.contains(origin) { return .Some("any") }
+        let added_id = active.insert(id)
+        let added_origin = origin != BAD && active.insert(origin)
+        let res = print_dts_record(mut w, c, id, true, depth + 1, mut active)
+        if added_origin { let _ = active.remove(origin) }
+        if added_id { let _ = active.remove(id) }
+        return res
+    }
+    if !type_needs_dts_printer(w, c, id) && active.is_empty() {
+        record_used_type(mut w, id)
+        return .Some(declaration_type_name(c, id))
+    }
+    if !t.name.is_empty() && !t.name.contains("(Anonymous class)") && t.form != .Alias {
+        if type_label(c, id) is .Some(label) { return .Some(move label) }
+        let te = extra_of(c, id)
+        let args = extra_arguments(c, id)
+        if te.generic_origin != BAD && !args.is_empty() && t.name == type_at(c, te.generic_origin).name {
+            let rendered_args: Vec<str> = []
+            for a in args {
+                rendered_args.push(print_dts_type_inner(mut w, c, a, depth + 1, mut active)?)
+            }
+            record_used_type(mut w, te.generic_origin)
+            let origin_name = declaration_type_name(c, te.generic_origin)
+            return .Some("$origin_name<${std.text.join(rendered_args, ", ")}>")
+        }
+        record_used_type(mut w, id)
+        return .Some(declaration_type_name(c, id))
+    }
+    match t.form {
+        .Alias => print_dts_type_inner(mut w, c, t.base, depth + 1, mut active),
+        .Function => print_dts_function(mut w, c, id, false, depth, mut active),
+        .Intersection => {
+            let pieces: Vec<str> = []
+            for part in type_parts(c, id) {
+                let s = print_dts_type_inner(mut w, c, part, depth + 1, mut active)?
+                let uf = type_at(c, underlying(c, part)).form
+                let needs_p = !alias_kept_name(c, part, s) && (uf is .Union | .Function | .Conditional ||
+                    (uf == .ClassValue && s.starts_with("abstract new ")))
+                pieces.push(if needs_p { "($s)" } else { move s })
+            }
+            .Some(std.text.join(pieces, " & "))
+        },
+        .Union => {
+            let pieces: Vec<str> = []
+            for part in type_parts(c, id) {
+                let s = print_dts_type_inner(mut w, c, part, depth + 1, mut active)?
+                let uf = type_at(c, underlying(c, part)).form
+                let needs_p = !alias_kept_name(c, part, s) && (uf is .Intersection | .Function | .Conditional ||
+                    (uf == .ClassValue && (s.starts_with("abstract new ") || s.contains(" & "))))
+                pieces.push(if needs_p { "($s)" } else { move s })
+            }
+            .Some(std.text.join(pieces, " | "))
+        },
+        .Array => {
+            let item = print_dts_type_inner(mut w, c, t.base, depth + 1, mut active)?
+            let prefix = if type_flag(t, TF_READONLY_COLLECTION) { "readonly " } else { "" }
+            let uf = type_at(c, underlying(c, t.base)).form
+            let query = uf is .Namespace | .Literal && item.starts_with("typeof ") && !item.starts_with("typeof import(")
+            if query || (!alias_kept_name(c, t.base, item) && uf is .Union | .Intersection | .Function | .ClassValue | .Conditional) {
+                .Some("$prefix($item)[]")
+            } else {
+                .Some("$prefix$item[]")
+            }
+        },
+        .Tuple => {
+            let parts = type_parts(c, id)
+            let slots = extra_tuple_slots(c, id)
+            let items: Vec<str> = []
+            for i in 0..parts.len() {
+                let item = print_dts_type_inner(mut w, c, parts[i], depth + 1, mut active)?
+                if i < slots.len() {
+                    let slot = slots[i]
+                    let rest_p = if slot.rest { "..." } else { "" }
+                    let opt_p = if slot.optional { "?" } else { "" }
+                    let uf = type_at(c, underlying(c, parts[i])).form
+                    let needs_opt_p = slot.optional && !alias_kept_name(c, parts[i], item) &&
+                        (uf is .Union | .Intersection | .Function | .Conditional ||
+                        (uf == .ClassValue && (item.starts_with("abstract new ") || item.contains(" & "))))
+                    if !slot.label.is_empty() {
+                        items.push("$rest_p${slot.label}$opt_p: $item")
+                    } else if needs_opt_p {
+                        items.push("$rest_p($item)?")
+                    } else {
+                        items.push("$rest_p$item$opt_p")
+                    }
+                } else {
+                    items.push(move item)
+                }
+            }
+            let ro = if type_flag(t, TF_READONLY_COLLECTION) { "readonly " } else { "" }
+            .Some("$ro[${std.text.join(items, ", ")}]")
+        },
+        .Record => print_dts_record(mut w, c, id, false, depth, mut active),
+        _ => {
+            record_used_type(mut w, id)
+            .Some(declaration_type_name(c, id))
+        },
+    }
+}
+
+priv fn print_dts_type(mut w: DeclarationWriter, c: Checker, id: u32) -> Option<str> {
+    let active: Set<u32> = Set.new()
+    print_dts_type_inner(mut w, c, id, 0, mut active)
+}
+
+priv fn declared_constructor_body(mut w: DeclarationWriter, c: Checker, value: u32, inst_id: u32, depth: u64, mut active: Set<u32>) -> Option<str> {
+    let class_type = type_at(c, value)
+    record_used_type(mut w, inst_id)
+    let shape = print_dts_record(mut w, c, inst_id, true, depth + 1, mut active)?
+    let is_abstract = type_flag(class_type, TF_ABSTRACT_CONSTRUCTOR)
+    let inst_gens = extra_generics(c, inst_id)
+    let cparts = type_parts(c, value)
+    let abstract_ctors: Vec<str> = []
+    let concrete_ctors = ""
+    if cparts.is_empty() {
+        let gen_str = if !inst_gens.is_empty() { describe_generics(c, inst_gens) } else { "" }
+        let is_mixin_ctor = for b in extra_bases(c, value) {
+            if type_at(c, b).form == .Parameter { break true }
+        } else { false }
+        let default_params = if is_mixin_ctor { "...args: any[]" } else { "" }
+        if is_abstract { abstract_ctors.push("abstract new $gen_str($default_params) => $shape") }
+        else { concrete_ctors.push("new $gen_str($default_params): $shape; ") }
+    } else {
+        for sig_id in cparts {
+            let sig_t = type_at(c, sig_id)
+            let sig_gens = extra_generics(c, sig_id)
+            let gens = if !sig_gens.is_empty() { sig_gens } else { inst_gens }
+            let gen_str = if !gens.is_empty() { describe_generics(c, gens) } else { "" }
+            let params_str = print_dts_params(mut w, c, sig_id, false, depth + 1, mut active)?
+            if is_abstract || type_flag(sig_t, TF_ABSTRACT_CONSTRUCTOR) {
+                abstract_ctors.push("abstract new $gen_str($params_str) => $shape")
+            } else {
+                concrete_ctors.push("new $gen_str($params_str): $shape; ")
+            }
+        }
+    }
+    let static_members = ""
+    let has_static_displays = has_field_display_owner(c, value)
+    let seen_static: Set<str> = Set.new()
     for field in type_fields(c, value) {
-        if field.private_owner != 0 || field.protected_owner != 0 { return .None }
+        if field.private_owner != 0 || field.protected_owner != 0 || field.name == "prototype" ||
+            field.name.starts_with("#") || field.name.starts_with("@#") { continue }
         if c.body.eval.omitted_members.contains((value, field.name.clone())) { continue }
-        record_used_type(mut w, field.ty)
-        let name = std.json.encode(field.name)
-        if field.readonly { text.push("readonly ") }
-        text.push("$name: ${c.body.eval.assigned_types.lookup((value, field.name.clone())) ?? type_name(c,field.ty)}; ")
+        if !field.method && !field.index_signature && !field.name.is_empty() && !seen_static.insert(field.name.clone()) { continue }
+        let piece = print_dts_field(mut w, c, value, field, has_static_displays, depth + 1, mut active)?
+        static_members.push(piece)
     }
-    text.push("}")
-    .Some(move text)
+    if abstract_ctors.is_empty() {
+        return .Some("{ $concrete_ctors$static_members}")
+    }
+    let parts: Vec<str> = []
+    let has_obj = !concrete_ctors.is_empty() || !static_members.is_empty()
+    let multi = abstract_ctors.len() > 1 || has_obj
+    for act in abstract_ctors {
+        parts.push(if multi { "($act)" } else { act.clone() })
+    }
+    if has_obj {
+        parts.push("{ $concrete_ctors$static_members}")
+    }
+    .Some(std.text.join(parts, " & "))
+}
+
+priv fn declared_constructor_inner(mut w: DeclarationWriter, c: Checker, value: u32, depth: u64, mut active: Set<u32>) -> Option<str> {
+    let class_type = type_at(c, value)
+    if class_type.form != .ClassValue {
+        return print_dts_type_inner(mut w, c, value, depth, mut active)
+    }
+    let inst_id = class_type.base
+    if inst_id == BAD || depth > 12 { return .Some("{ new (...args: any[]): any; }") }
+    if active.contains(value) || active.contains(inst_id) { return .Some("any") }
+    let added_val = active.insert(value)
+    let added_inst = active.insert(inst_id)
+    let res = declared_constructor_body(mut w, c, value, inst_id, depth, mut active)
+    if added_inst { let _ = active.remove(inst_id) }
+    if added_val { let _ = active.remove(value) }
+    res
+}
+
+priv fn declared_constructor(mut w: DeclarationWriter, c: Checker, value: u32, anonymous: bool = false, depth: u64 = 0) -> Option<str> {
+    let _ = anonymous
+    let active: Set<u32> = Set.new()
+    declared_constructor_inner(mut w, c, value, depth, mut active)
 }
