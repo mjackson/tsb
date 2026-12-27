@@ -99,7 +99,7 @@ All downloaded toolchains, fixtures, and build artifacts live under `.cache/`
 | `blood-lint.json` | Blood linter configuration (`lexicon: true`) |
 | `src/` | Compiler source (`main.blood`, `driver.blood`, `compiler.blood`, `semantic.blood`, `session.blood`, `binder.blood`, `program.blood`, `checker.blood`, `diagnostics.blood`, `diagnostic_format.blood`, plus `driver/`, `syntax/`, `binder/`, `program/`, `checker/`, `emit/`, `project/`) |
 | `tests/` | Differential test runners (`.mjs` + `.go` adapters), regression manifests (`*-pending.json`), fuzzing, and real-world repo manifest |
-| `tools/` | Verification (`verify.mjs`), PGO (`pgo.mjs`), packaging (`package.mjs`), real-world runner (`realworld.mjs`), and Unicode table generator (`unicode.mjs`) |
+| `tools/` | Verification (`verify.mjs`), upstream diff radar (`upstream-diff.mjs`), triage (`triage.mjs`), PGO (`pgo.mjs`), packaging (`package.mjs`), real-world runner (`realworld.mjs`), and Unicode table generator (`unicode.mjs`) |
 | `bench/` | In-memory (`run.mjs`) and native CLI (`build.mjs`) benchmark harnesses |
 | `docs/` | End-user and architecture documentation ([`docs/README.md`](docs/README.md)) |
 | `npm/` | Published `tsb` npm package (`package.json`, CLI wrapper `bin/tsb.mjs`, and SHA-256 verified release downloader `bin/install.mjs`) |
@@ -275,10 +275,28 @@ SLSA build provenance attestations, publishes the GitHub Release, and publishes
   ```sh
   node tools/unicode.mjs
   ```
-- **Update the pinned TypeScript reference version:** Update `version` and
-  `revision` in [`tests/upstream.mjs`](tests/upstream.mjs) and the matching
-  `typescript@<version>` pin in [`Makefile`](Makefile) (`oracle-bin`), then
-  re-run `make libraries` and `make verify`.
+- **Update the pinned TypeScript reference version:** Use
+  [`tools/upstream-diff.mjs`](tools/upstream-diff.mjs) to inspect and test the
+  upstream delta before bumping the pin:
+  1. Fetch the target upstream tag into `.cache/typescript.git` and generate
+     the delta report (pass `--fetch` to fetch missing tags automatically, or
+     `--no-check` to inspect subsystem & fixture summaries before building
+     reference adapters):
+     ```sh
+     node tools/upstream-diff.mjs v7.1.2 v7.2.0 --fetch
+     node tools/upstream-diff.mjs v7.1.2 v7.2.0 --json > .cache/upstream-diff.json
+     ```
+     Use `--limit <n>` to iterate on a small slice of new/modified fixtures
+     first.
+  2. Review the `tsc/internal/{scanner,parser,binder,checker,transformers}`
+     subsystem summary and port behavioral changes into `src/` along with
+     dedicated `*_tests.blood` unit tests.
+  3. Update `version` and `revision` in
+     [`tests/upstream.mjs`](tests/upstream.mjs) and the matching
+     `typescript@<version>` pin in [`Makefile`](Makefile) (`oracle-bin`).
+  4. Re-extract bundled libraries (`make libraries`), run `make verify`, and
+     record any monotonic ledger updates (`--record`) in a dedicated commit on
+     `main`.
 - **Update the Blood toolchain version:** Update `toolchain` in
   [`package.blood`](package.blood). CI and release workflows read the version
   directly from `package.blood`.
