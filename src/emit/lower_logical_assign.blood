@@ -1,0 +1,617 @@
+namespace tsb
+
+// ES2021 Logical Assignment (`&&=`, `||=`, `??=`) AST lowering matching
+// TypeScript 7.1.2 (`tsgo` `estransforms/logicalassignment.go` and, for targets
+// earlier than ES2020, `estransforms/nullishcoalescing.go` on the generated `??`).
+
+priv fn is_logical_assign_op(kind: Syntax) -> bool {
+    kind is .AmpersandAmpersandEqualsToken | .BarBarEqualsToken | .QuestionQuestionEqualsToken
+}
+
+priv fn node_contains_logical_assignment(tree: SyntaxTree, root: NodeId) -> bool {
+    let stack: Vec<NodeId> = [root]
+    while !stack.is_empty() {
+        let n = stack.pop() ?? { break }
+        if node_kind(tree, n) == .BinaryExpression && node_child_count(tree, n) >= 3 &&
+            is_logical_assign_op(node_kind(tree, node_child(tree, n, 1))) {
+            return true
+        }
+        let count = node_child_count(tree, n)
+        for i in 0..count {
+            stack.push(node_child(tree, n, i))
+        }
+    }
+    false
+}
+
+priv fn is_simple_copiable_expr(tree: SyntaxTree, n: NodeId) -> bool {
+    match node_kind(tree, n) {
+        .Identifier | .StringLiteral | .NoSubstitutionTemplateLiteral | .NumericLiteral |
+        .ThisKeyword | .SuperKeyword | .TrueKeyword | .FalseKeyword | .NullKeyword => true,
+        _ => false,
+    }
+}
+
+priv fn skip_outer_parens(tree: SyntaxTree, n: NodeId) -> NodeId {
+    let cur = n
+    while node_kind(tree, cur) == .ParenthesizedExpression && node_has_children(tree, cur) {
+        cur = node_first_child(tree, cur)
+    }
+    cur
+}
+
+priv fn is_directive_prologue(tree: SyntaxTree, stmt: NodeId) -> bool {
+    node_kind(tree, stmt) == .ExpressionStatement &&
+        node_child_count(tree, stmt) == 1 &&
+        node_kind(tree, node_first_child(tree, stmt)) == .StringLiteral
+}
+
+priv fn directive_prologue_index(tree: SyntaxTree, container: NodeId) -> u64 {
+    let count = node_child_count(tree, container)
+    let i: u64 = 0
+    while i < count && is_directive_prologue(tree, node_child(tree, container, i)) {
+        i += 1
+    }
+    i
+}
+
+priv fn is_optional_access(tree: SyntaxTree, n: NodeId) -> bool {
+    node_child_count(tree, n) >= 3 && node_kind(tree, node_child(tree, n, 1)) == .QuestionDotToken
+}
+
+priv struct LowerVarScope {
+    vars: Vec<u32> = []
+    init_stmts: Vec<NodeId> = []
+    in_parameters: bool = false
+    hoisted_in_parameters: bool = false
+}
+
+priv struct LogicalAssignState {
+    next_temp_id: u32 = 1u32
+    temp_nodes: Map<u32, u32> = Map.new()
+    lowered_nullish: Set<u32> = Set.new()
+    scopes: Vec<LowerVarScope> = []
+    pass_nullish: bool = false
+    downlevel_nullish: bool = false
+}
+
+priv fn alloc_temp_id(mut st: LogicalAssignState) -> u32 {
+    let id = st.next_temp_id
+    st.next_temp_id += 1u32
+    id
+}
+
+priv fn make_temp_ref(mut tree: SyntaxTree, mut st: LogicalAssignState, temp_id: u32) -> NodeId {
+    let node = alloc_node(mut tree, .Identifier, .None, Span { start: 0, end: 0 }, 0, EMPTY_NODE_IDS, "_a")
+    let _ = st.temp_nodes.insert(node.raw, temp_id)
+    node
+}
+
+priv fn hoist_temp_var(mut st: LogicalAssignState) -> u32 {
+    let id = alloc_temp_id(mut st)
+    if !st.scopes.is_empty() {
+        let top = st.scopes.len() - 1
+        st.scopes[top].vars.push(id)
+        if st.scopes[top].in_parameters {
+            st.scopes[top].hoisted_in_parameters = true
+        }
+    }
+    id
+}
+
+priv fn make_void_zero(mut tree: SyntaxTree) -> NodeId {
+    let zero = alloc_node(mut tree, .NumericLiteral, .None, Span { start: 0, end: 0 }, 0, EMPTY_NODE_IDS, "0")
+    alloc_node(mut tree, .VoidExpression, .None, Span { start: 0, end: 0 }, 0, [zero])
+}
+
+priv fn make_binary(mut tree: SyntaxTree, left: NodeId, op: Syntax, right: NodeId, span: Span = Span { start: 0, end: 0 }, start: u64 = 0) -> NodeId {
+    let op_node = alloc_node(mut tree, op)
+    alloc_node(mut tree, .BinaryExpression, .None, span, start, [left, op_node, right])
+}
+
+priv fn make_var_statement(mut tree: SyntaxTree, mut st: LogicalAssignState, temp_ids: [u32]) -> NodeId {
+    let decls: Vec<NodeId> = Vec.with_capacity(temp_ids.len())
+    for tid in temp_ids {
+        let id_node = make_temp_ref(mut tree, mut st, tid)
+        decls.push(alloc_node(mut tree, .VariableDeclaration, .None, Span { start: 0, end: 0 }, 0, [id_node]))
+    }
+    let list = alloc_node(mut tree, .VariableDeclarationList, .Var, Span { start: 0, end: 0 }, 0, decls.view_of())
+    alloc_node(mut tree, .VariableStatement, .None, Span { start: 0, end: 0 }, 0, [list])
+}
+
+priv fn copy_cloned_temp_metadata(tree: SyntaxTree, mut st: LogicalAssignState, src: NodeId, dst: NodeId) {
+    if st.temp_nodes.lookup(src.raw) is .Some(tid) {
+        let _ = st.temp_nodes.insert(dst.raw, tid)
+    }
+    if st.lowered_nullish.contains(src.raw) {
+        let _ = st.lowered_nullish.insert(dst.raw)
+    }
+    let count = node_child_count(tree, src)
+    for i in 0..count {
+        copy_cloned_temp_metadata(tree, mut st, node_child(tree, src, i), node_child(tree, dst, i))
+    }
+}
+
+priv fn clone_subtree_preserving_temps(mut tree: SyntaxTree, mut st: LogicalAssignState, id: NodeId) -> NodeId {
+    let cloned = clone_subtree(mut tree, id)
+    if !st.temp_nodes.is_empty() || !st.lowered_nullish.is_empty() {
+        copy_cloned_temp_metadata(tree, mut st, id, cloned)
+    }
+    cloned
+}
+
+priv fn build_scope_prologue(mut tree: SyntaxTree, mut st: LogicalAssignState, scope: LowerVarScope) -> Vec<NodeId> {
+    let stmts: Vec<NodeId> = []
+    if !scope.vars.is_empty() {
+        stmts.push(make_var_statement(mut tree, mut st, scope.vars.view_of()))
+    }
+    for init_stmt in scope.init_stmts {
+        stmts.push(init_stmt)
+    }
+    move stmts
+}
+
+priv fn insert_stmts_after_directives(mut tree: SyntaxTree, container: NodeId, stmts: [NodeId]) {
+    if stmts.is_empty() { return }
+    let at = directive_prologue_index(tree, container)
+    for i in 0..stmts.len() {
+        insert_child(mut tree, container, at + i, stmts[i])
+    }
+}
+
+// Mirror tsgo's `EmitContext.addDefaultValueAssignmentsIfNeeded`: when a temp
+// variable is hoisted while visiting a parameter list, move parameter binding
+// patterns and default initializers into the function body so the hoisted `var`
+// is in scope during parameter initialization.
+priv fn hoist_parameter_defaults(mut tree: SyntaxTree, mut st: LogicalAssignState, fn_node: NodeId, param_start: u64, param_end: u64) {
+    let init_stmts: Vec<NodeId> = []
+    for idx in param_start..param_end {
+        let param = node_child(tree, fn_node, idx)
+        if node_kind(tree, param) != .Parameter { continue }
+        let pcount = node_child_count(tree, param)
+        if pcount == 0 { continue }
+        if node_kind(tree, node_first_child(tree, param)) == .DotDotDotToken { continue }
+
+        let has_init = node_op(tree, param) == .Equals && pcount >= 2
+        let name_node = node_first_child(tree, param)
+        let name_kind = node_kind(tree, name_node)
+
+        if name_kind is .ObjectBindingPattern | .ArrayBindingPattern {
+            let ptmp = alloc_temp_id(mut st)
+            let param_id = make_temp_ref(mut tree, mut st, ptmp)
+            let init_expr = if has_init {
+                let orig_init = pop_child(mut tree, param) ?? NODE_NONE
+                tree.nodes[param.raw.to_u64()].operator = .None
+                let ref_check = make_temp_ref(mut tree, mut st, ptmp)
+                let void_zero = make_void_zero(mut tree)
+                let cond = make_binary(mut tree, ref_check, .EqualsEqualsEqualsToken, void_zero)
+                let q_tok = alloc_node(mut tree, .QuestionToken)
+                let c_tok = alloc_node(mut tree, .ColonToken)
+                let ref_else = make_temp_ref(mut tree, mut st, ptmp)
+                alloc_node(mut tree, .ConditionalExpression, .None, Span { start: 0, end: 0 }, 0, [cond, q_tok, orig_init, c_tok, ref_else])
+            } else {
+                make_temp_ref(mut tree, mut st, ptmp)
+            }
+            replace_child(mut tree, param, 0, param_id)
+            let decl = alloc_node(mut tree, .VariableDeclaration, .Equals, Span { start: 0, end: 0 }, 0, [name_node, init_expr])
+            let list = alloc_node(mut tree, .VariableDeclarationList, .Var, Span { start: 0, end: 0 }, 0, [decl])
+            init_stmts.push(alloc_node(mut tree, .VariableStatement, .None, Span { start: 0, end: 0 }, 0, [list]))
+        } else if has_init {
+            let orig_init = pop_child(mut tree, param) ?? NODE_NONE
+            tree.nodes[param.raw.to_u64()].operator = .None
+            let name_cond = clone_subtree_preserving_temps(mut tree, mut st, name_node)
+            let name_assign = clone_subtree_preserving_temps(mut tree, mut st, name_node)
+            let void_zero = make_void_zero(mut tree)
+            let cond = make_binary(mut tree, name_cond, .EqualsEqualsEqualsToken, void_zero)
+            let assign = make_binary(mut tree, name_assign, .EqualsToken, orig_init)
+            let expr_stmt = alloc_node(mut tree, .ExpressionStatement, .None, Span { start: 0, end: 0 }, 0, [assign])
+            let then_block = alloc_node(mut tree, .Block, .None, Span { start: 0, end: 0 }, 0, [expr_stmt])
+            init_stmts.push(alloc_node(mut tree, .IfStatement, .None, Span { start: 0, end: 0 }, 0, [cond, then_block]))
+        }
+    }
+    if !st.scopes.is_empty() {
+        let top = st.scopes.len() - 1
+        for s in init_stmts {
+            st.scopes[top].init_stmts.push(s)
+        }
+    }
+}
+
+priv fn visit_child_range(mut tree: SyntaxTree, mut st: LogicalAssignState, n: NodeId, start: u64, end: u64) {
+    for i in start..end {
+        let ch = node_child(tree, n, i)
+        let updated = visit_lower_node(mut tree, mut st, ch)
+        if updated != ch {
+            replace_child(mut tree, n, i, updated)
+        }
+    }
+}
+
+priv fn visit_children_generic(mut tree: SyntaxTree, mut st: LogicalAssignState, n: NodeId) -> NodeId {
+    visit_child_range(mut tree, mut st, n, 0, node_child_count(tree, n))
+    n
+}
+
+priv fn visit_function_like(mut tree: SyntaxTree, mut st: LogicalAssignState, n: NodeId, is_arrow: bool) -> NodeId {
+    let count = node_child_count(tree, n)
+    let param_start = count
+    let param_end = count
+    let body_idx = count
+
+    if is_arrow {
+        let arrow_idx = count
+        for i in 0..count {
+            let ck = node_kind(tree, node_child(tree, n, i))
+            if ck == .Parameter {
+                if param_start == count { param_start = i }
+                param_end = i + 1
+            } else if ck == .EqualsGreaterThanToken {
+                arrow_idx = i
+                break
+            }
+        }
+        if arrow_idx + 1 < count { body_idx = arrow_idx + 1 }
+    } else {
+        if count > 0 && node_kind(tree, node_last_child(tree, n)) == .Block {
+            body_idx = count - 1
+        }
+        let header_end = if body_idx < count { body_idx } else { count }
+        for i in 0..header_end {
+            if node_kind(tree, node_child(tree, n, i)) == .Parameter {
+                if param_start == count { param_start = i }
+                param_end = i + 1
+            }
+        }
+        // Visit modifiers and property/computed name in the ENCLOSING scope.
+        let pre_end = if param_start < count { param_start } else { header_end }
+        visit_child_range(mut tree, mut st, n, 0, pre_end)
+    }
+
+    if body_idx >= count {
+        // Function declaration without body (ambient/overload): visit parameters in current scope.
+        if param_start < param_end {
+            visit_child_range(mut tree, mut st, n, param_start, param_end)
+        }
+        return n
+    }
+
+    // Start new variable environment for this function's parameters + body.
+    st.scopes.push(LowerVarScope { in_parameters: true })
+    if param_start < param_end {
+        visit_child_range(mut tree, mut st, n, param_start, param_end)
+    }
+    let top = st.scopes.len() - 1
+    st.scopes[top].in_parameters = false
+    let hoisted_in_params = st.scopes[top].hoisted_in_parameters
+    if hoisted_in_params && param_start < param_end {
+        hoist_parameter_defaults(mut tree, mut st, n, param_start, param_end)
+    }
+
+    let body = node_child(tree, n, body_idx)
+    let updated_body = visit_lower_node(mut tree, mut st, body)
+    if updated_body != body {
+        replace_child(mut tree, n, body_idx, updated_body)
+        body = updated_body
+    }
+
+    let scope = st.scopes.pop() ?? LowerVarScope {}
+    let prologue = build_scope_prologue(mut tree, mut st, scope)
+    if !prologue.is_empty() {
+        if node_kind(tree, body) == .Block {
+            insert_stmts_after_directives(mut tree, body, prologue.view_of())
+        } else {
+            // Concise arrow expression body -> convert to `{ var ...; return expr; }`.
+            let ret = alloc_node(mut tree, .ReturnStatement, .None, Span { start: 0, end: 0 }, 0, [body])
+            prologue.push(ret)
+            let block = alloc_node(mut tree, .Block, .None, Span { start: 0, end: 0 }, 0, prologue.view_of())
+            replace_child(mut tree, n, body_idx, block)
+        }
+    }
+    n
+}
+
+priv fn visit_static_block(mut tree: SyntaxTree, mut st: LogicalAssignState, n: NodeId) -> NodeId {
+    st.scopes.push(LowerVarScope {})
+    let count = node_child_count(tree, n)
+    let block_node = NODE_NONE
+    for i in 0..count {
+        let ch = node_child(tree, n, i)
+        let updated = visit_lower_node(mut tree, mut st, ch)
+        if updated != ch { replace_child(mut tree, n, i, updated) }
+        if node_kind(tree, updated) == .Block { block_node = updated }
+    }
+    let scope = st.scopes.pop() ?? LowerVarScope {}
+    let prologue = build_scope_prologue(mut tree, mut st, scope)
+    if !prologue.is_empty() && block_node != NODE_NONE {
+        insert_stmts_after_directives(mut tree, block_node, prologue.view_of())
+    }
+    n
+}
+
+priv fn lower_logical_assign_binary(mut tree: SyntaxTree, mut st: LogicalAssignState, n: NodeId) -> NodeId {
+    let orig_start = node_start(tree, n)
+    let orig_end = node_end(tree, n)
+    let orig_span = Span { start: orig_start, end: orig_end }
+
+    let op_kind = node_kind(tree, node_child(tree, n, 1))
+    let non_assign_op: Syntax = match op_kind {
+        .BarBarEqualsToken => .BarBarToken,
+        .AmpersandAmpersandEqualsToken => .AmpersandAmpersandToken,
+        .QuestionQuestionEqualsToken => .QuestionQuestionToken,
+        _ => return visit_children_generic(mut tree, mut st, n),
+    }
+
+    let raw_left = visit_lower_node(mut tree, mut st, node_first_child(tree, n))
+    let raw_right = visit_lower_node(mut tree, mut st, node_child(tree, n, 2))
+    let left = skip_outer_parens(tree, raw_left)
+    let right = skip_outer_parens(tree, raw_right)
+    let assignment_target = NODE_NONE
+
+    let lk = node_kind(tree, left)
+    if (lk == .PropertyAccessExpression || lk == .ElementAccessExpression) &&
+        node_child_count(tree, left) >= 2 && !is_optional_access(tree, left) {
+        let obj = node_first_child(tree, left)
+        let target_obj = obj
+        let assign_obj = obj
+        if !is_simple_copiable_expr(tree, obj) {
+            let tid = hoist_temp_var(mut st)
+            let ref_assign = make_temp_ref(mut tree, mut st, tid)
+            target_obj = make_temp_ref(mut tree, mut st, tid)
+            assign_obj = make_binary(mut tree, ref_assign, .EqualsToken, obj)
+        } else {
+            target_obj = clone_subtree_preserving_temps(mut tree, mut st, obj)
+        }
+
+        if lk == .PropertyAccessExpression {
+            let prop = node_child(tree, left, 1)
+            let prop_copy = clone_subtree_preserving_temps(mut tree, mut st, prop)
+            let lspan = Span { start: node_start(tree, left), end: node_end(tree, left) }
+            let lstart = node_start(tree, left)
+            left = alloc_node(mut tree, .PropertyAccessExpression, .None, lspan, lstart, [assign_obj, prop])
+            assignment_target = alloc_node(mut tree, .PropertyAccessExpression, .None, Span { start: 0, end: 0 }, 0, [target_obj, prop_copy])
+        } else {
+            let arg = node_child(tree, left, 1)
+            let target_arg = arg
+            let assign_arg = arg
+            if !is_simple_copiable_expr(tree, arg) {
+                let tid = hoist_temp_var(mut st)
+                let ref_assign = make_temp_ref(mut tree, mut st, tid)
+                target_arg = make_temp_ref(mut tree, mut st, tid)
+                assign_arg = make_binary(mut tree, ref_assign, .EqualsToken, arg)
+            } else {
+                target_arg = clone_subtree_preserving_temps(mut tree, mut st, arg)
+            }
+            let lspan = Span { start: node_start(tree, left), end: node_end(tree, left) }
+            let lstart = node_start(tree, left)
+            left = alloc_node(mut tree, .ElementAccessExpression, .None, lspan, lstart, [assign_obj, assign_arg])
+            assignment_target = alloc_node(mut tree, .ElementAccessExpression, .None, Span { start: 0, end: 0 }, 0, [target_obj, target_arg])
+        }
+    } else {
+        assignment_target = clone_subtree_preserving_temps(mut tree, mut st, left)
+    }
+
+    let assign_expr = make_binary(mut tree, assignment_target, .EqualsToken, right)
+    let paren_assign = alloc_node(mut tree, .ParenthesizedExpression, .None, Span { start: 0, end: 0 }, 0, [assign_expr])
+    let result = make_binary(mut tree, left, non_assign_op, paren_assign, orig_span, orig_start)
+    if non_assign_op == .QuestionQuestionToken && st.downlevel_nullish {
+        let _ = st.lowered_nullish.insert(result.raw)
+    }
+    result
+}
+
+priv fn lower_nullish_binary(mut tree: SyntaxTree, mut st: LogicalAssignState, n: NodeId) -> NodeId {
+    let orig_start = node_start(tree, n)
+    let orig_end = node_end(tree, n)
+    let orig_span = Span { start: orig_start, end: orig_end }
+
+    let left = visit_lower_node(mut tree, mut st, node_first_child(tree, n))
+    let right = visit_lower_node(mut tree, mut st, node_child(tree, n, 2))
+
+    let check_left = left
+    let check_right = NODE_NONE
+    let result_left = NODE_NONE
+    if is_simple_copiable_expr(tree, left) {
+        check_right = clone_subtree_preserving_temps(mut tree, mut st, left)
+        result_left = clone_subtree_preserving_temps(mut tree, mut st, left)
+    } else {
+        let tid = hoist_temp_var(mut st)
+        let ref_assign = make_temp_ref(mut tree, mut st, tid)
+        check_left = make_binary(mut tree, ref_assign, .EqualsToken, left)
+        check_right = make_temp_ref(mut tree, mut st, tid)
+        result_left = make_temp_ref(mut tree, mut st, tid)
+    }
+
+    let null_kw = alloc_node(mut tree, .NullKeyword)
+    let void_zero = make_void_zero(mut tree)
+    let neq_null = make_binary(mut tree, check_left, .ExclamationEqualsEqualsToken, null_kw)
+    let neq_void0 = make_binary(mut tree, check_right, .ExclamationEqualsEqualsToken, void_zero)
+    let cond = make_binary(mut tree, neq_null, .AmpersandAmpersandToken, neq_void0)
+    let q_tok = alloc_node(mut tree, .QuestionToken)
+    let c_tok = alloc_node(mut tree, .ColonToken)
+    alloc_node(mut tree, .ConditionalExpression, .None, orig_span, orig_start, [cond, q_tok, result_left, c_tok, right])
+}
+
+priv fn visit_lower_node(mut tree: SyntaxTree, mut st: LogicalAssignState, n: NodeId) -> NodeId {
+    match node_kind(tree, n) {
+        .SourceFile => {
+            st.scopes.push(LowerVarScope {})
+            let _ = visit_children_generic(mut tree, mut st, n)
+            let scope = st.scopes.pop() ?? LowerVarScope {}
+            let prologue = build_scope_prologue(mut tree, mut st, scope)
+            if !prologue.is_empty() {
+                insert_stmts_after_directives(mut tree, n, prologue.view_of())
+            }
+            n
+        },
+        .ArrowFunction => visit_function_like(mut tree, mut st, n, true),
+        .FunctionDeclaration | .FunctionExpression | .MethodDeclaration |
+        .GetAccessor | .SetAccessor | .Constructor => visit_function_like(mut tree, mut st, n, false),
+        .ClassStaticBlockDeclaration => visit_static_block(mut tree, mut st, n),
+        .BinaryExpression if node_child_count(tree, n) >= 3 => {
+            if st.pass_nullish {
+                if st.lowered_nullish.contains(n.raw) && node_kind(tree, node_child(tree, n, 1)) == .QuestionQuestionToken {
+                    lower_nullish_binary(mut tree, mut st, n)
+                } else {
+                    visit_children_generic(mut tree, mut st, n)
+                }
+            } else if is_logical_assign_op(node_kind(tree, node_child(tree, n, 1))) {
+                lower_logical_assign_binary(mut tree, mut st, n)
+            } else {
+                visit_children_generic(mut tree, mut st, n)
+            }
+        },
+        _ => visit_children_generic(mut tree, mut st, n),
+    }
+}
+
+priv fn collect_used_identifiers(source: str, tree: SyntaxTree, root: NodeId, bindings: Bindings, temp_nodes: Map<u32, u32>) -> Set<str> {
+    let used: Set<str> = Set.new()
+    for sym in bindings.symbols {
+        if !sym.name.is_empty() {
+            let _ = used.insert(sym.name.clone())
+        }
+    }
+    let stack: Vec<NodeId> = [root]
+    while !stack.is_empty() {
+        let n = stack.pop() ?? { break }
+        if temp_nodes.contains(n.raw) { continue }
+        let k = node_kind(tree, n)
+        if k == .Identifier {
+            let name = if synthetic_node_text(tree, n) is .Some(syn) {
+                syn.to_owned()
+            } else {
+                node_text(source, tree, n).to_owned()
+            }
+            if !name.is_empty() { let _ = used.insert(move name) }
+            continue
+        }
+        let count = node_child_count(tree, n)
+        if k == .PropertyAccessExpression && count >= 2 {
+            stack.push(node_first_child(tree, n))
+            continue
+        }
+        if k == .PropertyAssignment && count >= 2 {
+            let key = node_first_child(tree, n)
+            if node_kind(tree, key) == .ComputedPropertyName {
+                stack.push(key)
+            }
+            stack.push(node_child(tree, n, 1))
+            continue
+        }
+        for i in 0..count {
+            stack.push(node_child(tree, n, i))
+        }
+    }
+    move used
+}
+
+priv fn next_temp_name(used: Set<str>, mut counter: u64) -> str {
+    loop {
+        let c = counter
+        counter += 1
+        // Match tsgo NameGenerator: skip '_i' (8) and '_n' (13).
+        if c == 8 || c == 13 { continue }
+        let name = if c < 26 {
+            let buf = std.bytes.Bytes.with_capacity(2)
+            buf.push_byte('_')
+            buf.push_byte((97 + c).to_u8())
+            std.bytes.Bytes.into_str(move buf) ?? "_a"
+        } else {
+            "_${c - 26}"
+        }
+        if !used.contains(name) { return move name }
+    }
+}
+
+priv fn resolve_temps_in_node(
+    mut tree: SyntaxTree,
+    n: NodeId,
+    used: Set<str>,
+    temp_nodes: Map<u32, u32>,
+    mut assigned: Map<u32, str>,
+    mut counter: u64,
+) -> NodeId {
+    if temp_nodes.lookup(n.raw) is .Some(tid) {
+        let name = if assigned.lookup(tid) is .Some(existing) {
+            move existing
+        } else {
+            let fresh = next_temp_name(used, mut counter)
+            let _ = assigned.insert(tid, fresh.clone())
+            move fresh
+        }
+        return alloc_node(mut tree, .Identifier, .None, Span { start: 0, end: 0 }, 0, EMPTY_NODE_IDS, name)
+    }
+
+    let k = node_kind(tree, n)
+    let count = node_child_count(tree, n)
+    if k == .ClassStaticBlockDeclaration {
+        let inner_counter: u64 = 0
+        for i in 0..count {
+            let ch = node_child(tree, n, i)
+            let rep = resolve_temps_in_node(mut tree, ch, used, temp_nodes, mut assigned, mut inner_counter)
+            if rep != ch { replace_child(mut tree, n, i, rep) }
+        }
+        return n
+    }
+    if k is .ArrowFunction | .FunctionDeclaration | .FunctionExpression |
+        .MethodDeclaration | .GetAccessor | .SetAccessor | .Constructor {
+        let split_at = count
+        if k == .ArrowFunction {
+            split_at = 0
+        } else {
+            let body_idx = if count > 0 && node_kind(tree, node_last_child(tree, n)) == .Block { count - 1 } else { count }
+            split_at = body_idx
+            for i in 0..body_idx {
+                if node_kind(tree, node_child(tree, n, i)) == .Parameter {
+                    split_at = i
+                    break
+                }
+            }
+        }
+        // Modifiers and computed property names belong to the enclosing scope.
+        for i in 0..split_at {
+            let ch = node_child(tree, n, i)
+            let rep = resolve_temps_in_node(mut tree, ch, used, temp_nodes, mut assigned, mut counter)
+            if rep != ch { replace_child(mut tree, n, i, rep) }
+        }
+        let inner_counter: u64 = 0
+        for i in split_at..count {
+            let ch = node_child(tree, n, i)
+            let rep = resolve_temps_in_node(mut tree, ch, used, temp_nodes, mut assigned, mut inner_counter)
+            if rep != ch { replace_child(mut tree, n, i, rep) }
+        }
+        return n
+    }
+
+    for i in 0..count {
+        let ch = node_child(tree, n, i)
+        let rep = resolve_temps_in_node(mut tree, ch, used, temp_nodes, mut assigned, mut counter)
+        if rep != ch { replace_child(mut tree, n, i, rep) }
+    }
+    n
+}
+
+priv fn lower_logical_assignments(
+    source: str,
+    mut tree: SyntaxTree,
+    root: NodeId,
+    bindings: Bindings,
+    downlevel_nullish: bool,
+) -> NodeId {
+    if !node_contains_logical_assignment(tree, root) {
+        return root
+    }
+    let st = LogicalAssignState { downlevel_nullish }
+    let cur = visit_lower_node(mut tree, mut st, root)
+    if downlevel_nullish && !st.lowered_nullish.is_empty() {
+        st.pass_nullish = true
+        cur = visit_lower_node(mut tree, mut st, cur)
+    }
+    if !st.temp_nodes.is_empty() {
+        let used = collect_used_identifiers(source, tree, cur, bindings, st.temp_nodes)
+        let assigned: Map<u32, str> = Map.new()
+        let counter: u64 = 0
+        cur = resolve_temps_in_node(mut tree, cur, used, st.temp_nodes, mut assigned, mut counter)
+    }
+    cur
+}
