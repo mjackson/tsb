@@ -218,27 +218,158 @@ priv fn library_selections(program: Program, indexes: Vec<IndexedLibrary>, share
     .Some(move selected)
 }
 
-priv fn parse_selected_chunk(text: str, spans: [Span]) -> Option<(SyntaxTree, Vec<NodeId>)> {
-    let est = spans.len() * 16 + 8
-    let p = Parser {
+priv fn push_lib_stmt_ref_hashes(file: SourceFile, first: u64, end: u64, mut out: Vec<u64>) -> bool {
+    let refs = file.bindings.references.view_of()
+    let limit = std.num.min(end, refs.len())
+    for ri in first..limit {
+        let r = refs[ri]
+        let name = file.text[r.span.start.to_u64()..r.span.end.to_u64()]
+        if name.contains("\\") { return false }
+        if name == "globalThis" && !push_global_this_hash(file, r, mut out) { return false }
+        out.push(std.hash.xxh64(name, 0))
+    }
+    true
+}
+
+priv struct LibGlobalIndex {
+    dirs: Vec<SlabDirInfo> = []
+    heads: Map<u64, u64> = Map.new()
+    sites: Vec<IndexSite> = []
+    eager_refs: Vec<u64> = []
+}
+
+priv fn build_lib_global_index(
+    program: Program,
+    indexes: [IndexedLibrary],
+    shared_libs: Map<str, SharedLibEntry>,
+) -> Option<LibGlobalIndex> {
+    let dirs: Vec<SlabDirInfo> = Vec.with_capacity(indexes.len())
+    let indexed_ids: Set<u64> = Set.new()
+    let est_sites: u64 = 0u64
+    for idx in indexes {
+        let dir = slab_stmt_dir(index_bytes_view(idx, shared_libs))?
+        est_sites += dir.stmt_count
+        dirs.push(dir)
+        indexed_ids.insert(idx.id)
+    }
+    for fi in 0..program.files.len() {
+        if indexed_ids.contains(fi) { continue }
+        let file = program.files[fi]
+        if splittable_library(file, true) { est_sites += file.bindings.ranges.len() }
+    }
+    let heads: Map<u64, u64> = Map.with_capacity(est_sites)
+    let sites: Vec<IndexSite> = Vec.with_capacity(est_sites)
+    let eager_refs: Vec<u64> = []
+    for i in 0..indexes.len() {
+        let data = index_bytes_view(indexes[i], shared_libs)
+        let dir = dirs[i]
+        for si in 0..dir.stmt_count {
+            let off = dir.entries_offset + si * STMT_ENTRY_SIZE
+            let key = std.bytes.load_u64_le(data, off)
+            if key == 0u64 {
+                let ref_offset = std.bytes.load_u32_le(data, off + 32u64).to_u64()
+                let ref_count = std.bytes.load_u32_le(data, off + 36u64).to_u64()
+                if ref_offset > dir.ref_pool_len || ref_count > dir.ref_pool_len - ref_offset { return .None }
+                for r in 0..ref_count {
+                    eager_refs.push(std.bytes.load_u64_le(data, dir.ref_pool_offset + (ref_offset + r) * 8u64))
+                }
+                continue
+            }
+            let previous = heads.lookup(key) ?? 0u64
+            sites.push(IndexSite { library: i, offset: si, previous })
+            heads.insert(key, sites.len())
+        }
+    }
+    for fi in 0..program.files.len() {
+        if indexed_ids.contains(fi) { continue }
+        let file = program.files[fi]
+        if !file.library { continue }
+        let b = file.bindings
+        if splittable_library(file, true) {
+            let stmts = node_children(file.tree.tree, file.tree.root)
+            for ri in 0..b.ranges.len() {
+                let range = b.ranges[ri]
+                let stmt = stmts[range.index.to_u64()]
+                if indexed_name(file.text, file.tree.tree, stmt) is .Some(key) {
+                    let previous = heads.lookup(key) ?? 0u64
+                    sites.push(IndexSite { library: fi, offset: ri, previous, parsed: true })
+                    heads.insert(key, sites.len())
+                } else if !push_lib_stmt_ref_hashes(file, range.first.to_u64(), range.end.to_u64(), mut eager_refs) {
+                    return .None
+                }
+            }
+        } else if !b.references.is_empty() {
+            if !push_lib_stmt_ref_hashes(file, 0u64, b.references.len(), mut eager_refs) { return .None }
+        }
+    }
+    .Some(LibGlobalIndex {
+        dirs: move dirs,
+        heads: move heads,
+        sites: move sites,
+        eager_refs: move eager_refs,
+    })
+}
+
+priv fn expand_lib_global_hash(
+    mut lib_idx: LibGlobalIndex,
+    program: Program,
+    indexes: [IndexedLibrary],
+    shared_libs: Map<str, SharedLibEntry>,
+    gh: u64,
+    mut out: Vec<u64>,
+) -> bool {
+    let link = lib_idx.heads.remove(gh) ?? { return true }
+    while link != 0u64 {
+        let site = lib_idx.sites[link - 1u64]
+        if site.parsed {
+            let file = program.files[site.library]
+            let range = file.bindings.ranges[site.offset]
+            if !push_lib_stmt_ref_hashes(file, range.first.to_u64(), range.end.to_u64(), mut out) { return false }
+        } else {
+            let data = index_bytes_view(indexes[site.library], shared_libs)
+            let dir = lib_idx.dirs[site.library]
+            let off = dir.entries_offset + site.offset * STMT_ENTRY_SIZE
+            let ref_offset = std.bytes.load_u32_le(data, off + 32u64).to_u64()
+            let ref_count = std.bytes.load_u32_le(data, off + 36u64).to_u64()
+            if ref_offset > dir.ref_pool_len || ref_count > dir.ref_pool_len - ref_offset { return false }
+            for r in 0..ref_count {
+                out.push(std.bytes.load_u64_le(data, dir.ref_pool_offset + (ref_offset + r) * 8u64))
+            }
+        }
+        link = site.previous
+    }
+    true
+}
+
+priv fn new_selected_parser(text: str, est: u64) -> Parser {
+    Parser {
         text,
         s: Scanner {},
         token: Token { kind: .EndOfFile, span: Span { start: 0, end: 0 }, line_break: false },
         tree: SyntaxTree { nodes: Vec.with_capacity(est), children: Vec.with_capacity(est) },
         child_stack: Vec.with_capacity(32),
     }
+}
+
+priv fn parse_one_stmt_at(mut p: Parser, span: Span) -> Option<NodeId> {
+    p.s = Scanner { pos: span.start }
+    p.pos = span.start
+    p.token = scan(mut p.s, p.text)
+    p.depth = 0
+    p.limited = false
+    p.lists.clear()
+    p.child_stack.clear()
+    p.not_arrows.clear()
+    let n = statement(mut p)
+    if p.limited || !p.s.errors.is_empty() || node_end(p.tree, n) != span.end { return .None }
+    .Some(n)
+}
+
+priv fn parse_selected_chunk(text: str, spans: [Span]) -> Option<(SyntaxTree, Vec<NodeId>)> {
+    let p = new_selected_parser(text, spans.len() * 16 + 8)
     let nodes: Vec<NodeId> = Vec.with_capacity(spans.len())
     for span in spans {
-        p.s = Scanner { pos: span.start }
-        p.pos = span.start
-        p.token = scan(mut p.s, text)
-        p.depth = 0
-        p.limited = false
-        p.lists.clear()
-        p.child_stack.clear()
-        p.not_arrows.clear()
-        let n = statement(mut p)
-        if p.limited || !p.s.errors.is_empty() || node_end(p.tree, n) != span.end { return .None }
+        let .Some(n) = parse_one_stmt_at(mut p, span) else { return .None }
         nodes.push(n)
     }
     .Some((move p.tree, move nodes))

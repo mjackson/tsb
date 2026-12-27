@@ -1,0 +1,610 @@
+namespace tsb
+
+priv struct PkgIndexEntry {
+    rel_path: str
+    abs_path: str
+}
+
+priv struct LoadedPkgIndex {
+    index: PackageIndex
+    cache_path: str = ""
+}
+
+priv fn find_nm_package_root(path: str) -> Option<str> needs { std.sys.Fs } {
+    let norm = norm_fast(path)
+    let marker = "/node_modules/"
+    let after: u64 = 0u64
+    let found_nm = false
+    if (try norm.rfind(marker)) is .Ok(idx) {
+        after = idx + marker.len()
+        found_nm = true
+    } else if norm.starts_with("node_modules/") {
+        after = 13u64
+        found_nm = true
+    }
+    if !found_nm || after >= norm.len() { return .None }
+    let rest = norm[after..norm.len()].clone()
+    let parts = rest.split("/")
+    if parts.is_empty() || parts[0].is_empty() { return .None }
+    let pkg_seg = if parts[0].starts_with("@") {
+        if parts.len() < 2 || parts[1].is_empty() { return .None }
+        "${parts[0]}/${parts[1]}"
+    } else {
+        parts[0].clone()
+    }
+    let cand = norm_fast("${norm[0..after]}$pkg_seg")
+    if (std.sys.Fs.exists(std.path.join(cand, "package.json")) ?? false) || is_dir(cand) {
+        return .Some(move cand)
+    }
+    let cur = dir_or_dot(norm)
+    while in_node_modules_path(cur) {
+        if (std.sys.Fs.exists(std.path.join(cur, "package.json")) ?? false) {
+            return .Some(move cur)
+        }
+        let .Some(parent) = parent_dir(cur) else { break }
+        cur = move parent
+    }
+    .None
+}
+
+priv fn walk_pkg_dts_files_rec(dir: str, rel_prefix: str, mut out: Vec<PkgIndexEntry>, depth: u64) needs { std.sys.Fs } {
+    if depth > 32u64 { return }
+    let .Ok(entries) = try std.sys.Fs.list(dir) else { return }
+    for entry in entries {
+        let name = entry.name
+        if name.is_empty() || name == "node_modules" || name == ".git" { continue }
+        let full = std.path.join(dir, name)
+        let rel = if rel_prefix.is_empty() { name.clone() } else { "$rel_prefix/$name" }
+        match entry.kind {
+            .Dir => walk_pkg_dts_files_rec(full, rel, mut out, depth + 1u64),
+            .File => {
+                if declaration_file(name) {
+                    out.push(PkgIndexEntry { rel_path: move rel, abs_path: norm_fast(full) })
+                }
+            },
+            .Symlink => {
+                if (try std.sys.Fs.stat(full)) is .Ok(st) {
+                    if st.kind == .File && declaration_file(name) {
+                        out.push(PkgIndexEntry { rel_path: move rel, abs_path: norm_fast(full) })
+                    } else if st.kind == .Dir {
+                        walk_pkg_dts_files_rec(full, rel, mut out, depth + 1u64)
+                    }
+                }
+            },
+            .Other => (),
+        }
+    }
+}
+
+priv fn hash_u64_le(mut h: std.hash.Blake3, v: u64) {
+    let b: [u8; 8] = [0u8; 8]
+    unpack_le_u64(v, mut b, 0u64)
+    h.update(b)
+}
+
+priv fn compute_pkg_root_digest(
+    pkg_root: str,
+    entries: [PkgIndexEntry],
+    now_ns: i64,
+    mut preloaded_texts: Map<str, str>,
+) -> [u8; 32] needs { std.sys.Fs } {
+    let h = std.hash.Blake3.new()
+    h.update("tsbp-v1\0")
+    let pkg_json_path = std.path.join(pkg_root, "package.json")
+    if (try std.sys.Fs.read(pkg_json_path)) is .Ok(pbytes) {
+        h.update("pkg.json\0")
+        hash_u64_le(mut h, pbytes.len())
+        h.update(pbytes.view_of())
+    } else {
+        h.update("pkg.json:missing\0")
+    }
+    hash_u64_le(mut h, entries.len())
+    for entry in entries {
+        h.update(entry.rel_path)
+        let nul: [u8; 1] = [0u8]
+        h.update(nul)
+        let settled = false
+        if (try std.sys.Fs.lstat(entry.abs_path)) is .Ok(st) {
+            if is_stat_settled(st, now_ns) {
+                let tag: [u8; 1] = [1u8]
+                h.update(tag)
+                hash_u64_le(mut h, st.dev)
+                hash_u64_le(mut h, st.inode_hi)
+                hash_u64_le(mut h, st.inode)
+                hash_u64_le(mut h, st.len)
+                hash_u64_le(mut h, st.modified.ns.to_u64())
+                hash_u64_le(mut h, st.changed.ns.to_u64())
+                settled = true
+            }
+        }
+        if !settled {
+            let tag: [u8; 1] = [2u8]
+            h.update(tag)
+            let maybe_text: Option<str> = try { .Some(read_source_text(entry.abs_path)?) } catch {
+                std.sys.IoError { .. } => .None,
+                std.Malformed { .. } => .None,
+            }
+            if maybe_text is .Some(text) {
+                hash_u64_le(mut h, text.len())
+                h.update(std.hash.blake3(std.bytes.of_str(text).view_of()))
+                preloaded_texts.insert(entry.abs_path.clone(), move text)
+            } else {
+                hash_u64_le(mut h, 0u64)
+            }
+        }
+    }
+    h.finish()
+}
+
+priv fn pkg_index_cache_path(pkg_cache_dir: str, digest: [u8; 32]) -> str {
+    if pkg_cache_dir.is_empty() { return "" }
+    let hex = std.enc.hex_32(digest)
+    let bucket = std.path.join(pkg_cache_dir, hex[0..2].clone())
+    std.path.join(bucket, "${hex[2..64]}.tsb-index")
+}
+
+priv fn scan_one_pkg_entry(entry: PkgIndexEntry, move preloaded: Option<str>) -> Vec<DtsFileIndex> needs { std.sys.Fs } {
+    let text = match move preloaded {
+        .Some(t) => move t,
+        .None => {
+            try { read_source_text(entry.abs_path)? } catch {
+                std.sys.IoError { .. } => { return [DtsFileIndex { rel_path: entry.rel_path.clone(), unindexable: true }] },
+                std.Malformed { .. } => { return [DtsFileIndex { rel_path: entry.rel_path.clone(), unindexable: true }] },
+            }
+        },
+    }
+    scan_dts_file_with_subs(entry.rel_path, text)
+}
+
+priv fn build_package_index(
+    move entries: Vec<PkgIndexEntry>,
+    digest: [u8; 32],
+    mut preloaded_texts: Map<str, str>,
+    inner_par: bool,
+) -> PackageIndex needs { std.sys.Fs, std.tasks.Tasks } {
+    let groups: Vec<Vec<DtsFileIndex>> = if inner_par && entries.len() >= 8u64 {
+        let items: Vec<(PkgIndexEntry, Option<str>)> = Vec.with_capacity(entries.len())
+        for e in move entries {
+            let pre = preloaded_texts.lookup(e.abs_path)
+            items.push((move e, move pre))
+        }
+        std.tasks.par_map(items.view_of()) { pair => scan_one_pkg_entry(pair.0, pair.1.clone()) }
+    } else {
+        let out: Vec<Vec<DtsFileIndex>> = Vec.with_capacity(entries.len())
+        for e in move entries {
+            let pre = preloaded_texts.lookup(e.abs_path)
+            out.push(scan_one_pkg_entry(e, move pre))
+        }
+        move out
+    }
+    let files: Vec<DtsFileIndex> = Vec.with_capacity(groups.len())
+    let by_rel: Map<str, u32> = Map.with_capacity(groups.len())
+    for grp in move groups {
+        if grp.is_empty() { continue }
+        let parent_idx = files.len().to_i32()
+        for j in 0..grp.len() {
+            let item = grp[j].clone()
+            if j == 0 {
+                by_rel.insert(item.rel_path.clone(), parent_idx.to_u32())
+            } else {
+                item.parent_file_idx = parent_idx
+            }
+            files.push(move item)
+        }
+    }
+    PackageIndex {
+        pkg_root_digest: digest,
+        files: move files,
+        file_by_rel: move by_rel,
+    }
+}
+
+priv fn load_or_build_pkg_index(
+    pkg_root: str,
+    pkg_cache_dir: str,
+    now_ns: i64,
+    inner_par: bool,
+    mut preloaded_texts: Map<str, str>,
+) -> LoadedPkgIndex needs { std.sys.Fs, std.tasks.Tasks } {
+    let entries: Vec<PkgIndexEntry> = []
+    walk_pkg_dts_files_rec(pkg_root, "", mut entries, 0u64)
+    entries.sort_by { a, b => a.rel_path.cmp(b.rel_path) }
+    let digest = compute_pkg_root_digest(pkg_root, entries.view_of(), now_ns, mut preloaded_texts)
+    let cache_path = pkg_index_cache_path(pkg_cache_dir, digest)
+    if !cache_path.is_empty() {
+        match try std.sys.Fs.read_regular_bounded_nofollow(cache_path, TSBP_MAX_RAW_BYTES + TSBP_HEADER_LEN) {
+            .Ok(raw) => {
+                if decode_package_index(raw.view_of(), digest) is .Some(idx) {
+                    let _ = touch_cache_entry(cache_path)
+                    return LoadedPkgIndex { index: move idx, cache_path }
+                }
+                let _ = remove_best_effort(cache_path)
+            },
+            .Err(e) => {
+                if e.kind != .NotFound { let _ = remove_best_effort(cache_path) }
+            },
+        }
+    }
+    let idx = build_package_index(move entries, digest, mut preloaded_texts, inner_par)
+    if !cache_path.is_empty() {
+        if encode_package_index(idx) is .Some(encoded) {
+            let bucket = std.path.parent(cache_path) ?? ""
+            if !bucket.is_empty() {
+                let _ = try { std.sys.Fs.make_dir_all(bucket)?; true } catch { std.sys.IoError { .. } => false }
+            }
+            let _ = try { std.sys.Fs.write_atomic(cache_path, encoded.view_of())?; true } catch { std.sys.IoError { .. } => false }
+        }
+    }
+    LoadedPkgIndex { index: move idx, cache_path }
+}
+
+priv fn rel_path_under_root(pkg_root: str, abs_path: str) -> Option<str> {
+    let root = strip_trailing_slash(pkg_root)
+    let path = norm_fast(abs_path)
+    if path.len() <= root.len() + 1u64 { return .None }
+    if !path.starts_with(root) || path.byte(root.len()) != '/' { return .None }
+    .Some(path[root.len() + 1u64..path.len()].clone())
+}
+
+priv fn fast_resolve_in_pkg(cands: [str], pkg_root: str, pkg: PackageIndex) -> str {
+    for cand in cands {
+        let norm = norm_fast(cand)
+        if rel_path_under_root(pkg_root, norm) is .Some(rel) {
+            if pkg.file_by_rel.contains(rel) { return move norm }
+        }
+    }
+    ""
+}
+
+priv fn resolve_nm_bare_spec(
+    mut program: Program,
+    abs_path: str,
+    spec: str,
+    mut cache: Map<str, str>,
+    mut probes: ProbeCache,
+) -> str needs { std.sys.Fs } {
+    let dir = dir_or_dot(abs_path)
+    let anchor = resolution_anchor(dir, mut probes)
+    resolve_bare_specifier(
+        program.resolution,
+        mut program.manifests,
+        mut program.searched,
+        program.paths,
+        program.track_probes,
+        mut program.absent,
+        program.virtual_files,
+        abs_path,
+        spec,
+        .None,
+        anchor,
+        mut cache,
+        mut probes,
+    )
+}
+
+priv fn collect_dts_specs_into(fidx: DtsFileIndex, mut seen: Set<str>, mut specs: Vec<str>) {
+    for imp in fidx.imports {
+        if seen.insert(imp.spec.clone()) { specs.push(imp.spec.clone()) }
+    }
+    for re in fidx.re_exports {
+        if seen.insert(re.spec.clone()) { specs.push(re.spec.clone()) }
+    }
+    for se in fidx.side_effect_imports {
+        if seen.insert(se.clone()) { specs.push(se.clone()) }
+    }
+    for ti in fidx.type_import_specs {
+        if seen.insert(ti.clone()) { specs.push(ti.clone()) }
+    }
+}
+
+priv struct MaterializeTask {
+    path: str
+    plan: SelectedDtsPlan
+    expected_xxh64: u64
+    cache_path: str
+    preloaded_text: Option<str>
+}
+
+priv struct MaterializedDts {
+    path: str
+    file: Option<SourceFile> = .None
+    error: LoadError = .None
+    stale_cache_path: str = ""
+}
+
+priv fn materialize_one_task(move task: MaterializeTask, resolution: ResolutionOptions) -> MaterializedDts needs { std.sys.Fs } {
+    if task.plan.marker_only {
+        if materialize_selected_dts(task.path, "", task.plan, resolution) is .Some(file) {
+            return MaterializedDts { path: task.path, file: .Some(move file) }
+        }
+    }
+    let text = match move task.preloaded_text {
+        .Some(t) => move t,
+        .None => {
+            try { read_source_text(task.path)? } catch {
+                std.sys.IoError { .. } => { return MaterializedDts { path: task.path, error: .Io } },
+                std.Malformed { .. } => { return MaterializedDts { path: task.path, error: .Utf8 } },
+            }
+        },
+    }
+    let actual_xxh64 = std.hash.xxh64(text, 0)
+    let plan = task.plan
+    let stale_cache_path = ""
+    if actual_xxh64 != task.expected_xxh64 {
+        plan.full_parse = true
+        stale_cache_path = task.cache_path.clone()
+    }
+    if materialize_selected_dts(task.path, move text, plan, resolution) is .Some(file) {
+        MaterializedDts { path: task.path, file: .Some(move file), stale_cache_path }
+    } else {
+        MaterializedDts { path: task.path, error: .Nesting, stale_cache_path }
+    }
+}
+
+priv fn populate_bare_candidates(mut file: SourceFile, edges: Map<str, Map<str, str>>) {
+    let .Some(emap) = edges.get_view(file.path) else { return }
+    for i in 0..file.requests.len() {
+        if !file.requests[i].candidates.is_empty() || file.requests[i].path_reference { continue }
+        if emap.lookup(file.requests[i].name) is .Some(target) {
+            if !target.is_empty() { file.requests[i].candidates.push(move target) }
+        }
+    }
+}
+
+priv struct PkgBfsState {
+    pkgs: Map<str, LoadedPkgIndex> = Map.new()
+    preloaded_texts: Map<str, str> = Map.new()
+    file_pkg_cache_path: Map<str, str> = Map.new()
+    reachable_paths: Vec<str> = []
+    reachable_indexes: Vec<DtsFileIndex> = []
+    reachable_set: Set<str> = Set.new()
+    edges: Map<str, Map<str, str>> = Map.new()
+    unindexable_files: u64 = 0u64
+    unindexable_bytes: u64 = 0u64
+}
+
+priv fn discover_indexed_nm_packages(
+    mut program: Program,
+    initial_entries: [str],
+    pkg_cache_dir: str,
+    now_ns: i64,
+    library_dir: str,
+    use_indexes: bool,
+    no_lib: bool,
+    override_anchor: str,
+    shared_libs: Map<str, SharedLibEntry>,
+    inner_par: bool,
+    mut bfs: PkgBfsState,
+    mut indexes: Vec<IndexedLibrary>,
+    mut cache: Map<str, str>,
+    mut type_pkg_cache: Map<str, str>,
+    mut probes: ProbeCache,
+    mut fallback_files: Vec<str>,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    if initial_entries.is_empty() { return 0 }
+    let queue: Vec<str> = []
+    for e in initial_entries {
+        let norm = norm_fast(e)
+        if !norm.is_empty() { queue.push(move norm) }
+    }
+    let qi: u64 = 0u64
+    while qi < queue.len() {
+        let abs_path = dedup_symlink_target(queue[qi].clone(), program.resolution.preserve_symlinks, mut probes)
+        qi += 1u64
+        if program.paths.contains(abs_path) || !bfs.reachable_set.insert(abs_path.clone()) { continue }
+        if !in_node_modules_path(abs_path) || !declaration_file(abs_path) {
+            fallback_files.push(move abs_path)
+            continue
+        }
+        let .Some(pkg_root) = find_nm_package_root(abs_path) else {
+            fallback_files.push(move abs_path)
+            continue
+        }
+        if !bfs.pkgs.contains(pkg_root) {
+            let loaded = load_or_build_pkg_index(pkg_root, pkg_cache_dir, now_ns, inner_par, mut bfs.preloaded_texts)
+            bfs.pkgs.insert(pkg_root.clone(), move loaded)
+        }
+        let .Some(pkg_entry) = bfs.pkgs.get_view(pkg_root) else {
+            fallback_files.push(move abs_path)
+            continue
+        }
+        let .Some(rel) = rel_path_under_root(pkg_root, abs_path) else {
+            fallback_files.push(move abs_path)
+            continue
+        }
+        let .Some(fi) = pkg_entry.index.file_by_rel.lookup(rel) else {
+            fallback_files.push(move abs_path)
+            continue
+        }
+        let fidx = pkg_entry.index.files[fi.to_u64()].clone()
+        if fidx.unindexable {
+            bfs.unindexable_files += 1u64
+            bfs.unindexable_bytes += fidx.text_len.to_u64()
+            fallback_files.push(move abs_path)
+            continue
+        }
+        let f_cache_path = pkg_entry.cache_path.clone()
+        let parent_rfid = bfs.reachable_paths.len().to_i32()
+        bfs.reachable_paths.push(abs_path.clone())
+        bfs.reachable_indexes.push(fidx.clone())
+        bfs.file_pkg_cache_path.insert(abs_path.clone(), move f_cache_path)
+
+        let specs: Vec<str> = []
+        let seen_specs: Set<str> = Set.new()
+        collect_dts_specs_into(fidx, mut seen_specs, mut specs)
+        let sub_pos = fi.to_u64() + 1u64
+        while sub_pos < pkg_entry.index.files.len() {
+            if pkg_entry.index.files[sub_pos].parent_file_idx != fi.to_i32() { break }
+            let sub = pkg_entry.index.files[sub_pos].clone()
+            collect_dts_specs_into(sub, mut seen_specs, mut specs)
+            sub.parent_file_idx = parent_rfid
+            bfs.reachable_paths.push("$abs_path\0${sub.parent_decl_idx}\0${sub.ambient_spec}")
+            bfs.reachable_indexes.push(move sub)
+            sub_pos += 1u64
+        }
+
+        // Eagerly follow reference directives: lib, types, path.
+        if !no_lib && !library_dir.is_empty() {
+            for lib_name in fidx.ref_libs {
+                let lstatus = load_libraries(mut program, library_dir, [lib_name.clone()], use_indexes, mut indexes, override_anchor, true, shared_libs)?
+                if lstatus == 3 { return 3 }
+            }
+        }
+        if !fidx.ref_types.is_empty() {
+            let real_imp = if !program.resolution.preserve_symlinks && in_node_modules_path(abs_path) {
+                if (try std.sys.Fs.resolve(abs_path)) is .Ok(c) { move c } else { abs_path.clone() }
+            } else { abs_path.clone() }
+            let dir_anchor = resolution_anchor(dir_or_dot(real_imp), mut probes)
+            for tname in fidx.ref_types {
+                let tkey = "$dir_anchor\0$tname"
+                let resolved_type = if type_pkg_cache.lookup(tkey) is .Some(hit) {
+                    move hit
+                } else {
+                    let raw = resolve_type_package(mut program, real_imp, tname)? ?? ""
+                    if raw.is_empty() && real_imp != abs_path {
+                        raw = resolve_type_package(mut program, abs_path, tname)? ?? ""
+                    }
+                    let found = dedup_symlink_target(move raw, program.resolution.preserve_symlinks, mut probes)
+                    type_pkg_cache.insert(move tkey, found.clone())
+                    move found
+                }
+                if !resolved_type.is_empty() {
+                    let nt = norm_fast(resolved_type)
+                    if !program.paths.contains(nt) && !bfs.reachable_set.contains(nt) { queue.push(move nt) }
+                }
+            }
+        }
+        let dir = dir_or_dot(abs_path)
+        for rp in fidx.ref_paths {
+            let target_base = project_path(dir, rp)
+            let cands = path_reference_candidates(rp, target_base, program.resolution)
+            let target = fast_resolve_in_pkg(cands.view_of(), pkg_root, pkg_entry.index)
+            if target.is_empty() {
+                target = disk_target(program.paths, cands, program.track_probes, mut program.absent, mut probes, program.virtual_files)
+            }
+            if !target.is_empty() {
+                let nt = norm_fast(target)
+                if !program.paths.contains(nt) && !bfs.reachable_set.contains(nt) { queue.push(move nt) }
+            }
+        }
+        let file_edges: Map<str, str> = Map.new()
+        for spec in move specs {
+            let target = if relative_specifier(spec) {
+                let cands = module_candidates(abs_path, spec, program.resolution)
+                let hit = fast_resolve_in_pkg(cands.view_of(), pkg_root, pkg_entry.index)
+                if !hit.is_empty() { move hit }
+                else { disk_target(program.paths, cands, program.track_probes, mut program.absent, mut probes, program.virtual_files) }
+            } else {
+                resolve_nm_bare_spec(mut program, abs_path, spec, mut cache, mut probes)
+            }
+            if !target.is_empty() {
+                let nt = norm_fast(target)
+                file_edges.insert(spec.clone(), nt.clone())
+                if !program.paths.contains(nt) && !bfs.reachable_set.contains(nt) { queue.push(move nt) }
+            }
+        }
+        bfs.edges.insert(abs_path.clone(), move file_edges)
+    }
+    0
+}
+
+priv fn materialize_indexed_nm_packages(
+    mut program: Program,
+    bfs: PkgBfsState,
+    indexes: [IndexedLibrary],
+    shared_libs: Map<str, SharedLibEntry>,
+    inner_par: bool,
+    mut probes: ProbeCache,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    if bfs.reachable_paths.is_empty() {
+        program.pkg_index_stats.total_files += bfs.unindexable_files
+        program.pkg_index_stats.total_bytes += bfs.unindexable_bytes
+        return 0
+    }
+    let indexed_set: Set<str> = Set.new()
+    for p in bfs.reachable_paths { indexed_set.insert(p.clone()) }
+    let st = PkgDemandState {}
+    seed_user_package_demand(program, indexed_set, mut st)
+    if !program.resolution.jsx_runtime.is_empty() {
+        for f in program.files {
+            if !f.library && jsx_source(f.path) {
+                let rt = program.resolution.jsx_runtime.clone()
+                collect_manifests(mut program, f.path, rt, mut probes)
+                let rt_cands = package_candidates(f.path, rt, program.manifests, .None, program.resolution) ?? []
+                let rt_target = disk_target(program.paths, rt_cands, program.track_probes, mut program.absent, mut probes, program.virtual_files)
+                if !rt_target.is_empty() {
+                    let nrt = norm_fast(rt_target)
+                    if indexed_set.contains(nrt) {
+                        demand_live_file(mut st, nrt)
+                        demand_export(mut st, nrt, "*")
+                    }
+                }
+            }
+        }
+    }
+    let plans = resolve_package_demand_with_libs(
+        bfs.reachable_paths.view_of(),
+        bfs.reachable_indexes.view_of(),
+        bfs.edges,
+        mut st,
+        program,
+        indexes,
+        shared_libs,
+    )
+
+    // Record parse-skip stats across all reachable real node_modules .d.ts files.
+    let total_files: u64 = bfs.unindexable_files
+    let total_bytes: u64 = bfs.unindexable_bytes
+    let skipped_files: u64 = 0u64
+    let skipped_bytes: u64 = 0u64
+    let tasks: Vec<MaterializeTask> = []
+    for i in 0..bfs.reachable_paths.len() {
+        let fidx = bfs.reachable_indexes[i]
+        if fidx.parent_file_idx >= 0i32 { continue }
+        let p = bfs.reachable_paths[i]
+        let flen = fidx.text_len.to_u64()
+        total_files += 1u64
+        total_bytes += flen
+        if plans.lookup(p) is .Some(plan) {
+            if plan.selected_bytes < flen { skipped_bytes += flen - plan.selected_bytes }
+            tasks.push(MaterializeTask {
+                path: p.clone(),
+                plan: move plan,
+                expected_xxh64: fidx.text_xxh64,
+                cache_path: bfs.file_pkg_cache_path.lookup(p) ?? "",
+                preloaded_text: bfs.preloaded_texts.lookup(p),
+            })
+        } else {
+            skipped_files += 1u64
+            skipped_bytes += flen
+        }
+    }
+    program.pkg_index_stats.total_files += total_files
+    program.pkg_index_stats.skipped_files += skipped_files
+    program.pkg_index_stats.total_bytes += total_bytes
+    program.pkg_index_stats.skipped_bytes += skipped_bytes
+
+    let resolution = program.resolution.clone()
+    let materialized: Vec<MaterializedDts> = if inner_par && tasks.len() >= 4u64 {
+        std.tasks.par_map(tasks.view_of()) { t => materialize_one_task(t.clone(), resolution) }
+    } else {
+        let out: Vec<MaterializedDts> = Vec.with_capacity(tasks.len())
+        for t in move tasks { out.push(materialize_one_task(move t, resolution)) }
+        move out
+    }
+    let need_manifest = program.resolution.mode == "node16" || program.resolution.mode == "nodenext"
+    program.files.reserve(materialized.len())
+    for item in move materialized {
+        if !item.stale_cache_path.is_empty() { let _ = remove_best_effort(item.stale_cache_path) }
+        if item.error != .None { return report_load_error(item.path, item.error) }
+        if item.file is .Some(sf) && !program.paths.contains(item.path) {
+            let file = move sf
+            populate_bare_candidates(mut file, bfs.edges)
+            if need_manifest { read_nearest_manifest(mut program, item.path) }
+            let id = program.files.len()
+            program.paths.insert(item.path, id)
+            program.files.push(move file)
+        }
+    }
+    0
+}

@@ -496,7 +496,7 @@ merge-safe representations** that never bloat `bin/tsb` or fight Phase 3's
 conformance work.
 
 ### 2.1 Option-independent sidecar `.tsb-index` & binary AST+binding slabs (`lib.*.d.ts` & `node_modules`)
-- [ ] **Goal:** Turn cold project checking from **O(all installed `node_modules`
+- [x] **Goal:** Turn cold project checking from **O(all installed `node_modules`
   `.d.ts` code + disk UTF-8 lib re-parsing)** into **O(declarations your
   project actually imports)** — with zero `bin/tsb` binary bloat and 100%
   soundness across `CheckOptions`, peer dependencies, and declaration merging.

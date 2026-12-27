@@ -1,0 +1,607 @@
+namespace tsb
+
+priv fn test_edge_map(pairs: [(str, str)]) -> Map<str, str> {
+    let m: Map<str, str> = Map.new()
+    for p in pairs { m.insert(p.0.clone(), p.1.clone()) }
+    move m
+}
+
+priv fn resolve_package_demand(
+    reachable_files: [str],
+    file_indexes: [DtsFileIndex],
+    edges: Map<str, Map<str, str>>,
+    mut st: PkgDemandState,
+) -> Map<str, SelectedDtsPlan> {
+    let empty_prog = new_program()
+    let empty_libs: Map<str, SharedLibEntry> = Map.new()
+    resolve_package_demand_with_libs(reachable_files, file_indexes, edges, mut st, empty_prog, [], empty_libs)
+}
+
+test "pkg index scanner skips comments, strings, templates, and generic braces" {
+    let src = """
+/// <reference lib="es2022" />
+/// <reference types="node" />
+/// <reference path="./extra.d.ts" />
+import "./side.js";
+import * as ns from "./ns.js";
+export interface Complex<T extends {} = { a: "}" }> {
+    // comment with { unbalanced brace
+    /* block comment with } and { */
+    s1: "{ not a brace }";
+    s2: '} also not a brace {';
+    tpl: `prefix $${string} { }`;
+    ref: ns.Alpha;
+    dyn: import("./lazy.js").LazyType;
+}
+export declare function unusedHelper(x: number): string;
+export { unusedHelper as renamedHelper };
+"""
+    let idx = scan_dts_file_index("index.d.ts", src)
+    assert !idx.unindexable
+    assert idx.is_module
+    assert idx.ref_libs.len() == 1u64 && idx.ref_libs[0] == "es2022"
+    assert idx.ref_types.len() == 1u64 && idx.ref_types[0] == "node"
+    assert idx.ref_paths.len() == 1u64 && idx.ref_paths[0] == "./extra.d.ts"
+    assert idx.side_effect_imports.len() == 1u64 && idx.side_effect_imports[0] == "./side.js"
+    assert idx.type_import_specs.len() == 1u64 && idx.type_import_specs[0] == "./lazy.js"
+    assert idx.decls.len() == 2u64
+    assert dts_decl_name(idx, idx.decls[0]) == "Complex"
+    assert idx.decls[0].kind == .Interface && idx.decls[0].exported
+    assert dts_decl_name(idx, idx.decls[1]) == "unusedHelper"
+    assert idx.decls[1].kind == .Function && idx.decls[1].exported
+    assert idx.local_export_aliases.len() == 1u64
+    assert idx.local_export_aliases[0].exported_name == "renamedHelper"
+    assert idx.ns_member_names.len() == 1u64 && idx.ns_member_names[0] == "Alpha"
+}
+
+test "pkg index scanner fails closed on unbalanced braces and unicode escapes" {
+    let unbalanced = "export interface Broken { a: number;\n"
+    let idx1 = scan_dts_file_index("broken.d.ts", unbalanced)
+    assert idx1.unindexable
+
+    let extra_close = "export interface Extra { a: number; } }\n"
+    let idx2 = scan_dts_file_index("extra.d.ts", extra_close)
+    assert idx2.unindexable
+
+    let unicode_id = "export declare const \\u0061lpha: number;\n"
+    let idx3 = scan_dts_file_index("unicode.d.ts", unicode_id)
+    assert idx3.unindexable
+}
+
+test "pkg index scanner records UMD, export =, and ambient sub-modules" {
+    let umd = "export declare function greet(name: string): string;\nexport as namespace MyUmd;\n"
+    let umd_idx = scan_dts_file_index("umd.d.ts", umd)
+    assert !umd_idx.unindexable && umd_idx.umd_global == "MyUmd"
+
+    let eq = "declare namespace Foo { export const x: number; }\nexport = Foo;\n"
+    let eq_idx = scan_dts_file_index("eq.d.ts", eq)
+    assert !eq_idx.unindexable && eq_idx.export_equals == "Foo"
+
+    let amb = """
+declare module "demo:mod" {
+    import { Dep } from "demo:dep";
+    function used(d: Dep): number;
+    function unused(): void;
+    global {
+        namespace DemoNS {
+            interface Timer { id: number }
+            interface Heavy { payload: string }
+        }
+        var demoGlobal: DemoNS.Timer;
+    }
+}
+"""
+    let files = scan_dts_file_with_subs("demo.d.ts", amb)
+    assert files.len() == 2u64
+    let sub = files[1]
+    assert sub.parent_file_idx == 0i32
+    assert sub.ambient_spec == "demo:mod"
+    // `import` inside ambient module does not turn off implicit exports.
+    assert !sub.is_module
+    let saw_used = false
+    let saw_unused = false
+    let saw_global = false
+    for d in sub.decls {
+        let nm = dts_decl_name(sub, d)
+        if nm == "used" { saw_used = d.exported }
+        else if nm == "unused" { saw_unused = d.exported }
+        else if d.kind == .GlobalAugment { saw_global = true }
+    }
+    assert saw_used && saw_unused && saw_global
+    assert !sub.nested_global_hashes.is_empty()
+}
+
+test "TSBP v2 codec round-trips and rejects corruption, digest mismatch, and amplification" {
+    let src1 = "import * as n from './b.js';\nexport interface A { x: n.B }\n"
+    let src2 = "declare module 'pkg:sub' { export interface S { v: number } }\n"
+    let f1 = scan_dts_file_index("a.d.ts", src1)
+    let f2_all = scan_dts_file_with_subs("sub.d.ts", src2)
+    let files: Vec<DtsFileIndex> = [move f1]
+    let parent_idx = files.len().to_i32()
+    for i in 0..f2_all.len() {
+        let f = f2_all[i].clone()
+        if i > 0u64 { f.parent_file_idx = parent_idx }
+        files.push(move f)
+    }
+    let by_rel: Map<str, u32> = Map.new()
+    for i in 0..files.len() {
+        if files[i].parent_file_idx < 0i32 { by_rel.insert(files[i].rel_path.clone(), i.to_u32()) }
+    }
+    let digest: [u8; 32] = [7u8; 32]
+    let idx = PackageIndex { pkg_root_digest: digest, files: move files, file_by_rel: move by_rel }
+    let encoded = encode_package_index(idx) ?? { assert false; return }
+    let raw = encoded.view_of()
+
+    // Exact round-trip.
+    let decoded = decode_package_index(raw, digest) ?? { assert false; return }
+    assert decoded.files.len() == 3u64
+    assert decoded.files[0].rel_path == "a.d.ts"
+    assert decoded.files[0].ns_member_names.len() == 1u64 && decoded.files[0].ns_member_names[0] == "B"
+    assert decoded.files[1].rel_path == "sub.d.ts"
+    assert decoded.files[2].parent_file_idx == 1i32 && decoded.files[2].ambient_spec == "pkg:sub"
+
+    // Wrong digest rejected.
+    let wrong_digest: [u8; 32] = [9u8; 32]
+    assert decode_package_index(raw, wrong_digest).is_none()
+
+    // Truncated header / payload rejected.
+    assert decode_package_index(raw[0..10], digest).is_none()
+    assert decode_package_index(raw[0..raw.len() - 1u64], digest).is_none()
+
+    // Bad magic rejected.
+    let bm_bytes = std.bytes.Bytes.with_capacity(raw.len())
+    bm_bytes.push_u32_le(0x1122_3344u32)
+    bm_bytes.push_bytes(raw[4..raw.len()])
+    assert decode_package_index(bm_bytes.view_of(), digest).is_none()
+
+    // Bad version rejected.
+    let bad_ver = std.bytes.Bytes.with_capacity(raw.len())
+    bad_ver.push_bytes(raw[0..4])
+    bad_ver.push_u32_le(99u32)
+    bad_ver.push_bytes(raw[8..raw.len()])
+    assert decode_package_index(bad_ver.view_of(), digest).is_none()
+
+    // Bit-flip in compressed payload rejected by xxh64.
+    let flipped = std.bytes.Bytes.with_capacity(raw.len())
+    flipped.push_bytes(raw[0..raw.len() - 1u64])
+    flipped.push_byte(raw[raw.len() - 1u64] ^ 0xffu8)
+    assert decode_package_index(flipped.view_of(), digest).is_none()
+
+    // Amplification cap (zip-bomb raw_len) rejected before decompression.
+    let amp = std.bytes.Bytes.with_capacity(raw.len())
+    amp.push_bytes(raw[0..40])
+    amp.push_u32_le((TSBP_MAX_RAW_BYTES - 1u64).to_u32())
+    amp.push_bytes(raw[44..raw.len()])
+    assert decode_package_index(amp.view_of(), digest).is_none()
+}
+
+test "pkg demand handles barrel cycles, export * as, export =, and UMD while skipping unused files" {
+    let index_src = "export * from './a.js';\nexport * as ns from './ns.js';\nexport * from './dead.js';\n"
+    let a_src = "export * from './b.js';\nexport interface UsedA { id: number; extra: HelperA }\ninterface HelperA { tag: string }\nexport interface DeadA { z: boolean }\n"
+    let b_src = "export * from './a.js';\nexport interface FromB { ok: boolean }\n"
+    let ns_src = "export declare function nsFn(): number;\nexport declare function nsDead(): void;\n"
+    let dead_src = "export interface TotallyUnused { a: string; b: number; c: boolean; }\n"
+    let eq_src = "declare function mainEq(): number;\ndeclare namespace mainEq { export interface Opt { k: string } }\nexport = mainEq;\n"
+    let umd_src = "export interface UmdApi { run(): void }\nexport as namespace GlobalUmd;\n"
+
+    let paths = ["/p/index.d.ts", "/p/a.d.ts", "/p/b.d.ts", "/p/ns.d.ts", "/p/dead.d.ts", "/p/eq.d.ts", "/p/umd.d.ts"]
+    let indexes = [
+        scan_dts_file_index("index.d.ts", index_src),
+        scan_dts_file_index("a.d.ts", a_src),
+        scan_dts_file_index("b.d.ts", b_src),
+        scan_dts_file_index("ns.d.ts", ns_src),
+        scan_dts_file_index("dead.d.ts", dead_src),
+        scan_dts_file_index("eq.d.ts", eq_src),
+        scan_dts_file_index("umd.d.ts", umd_src),
+    ]
+    let edges: Map<str, Map<str, str>> = Map.new()
+    edges.insert("/p/index.d.ts", test_edge_map([
+        ("./a.js", "/p/a.d.ts"),
+        ("./ns.js", "/p/ns.d.ts"),
+        ("./dead.js", "/p/dead.d.ts"),
+    ]))
+    edges.insert("/p/a.d.ts", test_edge_map([("./b.js", "/p/b.d.ts")]))
+    edges.insert("/p/b.d.ts", test_edge_map([("./a.js", "/p/a.d.ts")]))
+
+    let st = PkgDemandState {}
+    demand_export(mut st, "/p/index.d.ts", "UsedA")
+    demand_export(mut st, "/p/index.d.ts", "ns")
+    demand_export(mut st, "/p/eq.d.ts", "default")
+    demand_global(mut st, std.hash.xxh64("GlobalUmd", 0))
+
+    let plans = resolve_package_demand(paths, indexes, edges, mut st)
+    assert plans.contains("/p/index.d.ts")
+    assert plans.contains("/p/a.d.ts")
+    assert plans.contains("/p/ns.d.ts")
+    assert plans.contains("/p/eq.d.ts")
+    assert plans.contains("/p/umd.d.ts")
+    // Unreferenced dead barrel leaf must be skipped completely.
+    assert !plans.contains("/p/dead.d.ts")
+
+    // Verify `a.d.ts` pulls in `UsedA` and same-file helper `HelperA`, skipping `DeadA`.
+    let .Some(a_plan) = plans.lookup("/p/a.d.ts") else { assert false; return }
+    let .Some(sf) = materialize_selected_dts("/p/a.d.ts", a_src, a_plan, ResolutionOptions {}) else { assert false; return }
+    let has_used = false
+    let has_helper = false
+    let has_dead = false
+    for sym in sf.bindings.symbols {
+        if sym.name == "UsedA" { has_used = true }
+        else if sym.name == "HelperA" { has_helper = true }
+        else if sym.name == "DeadA" { has_dead = true }
+    }
+    assert has_used && has_helper && !has_dead
+}
+
+test "pkg demand eagerly activates global/module augmentations, wildcards, and side-effect imports" {
+    let aug_src = "export {};\ndeclare global { interface Window { __myFlag: boolean } }\n"
+    let mod_aug_src = "import './side.js';\ndeclare module 'target-pkg' { interface Hooks { onInit(): void } }\n"
+    let wild_src = "declare module '*.css' { const styles: Record<string, string>; export default styles; }\n"
+    let side_src = "export {};\ndeclare global { const sideLoaded: number; }\n"
+    let idle_src = "export interface Idle { x: number }\n"
+
+    let paths = ["/p/aug.d.ts", "/p/mod_aug.d.ts", "/p/wild.d.ts", "/p/side.d.ts", "/p/idle.d.ts"]
+    let indexes = [
+        scan_dts_file_index("aug.d.ts", aug_src),
+        scan_dts_file_index("mod_aug.d.ts", mod_aug_src),
+        scan_dts_file_index("wild.d.ts", wild_src),
+        scan_dts_file_index("side.d.ts", side_src),
+        scan_dts_file_index("idle.d.ts", idle_src),
+    ]
+    let edges: Map<str, Map<str, str>> = Map.new()
+    edges.insert("/p/mod_aug.d.ts", test_edge_map([("./side.js", "/p/side.d.ts")]))
+
+    // Even with zero explicit symbol demand, augmentations, wildcards, and side-effect imports are live.
+    let st = PkgDemandState {}
+    let plans = resolve_package_demand(paths, indexes, edges, mut st)
+    assert plans.contains("/p/aug.d.ts")
+    assert plans.contains("/p/mod_aug.d.ts")
+    assert plans.contains("/p/wild.d.ts")
+    assert plans.contains("/p/side.d.ts")
+    assert !plans.contains("/p/idle.d.ts")
+}
+
+test "pkg demand slices ambient modules and activates nested global blocks lazily or on globalThis escape" {
+    let fs_src = """
+declare module "demo:fs" {
+    export function readTiny(p: string): string;
+    export function unusedGiantA(a: string, b: string, c: string): string;
+    export function unusedGiantB(a: string, b: string, c: string): string;
+    export function unusedGiantC(a: string, b: string, c: string): string;
+    global {
+        namespace DemoRT {
+            interface UsedGlobal { ok: boolean }
+        }
+        var demoOnlyGlobal: DemoRT.UsedGlobal;
+    }
+}
+declare module "demo:fs" {
+    export const extraFlag: boolean;
+}
+"""
+    let all_idx = scan_dts_file_with_subs("fs.d.ts", fs_src)
+    assert all_idx.len() == 3u64
+    let paths: Vec<str> = [
+        "/p/fs.d.ts",
+        "/p/fs.d.ts\0${all_idx[1].parent_decl_idx}\0demo:fs",
+        "/p/fs.d.ts\0${all_idx[2].parent_decl_idx}\0demo:fs",
+    ]
+
+    // 1. Demanding only `readTiny` slices block 1 cleanly, skips unusedGiant* and nested global.
+    let st1 = PkgDemandState {}
+    demand_ambient_export(mut st1, "demo:fs", "readTiny")
+    let plans1 = resolve_package_demand(paths.view_of(), all_idx.view_of(), Map.new(), mut st1)
+    let .Some(p1) = plans1.lookup("/p/fs.d.ts") else { assert false; return }
+    assert !p1.full_parse && p1.ambient_slices.len() == 1u64
+    let .Some(sf1) = materialize_selected_dts("/p/fs.d.ts", fs_src.clone(), p1, ResolutionOptions {}) else { assert false; return }
+    let saw_read = false
+    let saw_giant = false
+    let saw_nested = false
+    for sym in sf1.bindings.symbols {
+        if sym.name == "readTiny" { saw_read = true }
+        else if sym.name == "unusedGiantA" { saw_giant = true }
+        else if sym.name == "demoOnlyGlobal" { saw_nested = true }
+    }
+    assert saw_read && !saw_giant && !saw_nested
+
+    // 2. Demanding `extraFlag` reaches the second duplicate `declare module "demo:fs"` block.
+    let st2 = PkgDemandState {}
+    demand_ambient_export(mut st2, "demo:fs", "extraFlag")
+    let plans2 = resolve_package_demand(paths.view_of(), all_idx.view_of(), Map.new(), mut st2)
+    let .Some(p2) = plans2.lookup("/p/fs.d.ts") else { assert false; return }
+    let .Some(sf2) = materialize_selected_dts("/p/fs.d.ts", fs_src, p2, ResolutionOptions {}) else { assert false; return }
+    let saw_extra = false
+    for sym in sf2.bindings.symbols {
+        if sym.name == "extraFlag" { saw_extra = true }
+    }
+    assert saw_extra
+
+    // 3. Qualified global demand `DemoRT.UsedGlobal` activates the nested `global { ... }` block.
+    let st3 = PkgDemandState {}
+    demand_global(mut st3, std.hash.xxh64("DemoRT.UsedGlobal", 0))
+    let plans3 = resolve_package_demand(paths.view_of(), all_idx.view_of(), Map.new(), mut st3)
+    assert plans3.contains("/p/fs.d.ts")
+
+    // 4. `globalThis` escape activates the nested `global { ... }` block even without naming it.
+    let st4 = PkgDemandState { global_this_escaped: true }
+    let plans4 = resolve_package_demand(paths.view_of(), all_idx.view_of(), Map.new(), mut st4)
+    assert plans4.contains("/p/fs.d.ts")
+}
+
+test "pkg index scanner tracks angle-bracket depth in var decls without confusing =>" {
+    let src = """
+interface MyVal { v: number }
+interface Pair<A, B> { a: A; b: B }
+interface ArgT { x: string }
+interface RetT { y: boolean }
+interface SecondT { z: number }
+export declare const reg: Map<string, MyVal>, second: SecondT;
+export declare const nested: Map<string, Pair<ArgT, RetT>>;
+export declare const arrow: (x: ArgT) => Map<string, MyVal>;
+"""
+    let idx = scan_dts_file_index("vars.d.ts", src)
+    assert !idx.unindexable
+    let plans = {
+        let st = PkgDemandState {}
+        demand_export(mut st, "/p/vars.d.ts", "reg")
+        resolve_package_demand(["/p/vars.d.ts"], [idx.clone()], Map.new(), mut st)
+    }
+    let .Some(plan) = plans.lookup("/p/vars.d.ts") else { assert false; return }
+    let .Some(sf) = materialize_selected_dts("/p/vars.d.ts", src.clone(), plan, ResolutionOptions {}) else { assert false; return }
+    let has_reg = false
+    let has_myval = false
+    for sym in sf.bindings.symbols {
+        if sym.name == "reg" { has_reg = true }
+        else if sym.name == "MyVal" { has_myval = true }
+    }
+    assert has_reg && has_myval
+
+    let plans2 = {
+        let st2 = PkgDemandState {}
+        demand_export(mut st2, "/p/vars.d.ts", "arrow")
+        resolve_package_demand(["/p/vars.d.ts"], [idx.clone()], Map.new(), mut st2)
+    }
+    let .Some(plan2) = plans2.lookup("/p/vars.d.ts") else { assert false; return }
+    let .Some(sf2) = materialize_selected_dts("/p/vars.d.ts", src, plan2, ResolutionOptions {}) else { assert false; return }
+    let saw_arrow = false
+    let saw_arg = false
+    let saw_val = false
+    for sym in sf2.bindings.symbols {
+        if sym.name == "arrow" { saw_arrow = true }
+        else if sym.name == "ArgT" { saw_arg = true }
+        else if sym.name == "MyVal" { saw_val = true }
+    }
+    assert saw_arrow && saw_arg && saw_val
+}
+
+test "pkg index scanner terminates shorthand declare module on ASI and EOF" {
+    let src = """
+declare module "shorthand-a"
+declare global {
+    interface Window { __afterShorthand: boolean }
+}
+declare module "shorthand-b"
+declare module "real-mod" {
+    export const ok: number;
+}
+declare module "shorthand-eof"
+"""
+    let idx = scan_dts_file_index("shorthand.d.ts", src)
+    assert !idx.unindexable
+    assert idx.has_global_augment
+    let saw_a = false
+    let saw_b = false
+    let saw_real = false
+    let saw_eof = false
+    let saw_global = false
+    for d in idx.decls {
+        let nm = dts_decl_name(idx, d)
+        if d.kind == .AmbientModule && nm == "shorthand-a" { saw_a = true }
+        else if d.kind == .AmbientModule && nm == "shorthand-b" { saw_b = true }
+        else if d.kind == .AmbientModule && nm == "real-mod" { saw_real = true }
+        else if d.kind == .AmbientModule && nm == "shorthand-eof" { saw_eof = true }
+        else if d.kind == .GlobalAugment { saw_global = true }
+    }
+    assert saw_a && saw_b && saw_real && saw_eof && saw_global
+}
+
+test "pkg index scanner hashes all contextual keywords as refs" {
+    let src = """
+interface override { a: number }
+interface out { b: string }
+interface is { c: boolean }
+interface accessor { d: number }
+interface using { e: number }
+interface readonly { f: number }
+interface keyof { g: number }
+interface asserts { h: number }
+interface abstract { i: number }
+interface declare { j: number }
+interface infer { k: number }
+interface satisfies { l: number }
+interface unique { m: number }
+export interface AllCtx {
+    p1: override;
+    p2: out;
+    p3: is;
+    p4: accessor;
+    p5: using;
+    p6: readonly;
+    p7: keyof;
+    p8: asserts;
+    p9: abstract;
+    p10: declare;
+    p11: infer;
+    p12: satisfies;
+    p13: unique;
+}
+"""
+    let idx = scan_dts_file_index("ctx.d.ts", src)
+    assert !idx.unindexable
+    let st = PkgDemandState {}
+    demand_export(mut st, "/p/ctx.d.ts", "AllCtx")
+    let plans = resolve_package_demand(["/p/ctx.d.ts"], [idx], Map.new(), mut st)
+    let .Some(plan) = plans.lookup("/p/ctx.d.ts") else { assert false; return }
+    let .Some(sf) = materialize_selected_dts("/p/ctx.d.ts", src, plan, ResolutionOptions {}) else { assert false; return }
+    let names: Set<str> = Set.new()
+    for sym in sf.bindings.symbols { names.insert(sym.name.clone()) }
+    for kw in ["override", "out", "is", "accessor", "using", "readonly", "keyof",
+        "asserts", "abstract", "declare", "infer", "satisfies", "unique"] {
+        assert names.contains(kw)
+    }
+}
+
+test "pkg index scanner always records self-keyed typeof import() dependencies" {
+    let reg_src = """
+export interface Registry {
+    "./helper.js": typeof import("./helper.js");
+}
+"""
+    let helper_src = "export declare const answer: number;\n"
+    let reg_idx = scan_dts_file_index("reg.d.ts", reg_src)
+    let helper_idx = scan_dts_file_index("helper.d.ts", helper_src)
+    assert !reg_idx.unindexable
+    assert reg_idx.type_import_specs.len() == 1u64 && reg_idx.type_import_specs[0] == "./helper.js"
+    assert reg_idx.decl_dep_specs.len() == 1u64 && reg_idx.decl_dep_specs[0] == "./helper.js"
+    let edges: Map<str, Map<str, str>> = Map.new()
+    edges.insert("/p/reg.d.ts", test_edge_map([("./helper.js", "/p/helper.d.ts")]))
+    let st = PkgDemandState {}
+    demand_export(mut st, "/p/reg.d.ts", "Registry")
+    let plans = resolve_package_demand(["/p/reg.d.ts", "/p/helper.d.ts"], [reg_idx, helper_idx], edges, mut st)
+    assert plans.contains("/p/reg.d.ts")
+    assert plans.contains("/p/helper.d.ts")
+}
+
+test "pkg demand materializes marker_only file for side-effect import target" {
+    let poly_src = "export declare const unusedA: number;\nexport declare const unusedB: string;\n"
+    let poly_idx = scan_dts_file_index("poly.d.ts", poly_src)
+    let st = PkgDemandState {}
+    demand_live_file(mut st, "/p/poly.d.ts")
+    let plans = resolve_package_demand(["/p/poly.d.ts"], [poly_idx], Map.new(), mut st)
+    let .Some(plan) = plans.lookup("/p/poly.d.ts") else { assert false; return }
+    assert plan.marker_only && !plan.full_parse && plan.selected_bytes == 0u64
+    let .Some(sf) = materialize_selected_dts("/p/poly.d.ts", "", plan, ResolutionOptions {}) else { assert false; return }
+    assert sf.bindings.module_file
+}
+
+test "pkg demand propagates demanded_globals through parsed and indexed lib.*.d.ts" {
+    let lib_src = "interface Window { location: string; }\ndeclare var window: Window;\n"
+    let ext_src = "interface Window { __myPluginFlag: boolean; }\n"
+    let ext_idx = scan_dts_file_index("winext.d.ts", ext_src)
+
+    // 1. Via IndexedLibrary binary slab (no decompression).
+    let slab = build_library_slab(lib_src, 24u64, false) ?? { assert false; return }
+    let prog1 = new_program()
+    prog1.files.push(SourceFile {
+        path: "lib.dom.d.ts",
+        text: lib_src.clone(),
+        tree: Parsed { tree: SyntaxTree {}, root: NODE_NONE, comments: [], errors: [] },
+        bindings: Bindings {},
+        requests: [],
+        directives: [],
+        library: true,
+        trusted_lib: true,
+    })
+    let indexed: Vec<IndexedLibrary> = [IndexedLibrary { id: 0u64, data: move slab }]
+    let st1 = PkgDemandState {}
+    demand_global(mut st1, std.hash.xxh64("window", 0))
+    let plans1 = resolve_package_demand_with_libs(
+        ["/p/winext.d.ts"],
+        [ext_idx.clone()],
+        Map.new(),
+        mut st1,
+        prog1,
+        indexed.view_of(),
+        Map.new(),
+    )
+    assert plans1.contains("/p/winext.d.ts")
+
+    // 2. Via already-loaded parsed library SourceFile.
+    let prog2 = new_program()
+    let lib_tree = try { parse(lib_src)? } catch { Unsupported { .. } => { assert false; return } }
+    let lib_bindings = bind(lib_src, lib_tree.tree, lib_tree.root, false, true)
+    prog2.files.push(SourceFile {
+        path: "lib.dom.d.ts",
+        text: lib_src,
+        tree: move lib_tree,
+        bindings: move lib_bindings,
+        requests: [],
+        directives: [],
+        library: true,
+        trusted_lib: true,
+    })
+    let st2 = PkgDemandState {}
+    demand_global(mut st2, std.hash.xxh64("window", 0))
+    let plans2 = resolve_package_demand_with_libs(
+        ["/p/winext.d.ts"],
+        [ext_idx],
+        Map.new(),
+        mut st2,
+        prog2,
+        [],
+        Map.new(),
+    )
+    assert plans2.contains("/p/winext.d.ts")
+}
+
+test "TSBP codec rejects invalid ambient_brace_span, OOB spans, and mid-UTF-8 name_offset" {
+    let digest: [u8; 32] = [3u8; 32]
+
+    // 1. Crafted invalid ambient_brace_span (start < ambient_decl_span.start and end >= ambient_decl_span.end).
+    let parent = DtsFileIndex {
+        rel_path: "p.d.ts",
+        text_len: 40u32,
+        decls: [DtsDeclEntry { kind: .AmbientModule, span_start: 5u32, span_end: 30u32, body_open_brace: 20u32, body_close_brace: 29u32 }],
+    }
+    let bad_amb1 = DtsFileIndex {
+        rel_path: "p.d.ts\0m",
+        text_len: 40u32,
+        parent_file_idx: 0i32,
+        parent_decl_idx: 0u32,
+        ambient_spec: "m",
+        ambient_decl_span: DtsSpan { start: 10u32, end: 30u32 },
+        ambient_brace_span: DtsSpan { start: 5u32, end: 29u32 },
+    }
+    let enc1 = encode_package_index(PackageIndex { pkg_root_digest: digest, files: [parent.clone(), move bad_amb1] }) ?? { assert false; return }
+    assert decode_package_index(enc1.view_of(), digest).is_none()
+
+    let bad_amb2 = DtsFileIndex {
+        rel_path: "p.d.ts\0m",
+        text_len: 40u32,
+        parent_file_idx: 0i32,
+        parent_decl_idx: 0u32,
+        ambient_spec: "m",
+        ambient_decl_span: DtsSpan { start: 10u32, end: 40u32 },
+        ambient_brace_span: DtsSpan { start: 20u32, end: 40u32 },
+    }
+    let enc2 = encode_package_index(PackageIndex { pkg_root_digest: digest, files: [parent, move bad_amb2] }) ?? { assert false; return }
+    assert decode_package_index(enc2.view_of(), digest).is_none()
+
+    // 2. OOB umd_span (end > text_len).
+    let bad_umd = DtsFileIndex {
+        rel_path: "u.d.ts",
+        text_len: 10u32,
+        umd_global: "U",
+        umd_span: DtsSpan { start: 0u32, end: 15u32 },
+    }
+    let enc3 = encode_package_index(PackageIndex { pkg_root_digest: digest, files: [move bad_umd] }) ?? { assert false; return }
+    assert decode_package_index(enc3.view_of(), digest).is_none()
+
+    // 3. OOB import_stmt_spans (end > text_len).
+    let bad_imp = DtsFileIndex {
+        rel_path: "i.d.ts",
+        text_len: 10u32,
+        import_stmt_spans: [DtsSpan { start: 0u32, end: 11u32 }],
+    }
+    let enc4 = encode_package_index(PackageIndex { pkg_root_digest: digest, files: [move bad_imp] }) ?? { assert false; return }
+    assert decode_package_index(enc4.view_of(), digest).is_none()
+
+    // 4. Mid-UTF-8 name_offset in str_pool ("é" is 2 bytes: 0xC3 0xA9, byte offset 1 is invalid).
+    let bad_utf8 = DtsFileIndex {
+        rel_path: "utf8.d.ts",
+        text_len: 20u32,
+        str_pool: "éx",
+        decls: [DtsDeclEntry { name_offset: 1u32, name_len: 2u16, kind: .Interface, span_start: 0u32, span_end: 10u32 }],
+    }
+    let enc5 = encode_package_index(PackageIndex { pkg_root_digest: digest, files: [move bad_utf8] }) ?? { assert false; return }
+    assert decode_package_index(enc5.view_of(), digest).is_none()
+}

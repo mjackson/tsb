@@ -1,0 +1,1013 @@
+namespace tsb
+
+priv struct AmbientSlicePlan {
+    decl_start: u64 = 0u64
+    decl_end: u64 = 0u64
+    open_brace: u64 = 0u64
+    close_brace: u64 = 0u64
+    spans: Vec<Span> = []
+    full_block: bool = false
+    selected_bytes: u64 = 0u64
+}
+
+priv struct SelectedDtsPlan {
+    spans: Vec<Span> = []
+    ambient_slices: Vec<AmbientSlicePlan> = []
+    selected_bytes: u64 = 0u64
+    full_parse: bool = false
+    expect_module: bool = false
+    has_module_syntax: bool = false
+    marker_only: bool = false
+}
+
+priv struct PkgDemandState {
+    demanded_exports: Vec<(str, str)> = []
+    seen_exports: Set<str> = Set.new()
+    seen_star_files: Set<str> = Set.new()
+    demanded_globals: Vec<u64> = []
+    seen_globals: Set<u64> = Set.new()
+    demanded_ambient: Vec<(str, str)> = []
+    seen_ambient: Set<str> = Set.new()
+    seen_ambient_star: Set<str> = Set.new()
+    demanded_live_files: Vec<str> = []
+    seen_live_files: Set<str> = Set.new()
+    global_this_escaped: bool = false
+}
+
+priv fn demand_live_file(mut st: PkgDemandState, target: str) {
+    if !target.is_empty() && st.seen_live_files.insert(target.clone()) {
+        st.demanded_live_files.push(target.clone())
+    }
+}
+
+priv fn demand_export(mut st: PkgDemandState, target: str, name: str) {
+    if target.is_empty() || name.is_empty() { return }
+    if name == "*" {
+        if st.seen_star_files.insert(target.clone()) {
+            st.demanded_exports.push((target.clone(), "*"))
+        }
+        return
+    }
+    let key = "$target\0$name"
+    if st.seen_exports.insert(move key) {
+        st.demanded_exports.push((target.clone(), name.clone()))
+    }
+}
+
+priv fn demand_global(mut st: PkgDemandState, hash: u64) {
+    if hash != 0u64 && st.seen_globals.insert(hash) {
+        st.demanded_globals.push(hash)
+    }
+}
+
+priv fn demand_ambient_export(mut st: PkgDemandState, spec: str, name: str) {
+    if spec.is_empty() || relative_specifier(spec) || name.is_empty() { return }
+    if name == "*" {
+        if st.seen_ambient_star.insert(spec.clone()) {
+            st.demanded_ambient.push((spec.clone(), "*"))
+        }
+        return
+    }
+    if st.seen_ambient_star.contains(spec) { return }
+    let key = "$spec\0$name"
+    if st.seen_ambient.insert(move key) {
+        st.demanded_ambient.push((spec.clone(), name.clone()))
+    }
+}
+
+priv fn demand_ambient(mut st: PkgDemandState, spec: str) {
+    demand_ambient_export(mut st, spec, "*")
+}
+
+priv fn request_target_for_span(file: SourceFile, span_start: u64, indexed_files: Set<str>) -> str {
+    for req in file.requests {
+        if req.span.start == span_start {
+            for cand in req.candidates {
+                let norm = norm_fast(cand)
+                if indexed_files.contains(norm) { return move norm }
+            }
+        }
+    }
+    ""
+}
+
+priv fn user_stmt_spec_and_target(file: SourceFile, stmt: NodeId, indexed_files: Set<str>) -> Option<(str, str)> {
+    let tree = file.tree.tree
+    let spec_idx = module_specifier(tree, stmt)
+    if spec_idx >= node_child_count(tree, stmt) { return .None }
+    let spec_node = node_child(tree, stmt, spec_idx)
+    if node_kind(tree, spec_node) != .StringLiteral { return .None }
+    let spec = spelling(file.text, tree, spec_node)
+    let target = request_target_for_span(file, name_span(tree, spec_node).start, indexed_files)
+    .Some((move spec, move target))
+}
+
+priv fn demand_spec_and_target(mut st: PkgDemandState, spec: str, target: str, name: str) {
+    demand_ambient_export(mut st, spec, name)
+    if !target.is_empty() { demand_export(mut st, target, name) }
+}
+
+priv fn seed_user_import_decl(file: SourceFile, stmt: NodeId, indexed_files: Set<str>, mut st: PkgDemandState) {
+    let .Some((spec, target)) = user_stmt_spec_and_target(file, stmt, indexed_files) else { return }
+    demand_live_file(mut st, target)
+    let tree = file.tree.tree
+    let first = node_first_child(tree, stmt)
+    if node_kind(tree, first) == .StringLiteral {
+        demand_ambient(mut st, spec)
+        return
+    }
+    if node_kind(tree, first) != .ImportClause {
+        demand_spec_and_target(mut st, spec, target, "*")
+        return
+    }
+    for part in node_children(tree, first) {
+        let pk = node_kind(tree, part)
+        if pk == .Identifier {
+            demand_spec_and_target(mut st, spec, target, "default")
+        } else if pk == .NamespaceImport {
+            demand_spec_and_target(mut st, spec, target, "*")
+        } else if pk == .NamedImports {
+            for item in node_children(tree, part) {
+                if node_kind(tree, item) != .ImportSpecifier || !node_has_children(tree, item) { continue }
+                let first_name = node_first_child(tree, item)
+                demand_spec_and_target(mut st, spec, target, spelling(file.text, tree, first_name))
+            }
+        }
+    }
+}
+
+priv fn seed_user_export_decl(file: SourceFile, stmt: NodeId, indexed_files: Set<str>, mut st: PkgDemandState) {
+    let .Some((spec, target)) = user_stmt_spec_and_target(file, stmt, indexed_files) else { return }
+    demand_live_file(mut st, target)
+    let tree = file.tree.tree
+    let named = false
+    for part in node_children(tree, stmt) {
+        if node_kind(tree, part) == .NamedExports {
+            named = true
+            for item in node_children(tree, part) {
+                if node_kind(tree, item) != .ExportSpecifier || !node_has_children(tree, item) { continue }
+                let first_name = node_first_child(tree, item)
+                demand_spec_and_target(mut st, spec, target, spelling(file.text, tree, first_name))
+            }
+        }
+    }
+    if !named { demand_spec_and_target(mut st, spec, target, "*") }
+}
+
+priv fn seed_call_string_specs(text: str, mut st: PkgDemandState) {
+    if !text.contains("getBuiltinModule") && !text.contains("require(") && !text.contains("import(") { return }
+    let s = Scanner {}
+    let prev = Token { kind: .EndOfFile, span: Span { start: 0, end: 0 }, line_break: false }
+    loop {
+        let tok = scan(mut s, text)
+        if tok.kind == .EndOfFile { break }
+        if tok.kind == .Punct && tok.value == "(" {
+            let name = token_text(text, prev)
+            if name == "getBuiltinModule" || name == "require" || name == "import" {
+                let arg = scan(mut s, text)
+                if arg.kind == .StringLiteral {
+                    let spec = string_literal_spelling(text, arg.span)
+                    demand_ambient(mut st, spec)
+                    if spec.starts_with("node:") {
+                        demand_ambient(mut st, spec[5..spec.len()].clone())
+                    } else if !relative_specifier(spec) {
+                        demand_ambient(mut st, "node:$spec")
+                    }
+                }
+                prev = arg
+                continue
+            }
+        }
+        prev = tok
+    }
+}
+
+priv fn qualified_member_after(text: str, end_pos: u64) -> Option<str> {
+    let s = Scanner { pos: end_pos }
+    let t1 = scan(mut s, text)
+    if t1.kind != .Punct || t1.value != "." { return .None }
+    let t2 = scan(mut s, text)
+    if t2.kind == .Identifier || (t2.kind == .Keyword && word_class(t2.value) == .Contextual) {
+        return .Some(token_text(text, t2))
+    }
+    .None
+}
+
+priv fn seed_user_file_globals(file: SourceFile, mut st: PkgDemandState) {
+    let refs = file.bindings.references.view_of()
+    for r in refs {
+        if r.symbol != 0 && (file.bindings.symbols[r.symbol.to_u64()].flags.to_u64() & ALIAS) == 0 { continue }
+        let name = file.text[r.span.start.to_u64()..r.span.end.to_u64()]
+        if name.contains("\\") {
+            st.global_this_escaped = true
+            continue
+        }
+        if name == "globalThis" {
+            if !declaration_file(file.path) {
+                if global_this_member(file.text, r.span.start.to_u64(), r.span.end.to_u64()) is .Some(member) {
+                    if !member.is_empty() {
+                        demand_global(mut st, std.hash.xxh64(member, 0))
+                        demand_global(mut st, std.hash.xxh64("$member\0*", 0))
+                    }
+                } else {
+                    st.global_this_escaped = true
+                }
+            }
+        }
+        demand_global(mut st, std.hash.xxh64(name, 0))
+        if qualified_member_after(file.text, r.span.end.to_u64()) is .Some(member) {
+            demand_global(mut st, std.hash.xxh64("$name.$member", 0))
+        } else {
+            demand_global(mut st, std.hash.xxh64("$name\0*", 0))
+        }
+    }
+    let b = file.bindings
+    for id in symbol_ids(b, b.scopes[0].locals) {
+        let name = b.symbols[id.to_u64()].name
+        if name == "@global" {
+            let scope = b.symbols[id.to_u64()].contents.to_u64()
+            if scope == 0 { st.global_this_escaped = true }
+            else {
+                for exported in symbol_ids(b, scope_exports(b, b.scopes[scope])) {
+                    let ename = b.symbols[exported.to_u64()].name
+                    demand_global(mut st, std.hash.xxh64(ename, 0))
+                    demand_global(mut st, std.hash.xxh64("$ename\0*", 0))
+                }
+            }
+        }
+        if !b.module_file {
+            demand_global(mut st, std.hash.xxh64(name, 0))
+            demand_global(mut st, std.hash.xxh64("$name\0*", 0))
+        }
+    }
+}
+
+priv fn seed_user_package_demand(program: Program, indexed_files: Set<str>, mut st: PkgDemandState) {
+    for name in ["Object", "Function", "Array", "ReadonlyArray", "ArrayLike", "Iterable", "String", "Number",
+        "Boolean", "BigInt", "Symbol", "RegExp", "Promise", "PromiseLike", "Awaited", "IArguments"] {
+        demand_global(mut st, std.hash.xxh64(name, 0))
+    }
+    let has_yield = false
+    let has_using = false
+    let has_jsx = false
+    let has_import_meta = false
+    let has_template = false
+    for file in program.files {
+        if file.library { continue }
+        if !has_yield && file.text.contains("yield") { has_yield = true }
+        if !has_using && file.text.contains("using ") { has_using = true }
+        if !has_jsx && jsx_source(file.path) { has_jsx = true }
+        if !has_import_meta && file.text.contains("import.meta") { has_import_meta = true }
+        if !has_template && file.text.contains("`") { has_template = true }
+        seed_user_file_globals(file, mut st)
+        seed_call_string_specs(file.text, mut st)
+        let tree = file.tree.tree
+        for stmt in node_children(tree, file.tree.root) {
+            let k = node_kind(tree, stmt)
+            if k == .ImportDeclaration {
+                seed_user_import_decl(file, stmt, indexed_files, mut st)
+            } else if k == .ExportDeclaration {
+                seed_user_export_decl(file, stmt, indexed_files, mut st)
+            } else if k == .ImportEqualsDeclaration && node_has_children(tree, stmt) {
+                let ref_node = node_last_child(tree, stmt)
+                if node_kind(tree, ref_node) == .ExternalModuleReference && node_has_children(tree, ref_node) {
+                    let key = node_first_child(tree, ref_node)
+                    if node_kind(tree, key) == .StringLiteral {
+                        let spec = spelling(file.text, tree, key)
+                        let target = request_target_for_span(file, name_span(tree, key).start, indexed_files)
+                        demand_live_file(mut st, target)
+                        demand_spec_and_target(mut st, spec, target, "*")
+                    }
+                }
+            }
+        }
+        for req in file.requests {
+            if req.path_reference {
+                for cand in req.candidates {
+                    let norm = norm_fast(cand)
+                    if indexed_files.contains(norm) {
+                        demand_live_file(mut st, norm)
+                        break
+                    }
+                }
+                continue
+            }
+            if req.import_type {
+                demand_ambient(mut st, req.name)
+                for cand in req.candidates {
+                    let norm = norm_fast(cand)
+                    if indexed_files.contains(norm) {
+                        demand_live_file(mut st, norm)
+                        demand_export(mut st, norm, "*")
+                        break
+                    }
+                }
+            }
+        }
+    }
+    if has_yield {
+        for name in ["Generator", "AsyncGenerator", "Iterator", "AsyncIterator", "AsyncIterable", "IterableIterator", "AsyncIterableIterator"] {
+            demand_global(mut st, std.hash.xxh64(name, 0))
+        }
+    }
+    if has_using {
+        for name in ["Disposable", "AsyncDisposable"] { demand_global(mut st, std.hash.xxh64(name, 0)) }
+    }
+    if has_jsx {
+        demand_global(mut st, std.hash.xxh64("JSX", 0))
+        demand_global(mut st, std.hash.xxh64("React", 0))
+    }
+    if has_import_meta { demand_global(mut st, std.hash.xxh64("ImportMeta", 0)) }
+    if has_template { demand_global(mut st, std.hash.xxh64("TemplateStringsArray", 0)) }
+}
+
+priv struct FileSelectWork {
+    decl_live: Vec<bool> = []
+    import_stmt_live: Vec<bool> = []
+    export_stmt_live: Vec<bool> = []
+    export_stmt_target: Vec<str> = []
+    export_stmt_is_star: Vec<bool> = []
+    umd_live: bool = false
+    export_equals_live: bool = false
+    side_effects_live: bool = false
+    must_exist: bool = false
+    full_parse: bool = false
+    any_live: bool = false
+}
+
+priv struct DemandGraphCtx {
+    file_paths: Vec<str> = []
+    file_id_by_path: Map<str, u64> = Map.new()
+    files: Vec<DtsFileIndex> = []
+    edges: Map<str, Map<str, str>> = Map.new()
+    work: Vec<FileSelectWork> = []
+    global_decls: Map<u64, Vec<(u64, u32)>> = Map.new()
+    nested_globals: Map<u64, Vec<(u64, u32)>> = Map.new()
+    umd_globals: Map<u64, Vec<u64>> = Map.new()
+    ambient_modules: Map<str, Vec<(u64, u32)>> = Map.new()
+    ambient_sub_modules: Map<str, Vec<u64>> = Map.new()
+    sliced_parent_decls: Set<str> = Set.new()
+    local_decls_by_hash: Vec<Map<u64, Vec<u32>>> = []
+    local_imports_by_hash: Vec<Map<u64, Vec<u32>>> = []
+}
+
+priv fn push_u64_pair_map(mut m: Map<u64, Vec<(u64, u32)>>, key: u64, val: (u64, u32)) {
+    let list = m.remove(key) ?? []
+    list.push(val)
+    m.insert(key, move list)
+}
+
+priv fn push_str_pair_map(mut m: Map<str, Vec<(u64, u32)>>, key: str, val: (u64, u32)) {
+    let list = m.remove(key) ?? []
+    list.push(val)
+    m.insert(key.clone(), move list)
+}
+
+priv fn push_str_u64_map(mut m: Map<str, Vec<u64>>, key: str, val: u64) {
+    let list = m.remove(key) ?? []
+    list.push(val)
+    m.insert(key.clone(), move list)
+}
+
+priv fn push_u32_map(mut m: Map<u64, Vec<u32>>, key: u64, val: u32) {
+    let list = m.remove(key) ?? []
+    list.push(val)
+    m.insert(key, move list)
+}
+
+priv fn resolve_edge_target(ctx: DemandGraphCtx, fid: u64, spec: str) -> str {
+    let p_idx = ctx.files[fid].parent_file_idx
+    let from = if p_idx >= 0i32 { ctx.file_paths[p_idx.to_u64()] } else { ctx.file_paths[fid] }
+    let .Some(emap) = ctx.edges.get_view(from) else { return "" }
+    emap.lookup(spec) ?? ""
+}
+
+priv fn activate_file_decl(mut ctx: DemandGraphCtx, fid: u64, di: u32, mut st: PkgDemandState) {
+    let idx = di.to_u64()
+    if idx >= ctx.work[fid].decl_live.len() || ctx.work[fid].decl_live[idx] { return }
+    ctx.work[fid].decl_live[idx] = true
+    ctx.work[fid].any_live = true
+    let d = ctx.files[fid].decls[idx]
+    let r_start = d.ref_offset.to_u64()
+    let r_end = r_start + d.ref_count.to_u64()
+    let refs: Vec<u64> = [ctx.files[fid].ref_hashes[ri] for ri in r_start..r_end]
+    let ds_start = d.dep_spec_offset.to_u64()
+    let ds_end = ds_start + d.dep_spec_count.to_u64()
+    let dspecs: Vec<str> = [ctx.files[fid].decl_dep_specs[si].clone() for si in ds_start..ds_end]
+    let nm_start = d.ns_member_offset.to_u64()
+    let nm_end = nm_start + d.ns_member_count.to_u64()
+    let ns_members: Vec<(u64, str)> = [
+        (ctx.files[fid].ns_member_hashes[ni], ctx.files[fid].ns_member_names[ni].clone())
+        for ni in nm_start..nm_end
+    ]
+    if d.kind == .ModuleAugment {
+        let mspec = dts_decl_name(ctx.files[fid], d)
+        if !mspec.is_empty() && !mspec.contains("*") { dspecs.push(move mspec) }
+    }
+    for rh in refs {
+        activate_local_name(mut ctx, fid, rh, "", mut st)
+        demand_global(mut st, rh)
+    }
+    for pair in move ns_members {
+        activate_local_name(mut ctx, fid, pair.0, pair.1, mut st)
+        demand_global(mut st, pair.0)
+    }
+    for sp in move dspecs {
+        let target = resolve_edge_target(ctx, fid, sp)
+        demand_spec_and_target(mut st, sp, target, "*")
+    }
+}
+
+priv fn activate_local_name(mut ctx: DemandGraphCtx, fid: u64, name_hash: u64, member_hint: str, mut st: PkgDemandState) {
+    let decl_indices: Vec<u32> = ctx.local_decls_by_hash[fid].lookup(name_hash) ?? []
+    for di in decl_indices { activate_file_decl(mut ctx, fid, di, mut st) }
+    let imp_indices: Vec<u32> = ctx.local_imports_by_hash[fid].lookup(name_hash) ?? []
+    for ii in imp_indices {
+        let imp = ctx.files[fid].imports[ii.to_u64()].clone()
+        ctx.work[fid].import_stmt_live[imp.stmt_index.to_u64()] = true
+        ctx.work[fid].any_live = true
+        let target = resolve_edge_target(ctx, fid, imp.spec)
+        if imp.remote_name == "*" && !member_hint.is_empty() {
+            demand_spec_and_target(mut st, imp.spec, target, member_hint)
+        } else {
+            demand_spec_and_target(mut st, imp.spec, target, imp.remote_name)
+        }
+    }
+}
+
+priv fn activate_local_alias(mut ctx: DemandGraphCtx, fid: u64, al: DtsLocalExportAlias, mut st: PkgDemandState) {
+    ctx.work[fid].export_stmt_live[al.stmt_index.to_u64()] = true
+    ctx.work[fid].any_live = true
+    activate_local_name(mut ctx, fid, al.local_hash, "", mut st)
+}
+
+priv fn activate_direct_re_export(mut ctx: DemandGraphCtx, fid: u64, re: DtsReExport, mut st: PkgDemandState) {
+    ctx.work[fid].export_stmt_live[re.stmt_index.to_u64()] = true
+    ctx.work[fid].any_live = true
+    let target = resolve_edge_target(ctx, fid, re.spec)
+    demand_spec_and_target(mut st, re.spec, target, re.remote_name)
+}
+
+priv fn activate_export_equals(mut ctx: DemandGraphCtx, fid: u64, mut st: PkgDemandState) {
+    if ctx.files[fid].export_equals.is_empty() || ctx.work[fid].export_equals_live { return }
+    ctx.work[fid].export_equals_live = true
+    ctx.work[fid].any_live = true
+    let eq_name = ctx.files[fid].export_equals.clone()
+    let eq_hash = std.hash.xxh64(eq_name, 0)
+    activate_local_name(mut ctx, fid, eq_hash, "", mut st)
+    for di in 0..ctx.files[fid].decls.len() {
+        if ctx.files[fid].decls[di].kind == .ExportEquals {
+            activate_file_decl(mut ctx, fid, di.to_u32(), mut st)
+        }
+    }
+}
+
+priv fn process_export_demand(mut ctx: DemandGraphCtx, path: str, name: str, mut st: PkgDemandState) {
+    let .Some(fid) = ctx.file_id_by_path.lookup(path) else { return }
+    if ctx.files[fid].unindexable {
+        ctx.work[fid].full_parse = true
+        ctx.work[fid].any_live = true
+        return
+    }
+    activate_export_equals(mut ctx, fid, mut st)
+    if name == "*" {
+        let dcount = ctx.files[fid].decls.len()
+        for di in 0..dcount {
+            if ctx.files[fid].decls[di].exported {
+                activate_file_decl(mut ctx, fid, di.to_u32(), mut st)
+            }
+        }
+        let aliases = ctx.files[fid].local_export_aliases.clone()
+        for al in move aliases { activate_local_alias(mut ctx, fid, al, mut st) }
+        let re_exports = ctx.files[fid].re_exports.clone()
+        for re in move re_exports { activate_direct_re_export(mut ctx, fid, re, mut st) }
+        return
+    }
+    let nh = std.hash.xxh64(name, 0)
+    let matched_exact = false
+    let dcount = ctx.files[fid].decls.len()
+    for di in 0..dcount {
+        let d = ctx.files[fid].decls[di]
+        if d.exported && d.name_hash == nh {
+            matched_exact = true
+            activate_file_decl(mut ctx, fid, di.to_u32(), mut st)
+        }
+    }
+    let aliases = ctx.files[fid].local_export_aliases.clone()
+    for al in move aliases {
+        if al.exported_name == name {
+            matched_exact = true
+            activate_local_alias(mut ctx, fid, al, mut st)
+        }
+    }
+    let re_exports = ctx.files[fid].re_exports.clone()
+    for re in move re_exports {
+        if re.local_name == name {
+            matched_exact = true
+            activate_direct_re_export(mut ctx, fid, re, mut st)
+        } else if re.local_name.is_empty() && re.remote_name == "*" && name != "default" {
+            let si = re.stmt_index.to_u64()
+            ctx.work[fid].export_stmt_live[si] = true
+            ctx.work[fid].export_stmt_is_star[si] = true
+            let target = resolve_edge_target(ctx, fid, re.spec)
+            if !target.is_empty() { ctx.work[fid].export_stmt_target[si] = target.clone() }
+            demand_spec_and_target(mut st, re.spec, target, name)
+        }
+    }
+    if name == "default" && !matched_exact && ctx.files[fid].export_equals.is_empty() {
+        demand_export(mut st, path, "*")
+    }
+}
+
+priv fn init_demand_graph_ctx(
+    reachable_files: [str],
+    file_indexes: [DtsFileIndex],
+    edges: Map<str, Map<str, str>>,
+    mut st: PkgDemandState,
+) -> DemandGraphCtx {
+    let n = reachable_files.len()
+    let ctx = DemandGraphCtx {
+        file_paths: Vec.with_capacity(n),
+        file_id_by_path: Map.with_capacity(n),
+        files: Vec.with_capacity(n),
+        edges: edges.clone(),
+        work: Vec.with_capacity(n),
+        local_decls_by_hash: Vec.with_capacity(n),
+        local_imports_by_hash: Vec.with_capacity(n),
+    }
+    for i in 0..n {
+        if file_indexes[i].parent_file_idx >= 0i32 {
+            ctx.sliced_parent_decls.insert("${file_indexes[i].parent_file_idx}:${file_indexes[i].parent_decl_idx}")
+        }
+    }
+    for i in 0..n {
+        let p = reachable_files[i].clone()
+        let f = file_indexes[i].clone()
+        let is_sub = f.parent_file_idx >= 0i32
+        ctx.file_id_by_path.insert(p.clone(), i)
+        ctx.file_paths.push(move p)
+        if is_sub && !f.ambient_spec.is_empty() {
+            push_str_u64_map(mut ctx.ambient_sub_modules, f.ambient_spec, i)
+        }
+        let w = FileSelectWork {
+            decl_live: [false for _ in 0..f.decls.len()],
+            import_stmt_live: [false for _ in 0..f.import_stmt_spans.len()],
+            export_stmt_live: [false for _ in 0..f.export_stmt_spans.len()],
+            export_stmt_target: ["" for _ in 0..f.export_stmt_spans.len()],
+            export_stmt_is_star: [false for _ in 0..f.export_stmt_spans.len()],
+        }
+        let ld: Map<u64, Vec<u32>> = Map.new()
+        let li: Map<u64, Vec<u32>> = Map.new()
+        for di in 0..f.decls.len() {
+            let d = f.decls[di]
+            if d.name_hash != 0u64 && !(d.kind is .AmbientModule | .ModuleAugment | .GlobalAugment | .ExportEquals) {
+                push_u32_map(mut ld, d.name_hash, di.to_u32())
+            }
+            if is_sub {
+                if d.kind == .GlobalAugment {
+                    let ng0 = d.nested_global_offset.to_u64()
+                    for k in 0..d.nested_global_count.to_u64() {
+                        push_u64_pair_map(mut ctx.nested_globals, f.nested_global_hashes[ng0 + k], (i, di.to_u32()))
+                    }
+                }
+                continue
+            }
+            if !f.is_module && d.name_hash != 0u64 && !(d.kind is .AmbientModule | .ModuleAugment | .GlobalAugment) {
+                push_u64_pair_map(mut ctx.global_decls, d.name_hash, (i, di.to_u32()))
+            }
+            if d.kind == .AmbientModule && !ctx.sliced_parent_decls.contains("$i:$di") {
+                let spec = dts_decl_name(f, d)
+                if !spec.is_empty() { push_str_pair_map(mut ctx.ambient_modules, spec, (i, di.to_u32())) }
+                let ng0 = d.nested_global_offset.to_u64()
+                for k in 0..d.nested_global_count.to_u64() {
+                    push_u64_pair_map(mut ctx.nested_globals, f.nested_global_hashes[ng0 + k], (i, di.to_u32()))
+                }
+            }
+        }
+        for ii in 0..f.imports.len() {
+            push_u32_map(mut li, f.imports[ii].local_hash, ii.to_u32())
+        }
+        if !is_sub && !f.umd_global.is_empty() {
+            let uh = std.hash.xxh64(f.umd_global, 0)
+            let list = ctx.umd_globals.remove(uh) ?? []
+            list.push(i)
+            ctx.umd_globals.insert(uh, move list)
+        }
+        ctx.local_decls_by_hash.push(move ld)
+        ctx.local_imports_by_hash.push(move li)
+        ctx.work.push(move w)
+        ctx.files.push(move f)
+    }
+    // Eagerly activate mandatory augmentations, wildcard ambient modules, and unindexable files.
+    for fid in 0..n {
+        let f = ctx.files[fid]
+        if f.parent_file_idx >= 0i32 { continue }
+        if f.unindexable {
+            ctx.work[fid].full_parse = true
+            ctx.work[fid].any_live = true
+            continue
+        }
+        if !f.side_effect_imports.is_empty() {
+            ctx.work[fid].side_effects_live = true
+            ctx.work[fid].any_live = true
+            for sp in f.side_effect_imports {
+                demand_ambient(mut st, sp)
+                let target = resolve_edge_target(ctx, fid, sp)
+                demand_live_file(mut st, target)
+            }
+        }
+        if f.has_global_augment || f.has_module_augment || f.has_wildcard_ambient {
+            for di in 0..f.decls.len() {
+                let d = f.decls[di]
+                let eager = d.kind == .GlobalAugment || d.kind == .ModuleAugment ||
+                    (d.kind == .AmbientModule && dts_decl_name(f, d).contains("*"))
+                if eager { activate_file_decl(mut ctx, fid, di.to_u32(), mut st) }
+            }
+        }
+    }
+    move ctx
+}
+
+priv fn escape_all_globals(ctx: DemandGraphCtx, mut st: PkgDemandState) {
+    let gkeys: Vec<u64> = [k for k in ctx.global_decls.keys_view()]
+    for k in gkeys { demand_global(mut st, k) }
+    let ngkeys: Vec<u64> = [k for k in ctx.nested_globals.keys_view()]
+    for k in ngkeys { demand_global(mut st, k) }
+    let ukeys: Vec<u64> = [k for k in ctx.umd_globals.keys_view()]
+    for k in ukeys { demand_global(mut st, k) }
+}
+
+priv fn run_demand_fixpoint(
+    mut ctx: DemandGraphCtx,
+    mut st: PkgDemandState,
+    program: Program,
+    indexes: [IndexedLibrary],
+    shared_libs: Map<str, SharedLibEntry>,
+    has_lib_idx: bool,
+    mut lib_idx: LibGlobalIndex,
+) {
+    let escaped_applied = false
+    if st.global_this_escaped {
+        escape_all_globals(ctx, mut st)
+        escaped_applied = true
+    }
+    if has_lib_idx {
+        let eager = lib_idx.eager_refs.clone()
+        for rh in eager { demand_global(mut st, rh) }
+    }
+    let lib_refs: Vec<u64> = []
+    loop {
+        let progressed = false
+        while !st.demanded_live_files.is_empty() {
+            progressed = true
+            let path = st.demanded_live_files.pop() ?? { break }
+            if ctx.file_id_by_path.lookup(path) is .Some(fid) {
+                ctx.work[fid].must_exist = true
+                ctx.work[fid].any_live = true
+            }
+        }
+        while !st.demanded_exports.is_empty() {
+            progressed = true
+            let pair = st.demanded_exports.pop() ?? { break }
+            process_export_demand(mut ctx, pair.0, pair.1, mut st)
+        }
+        while !st.demanded_globals.is_empty() {
+            progressed = true
+            let gh = st.demanded_globals.pop() ?? { break }
+            if ctx.global_decls.lookup(gh) is .Some(items) {
+                for pair in items { activate_file_decl(mut ctx, pair.0, pair.1, mut st) }
+            }
+            if ctx.nested_globals.lookup(gh) is .Some(items) {
+                for pair in items { activate_file_decl(mut ctx, pair.0, pair.1, mut st) }
+            }
+            if ctx.umd_globals.lookup(gh) is .Some(items) {
+                for fid in items {
+                    ctx.work[fid].umd_live = true
+                    ctx.work[fid].any_live = true
+                    demand_export(mut st, ctx.file_paths[fid].clone(), "*")
+                }
+            }
+            if has_lib_idx {
+                lib_refs.clear()
+                if !expand_lib_global_hash(mut lib_idx, program, indexes, shared_libs, gh, mut lib_refs) {
+                    if !escaped_applied {
+                        st.global_this_escaped = true
+                        escape_all_globals(ctx, mut st)
+                        escaped_applied = true
+                    }
+                } else {
+                    for rh in lib_refs { demand_global(mut st, rh) }
+                }
+            }
+        }
+        while !st.demanded_ambient.is_empty() {
+            progressed = true
+            let pair = st.demanded_ambient.pop() ?? { break }
+            if ctx.ambient_modules.lookup(pair.0) is .Some(items) {
+                for item in items { activate_file_decl(mut ctx, item.0, item.1, mut st) }
+            }
+            if ctx.ambient_sub_modules.lookup(pair.0) is .Some(sfids) {
+                for sfid in sfids { demand_export(mut st, ctx.file_paths[sfid].clone(), pair.1) }
+            }
+        }
+        if !progressed { break }
+    }
+}
+
+priv fn collect_selected_spans(
+    ctx: DemandGraphCtx,
+    fid: u64,
+    has_content: [bool],
+) -> (Vec<Span>, u64, bool, bool) {
+    let f = ctx.files[fid]
+    let w = ctx.work[fid]
+    let is_sub = f.parent_file_idx >= 0i32
+    let raw_spans: Vec<Span> = []
+    let has_mod_syntax = false
+    for di in 0..f.decls.len() {
+        if !w.decl_live[di] { continue }
+        if !is_sub && ctx.sliced_parent_decls.contains("$fid:$di") { continue }
+        let d = f.decls[di]
+        raw_spans.push(Span { start: d.span_start.to_u64(), end: d.span_end.to_u64() })
+        if d.exported && f.is_module && !(d.kind is .GlobalAugment | .ModuleAugment | .AmbientModule) {
+            has_mod_syntax = true
+        }
+    }
+    for ii in 0..f.import_stmt_spans.len() {
+        if !w.import_stmt_live[ii] { continue }
+        let sp = f.import_stmt_spans[ii]
+        raw_spans.push(Span { start: sp.start.to_u64(), end: sp.end.to_u64() })
+        has_mod_syntax = true
+    }
+    for si in 0..f.export_stmt_spans.len() {
+        if !w.export_stmt_live[si] { continue }
+        if w.export_stmt_is_star[si] {
+            let tgt = w.export_stmt_target[si]
+            if !tgt.is_empty() {
+                if ctx.file_id_by_path.lookup(tgt) is .Some(tid) && !has_content[tid] { continue }
+            }
+        }
+        let sp = f.export_stmt_spans[si]
+        raw_spans.push(Span { start: sp.start.to_u64(), end: sp.end.to_u64() })
+        has_mod_syntax = true
+    }
+    if w.export_equals_live && f.export_equals_span.end > f.export_equals_span.start {
+        raw_spans.push(Span { start: f.export_equals_span.start.to_u64(), end: f.export_equals_span.end.to_u64() })
+        has_mod_syntax = true
+    }
+    if w.umd_live && f.umd_span.end > f.umd_span.start {
+        raw_spans.push(Span { start: f.umd_span.start.to_u64(), end: f.umd_span.end.to_u64() })
+    }
+    if w.side_effects_live {
+        for sp in f.side_effect_spans {
+            raw_spans.push(Span { start: sp.start.to_u64(), end: sp.end.to_u64() })
+            has_mod_syntax = true
+        }
+    }
+    let need_full = false
+    if !raw_spans.is_empty() && f.is_module && !has_mod_syntax {
+        if f.module_marker_span.end > f.module_marker_span.start {
+            raw_spans.push(Span { start: f.module_marker_span.start.to_u64(), end: f.module_marker_span.end.to_u64() })
+            has_mod_syntax = true
+        } else {
+            need_full = true
+        }
+    }
+    raw_spans.sort_by { a, b =>
+        let c = a.start.cmp(b.start)
+        if c is .Equal { a.end.cmp(b.end) } else { c }
+    }
+    let dedup: Vec<Span> = Vec.with_capacity(raw_spans.len())
+    let sel_bytes: u64 = 0u64
+    for sp in move raw_spans {
+        if !dedup.is_empty() {
+            let last = dedup[dedup.len() - 1]
+            if sp.start == last.start && sp.end == last.end { continue }
+            if sp.start < last.end {
+                need_full = true
+                break
+            }
+        }
+        sel_bytes += sp.end - sp.start
+        dedup.push(sp)
+    }
+    (move dedup, sel_bytes, need_full, has_mod_syntax)
+}
+
+priv fn build_file_select_plans(ctx: DemandGraphCtx) -> Map<str, SelectedDtsPlan> {
+    let n = ctx.files.len()
+    let has_content: Vec<bool> = [ctx.work[i].any_live || ctx.work[i].full_parse for i in 0..n]
+    let changed = true
+    while changed {
+        changed = false
+        for fid in 0..n {
+            if has_content[fid] { continue }
+            let w = ctx.work[fid]
+            for si in 0..w.export_stmt_live.len() {
+                if !w.export_stmt_live[si] { continue }
+                let tgt = w.export_stmt_target[si]
+                let tgt_live = if tgt.is_empty() { true }
+                    else if ctx.file_id_by_path.lookup(tgt) is .Some(tid) { has_content[tid] }
+                    else { true }
+                if tgt_live {
+                    has_content[fid] = true
+                    changed = true
+                    break
+                }
+            }
+        }
+    }
+    // Collect sub-module ambient slices attached to their parent real file.
+    let slices_by_parent: Map<u64, Vec<AmbientSlicePlan>> = Map.new()
+    for fid in 0..n {
+        let f = ctx.files[fid]
+        if f.parent_file_idx < 0i32 || !has_content[fid] { continue }
+        let pid = f.parent_file_idx.to_u64()
+        let (spans, sel_bytes, need_full, _) = collect_selected_spans(ctx, fid, has_content.view_of())
+        let block_len = (f.ambient_decl_span.end - f.ambient_decl_span.start).to_u64()
+        if !need_full && spans.is_empty() { continue }
+        let full_block = ctx.work[fid].full_parse || need_full || sel_bytes * 4u64 >= block_len * 3u64
+        let hdr_bytes = (f.ambient_brace_span.start - f.ambient_decl_span.start).to_u64() + 2u64
+        let slice_bytes = if full_block { block_len } else { sel_bytes + hdr_bytes }
+        let slice = AmbientSlicePlan {
+            decl_start: f.ambient_decl_span.start.to_u64(),
+            decl_end: f.ambient_decl_span.end.to_u64(),
+            open_brace: f.ambient_brace_span.start.to_u64(),
+            close_brace: f.ambient_brace_span.end.to_u64(),
+            spans: if full_block { [] } else { move spans },
+            full_block,
+            selected_bytes: slice_bytes,
+        }
+        let list = slices_by_parent.remove(pid) ?? []
+        list.push(move slice)
+        slices_by_parent.insert(pid, move list)
+    }
+    let plans: Map<str, SelectedDtsPlan> = Map.new()
+    for fid in 0..n {
+        let f = ctx.files[fid]
+        if f.parent_file_idx >= 0i32 { continue }
+        let slices = slices_by_parent.remove(fid) ?? []
+        if !has_content[fid] && slices.is_empty() { continue }
+        let w = ctx.work[fid]
+        let plan = SelectedDtsPlan { full_parse: w.full_parse, expect_module: f.is_module }
+        if !plan.full_parse {
+            let (spans, top_bytes, need_full, has_mod) = if has_content[fid] {
+                collect_selected_spans(ctx, fid, has_content.view_of())
+            } else {
+                (Vec.new<Span>(), 0u64, false, false)
+            }
+            plan.has_module_syntax = has_mod
+            let slice_bytes: u64 = 0u64
+            for sl in slices { slice_bytes += sl.selected_bytes }
+            let total_sel = top_bytes + slice_bytes
+            if !need_full && spans.is_empty() && slices.is_empty() {
+                if !w.must_exist { continue }
+                plan.marker_only = true
+                plan.selected_bytes = 0u64
+            } else if need_full || total_sel * 4u64 >= f.text_len.to_u64() * 3u64 {
+                plan.full_parse = true
+                plan.selected_bytes = f.text_len.to_u64()
+            } else {
+                plan.spans = move spans
+                plan.ambient_slices = move slices
+                plan.selected_bytes = total_sel
+            }
+        } else {
+            plan.selected_bytes = f.text_len.to_u64()
+        }
+        plans.insert(ctx.file_paths[fid].clone(), move plan)
+    }
+    move plans
+}
+
+priv fn resolve_package_demand_with_libs(
+    reachable_files: [str],
+    file_indexes: [DtsFileIndex],
+    edges: Map<str, Map<str, str>>,
+    mut st: PkgDemandState,
+    program: Program,
+    indexes: [IndexedLibrary],
+    shared_libs: Map<str, SharedLibEntry>,
+) -> Map<str, SelectedDtsPlan> {
+    let ctx = init_demand_graph_ctx(reachable_files, file_indexes, edges, mut st)
+    let (has_lib, lib_idx) = match build_lib_global_index(program, indexes, shared_libs) {
+        .Some(idx) => (true, move idx),
+        .None => {
+            st.global_this_escaped = true
+            (false, LibGlobalIndex {})
+        },
+    }
+    run_demand_fixpoint(mut ctx, mut st, program, indexes, shared_libs, has_lib, mut lib_idx)
+    build_file_select_plans(ctx)
+}
+
+priv fn parse_selected_with_ambient(text: str, plan: SelectedDtsPlan) -> Option<Parsed> {
+    if plan.ambient_slices.is_empty() {
+        return parse_selected(text, plan.spans.view_of())
+    }
+    let total_stmts = plan.spans.len()
+    for sl in plan.ambient_slices { total_stmts += sl.spans.len() + 2u64 }
+    let p = new_selected_parser(text, total_stmts * 16u64 + 16u64)
+    let top_items: Vec<(u64, NodeId)> = Vec.with_capacity(plan.spans.len() + plan.ambient_slices.len())
+    for span in plan.spans {
+        let .Some(n) = parse_one_stmt_at(mut p, span) else { return .None }
+        top_items.push((span.start, n))
+    }
+    for sl in plan.ambient_slices {
+        if sl.decl_start > sl.open_brace || sl.open_brace > sl.close_brace ||
+            sl.close_brace >= sl.decl_end || sl.decl_end > text.len() {
+            return .None
+        }
+        if sl.full_block {
+            let .Some(n) = parse_one_stmt_at(mut p, Span { start: sl.decl_start, end: sl.decl_end }) else { return .None }
+            top_items.push((sl.decl_start, n))
+            continue
+        }
+        p.s = Scanner { pos: sl.decl_start }
+        p.pos = sl.decl_start
+        p.token = scan(mut p.s, text)
+        p.depth = 0
+        p.limited = false
+        p.lists.clear()
+        p.child_stack.clear()
+        p.not_arrows.clear()
+        let decl_tok_start = p.token.span.start
+        let mod_children: Vec<NodeId> = Vec.with_capacity(3)
+        if at(p, "declare") { mod_children.push(take_node(mut p, .DeclareKeyword)) }
+        if !at(p, "module") { return .None }
+        bump(mut p)
+        if p.token.kind != .StringLiteral { return .None }
+        mod_children.push(literal(mut p))
+        if !at(p, "{") || p.token.span.start != sl.open_brace || !p.s.errors.is_empty() { return .None }
+        let inner_nodes: Vec<NodeId> = Vec.with_capacity(sl.spans.len())
+        for isp in sl.spans {
+            let .Some(inner) = parse_one_stmt_at(mut p, isp) else { return .None }
+            inner_nodes.push(inner)
+        }
+        let block_node = alloc_node(
+            mut p.tree, .ModuleBlock, .None,
+            Span { start: sl.open_brace, end: sl.close_brace + 1u64 },
+            sl.open_brace, inner_nodes.view_of(),
+        )
+        mod_children.push(block_node)
+        let mod_node = alloc_node(
+            mut p.tree, .ModuleDeclaration, .None,
+            Span { start: sl.decl_start, end: sl.decl_end },
+            decl_tok_start, mod_children.view_of(),
+        )
+        top_items.push((sl.decl_start, mod_node))
+    }
+    top_items.sort_by { a, b => a.0.cmp(b.0) }
+    let nodes: Vec<NodeId> = Vec.with_capacity(top_items.len() + 1u64)
+    for item in move top_items { nodes.push(item.1) }
+    let eof_node = alloc_node(mut p.tree, .EndOfFile, .None, Span { start: text.len(), end: text.len() }, text.len())
+    nodes.push(eof_node)
+    let root = alloc_node(mut p.tree, .SourceFile, .None, Span { start: 0, end: text.len() }, 0, nodes.view_of())
+    .Some(Parsed { tree: move p.tree, root, comments: [], errors: [] })
+}
+
+priv fn materialize_selected_dts(
+    path: str,
+    move text: str,
+    plan: SelectedDtsPlan,
+    resolution: ResolutionOptions,
+) -> Option<SourceFile> {
+    if plan.marker_only {
+        if parse_selected("", []) is .Some(tree) {
+            let bindings = bind_file("", tree, BindOptions { ambient: true })
+            bindings.module_file = plan.expect_module
+            return .Some(SourceFile {
+                path: path.clone(), text: "", tree: move tree, bindings: move bindings,
+                requests: [], directives: [],
+            })
+        }
+    }
+    if !plan.full_parse && (!plan.spans.is_empty() || !plan.ambient_slices.is_empty()) {
+        if parse_selected_with_ambient(text, plan) is .Some(tree) {
+            let bindings = bind_file(text, tree, BindOptions { ambient: true })
+            if !plan.expect_module || bindings.module_file {
+                let requests = if bindings.module_file {
+                    module_requests(path, text, tree.tree, tree.root, resolution)
+                } else {
+                    Vec.new<ModuleRequest>()
+                }
+                for req in bindings.type_imports {
+                    let span = req.0
+                    let spec = string_literal_spelling(text, span)
+                    let candidates = module_candidates(path, spec, resolution)
+                    requests.push(ModuleRequest {
+                        name: move spec, span, candidates: move candidates,
+                        side_effect: false, type_only: true, import_type: true, require_mode: req.1,
+                    })
+                }
+                return .Some(SourceFile {
+                    path: path.clone(), text: move text, tree: move tree, bindings: move bindings,
+                    requests: move requests, directives: [],
+                })
+            }
+        }
+    }
+    try { .Some(parse_and_bind_source(path, move text, resolution)?) } catch {
+        Unsupported { .. } => .None,
+    }
+}
