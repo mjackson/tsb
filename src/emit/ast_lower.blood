@@ -1,0 +1,271 @@
+namespace tsb
+
+/// Internal options controlling Stage-2 AST lowering in the two-path JS emit
+/// architecture.
+@derive(Copy)
+priv struct AstLowerOptions {
+    downlevel: DownlevelOptions = DownlevelOptions {}
+    commonjs: bool = false
+    strict: bool = true
+    source_map: bool = false
+    remove_comments: bool = false
+    crlf: bool = false
+    force_ast_path: bool = false
+}
+
+/// Fast-path gate determining whether a parsed file requires Stage-2 JS AST
+/// lowering (re-parse -> bind -> AST transforms -> `print_ast` + source-map
+/// composition). Returns `false` in O(1) on modern targets so the edit-based
+/// fast path incurs zero overhead.
+priv fn needs_ast_lowering(tree: SyntaxTree, root: NodeId, options: AstLowerOptions) -> bool {
+    options.force_ast_path && root != NODE_NONE && !tree.nodes.is_empty()
+}
+
+/// Stage-2 AST lowering pipeline hook operating on the intermediate JS AST
+/// produced by Stage 1. Future lowering passes (ES5/ES2015-ES2022 downleveling,
+/// destructuring, generators/async, etc.) plug into this pipeline.
+priv fn lower_js_ast(
+    _source: str,
+    mut _tree: SyntaxTree,
+    root: NodeId,
+    _bindings: Bindings,
+    _options: AstLowerOptions,
+) -> NodeId {
+    root
+}
+
+// Convert a zero-based `(line0, col0)` UTF-16 Source Map v3 coordinate to a
+// UTF-8 byte offset within `text`, clamped to the line bounds.
+priv fn byte_offset_at(index: LineIndex, text: str, line0: u64, col0: u64) -> u64 {
+    if index.starts.is_empty() || line0 >= index.starts.len() { return text.len() }
+    let start = index.starts[line0]
+    let end = if line0 + 1 < index.starts.len() { index.starts[line0 + 1] } else { text.len() }
+    let bytes: [u8] = text
+    let col: u64 = 0
+    let i = start
+    while i < end && col < col0 {
+        let b = bytes[i]
+        if b < 128 {
+            if b == 10 || b == 13 { break }
+            col += 1
+            i += 1
+        } else {
+            let d = std.text.decode_char(text, i)
+            if is_line_break(d.c) { break }
+            col += if d.c > 65535 { 2 } else { 1 }
+            i += d.len
+        }
+    }
+    i
+}
+
+priv fn line_end_offset(index: LineIndex, text_len: u64, line0: u64) -> u64 {
+    if line0 + 1 < index.starts.len() { index.starts[line0 + 1] } else { text_len }
+}
+
+priv fn push_piece_range(
+    mut pieces: Vec<OffsetPiece>,
+    out_start: u64,
+    out_end: u64,
+    in_start: u64,
+    unmapped: bool,
+) {
+    if out_end <= out_start { return }
+    if !pieces.is_empty() {
+        let last_idx = pieces.len() - 1
+        let prev = pieces[last_idx]
+        if prev.out_end == out_start && prev.unmapped == unmapped && (unmapped || prev.in_start == in_start) {
+            pieces[last_idx].out_end = out_end
+            return
+        }
+    }
+    pieces.push(OffsetPiece {
+        out_start,
+        out_end,
+        in_start,
+        is_copy: false,
+        unmapped,
+    })
+}
+
+/// Convert composed Source Map v3 segments (`orig_source --> gen_js`) into a
+/// contiguous byte-offset piece table covering `0..gen_js.len()` so downstream
+/// `--minify` (`minify_mapped`) can compose source maps back to `orig_source`
+/// with exact per-line Source Map v3 greatest-lower-bound semantics.
+priv fn decoded_segments_to_pieces(
+    orig_source: str,
+    gen_js: str,
+    segments: [SourceMapSegment],
+) -> Vec<OffsetPiece> {
+    let gen_len = gen_js.len()
+    if gen_len == 0 { return [] }
+    if segments.is_empty() {
+        return [OffsetPiece {
+            out_start: 0,
+            out_end: gen_len,
+            in_start: 0,
+            is_copy: false,
+            unmapped: true,
+        }]
+    }
+
+    let gen_idx = line_index(gen_js)
+    let orig_idx = line_index(orig_source)
+    let pieces: Vec<OffsetPiece> = Vec.with_capacity(segments.len() + 4)
+
+    let has_pending = false
+    let cur_line: u64 = 0
+    let cur_line_end: u64 = 0
+    let cur_out: u64 = 0
+    let cur_in: u64 = 0
+    let cur_unmapped = true
+    let written_end: u64 = 0
+
+    for seg in segments {
+        let seg_out = byte_offset_at(gen_idx, gen_js, seg.gen_line, seg.gen_column)
+        let seg_line_end = line_end_offset(gen_idx, gen_len, seg.gen_line)
+        let seg_unmapped = !seg.has_source
+        let seg_in: u64 = if seg.has_source {
+            byte_offset_at(orig_idx, orig_source, seg.original_line, seg.original_column)
+        } else {
+            0
+        }
+
+        if has_pending {
+            if seg.gen_line != cur_line {
+                if cur_line_end > cur_out {
+                    push_piece_range(mut pieces, cur_out, cur_line_end, cur_in, cur_unmapped)
+                    written_end = cur_line_end
+                }
+                if seg_out > written_end {
+                    push_piece_range(mut pieces, written_end, seg_out, 0, true)
+                    written_end = seg_out
+                }
+                cur_line = seg.gen_line
+                cur_line_end = seg_line_end
+                cur_out = seg_out
+                cur_in = seg_in
+                cur_unmapped = seg_unmapped
+            } else if seg_out > cur_out {
+                push_piece_range(mut pieces, cur_out, seg_out, cur_in, cur_unmapped)
+                written_end = seg_out
+                cur_out = seg_out
+                cur_in = seg_in
+                cur_unmapped = seg_unmapped
+            } else {
+                // Multiple segments at the same `(gen_line, gen_column)`: last wins.
+                cur_in = seg_in
+                cur_unmapped = seg_unmapped
+            }
+        } else {
+            if seg_out > 0 {
+                push_piece_range(mut pieces, 0, seg_out, 0, true)
+                written_end = seg_out
+            }
+            has_pending = true
+            cur_line = seg.gen_line
+            cur_line_end = seg_line_end
+            cur_out = seg_out
+            cur_in = seg_in
+            cur_unmapped = seg_unmapped
+        }
+    }
+
+    if has_pending && cur_line_end > cur_out {
+        push_piece_range(mut pieces, cur_out, cur_line_end, cur_in, cur_unmapped)
+        written_end = cur_line_end
+    }
+    if written_end < gen_len {
+        push_piece_range(mut pieces, written_end, gen_len, 0, true)
+    }
+    move pieces
+}
+
+/// Two-path JS emit seam:
+///   Stage 1: fast-path TS erase -> intermediate JS + VLQ map M1
+///   Stage 2: re-parse intermediate JS -> `bind_file` -> `lower_js_ast` -> `print_ast` -> final JS + VLQ map M2
+///   Compose: `M2 o M1` via `compose_vlq_mappings` (and optional `OffsetPiece` table for `--minify`).
+priv fn emit_two_path_with_pieces(
+    source: str,
+    file: Parsed,
+    bindings: Bindings,
+    strict: bool,
+    maps: bool,
+    jsx: JsxEmit,
+    commonjs: bool,
+    facts: EmitFacts,
+    remove_comments: bool,
+    rewrite_extensions: bool,
+    crlf: bool,
+    lower_opts: AstLowerOptions,
+    track_pieces: bool,
+) -> (JavaScript, Vec<OffsetPiece>) fails { Unsupported } {
+    let need_maps = maps || track_pieces
+    let stage1 = emit_modern_fast_path(
+        source,
+        file,
+        bindings,
+        strict,
+        need_maps,
+        jsx,
+        commonjs,
+        facts,
+        remove_comments,
+        rewrite_extensions,
+        false,
+        lower_opts.downlevel,
+        false,
+    )?.0
+
+    let keep_jsx = jsx.mode == "preserve" || jsx.mode == "react-native" || (jsx.mode.is_empty() && file.jsx)
+    let stage2_parsed = parse_context(stage1.js, ParseOptions { javascript: true, jsx: keep_jsx }, false, false)?
+    if first_blocking_parse_error(stage2_parsed.errors) is .Some(at) { fail Unsupported { at } }
+    let stage2_bindings = bind_file(stage1.js, stage2_parsed)
+    let lowered_root = lower_js_ast(stage1.js, mut stage2_parsed.tree, stage2_parsed.root, stage2_bindings, lower_opts)
+
+    let printed = print_ast(stage1.js, stage2_parsed.tree, lowered_root, CodegenOptions {
+        compact: false,
+        indent: "  ",
+        single_quote: false,
+        source_map: need_maps,
+        preserve_comments: !remove_comments,
+    })
+
+    let final_js = move printed.js
+    let m2 = move printed.mappings
+
+    // Preserve a leading `#!` shebang even when `remove_comments` omits trivia comments.
+    if stage1.js.starts_with("#!") && !final_js.starts_with("#!") {
+        let nl = stage1.js.find("\n") ?? stage1.js.len()
+        let shebang = stage1.js[0..nl]
+        final_js = "$shebang\n$final_js"
+        if need_maps && !m2.is_empty() {
+            m2 = ";$m2"
+        }
+    }
+
+    if crlf { final_js = apply_crlf(final_js) }
+
+    let final_mappings = ""
+    let pieces: Vec<OffsetPiece> = []
+    if need_maps {
+        if track_pieces {
+            let composed_segs: Vec<SourceMapSegment> = if !m2.is_empty() && !stage1.mappings.is_empty() {
+                match compose_vlq_decoded(m2, stage1.mappings) {
+                    .Some(decoded) => move decoded.segments,
+                    .None => [],
+                }
+            } else {
+                []
+            }
+            if maps {
+                final_mappings = encode_vlq_segments(composed_segs.view_of())
+            }
+            pieces = decoded_segments_to_pieces(source, final_js, composed_segs.view_of())
+        } else {
+            final_mappings = compose_vlq_mappings(m2, stage1.mappings)
+        }
+    }
+
+    (JavaScript { js: move final_js, mappings: move final_mappings }, move pieces)
+}
