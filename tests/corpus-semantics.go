@@ -139,9 +139,8 @@ func checkOne(input batchProject) (res batchResult) {
 		res.Files[""] = fileTrace{Diagnostics: global}
 	}
 	// Asking for a type can add errors that have no file, so do it last.
-	c, done := program.GetTypeChecker(ctx)
-	defer done()
 	for _, file := range files {
+		c, done := program.GetTypeCheckerForFile(ctx, file)
 		var types []string
 		var walk func(*ast.Node) bool
 		walk = func(n *ast.Node) bool {
@@ -159,6 +158,7 @@ func checkOne(input batchProject) (res batchResult) {
 		sort.Strings(types)
 		name := file.FileName().AsString()
 		res.Files[name] = fileTrace{Diagnostics: res.Files[name].Diagnostics, Types: types}
+		done()
 	}
 	return res
 }
