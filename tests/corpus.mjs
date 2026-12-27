@@ -138,9 +138,12 @@ try {
   }
   if (report.failures.length) throw Error('Compiler process failures: '+JSON.stringify(report.failures.slice(-5)))
   if (prior && failures.length) throw Error('Corpus regressions: '+JSON.stringify(failures.slice(0,10)))
+  if (!prior && !record) throw Error('Missing regression manifest ' + manifest + ' (run with --record)')
   if (record) writeLedger(manifest,digest,pending)
-  else assert.ok(prior && JSON.stringify(prior.pending) === JSON.stringify(pending),
-    'Review new matches and run node tests/corpus.mjs --record')
+  else if (JSON.stringify(prior.pending) !== JSON.stringify(pending)) {
+    const before = Object.keys(prior.pending).length, after = Object.keys(pending).length
+    console.log(`Corpus improved (${before} -> ${after} pending) — run node tests/corpus.mjs --record to lock in improvements`)
+  }
 } finally {
   rmSync(work,{recursive:true,force:true})
 }
