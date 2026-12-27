@@ -36,6 +36,7 @@ priv fn mentions_unbound_generic_walk(c: Checker, id: u32, generics: [u32], env:
         if mentions_unbound_generic_walk(c, a, generics, env, mut seen, mut budget, depth + 1) { return true }
     }
     if te.mapped_source != BAD && mentions_unbound_generic_walk(c, te.mapped_source, generics, env, mut seen, mut budget, depth + 1) { return true }
+    if te.receiver != BAD && mentions_unbound_generic_walk(c, te.receiver, generics, env, mut seen, mut budget, depth + 1) { return true }
     for f in type_fields(c, id) {
         if mentions_unbound_generic_walk(c, f.ty, generics, env, mut seen, mut budget, depth + 1) { return true }
     }
@@ -495,6 +496,305 @@ priv fn is_context_sensitive_arg(tree: SyntaxTree, n: NodeId) -> bool {
     false
 }
 
+priv fn has_untyped_param_or_this(tree: SyntaxTree, n: NodeId) -> bool {
+    if has_child(tree, n, .TypeParameter) { return false }
+    let has_this_param = false
+    for ch in node_children(tree, n) {
+        if node_kind(tree, ch) != .Parameter { continue }
+        if !annotated_member(tree, ch) { return true }
+        let idx = name_index(tree, ch)
+        if idx < node_child_count(tree, ch) && node_kind(tree, node_child(tree, ch, idx)) == .ThisKeyword {
+            has_this_param = true
+        }
+    }
+    node_kind(tree, n) != .ArrowFunction && !has_this_param
+}
+
+priv fn is_context_sensitive_for_pass(tree: SyntaxTree, n: NodeId) -> bool {
+    let cur = n
+    while node_kind(tree, cur) == .ParenthesizedExpression && node_has_children(tree, cur) { cur = node_first_child(tree, cur) }
+    let ck = node_kind(tree, cur)
+    if ck is .FunctionExpression | .ArrowFunction {
+        if has_untyped_param_or_this(tree, cur) { return true }
+        if node_has_children(tree, cur) {
+            let body = node_last_child(tree, cur)
+            if node_kind(tree, body) != .Block && is_context_sensitive_for_pass(tree, body) { return true }
+        }
+        return false
+    }
+    if ck == .ObjectLiteralExpression {
+        for p in node_children(tree, cur) {
+            let pk = node_kind(tree, p)
+            if pk is .MethodDeclaration | .GetAccessor | .SetAccessor {
+                if has_untyped_param_or_this(tree, p) { return true }
+                continue
+            }
+            if pk == .PropertyAssignment && node_has_children(tree, p) &&
+                is_context_sensitive_for_pass(tree, node_last_child(tree, p)) {
+                return true
+            }
+        }
+        return false
+    }
+    if ck == .ArrayLiteralExpression {
+        for el in node_children(tree, cur) {
+            if is_context_sensitive_for_pass(tree, el) { return true }
+        }
+        return false
+    }
+    if ck == .ConditionalExpression && node_child_count(tree, cur) >= 5 {
+        return is_context_sensitive_for_pass(tree, node_child(tree, cur, 2)) ||
+            is_context_sensitive_for_pass(tree, node_child(tree, cur, 4))
+    }
+    if ck == .BinaryExpression && node_child_count(tree, cur) >= 3 {
+        let op = node_kind(tree, node_child(tree, cur, 1))
+        if op is .BarBarToken | .QuestionQuestionToken {
+            return is_context_sensitive_for_pass(tree, node_first_child(tree, cur)) ||
+                is_context_sensitive_for_pass(tree, node_child(tree, cur, 2))
+        }
+    }
+    false
+}
+
+priv fn precheck_non_context_sensitive_args(mut c: Checker, n: NodeId, id: u32, owner: u32, first: u64,
+    count: u64, parameters: u64, rest_parameter: bool, generic_count: u64, owner_has_const: bool,
+    output: u32, expected: u32, mut env: Map<u32, u32>, mut prechecked: Map<u64, u32>) {
+    let gens = extra_generics_owned(c, owner)
+    let initial_env = env.clone()
+    let cs_gens: Vec<u32> = []
+    for i in 0..count {
+        let arg = c_child(c, n, i + first)
+        if !is_context_sensitive_for_pass(checker_tree(c), arg) { continue }
+        let want = call_parameter_want(mut c, id, i, parameters, rest_parameter, env)
+        for g in gens {
+            if !initial_env.contains(g) && !cs_gens.contains(g) && mentions_unbound_generic(c, want, [g], initial_env) {
+                cs_gens.push(g)
+            }
+        }
+    }
+    if cs_gens.is_empty() { return }
+    for j in 0..count {
+        if prechecked.contains(j) { continue }
+        let arg = c_child(c, n, j + first)
+        if is_context_sensitive_for_pass(checker_tree(c), arg) { continue }
+        let want = call_parameter_want(mut c, id, j, parameters, rest_parameter, env)
+        if want == BAD || !mentions_unbound_generic(c, want, cs_gens, initial_env) { continue }
+        let ctx = call_arg_context(mut c, arg, want, true, env)
+        if expected != BAD {
+            ctx = contextual_argument(mut c, arg, ctx, output, expected, owner)
+        }
+        if generic_count > 1 && c_kind(c, arg) == .ObjectLiteralExpression {
+            ctx = open_constraint_context(mut c, ctx, owner, generic_count, env)
+        }
+        let got = if owner_has_const && has_const_param(c, want, 0) {
+            let readonly_arrays = const_readonly_arrays(c, want)
+            const_infer(mut c, arg, ctx, readonly_arrays)
+        } else { infer(mut c, arg, ctx) }
+        prechecked.insert(j, got)
+        let opt = j < parameters && type_params(c, id)[j].optional
+        let infer_got = got
+        if opt {
+            infer_got = optional_argument(mut c, infer_got)
+            if infer_got == UNDEFINED && gens.contains(want) && type_at(c, want).base != BAD {
+                continue
+            }
+        }
+        if implicit_tuple(c, infer_got) { infer_got = inferred_value(mut c, infer_got) }
+        if gens.contains(want) && string_context(c, type_at(c, want).base) {
+            if type_at(c, infer_got).form == .Union {
+                let parts = type_parts_owned(c, infer_got)
+                for part in mut parts { part = regular_literal(mut c, part) }
+                infer_got = union_of(mut c, parts)
+            } else { infer_got = regular_literal(mut c, infer_got) }
+        }
+        let shape = type_at(c, underlying(c, want)).form
+        if shape is .Function | .Tuple && type_at(c, underlying(c, want)).rest {
+            let cb = if rest_parameter && count >= parameters { base_signature(mut c, infer_got) } else { infer_got }
+            infer_rest_tuple(mut c, want, cb, gens, mut env)
+            if shape == .Function && type_at(c, underlying(c, infer_got)).rest { infer_got = base_signature(mut c, infer_got) }
+        } else if shape == .Template {
+            infer_template(mut c, want, infer_got, gens, mut env)
+        }
+        if gens.contains(want) && env.lookup(want) is .Some(before) &&
+            type_at(c, before).form is .Literal | .Union && type_at(c, infer_got).form == .Literal &&
+            operand_base(c, before) == widen(c, infer_got) {
+            let combined = union_of(mut c, [before, infer_got])
+            env.insert(want, combined)
+        }
+        // Type parameters fixed for context-sensitive arguments widen fresh
+        // literals unless constrained to a primitive or declared `const`,
+        // matching tsgo's `inference.isFixed` in getCovariantInference.
+        infer_call_argument(mut c, want, infer_got, gens, mut env, true)
+        if gens.contains(want) && type_at(c, want).base != BAD {
+            if env.lookup(want) is .Some(inferred) {
+                let constraint = inferred_constraint(mut c, owner, generic_count, want, env)
+                if breaks_constraint(mut c, want, constraint, inferred) {
+                    env.insert(want, constraint)
+                }
+            }
+        } else {
+            restrict_inferred_types(mut c, owner, generic_count, want, mut env, holds_open_call(c, arg))
+        }
+    }
+}
+
+priv fn context_property_type(mut c: Checker, target: u32, name: str, depth: u64 = 0) -> u32 {
+    if target == BAD || depth > 6 { return BAD }
+    let u = underlying(c, target)
+    let form = type_at(c, u).form
+    if form == .Record {
+        load_all_members(mut c, u)
+        if field_of(c, u, name) is .Some(f) { return f.ty }
+        if field_of(c, u, "[string]") is .Some(f) { return f.ty }
+        return BAD
+    }
+    if form == .Union {
+        let found: Vec<u32> = []
+        for part in type_parts_owned(c, u) {
+            if part == UNDEFINED || part == NULL { continue }
+            let prop = context_property_type(mut c, part, name, depth + 1)
+            if prop != BAD { found.push(prop) }
+        }
+        return if found.is_empty() { BAD } else { union_of(mut c, found) }
+    }
+    if form == .Intersection {
+        let found: Vec<u32> = []
+        for part in type_parts_owned(c, u) {
+            let prop = context_property_type(mut c, part, name, depth + 1)
+            if prop != BAD { found.push(prop) }
+        }
+        return if found.is_empty() { BAD } else { intersection_of(mut c, found) }
+    }
+    BAD
+}
+
+priv fn collect_unbound_generics_in(c: Checker, ty: u32, gens: [u32], env: Map<u32, u32>, mut out: Vec<u32>) {
+    if ty == BAD { return }
+    for g in gens {
+        if !env.contains(g) && !out.contains(g) && mentions_unbound_generic(c, ty, [g], env) {
+            out.push(g)
+        }
+    }
+}
+
+priv fn collect_cs_param_generics(mut c: Checker, arg: NodeId, context: u32, gens: [u32], env: Map<u32, u32>,
+    mut out_param_gens: Vec<u32>, mut out_non_cs_gens: Vec<u32>, depth: u64 = 0) {
+    if context == BAD || depth > 4 { return }
+    let cur = arg
+    while c_kind(c, cur) == .ParenthesizedExpression && c_has_children(c, cur) { cur = c_first_child(c, cur) }
+    let ck = c_kind(c, cur)
+    if ck is .FunctionExpression | .ArrowFunction | .MethodDeclaration | .GetAccessor | .SetAccessor {
+        if c_has_child(c, cur, .TypeParameter) { return }
+        let sig = contextual_signature(mut c, context, cur)
+        if sig == BAD || type_at(c, sig).form != .Function { return }
+        let has_this_param = false
+        let param_idx: u64 = 0
+        for ci in 0..c_child_count(c, cur) {
+            let ch = c_child(c, cur, ci)
+            if c_kind(c, ch) != .Parameter { continue }
+            let idx = name_index(checker_tree(c), ch)
+            if idx < c_child_count(c, ch) && c_kind(c, c_child(c, ch, idx)) == .ThisKeyword {
+                has_this_param = true
+                continue
+            }
+            if !annotated_member(checker_tree(c), ch) {
+                let pty = position_type(mut c, sig, param_idx)
+                collect_unbound_generics_in(c, pty, gens, env, mut out_param_gens)
+            }
+            param_idx += 1
+        }
+        if ck != .ArrowFunction && !has_this_param && extra_of(c, sig).receiver != BAD {
+            collect_unbound_generics_in(c, extra_of(c, sig).receiver, gens, env, mut out_param_gens)
+        }
+        let has_ret_ann = for ci in 0..c_child_count(c, cur) {
+            if annotation_node(c_kind(c, c_child(c, cur, ci))) { break true }
+        } else { false }
+        if has_ret_ann && type_at(c, sig).base != BAD {
+            collect_unbound_generics_in(c, type_at(c, sig).base, gens, env, mut out_non_cs_gens)
+        }
+        if ck == .ArrowFunction && c_has_children(c, cur) {
+            let body = c_last_child(c, cur)
+            if c_kind(c, body) != .Block && is_context_sensitive_for_pass(checker_tree(c), body) {
+                collect_cs_param_generics(mut c, body, type_at(c, sig).base, gens, env, mut out_param_gens, mut out_non_cs_gens, depth + 1)
+            }
+        }
+        return
+    }
+    if ck == .ObjectLiteralExpression {
+        for ci in 0..c_child_count(c, cur) {
+            let prop = c_child(c, cur, ci)
+            let pk = c_kind(c, prop)
+            let .Some(name) = object_prop_name(c, prop) else { continue }
+            if name.is_empty() { continue }
+            let prop_ctx = context_property_type(mut c, context, name)
+            if prop_ctx == BAD { continue }
+            if pk is .MethodDeclaration | .GetAccessor | .SetAccessor {
+                if has_untyped_param_or_this(checker_tree(c), prop) {
+                    collect_cs_param_generics(mut c, prop, prop_ctx, gens, env, mut out_param_gens, mut out_non_cs_gens, depth + 1)
+                } else {
+                    collect_unbound_generics_in(c, prop_ctx, gens, env, mut out_non_cs_gens)
+                }
+            } else if pk == .PropertyAssignment && c_has_children(c, prop) {
+                let val = c_last_child(c, prop)
+                if is_context_sensitive_for_pass(checker_tree(c), val) {
+                    collect_cs_param_generics(mut c, val, prop_ctx, gens, env, mut out_param_gens, mut out_non_cs_gens, depth + 1)
+                } else {
+                    collect_unbound_generics_in(c, prop_ctx, gens, env, mut out_non_cs_gens)
+                }
+            } else if pk == .ShorthandPropertyAssignment {
+                collect_unbound_generics_in(c, prop_ctx, gens, env, mut out_non_cs_gens)
+            }
+        }
+    }
+}
+
+priv fn fix_context_sensitive_generics(mut c: Checker, arg: NodeId, context: u32, owner: u32, env: Map<u32, u32>) -> u32 {
+    if context == BAD { return context }
+    let gens = extra_generics_owned(c, owner)
+    let param_gens: Vec<u32> = []
+    let non_cs_gens: Vec<u32> = []
+    collect_cs_param_generics(mut c, arg, context, gens, env, mut param_gens, mut non_cs_gens)
+    if param_gens.is_empty() { return context }
+    let fallback_env = env.clone()
+    let fix_map: Map<u32, u32> = Map.new()
+    for g in gens {
+        if !param_gens.contains(g) || non_cs_gens.contains(g) || env.contains(g) { continue }
+        let bound = type_at(c, g).base
+        let default_ty = lookup_default(c, g) ?? bound
+        let resolved = if default_ty != BAD { substitute_map(mut c, default_ty, fallback_env, 0) } else { UNKNOWN }
+        if !c.prog.options.strict_nulls && nullable(resolved) { resolved = ANY }
+        fallback_env.insert(g, resolved)
+        fix_map.insert(g, resolved)
+    }
+    if fix_map.is_empty() { context } else { substitute_map(mut c, context, fix_map, 0) }
+}
+
+priv fn check_call_this_receiver(mut c: Checker, callee_access: NodeId, owner: u32, generic_count: u64,
+    sig_receiver: u32, actual_receiver: u32, implicit: bool, mut env: Map<u32, u32>) {
+    if sig_receiver == BAD || actual_receiver == BAD { return }
+    if implicit && generic_count > 0 {
+        let gens = extra_generics_owned(c, owner)
+        if gens.contains(sig_receiver) && type_at(c, sig_receiver).base != BAD {
+            if env.lookup(sig_receiver) is .Some(inferred) {
+                let constraint = inferred_constraint(mut c, owner, generic_count, sig_receiver, env)
+                if breaks_constraint(mut c, sig_receiver, constraint, inferred) {
+                    env.insert(sig_receiver, constraint)
+                }
+            }
+        } else {
+            restrict_inferred_types(mut c, owner, generic_count, sig_receiver, mut env)
+        }
+    }
+    let expected_receiver = if !env.is_empty() { substitute_map(mut c, sig_receiver, env, 0) } else { sig_receiver }
+    if underlying(c, expected_receiver) == VOID { return }
+    if c.prog.libraries_ready { request_for_relation(mut c, expected_receiver, actual_receiver) }
+    materialize_for_relation(mut c, expected_receiver, actual_receiver)
+    if !accepts_demand(mut c, expected_receiver, actual_receiver) {
+        problem(mut c, c_first_child(c, callee_access), 2684,
+            "The 'this' context of type '${type_name(c, actual_receiver)}' is not assignable to method's 'this' of type '${type_name(c, expected_receiver)}'.")
+    }
+}
+
 priv fn precheck_receiver_generics(mut c: Checker, n: NodeId, id: u32, owner: u32, first: u64,
     i: u64, count: u64, parameters: u64, rest_parameter: bool, generic_count: u64,
     owner_has_const: bool, context: u32, mut env: Map<u32, u32>, mut prechecked: Map<u64, u32>) -> bool {
@@ -635,7 +935,7 @@ priv fn check_call(mut c: Checker, n: NodeId, super_call: bool, expected: u32) -
     let fixed_callbacks: Map<u64,u32> = Map.new()
     if type_at(c, id).form == .Record && type_at(c, id).base != 0 {
         overloaded = true
-        id = select_signature(mut c, id, n, first, explicit.len(), mut fixed_callbacks, expected)
+        id = select_signature(mut c, id, n, first, explicit.view_of(), actual_receiver, mut fixed_callbacks, expected)
     }
     if type_at(c, id).form != .Function {
         return check_non_callable(mut c, n, callee, mut id, first, explicit, construct, was_getter, result)
@@ -658,19 +958,34 @@ priv fn check_call(mut c: Checker, n: NodeId, super_call: bool, expected: u32) -
     let env: Map<u32,u32> = Map.new()
     for i in 0..std.num.min(explicit.len(), generic_count) { env.insert(extra_generics(c, owner)[i], explicit[i]) }
     let sig_receiver = extra_of(c, id).receiver
-    if !construct && sig_receiver != BAD && callee_kind is .PropertyAccessExpression | .ElementAccessExpression &&
-        actual_receiver != BAD {
-        let expected_receiver = if !env.is_empty() { substitute_map(mut c, sig_receiver, env, 0) } else { sig_receiver }
-        if !accepts_demand(mut c, expected_receiver, actual_receiver) {
-            problem(mut c, c_first_child(c, callee), 2684,
-                "The 'this' context of type '${type_name(c, actual_receiver)}' is not assignable to method's 'this' of type '${type_name(c, expected_receiver)}'.")
-        }
-    }
+    let callee_access = unwrap_target(checker_tree(c), callee)
+    let callee_access_kind = c_kind(c, callee_access)
+    let has_this_receiver = !construct && sig_receiver != BAD &&
+        callee_access_kind is .PropertyAccessExpression | .ElementAccessExpression &&
+        c_kind(c, c_first_child(c, callee_access)) != .SuperKeyword &&
+        actual_receiver != BAD
     let promise = n_kind == .NewExpression && generic_count == 1 && global_promise(c, callee)
     let promised = BAD
     if promise {
         promised = if !explicit.is_empty() { explicit[0] } else { promise_payload(c, expected, true) ?? UNKNOWN }
         env.insert(extra_generics(c, owner)[0], promised)
+    }
+    if has_this_receiver && !promise && explicit.is_empty() && generic_count > 0 {
+        let gens = extra_generics_owned(c, owner)
+        let cache: Map<u32, u32> = Map.new()
+        if mentions_any_generic(c, sig_receiver, gens, mut cache) {
+            infer_call_argument(mut c, sig_receiver, actual_receiver, gens, mut env, true)
+            restrict_inferred_types(mut c, owner, generic_count, sig_receiver, mut env)
+            if gens.contains(sig_receiver) && type_at(c, sig_receiver).base != BAD &&
+                !mentions_unbound_generic(c, type_at(c, sig_receiver).base, gens, env) {
+                if env.lookup(sig_receiver) is .Some(inferred) {
+                    let bound = inferred_constraint(mut c, owner, generic_count, sig_receiver, env)
+                    if breaks_constraint(mut c, sig_receiver, bound, inferred) {
+                        env.insert(sig_receiver, bound)
+                    }
+                }
+            }
+        }
     }
     let min_generics = min_generic_arity(c, owner)
     let wrong_arity = !explicit.is_empty() && (explicit.len() < min_generics || explicit.len() > generic_count)
@@ -705,6 +1020,9 @@ priv fn check_call(mut c: Checker, n: NodeId, super_call: bool, expected: u32) -
     if has_spread {
         let spread = check_spread_call(mut c, n, callee, id, owner, first, explicit, generic_count, parameters,
             rest_parameter, promise, construct, constructor, is_class, wrong_arity, result, output, mut env)
+        if has_this_receiver {
+            check_call_this_receiver(mut c, callee_access, owner, generic_count, sig_receiver, actual_receiver, explicit.is_empty(), mut env)
+        }
         if nullable_callee { let _ = c.body.out.never_calls.remove(c_start(c, n)) }
         return spread
     }
@@ -729,11 +1047,25 @@ priv fn check_call(mut c: Checker, n: NodeId, super_call: bool, expected: u32) -
         if count >= parameters { env = rest_env.clone() }
     }
     let prechecked: Map<u64, u32> = Map.new()
+    if !promise && explicit.is_empty() && generic_count > 0 && count > 1 && env.len() < generic_count {
+        precheck_non_context_sensitive_args(mut c, n, id, owner, first, count, parameters, rest_parameter,
+            generic_count, owner_has_const, output, expected, mut env, mut prechecked)
+    }
+    let pass1_env = if !prechecked.is_empty() { env.clone() } else { Map.new() }
     for i in 0..count {
         let arg = c_child(c, n, i + first)
         let arg_kind = c_kind(c, arg)
         let want = call_parameter_want(mut c, id, i, parameters, rest_parameter, env)
-        let context = call_arg_context(mut c, arg, want, explicit.is_empty(), env)
+        let ctx_env = if !pass1_env.is_empty() && !prechecked.contains(i) && is_context_sensitive_for_pass(checker_tree(c), arg) {
+            let m = env.clone()
+            for g in extra_generics(c, owner) {
+                if env.lookup(g) == .Some(ANY) {
+                    if pass1_env.lookup(g) is .Some(p1) && p1 != ANY { m.insert(g, p1) }
+                }
+            }
+            m
+        } else { env }
+        let context = call_arg_context(mut c, arg, want, explicit.is_empty(), ctx_env)
         if expected != BAD && generic_count != 0 && explicit.is_empty() {
             context = contextual_argument(mut c, arg, context, output, expected, owner)
         }
@@ -774,9 +1106,15 @@ priv fn check_call(mut c: Checker, n: NodeId, super_call: bool, expected: u32) -
             extract_this_type_marker(mut c, want)
         } else { BAD }
         let recheck_this_marker = this_marker != BAD && mentions_unbound_generic(c, this_marker, extra_generics(c, owner), env)
+        if !promise && !super_call && explicit.is_empty() && generic_count > 0 && env.len() < generic_count &&
+            !recheck_this_marker && !prechecked.contains(i) &&
+            is_context_sensitive_for_pass(checker_tree(c), arg) {
+            context = fix_context_sensitive_generics(mut c, arg, context, owner, env)
+        }
         let arg_err_start = c.body.out.errors.len()
         let arg_obs_start = c.body.out.observations.len()
         let arg_con_start = c.body.out.constraints.len()
+        let was_prechecked = prechecked.contains(i)
         let got = if prechecked.lookup(i) is .Some(cached) { cached }
             else if owner_has_const && has_const_param(c, want, 0) {
                 let readonly_arrays = const_readonly_arrays(c, want)
@@ -797,11 +1135,24 @@ priv fn check_call(mut c: Checker, n: NodeId, super_call: bool, expected: u32) -
                 if env.contains(g) { prior_env_keys.push(g) }
             }
         }
-        if !promise && explicit.is_empty() && generic_count > 0 {
-            if infer_call_generic_arg(mut c, id, owner, want, mut got, arg, predicate, count, parameters,
+        if !promise && explicit.is_empty() && generic_count > 0 && !was_prechecked {
+            let cache_guard = if has_this_receiver { ANY } else { predicate }
+            if infer_call_generic_arg(mut c, id, owner, want, mut got, arg, cache_guard, count, parameters,
                 rest_parameter, construct, is_class, output, mut env, mut argument_type) is .Some(cached) {
                 record_never_call(mut c, n, id, if nullable_callee { BAD } else { cached })
                 return cached
+            }
+            // Under strictFunctionTypes (and for non-overloaded calls where Pass 1
+            // fixes the type parameter), a context-sensitive callback returning `any`
+            // does not overwrite a Pass-1 fixed inference.
+            if (c.prog.options.strict_function_types || !overloaded) && !pass1_env.is_empty() &&
+                is_context_sensitive_for_pass(checker_tree(c), arg) {
+                for g in extra_generics(c, owner) {
+                    if pass1_env.lookup(g) is .Some(fixed_ty) && fixed_ty != ANY && fixed_ty != NEVER &&
+                        env.lookup(g) == .Some(ANY) {
+                        env.insert(g, fixed_ty)
+                    }
+                }
             }
         }
         if recheck_this_marker && env.len() > prior_env_len {
@@ -895,6 +1246,9 @@ priv fn check_call(mut c: Checker, n: NodeId, super_call: bool, expected: u32) -
         if ret_ty != BAD { infer_return_generics(mut c, ret_ty, expected, owner, mut env) }
     }
     fill_default_generics(mut c, owner, generic_count, mut env)
+    if has_this_receiver {
+        check_call_this_receiver(mut c, callee_access, owner, generic_count, sig_receiver, actual_receiver, explicit.is_empty(), mut env)
+    }
     if !deferred_checks.is_empty() {
         let gens = extra_generics_owned(c, owner)
         for g in gens {
