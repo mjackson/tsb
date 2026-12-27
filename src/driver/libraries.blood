@@ -3,6 +3,7 @@ namespace tsb
 priv struct LibraryJob {
     path: str
     text: str
+    cache_path: str = ""
 }
 
 priv struct LibraryPlan {
@@ -30,62 +31,146 @@ priv struct LibraryReadResult {
     text: str = ""
     digest: str = ""
     deps: Vec<str> = []
+    cache_path: str = ""
     index_data: Option<std.bytes.Bytes> = .None
     file: Option<SourceFile> = .None
     error: LoadError = .None
 }
 
-priv fn load_slab_bundle(directory: str) -> SlabBundle needs { std.sys.Fs } {
-    if directory.is_empty() { return SlabBundle {} }
-    let path = std.path.join(directory, "lib.tsb-slab")
-    let data = std.sys.Fs.read_regular_bounded(path, 16 * 1024 * 1024) ?? { return SlabBundle {} }
-    parse_slab_bundle(move data) ?? SlabBundle {}
+priv fn lib_slab_cache_path(slab_cache_dir: str, selective: bool, text: str) -> str {
+    if slab_cache_dir.is_empty() { return "" }
+    let h = std.hash.Blake3.new()
+    h.update("tsbs-v2\0")
+    h.update(if selective { "sel\0" } else { "full\0" })
+    h.update(text)
+    let hex = std.enc.hex_32(h.finish())
+    let bucket = std.path.join(slab_cache_dir, hex[0..2].clone())
+    std.path.join(bucket, "${hex[2..64]}.tsb-slab")
 }
 
-priv fn try_materialize_bundled_library(path: str, text: str, bundle: SlabBundle, mut scratch: SlabDecodeScratch) -> Option<(Parsed, Bindings, Vec<str>)> {
-    if bundle.entries.is_empty() || text.len() >= 65536 { return .None }
-    let base = std.path.file_name(path) ?? { return .None }
-    let text_hash = std.hash.xxh64(text, 0)
-    let slab = lookup_bundle_slab(bundle, base, text_hash)?
-    materialize_slab_whole_file(slab, text, text_hash, mut scratch)
+priv fn write_lib_slab_cache(cache_path: str, data: [u8]) needs { std.sys.Fs } {
+    if cache_path.is_empty() { return }
+    let bucket = std.path.parent(cache_path) ?? ""
+    if !bucket.is_empty() {
+        let _ = try { std.sys.Fs.make_dir_all(bucket)?; true } catch { std.sys.IoError { .. } => false }
+    }
+    let _ = try { std.sys.Fs.write_atomic(cache_path, data)?; true } catch { std.sys.IoError { .. } => false }
 }
 
-priv fn read_one_library_with_scratch(move path: str, use_indexes: bool, bundle: SlabBundle, mut scratch: SlabDecodeScratch, compute_digest: bool = false) -> LibraryReadResult needs { std.sys.Fs } {
+priv fn read_one_library_with_scratch(move path: str, use_indexes: bool, slab_cache_dir: str, mut scratch: SlabDecodeScratch, compute_digest: bool = false) -> LibraryReadResult needs { std.sys.Fs } {
     let text = try { read_source_text(path)? } catch {
         std.sys.IoError { .. } => { return LibraryReadResult { path, error: .Io } },
         std.Malformed { .. } => { return LibraryReadResult { path, error: .Utf8 } },
     }
     let digest = if compute_digest { fingerprint(text) } else { "" }
-    if use_indexes && text.len() >= 65536 {
-        let data = std.sys.Fs.read_regular_bounded("$path.tsb-index", 16*1024*1024) ?? std.bytes.Bytes.new()
-        if valid_library_index(data.view_of(), text) {
-            let deps = slab_lib_deps(data.view_of()) ?? library_references(text)
-            return LibraryReadResult { path, text: move text, digest: move digest, deps: move deps, index_data: .Some(move data) }
+    let is_dts = declaration_file(path)
+    let selective = use_indexes && is_dts && text.len() >= 65536
+    let cache_path = if !slab_cache_dir.is_empty() && is_dts && (selective || text.len() < 65536) {
+        lib_slab_cache_path(slab_cache_dir, selective, text)
+    } else { "" }
+    if !cache_path.is_empty() {
+        match try std.sys.Fs.read_regular_bounded_nofollow(cache_path, 16 * 1024 * 1024) {
+            .Ok(data) => {
+                if selective {
+                    if valid_library_index(data.view_of(), text) {
+                        let _ = touch_cache_entry(cache_path)
+                        let deps = slab_lib_deps(data.view_of()) ?? library_references(text)
+                        return LibraryReadResult { path, text: move text, digest: move digest, deps: move deps, index_data: .Some(move data) }
+                    }
+                } else if valid_library_slab(data.view_of(), text) && slab_has_full_bindings(data.view_of()) {
+                    if materialize_slab_whole_file(data.view_of(), text, std.hash.xxh64(text, 0), mut scratch) is .Some((tree, bindings, deps)) {
+                        let _ = touch_cache_entry(cache_path)
+                        let file = SourceFile {
+                            path: path.clone(),
+                            text: move text,
+                            tree: move tree,
+                            bindings: move bindings,
+                            requests: [],
+                            library: true,
+                        }
+                        return LibraryReadResult { path, digest: move digest, deps: move deps, file: .Some(move file) }
+                    }
+                }
+                let _ = remove_best_effort(cache_path)
+            },
+            .Err(e) => {
+                if e.kind != .NotFound { let _ = remove_best_effort(cache_path) }
+            },
         }
-    } else if try_materialize_bundled_library(path, text, bundle, mut scratch) is .Some((tree, bindings, deps)) {
-        let file = SourceFile {
-            path: path.clone(),
-            text: move text,
-            tree: move tree,
-            bindings: move bindings,
-            requests: [],
-            library: true,
-        }
-        return LibraryReadResult { path, digest: move digest, deps: move deps, file: .Some(move file) }
     }
     let deps = library_references(text)
-    LibraryReadResult { path, text: move text, digest: move digest, deps: move deps }
+    LibraryReadResult { path, text: move text, digest: move digest, deps: move deps, cache_path: move cache_path }
 }
 
-priv fn read_one_library(move path: str, use_indexes: bool, bundle: SlabBundle, compute_digest: bool = false) -> LibraryReadResult needs { std.sys.Fs } {
+priv fn read_one_library(move path: str, use_indexes: bool, slab_cache_dir: str = "", compute_digest: bool = false) -> LibraryReadResult needs { std.sys.Fs } {
     let scratch = new_slab_decode_scratch()
-    read_one_library_with_scratch(move path, use_indexes, bundle, mut scratch, compute_digest)
+    read_one_library_with_scratch(move path, use_indexes, slab_cache_dir, mut scratch, compute_digest)
 }
 
 priv fn parse_one_library(path: str, move text: str, resolution: ResolutionOptions) -> Option<SourceFile> {
     try { .Some(parse_and_bind_source(path, move text, resolution)?) } catch {
         Unsupported { .. } => .None,
     }
+}
+
+priv fn bind_parsed_library(path: str, move text: str, move parsed: Parsed, resolution: ResolutionOptions) -> SourceFile {
+    let bindings = bind_file(text, parsed, BindOptions { ambient: true })
+    let requests = extract_module_requests(path, text, parsed, bindings, resolution)
+    let directives = file_directives(text, parsed)
+    SourceFile {
+        path: path.clone(),
+        text: move text,
+        tree: move parsed,
+        bindings: move bindings,
+        requests: move requests,
+        directives: move directives,
+        library: true,
+    }
+}
+
+priv struct LibraryMissOutcome {
+    text: str = ""
+    index_data: Option<std.bytes.Bytes> = .None
+    file: Option<SourceFile> = .None
+    error: LoadError = .None
+}
+
+priv fn parse_and_cache_one_library(
+    path: str,
+    move text: str,
+    use_indexes: bool,
+    cache_path: str,
+    build_in_memory_index: bool,
+    resolution: ResolutionOptions,
+) -> LibraryMissOutcome needs { std.sys.Fs } {
+    let is_dts = declaration_file(path)
+    let selective = use_indexes && is_dts && text.len() >= 65536
+    if selective && (!cache_path.is_empty() || build_in_memory_index) {
+        let parsed = try { parse(text)? } catch {
+            Unsupported { .. } => { return LibraryMissOutcome { error: .Nesting } },
+        }
+        if parsed.errors.is_empty() {
+            if build_library_slab_from_parsed(text, parsed, .None, 24u64, false) is .Some(slab) {
+                if !cache_path.is_empty() {
+                    write_lib_slab_cache(cache_path, slab.view_of())
+                }
+                return LibraryMissOutcome { text: move text, index_data: .Some(move slab) }
+            }
+        }
+        let file = bind_parsed_library(path, move text, move parsed, resolution)
+        return LibraryMissOutcome { file: .Some(move file) }
+    }
+    let .Some(file) = parse_one_library(path, move text, resolution) else {
+        return LibraryMissOutcome { error: .Nesting }
+    }
+    file.library = true
+    if !cache_path.is_empty() && is_dts && file.text.len() < 65536 &&
+        file.tree.errors.is_empty() && file.requests.is_empty() {
+        if build_library_slab_from_parsed_and_bindings(file.text, file.tree, file.bindings, 24u64, true) is .Some(slab) {
+            write_lib_slab_cache(cache_path, slab.view_of())
+        }
+    }
+    LibraryMissOutcome { file: .Some(move file) }
 }
 
 priv struct LibraryLoadItem {
@@ -106,8 +191,8 @@ priv struct LibraryWorkQueue {
     invalid_dep: str = ""
 }
 
-priv fn load_and_parse_one_library(move path: str, use_indexes: bool, bundle: SlabBundle, mut scratch: SlabDecodeScratch, compute_digest: bool, now_ns: i64, resolution: ResolutionOptions) -> LibraryLoadItem needs { std.sys.Fs } {
-    let read = read_one_library_with_scratch(move path, use_indexes, bundle, mut scratch, compute_digest)
+priv fn load_and_parse_one_library(move path: str, use_indexes: bool, slab_cache_dir: str, build_in_memory_index: bool, mut scratch: SlabDecodeScratch, compute_digest: bool, now_ns: i64, resolution: ResolutionOptions) -> LibraryLoadItem needs { std.sys.Fs } {
+    let read = read_one_library_with_scratch(move path, use_indexes, slab_cache_dir, mut scratch, compute_digest)
     if read.error != .None {
         return LibraryLoadItem { path: read.path, error: read.error }
     }
@@ -126,13 +211,19 @@ priv fn load_and_parse_one_library(move path: str, use_indexes: bool, bundle: Sl
             stamped_digest: move stamped_digest, deps: read.deps, index_data: read.index_data,
         }
     }
-    let .Some(file) = parse_one_library(read.path, move read.text, resolution) else {
-        return LibraryLoadItem { path: read.path, deps: read.deps, error: .Nesting }
+    let outcome = parse_and_cache_one_library(read.path, move read.text, use_indexes, read.cache_path, build_in_memory_index, resolution)
+    if outcome.error != .None {
+        return LibraryLoadItem { path: read.path, deps: read.deps, error: outcome.error }
     }
-    file.library = true
+    if outcome.index_data.is_some() {
+        return LibraryLoadItem {
+            path: read.path, text: outcome.text, digest: read.digest,
+            stamped_digest: move stamped_digest, deps: read.deps, index_data: outcome.index_data,
+        }
+    }
     LibraryLoadItem {
         path: read.path, digest: read.digest, stamped_digest: move stamped_digest,
-        deps: read.deps, file: .Some(move file),
+        deps: read.deps, file: outcome.file,
     }
 }
 
@@ -147,7 +238,7 @@ priv fn enqueue_worker_deps(mut st: LibraryWorkQueue, move deps: Vec<str>, direc
     }
 }
 
-priv fn run_library_worker(work: view std.sync.Shared<std.sync.Mutex<LibraryWorkQueue>>, directory: str, use_indexes: bool, bundle: SlabBundle, compute_digest: bool, now_ns: i64, resolution: ResolutionOptions) -> Vec<LibraryLoadItem>
+priv fn run_library_worker(work: view std.sync.Shared<std.sync.Mutex<LibraryWorkQueue>>, directory: str, use_indexes: bool, slab_cache_dir: str, build_in_memory_index: bool, compute_digest: bool, now_ns: i64, resolution: ResolutionOptions) -> Vec<LibraryLoadItem>
     needs { std.sys.Fs } {
     let local: Vec<LibraryLoadItem> = []
     let pending_deps: Vec<str> = []
@@ -175,7 +266,7 @@ priv fn run_library_worker(work: view std.sync.Shared<std.sync.Mutex<LibraryWork
             continue
         }
         had_job = true
-        let item = load_and_parse_one_library(move path, use_indexes, bundle, mut scratch, compute_digest, now_ns, resolution)
+        let item = load_and_parse_one_library(move path, use_indexes, slab_cache_dir, build_in_memory_index, mut scratch, compute_digest, now_ns, resolution)
         if item.error == .None {
             for dep in item.deps { pending_deps.push(dep.clone()) }
         }
@@ -184,7 +275,7 @@ priv fn run_library_worker(work: view std.sync.Shared<std.sync.Mutex<LibraryWork
     move local
 }
 
-priv fn load_library_graph_parallel(directory: str, names: Vec<str>, use_indexes: bool, compute_digest: bool, resolution: ResolutionOptions, now_ns: i64 = 0, max_workers: u64 = 0) -> (Vec<LibraryLoadItem>, str)
+priv fn load_library_graph_parallel(directory: str, names: Vec<str>, use_indexes: bool, compute_digest: bool, resolution: ResolutionOptions, now_ns: i64 = 0, max_workers: u64 = 0, slab_cache_dir: str = "", build_in_memory_index: bool = false) -> (Vec<LibraryLoadItem>, str)
     needs { std.sys.Fs, std.tasks.Tasks } {
     let init = LibraryWorkQueue {}
     for name in names {
@@ -195,12 +286,11 @@ priv fn load_library_graph_parallel(directory: str, names: Vec<str>, use_indexes
         }
     }
     if init.queue.is_empty() { return ([], "") }
-    let bundle = load_slab_bundle(directory)
     let limit = if max_workers != 0 { max_workers } else if use_indexes { 6 } else { 10 }
     let workers = std.num.min(std.tasks.Tasks.width(), limit)
     let work = std.sync.Shared.new_mutex(move init)
     let chunks = std.tasks.run_workers(workers) { _ =>
-        run_library_worker(work, directory, use_indexes, bundle, compute_digest, now_ns, resolution)
+        run_library_worker(work, directory, use_indexes, slab_cache_dir, build_in_memory_index, compute_digest, now_ns, resolution)
     }
     let invalid = match std.sync.Shared.try_unwrap_mutex(move work) {
         .Ok(done) => done.invalid_dep,
@@ -218,11 +308,11 @@ priv fn load_library_graph_parallel(directory: str, names: Vec<str>, use_indexes
     (move all, move invalid)
 }
 
-priv fn preload_library_cache(directory: str, names: Vec<str>, use_indexes: bool, now_ns: i64 = 0) -> Map<str,SharedLibEntry>
+priv fn preload_library_cache(directory: str, names: Vec<str>, use_indexes: bool, now_ns: i64 = 0, slab_cache_dir: str = "") -> Map<str,SharedLibEntry>
     needs { std.sys.Fs, std.tasks.Tasks } {
     let cache: Map<str,SharedLibEntry> = Map.new()
     if directory.is_empty() || names.is_empty() { return move cache }
-    let (items, _) = load_library_graph_parallel(directory, names, use_indexes, true, ResolutionOptions {}, now_ns)
+    let (items, _) = load_library_graph_parallel(directory, names, use_indexes, true, ResolutionOptions {}, now_ns, 0, slab_cache_dir, use_indexes)
     for item in move items {
         if item.error != .None { continue }
         let key = item.path.clone()
@@ -434,10 +524,9 @@ priv fn ingest_read_lib_results(mut program: Program, move results: Vec<LibraryR
     0
 }
 
-priv fn discover_library_waves(mut program: Program, directory: str, names: [str], use_indexes: bool, override_anchor: str, silent_missing: bool, shared: Map<str,SharedLibEntry>) -> LibraryWaveData
+priv fn discover_library_waves(mut program: Program, directory: str, names: [str], use_indexes: bool, override_anchor: str, silent_missing: bool, shared: Map<str,SharedLibEntry>, slab_cache_dir: str = "") -> LibraryWaveData
     needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
     let data = LibraryWaveData {}
-    let bundle = load_slab_bundle(directory)
     let seen_read: Set<str> = Set.new()
     let frontier: Vec<(str,str)> = []
     let init_status = enqueue_lib_deps(mut program, names, directory, override_anchor, silent_missing, mut seen_read, mut data.path_of_name, mut frontier)?
@@ -451,9 +540,9 @@ priv fn discover_library_waves(mut program: Program, directory: str, names: [str
         if part_status != 0 { data.status = part_status; return move data }
         if to_read.is_empty() { continue }
         let results = if to_read.len() >= 2 {
-            std.tasks.par_map(to_read.view_of()) { entry => read_one_library(entry.1.clone(), use_indexes, bundle) }
+            std.tasks.par_map(to_read.view_of()) { entry => read_one_library(entry.1.clone(), use_indexes, slab_cache_dir) }
         } else {
-            [read_one_library(entry.1.clone(), use_indexes, bundle) for entry in to_read]
+            [read_one_library(entry.1.clone(), use_indexes, slab_cache_dir) for entry in to_read]
         }
         let ingest_status = ingest_read_lib_results(mut program, move results, directory, override_anchor, silent_missing, mut data, mut seen_read, mut frontier)?
         if ingest_status != 0 { data.status = ingest_status; return move data }
@@ -479,7 +568,7 @@ priv fn plan_libraries_postorder(program: Program, names: [str], mut data: Libra
                 plans.push(LibraryPlan { path: move path, text: item.text, index_data: .Some(move idx) })
             } else {
                 let slot = to_parse.len()
-                to_parse.push(LibraryJob { path: path.clone(), text: item.text })
+                to_parse.push(LibraryJob { path: path.clone(), text: item.text, cache_path: item.cache_path })
                 plans.push(LibraryPlan { path: move path, parse_slot: slot })
             }
             continue
@@ -494,17 +583,17 @@ priv fn plan_libraries_postorder(program: Program, names: [str], mut data: Libra
     (move plans, move to_parse, 0)
 }
 
-priv fn parse_and_register_library_plans(mut program: Program, directory: str, move plans: Vec<LibraryPlan>, move to_parse: Vec<LibraryJob>, mut indexes: Vec<IndexedLibrary>) -> u8
-    needs { std.sys.Stdio, std.tasks.Tasks } {
+priv fn parse_and_register_library_plans(mut program: Program, directory: str, use_indexes: bool, move plans: Vec<LibraryPlan>, move to_parse: Vec<LibraryJob>, mut indexes: Vec<IndexedLibrary>) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
     let resolution = program.resolution.clone()
-    let parsed: Vec<Option<SourceFile>> = if to_parse.len() >= 4 {
+    let outcomes: Vec<LibraryMissOutcome> = if to_parse.len() >= 4 {
         std.tasks.par_map(to_parse.view_of()) { job =>
-            parse_one_library(job.path, job.text.clone(), resolution)
+            parse_and_cache_one_library(job.path, job.text.clone(), use_indexes, job.cache_path, false, resolution)
         }
     } else {
-        let out: Vec<Option<SourceFile>> = Vec.with_capacity(to_parse.len())
+        let out: Vec<LibraryMissOutcome> = Vec.with_capacity(to_parse.len())
         for job in move to_parse {
-            out.push(parse_one_library(job.path, move job.text, resolution))
+            out.push(parse_and_cache_one_library(job.path, move job.text, use_indexes, job.cache_path, false, resolution))
         }
         move out
     }
@@ -518,7 +607,15 @@ priv fn parse_and_register_library_plans(mut program: Program, directory: str, m
             if !register_indexed_library(mut program, plan.path, move plan.text, move data, "", mut indexes, is_trusted) { return 3 }
             continue
         }
-        let .Some(file) = std.mem.take(mut parsed[plan.parse_slot]) else {
+        let outcome = std.mem.replace(mut outcomes[plan.parse_slot], LibraryMissOutcome {})
+        if outcome.error != .None {
+            return report_load_error(plan.path, outcome.error)
+        }
+        if outcome.index_data is .Some(data) {
+            if !register_indexed_library(mut program, plan.path, move outcome.text, move data, "", mut indexes, is_trusted) { return 3 }
+            continue
+        }
+        let .Some(file) = outcome.file else {
             return report_load_error(plan.path, .Nesting)
         }
         register_library_file(mut program, plan.path, move file, is_trusted)
@@ -526,13 +623,13 @@ priv fn parse_and_register_library_plans(mut program: Program, directory: str, m
     0
 }
 
-priv fn load_libraries(mut program: Program, directory: str, names: Vec<str>, use_indexes: bool, mut indexes: Vec<IndexedLibrary>, override_anchor: str = "", silent_missing: bool = false, shared: Map<str,SharedLibEntry> = Map.new()) -> u8
+priv fn load_libraries(mut program: Program, directory: str, names: Vec<str>, use_indexes: bool, mut indexes: Vec<IndexedLibrary>, override_anchor: str = "", silent_missing: bool = false, shared: Map<str,SharedLibEntry> = Map.new(), slab_cache_dir: str = "") -> u8
     needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
     // Fast path: when there are no libReplacement overrides and no shared cache,
     // read and parse the entire transitive library graph in one concurrent worklist
     // pass, then register in exact deterministic DFS postorder.
     if override_anchor.is_empty() && shared.is_empty() && !directory.is_empty() {
-        let (items, invalid) = load_library_graph_parallel(directory, names, use_indexes, false, program.resolution)
+        let (items, invalid) = load_library_graph_parallel(directory, names, use_indexes, false, program.resolution, 0, 0, slab_cache_dir)
         return register_loaded_libraries(mut program, directory, names, move items, invalid, mut indexes, silent_missing)
     }
     // Fast path for solution builds where the shared library cache already holds
@@ -544,49 +641,9 @@ priv fn load_libraries(mut program: Program, directory: str, names: Vec<str>, us
         }
     }
     // Fallback path supporting libReplacement overrides and partial shared cache hits.
-    let wave_data = discover_library_waves(mut program, directory, names.view_of(), use_indexes, override_anchor, silent_missing, shared)?
+    let wave_data = discover_library_waves(mut program, directory, names.view_of(), use_indexes, override_anchor, silent_missing, shared, slab_cache_dir)?
     if wave_data.status != 0 { return wave_data.status }
     let (plans, to_parse, plan_status) = plan_libraries_postorder(program, names.view_of(), mut wave_data)
     if plan_status != 0 { return plan_status }
-    parse_and_register_library_plans(mut program, directory, move plans, move to_parse, mut indexes)
-}
-
-priv fn run_index_lib_bundle(lib_dir: str, out_path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
-    let entries = try { std.sys.Fs.list(lib_dir)? } catch {
-        std.sys.IoError { .. } => {
-            std.sys.Stdio.eprintln("tsb: could not read library directory '$lib_dir'")
-            return 1
-        },
-    }
-    let inputs: Vec<SlabBundleInput> = []
-    for entry in entries {
-        if !entry.name.starts_with("lib") || !entry.name.ends_with(".d.ts") { continue }
-        let full = std.path.join(lib_dir, entry.name)
-        let text = try { read_source_text(full)? } catch {
-            std.sys.IoError { .. } => {
-                std.sys.Stdio.eprintln("tsb: could not read '$full'")
-                return 1
-            },
-            std.Malformed { .. } => {
-                std.sys.Stdio.eprintln("tsb: invalid UTF-8 in '$full'")
-                return 1
-            },
-        }
-        if text.len() >= 65536 { continue }
-        let .Some(slab) = build_library_slab(text, 24u64, true) else {
-            std.sys.Stdio.eprintln("tsb: could not build library slab for '${entry.name}'")
-            return 3
-        }
-        inputs.push(SlabBundleInput {
-            name: entry.name.clone(),
-            text_xxh64: std.hash.xxh64(text, 0),
-            slab: move slab,
-        })
-    }
-    let .Some(bundle) = build_slab_bundle(inputs.view_of()) else {
-        std.sys.Stdio.eprintln("tsb: could not assemble library slab bundle")
-        return 3
-    }
-    std.sys.Fs.write_atomic(out_path, bundle.view_of())?
-    0
+    parse_and_register_library_plans(mut program, directory, use_indexes, move plans, move to_parse, mut indexes)
 }

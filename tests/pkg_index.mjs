@@ -135,10 +135,10 @@ test('1. deep-barrel package skips >90% of .d.ts bytes with zero writes in node_
   assert.ok(stats.pctBytes >= 90, `expected >= 90% bytes skipped, got ${stats.pctBytes}%`)
   assert.ok(stats.skippedFiles >= 55, `expected >= 55 skipped files, got ${stats.skippedFiles}/${stats.totalFiles}`)
 
-  // Verify `.tsb-index` written under `<cacheDir>/pkg-index/v1/` with `CACHEDIR.TAG`.
+  // Verify `.tsb-index` written under `<cacheDir>/slabs/v1/` with `CACHEDIR.TAG`.
   const tag = readFileSync(join(cacheDir, 'CACHEDIR.TAG'), 'utf8')
   assert.ok(tag.startsWith('Signature: 8a477f597d28d172789f06886806bc55\n'))
-  const pkgFiles = listAllFiles(join(cacheDir, 'pkg-index', 'v1')).filter(p => p.endsWith('.tsb-index'))
+  const pkgFiles = listAllFiles(join(cacheDir, 'slabs', 'v1')).filter(p => p.endsWith('.tsb-index'))
   assert.ok(pkgFiles.length >= 1, 'expected at least one .tsb-index cache file')
 })
 
@@ -271,12 +271,12 @@ test('4. --noCache, TSB_NO_CACHE=1, TSB_NO_PKG_INDEX=1, corrupt index recovery, 
     assert.equal(parsePkgIndexStats(r.stdout + r.stderr), null, `expected pkg index disabled for ${flag.join(' ')}`)
   }
 
-  // Cold run populates both pkg-index and 2.2a check cache; warm run hits 2.2a cleanly.
+  // Cold run populates both slabs/v1 and 2.2a check cache; warm run hits 2.2a cleanly.
   runTsb(['-p', '.', '--noEmit'], proj, cacheMain, 0)
-  const pkgIndexes = listAllFiles(join(cacheMain, 'pkg-index', 'v1')).filter(p => p.endsWith('.tsb-index'))
+  const pkgIndexes = listAllFiles(join(cacheMain, 'slabs', 'v1')).filter(p => p.endsWith('.tsb-index'))
   assert.equal(pkgIndexes.length, 1)
   const checkManifests = listAllFiles(join(cacheMain, 'm'))
-  assert.equal(checkManifests.length, 1, 'FsObserver must ignore pkg-index reads so 2.2a caches cleanly')
+  assert.equal(checkManifests.length, 1, 'FsObserver must ignore slabs/v1 reads so 2.2a caches cleanly')
   const warm = runTsb(['-p', '.', '--noEmit'], proj, cacheMain, 0)
   assert.equal(warm.stdout, '')
   assert.equal(warm.stderr, '')

@@ -501,20 +501,22 @@ conformance work.
   project actually imports)** — with zero `bin/tsb` binary bloat and 100%
   soundness across `CheckOptions`, peer dependencies, and declaration merging.
 - **Scope:**
-  - **On-disk sidecar binary AST+binding slabs for `lib.*.d.ts`:** Leverage
+  - **On-demand binary AST+binding slabs for `lib.*.d.ts`:** Leverage
     Phase 1.2's flat `NodeData` / `NodeId(u32)` pools to generate compact
-    columnar/delta-encoded binary AST + binding + symbol-index sidecars in
-    `lib/tsb/` (alongside existing `.tsb-index` files in `tools/package.mjs`,
-    validated by `xxh64` of the `.d.ts` bytes) — **adding 0 bytes to `bin/tsb`**
-    while preserving `--libDir`, `TSB_LIB_DIR`, `libReplacement`, and watch
-    edits cleanly.
+    columnar/delta-encoded binary AST + binding + symbol-index slabs (`.tsb-slab`)
+    on demand under the shared user cache (`$XDG_CACHE_HOME/tsb/slabs/v1`,
+    keyed by full BLAKE3 content hash and validated by `xxh64` of the `.d.ts`
+    bytes) — **adding 0 bytes to `bin/tsb` and shipping no pre-baked sidecars
+    in `lib/tsb/`**, while preserving `--libDir`, `TSB_LIB_DIR`,
+    `libReplacement`, `--noCache`, and watch edits cleanly.
   - **Auto-cached `node_modules` `.d.ts` package indexes:** Generalize
     [src/program/library_index.blood](src/program/library_index.blood) and
     [src/program/interface_bodies.blood](src/program/interface_bodies.blood)
     from global `lib.*.d.ts` files to external `.d.ts` packages in
     `node_modules` when `skipLibCheck` is active, caching option-independent
-    symbol/export/span indexes (and optional AST+binding slabs) under
-    `$XDG_CACHE_HOME/tsb` keyed by package manifest + `.d.ts` tree digest.
+    symbol/export/span indexes (`.tsb-index`) under the same
+    `$XDG_CACHE_HOME/tsb/slabs/v1` cache keyed by package manifest + `.d.ts`
+    tree digest.
   - **Guardrail (never bake checked `TypeData` into package/lib slabs):**
     Because `strictNullChecks`, `exactOptionalPropertyTypes`,
     `strictBuiltinIteratorReturn`, `noUncheckedIndexedAccess`, peer
