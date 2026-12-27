@@ -8,6 +8,8 @@ priv struct CommonJS {
     imports: Map<u64,str> = Map.new()
     // Names of the required modules, by the start of the import or export.
     modules: Map<u64,str> = Map.new()
+    // Computed interop mode per import start: 0 = plain, 1 = __importDefault, 2 = __importStar.
+    interop: Map<u64,u8> = Map.new()
     used: Set<u64> = Set.new()
     names: ExportNames = ExportNames {}
     edits: Vec<Edit> = []
@@ -130,11 +132,12 @@ priv fn module_identifier_base(specifier: str) -> str {
     std.bytes.Bytes.into_str(move out) ?? "module"
 }
 
-// Mirrors tsgo ast.collectIdentifiersForSourceFile and notes JSX element/fragment presence.
-priv fn collect_file_identifiers(source: str, tree: SyntaxTree, root: NodeId) -> (Set<str>, bool, bool) {
+// Mirrors tsgo ast.collectIdentifiersForSourceFile and notes JSX presence.
+priv fn collect_file_identifiers(source: str, tree: SyntaxTree, root: NodeId) -> (Set<str>, bool, bool, bool) {
     let seen: Set<str> = Set.new()
     let has_jsx_element = false
     let has_jsx_fragment = false
+    let has_key_after_spread = false
     let stack: Vec<NodeId> = [root]
     while !stack.is_empty() {
         let n = stack.pop() ?? { break }
@@ -144,6 +147,10 @@ priv fn collect_file_identifiers(source: str, tree: SyntaxTree, root: NodeId) ->
             seen.insert(spelling(source, tree, n))
         } else if kind is .JsxElement | .JsxSelfClosingElement {
             has_jsx_element = true
+            let opener = if kind == .JsxElement && node_has_children(tree, n) { node_first_child(tree, n) } else { n }
+            if node_has_children(tree, opener) && jsx_attrs_have_key_after_spread(source, tree, node_last_child(tree, opener)) {
+                has_key_after_spread = true
+            }
         } else if kind == .JsxFragment {
             has_jsx_fragment = true
         }
@@ -151,12 +158,11 @@ priv fn collect_file_identifiers(source: str, tree: SyntaxTree, root: NodeId) ->
             stack.push(node_child(tree, n, i))
         }
     }
-    (move seen, has_jsx_element, has_jsx_fragment)
+    (move seen, has_jsx_element, has_jsx_fragment, has_key_after_spread)
 }
 
-// Mirrors tsgo NameGenerator.generateNameForImportOrExportDeclaration + makeUniqueName.
-priv fn module_temp(state: CommonJS, mut plan: Transform, source: str, tree: SyntaxTree, spec: NodeId) -> str {
-    let base = if node_kind(tree, spec) == .StringLiteral { module_identifier_base(spelling(source, tree, spec)) } else { "module" }
+priv fn module_temp_from_spec(state: CommonJS, mut plan: Transform, spec: str) -> str {
+    let base = module_identifier_base(spec)
     let prefix = if base.byte(base.len() - 1) == '_' { move base } else { "${base}_" }
     let i: u64 = 1
     loop {
@@ -167,6 +173,12 @@ priv fn module_temp(state: CommonJS, mut plan: Transform, source: str, tree: Syn
         }
         i += 1
     }
+}
+
+// Mirrors tsgo NameGenerator.generateNameForImportOrExportDeclaration + makeUniqueName.
+priv fn module_temp(state: CommonJS, mut plan: Transform, source: str, tree: SyntaxTree, spec: NodeId) -> str {
+    let raw = if node_kind(tree, spec) == .StringLiteral { spelling(source, tree, spec) } else { "" }
+    module_temp_from_spec(state, mut plan, raw)
 }
 
 priv fn pure_namespace_import(tree: SyntaxTree, clause: NodeId) -> Option<NodeId> {
@@ -242,8 +254,10 @@ priv fn candidate_import_uses(plan: Transform, source: str, tree: SyntaxTree, ro
         }
         if has_jsx_fragment {
             let frag = jsx.fragment.split(".")[0].clone()
-            let id = runtime_symbol_by_name(b, frag)
-            if id != 0 { used.insert(id) }
+            if !frag.is_empty() && frag != "null" {
+                let id = runtime_symbol_by_name(b, frag)
+                if id != 0 { used.insert(id) }
+            }
         }
     }
     let erased = collect_erased_spans(plan, source, tree, root, facts)
@@ -333,21 +347,62 @@ priv fn import_accesses(source: str, tree: SyntaxTree, clause: NodeId, name: str
     move out
 }
 
-// Whether a clause needs `__importStar`, and whether it needs `__importDefault`.
-priv fn import_interop(tree: SyntaxTree, clause: NodeId, downlevel: DownlevelOptions) -> (bool, bool) {
-    if !downlevel.es_module_interop { return (false, false) }
-    let has_default = has_child(tree, clause, .Identifier)
-    let use_star = has_child(tree, clause, .NamespaceImport) || (has_default && has_child(tree, clause, .NamedImports))
-    (use_star, has_default && !use_star)
+priv fn clause_named_counts(b: Bindings, used: Set<u64>, source: str, tree: SyntaxTree, clause: NodeId, facts: EmitFacts) -> (u64, u64) {
+    let total: u64 = 0
+    let defaults: u64 = 0
+    for group in node_children(tree, clause) {
+        if node_kind(tree, group) != .NamedImports { continue }
+        for item in node_children(tree, group) {
+            if node_op(tree, item) == .Type || !node_has_children(tree, item) { continue }
+            if !import_used(b, used, source, tree, node_last_child(tree, item), facts) { continue }
+            total += 1
+            if spelling(source, tree, node_first_child(tree, item)) == "default" { defaults += 1 }
+        }
+    }
+    (total, defaults)
+}
+
+// Mirrors tsgo externalmoduleinfo.go: `__importDefault` is used whenever only
+// default references are live; `__importStar` remains gated on `es_module_interop`.
+priv fn import_interop(b: Bindings, used: Set<u64>, source: str, tree: SyntaxTree, clause: NodeId, facts: EmitFacts, downlevel: DownlevelOptions) -> (bool, bool) {
+    let has_ns = false
+    let has_default = false
+    for child in node_children(tree, clause) {
+        let ck = node_kind(tree, child)
+        if ck == .NamespaceImport && node_has_children(tree, child) &&
+            import_used(b, used, source, tree, node_first_child(tree, child), facts) {
+            has_ns = true
+        } else if ck == .Identifier && import_used(b, used, source, tree, child, facts) {
+            has_default = true
+        }
+    }
+    let (total_named, default_named) = clause_named_counts(b, used, source, tree, clause, facts)
+    let has_non_default_named = total_named > default_named
+    let needs_star = has_ns || (default_named > 0 && has_non_default_named) || (has_default && has_non_default_named)
+    let use_star = downlevel.es_module_interop && needs_star
+    let use_default = !needs_star && (has_default || default_named > 0)
+    (use_star, use_default)
 }
 
 // Name every required module before the transforms run, so that text they
 // move out of place can refer to imports.
 priv fn commonjs_imports(mut plan: Transform, source: str, tree: SyntaxTree, root: NodeId, b: Bindings, facts: EmitFacts,
     jsx: JsxEmit, downlevel: DownlevelOptions) -> CommonJS fails { Unsupported } {
-    if !module_source(tree, root) { return CommonJS {} }
-    let (file_ids, has_jsx_element, has_jsx_fragment) = collect_file_identifiers(source, tree, root)
-    let state = CommonJS { names: commonjs_exports(source, tree, root, b, facts, plan.type_imports)?, file_ids: move file_ids }
+    let is_mod = module_source(tree, root)
+    let is_auto_jsx = automatic_jsx(jsx.mode)
+    let is_classic_jsx = lowers_jsx(jsx.mode) && !is_auto_jsx
+    if !is_mod && !is_auto_jsx { return CommonJS {} }
+    let (file_ids, has_jsx_element, has_jsx_fragment, has_key_after_spread) = collect_file_identifiers(source, tree, root)
+    let state = CommonJS { file_ids: move file_ids }
+    if is_auto_jsx && (has_jsx_element || has_jsx_fragment) {
+        let suffix = if jsx.mode == "react-jsxdev" { "/jsx-dev-runtime" } else { "/jsx-runtime" }
+        plan.runtime.cjs_runtime_mod = module_temp_from_spec(state, mut plan, "${jsx.import_source}$suffix")
+        if has_key_after_spread {
+            plan.runtime.cjs_create_mod = module_temp_from_spec(state, mut plan, jsx.import_source)
+        }
+    }
+    if !is_mod { return move state }
+    state.names = commonjs_exports(source, tree, root, b, facts, plan.type_imports)?
     for n in node_children(tree, root) {
         if node_kind(tree, n) is .FunctionDeclaration | .ClassDeclaration && has_child(tree, n, .ExportKeyword) &&
             has_child(tree, n, .DefaultKeyword) && !type_only_statement(tree, n, facts.preserve_enums) {
@@ -373,7 +428,9 @@ priv fn commonjs_imports(mut plan: Transform, source: str, tree: SyntaxTree, roo
             if !clause_has_candidate_use(b, source, tree, clause, candidate, facts) { continue }
             let spec = node_child(tree, n, module_specifier(tree, n))
             let name = module_temp(state, mut plan, source, tree, spec)
-            let (use_star, use_default) = import_interop(tree, clause, downlevel)
+            let (use_star, use_default) = import_interop(b, candidate, source, tree, clause, facts, downlevel)
+            let mode: u8 = if use_star { 2 } else if use_default { 1 } else { 0 }
+            state.interop.insert(node_start(tree, n), mode)
             for (local, access) in import_accesses(source, tree, clause, name, use_star || use_default) {
                 let id = runtime_symbol(b, source, tree, local)
                 if !local_value(b, id) { state.imports.insert(id, access.clone()) }
@@ -385,6 +442,24 @@ priv fn commonjs_imports(mut plan: Transform, source: str, tree: SyntaxTree, roo
             if export_declaration_is_live(source, tree, node_first_child(tree, n), facts) {
                 let name = module_temp(state, mut plan, source, tree, spec)
                 state.modules.insert(node_start(tree, n), move name)
+            }
+        }
+    }
+    if is_classic_jsx {
+        if jsx.factory.contains(".") {
+            let fac_root = jsx.factory.split(".")[0].clone()
+            let id = runtime_symbol_by_name(b, fac_root)
+            if id != 0 && !local_value(b, id) && state.imports.lookup(id) is .Some(access) {
+                plan.runtime.cjs_factory = "$access${jsx.factory[fac_root.len()..jsx.factory.len()]}"
+                plan.runtime.cjs_factory_root = move fac_root
+            }
+        }
+        if !jsx.fragment.is_empty() && jsx.fragment != "null" {
+            let frag_root = jsx.fragment.split(".")[0].clone()
+            let fid = runtime_symbol_by_name(b, frag_root)
+            if fid != 0 && !local_value(b, fid) && state.imports.lookup(fid) is .Some(access) {
+                plan.runtime.cjs_fragment = "$access${jsx.fragment[frag_root.len()..jsx.fragment.len()]}"
+                plan.runtime.cjs_fragment_root = move frag_root
             }
         }
     }
@@ -420,7 +495,12 @@ priv fn require_import(mut state: CommonJS, mut plan: Transform, b: Bindings, so
     let clause = node_first_child(tree, n)
     if node_kind(tree, clause) == .StringLiteral { return "require($path);" }
     if node_op(tree, clause) == .Type { return "" }
-    let (use_star, use_default) = import_interop(tree, clause, downlevel)
+    let (use_star, use_default) = match state.interop.lookup(node_start(tree, n)) {
+        .Some(2) => (true, false),
+        .Some(1) => (false, true),
+        .Some(_) => (false, false),
+        .None => import_interop(b, state.used, source, tree, clause, facts, downlevel),
+    }
     let name = match state.modules.lookup(node_start(tree, n)) {
         .Some(existing) => existing,
         .None => {
@@ -487,7 +567,7 @@ priv fn forward_exports(mut state: CommonJS, mut plan: Transform, source: str, t
     for item in node_children(tree, group) {
         if node_op(tree, item) == .Type || !node_has_children(tree, item) || erased_export(facts, source, tree, item) { continue }
         let access = member_access(name, spelling(source, tree, node_first_child(tree, item)))
-        if interop && access == "$name.default" {
+        if access == "$name.default" {
             plan.helpers.import_default = true
             access = "__importDefault($name).default"
         }
@@ -556,7 +636,13 @@ priv fn rewrite_commonjs_references(mut state: CommonJS, plan: Transform, source
 
 priv fn commonjs_edits(mut plan: Transform, move state: CommonJS, source: str, tree: SyntaxTree, root: NodeId, b: Bindings, facts: EmitFacts,
     downlevel: DownlevelOptions = DownlevelOptions {}, rewrite_extensions: bool = false) fails { Unsupported } {
-    if !module_source(tree, root) { return }
+    if !module_source(tree, root) {
+        if runtime_has_imports(plan.runtime) {
+            plan.header = "Object.defineProperty(exports, \"__esModule\", { value: true });\n"
+            plan.has_module_syntax = true
+        }
+        return
+    }
     state.used = runtime_uses(plan, b, facts)
     if !collect_commonjs_export_uses(mut state, plan, source, tree, root, b, facts) {
         plan.header = "Object.defineProperty(exports, \"__esModule\", { value: true });\n"
