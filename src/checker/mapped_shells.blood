@@ -1,0 +1,751 @@
+namespace tsb
+
+// Lazy concrete mapped-type shells (Phase 1.5.2b):
+// Keep outer type forms eager (primitives, unions, arrays, tuples, `as` key
+// remapping, callable/derived records, small <4-field records), while deferring
+// member evaluation for large concrete mapped records (`Partial`, `Required`,
+// `Readonly`, `Pick`, `Omit`, and explicit non-`as` mapped types) and enabling
+// sound positive-only homomorphic `M<A> <: M<B>` short-circuits.
+
+priv const MS_EXPLICIT: u8 = 1u8
+priv const MS_UTILITY: u8 = 2u8
+priv const MS_PICK: u8 = 3u8
+priv const MS_OMIT: u8 = 4u8
+
+priv const MAPPED_SHELL_MIN_FIELDS: u64 = 4
+
+@inline
+priv fn mapped_shell_cache_tag(kind: u8, opt_mode: u8, ro_mode: u8) -> u32 {
+    kind.to_u32() | (opt_mode.to_u32() << 8) | (ro_mode.to_u32() << 16)
+}
+
+priv fn mapped_part_internable(c: Checker, id: u32) -> bool {
+    if id == BAD { return true }
+    let t = type_at(c, id)
+    if type_flag(t, TF_FRESH | TF_OBJECT_LITERAL | TF_DEFERRED_SHAPE | TF_LAZY_MEMBERS | TF_UNRESOLVED | TF_INSTANTIATING) {
+        return false
+    }
+    let u = if t.form is .Alias | .SelfType { identity_type(c, id) } else { id }
+    if u == BAD { return false }
+    let ut = type_at(c, u)
+    if type_flag(ut, TF_FRESH | TF_OBJECT_LITERAL | TF_DEFERRED_SHAPE | TF_LAZY_MEMBERS | TF_UNRESOLVED | TF_INSTANTIATING) {
+        return false
+    }
+    if has_deferred_part(c, u) { return false }
+    if ut.form == .Enum && !completed_record(c, u) { return false }
+    if ut.form == .Record && !type_flag(ut, TF_IS_SHELL) {
+        let origin = type_extra(c, ut).generic_origin
+        if origin != BAD && type_at(c, origin).form == .Record {
+            let ot = type_at(c, origin)
+            if type_flag(ot, TF_DEFERRED_SHAPE | TF_LAZY_MEMBERS | TF_INSTANTIATING) { return false }
+            if type_flag(ot, TF_DECLARED_RECORD) && !completed_record(c, origin) { return false }
+        } else if type_flag(ut, TF_DECLARED_RECORD) && !completed_record(c, u) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn record_source_eligible_stats(c: Checker, id: u32, depth: u64) -> (bool, u64, bool) {
+    if depth > 6 || id <= OBJECT { return (false, 0, false) }
+    let u = underlying(c, id)
+    if u <= OBJECT { return (false, 0, false) }
+    let t = type_at(c, u)
+    if type_flag(t, TF_DEFERRED_SHAPE | TF_LAZY_MEMBERS | TF_INSTANTIATING | TF_STANDARD) { return (false, 0, false) }
+    if t.form == .Intersection {
+        let parts = type_parts(c, u)
+        if parts.is_empty() { return (false, 0, false) }
+        let total: u64 = 0
+        let any_shell = false
+        for p in parts {
+            let (ok, count, sh) = record_source_eligible_stats(c, p, depth + 1)
+            if !ok { return (false, 0, false) }
+            total += count
+            if sh { any_shell = true }
+        }
+        return (true, total, any_shell)
+    }
+    if t.form != .Record { return (false, 0, false) }
+    if t.base != BAD || t.construct || !extra_bases(c, u).is_empty() { return (false, 0, false) }
+    let te = type_extra(c, t)
+    if te.array_element != BAD { return (false, 0, false) }
+    if type_flag(t, TF_MAPPED_SHELL) {
+        return (true, MAPPED_SHELL_MIN_FIELDS, true)
+    }
+    if type_flag(t, TF_IS_SHELL) {
+        let origin = te.generic_origin
+        if origin == BAD || type_at(c, origin).form != .Record { return (false, 0, false) }
+        let ot = type_at(c, origin)
+        if ot.base != BAD || ot.construct || !extra_bases(c, origin).is_empty() ||
+            type_flag(ot, TF_DEFERRED_SHAPE | TF_LAZY_MEMBERS | TF_INSTANTIATING | TF_STANDARD) {
+            return (false, 0, false)
+        }
+        let ote = type_extra(c, ot)
+        if ote.array_element != BAD { return (false, 0, false) }
+        let ofields = type_fields(c, origin)
+        if ofields.is_empty() { return (false, 0, false) }
+        for f in ofields {
+            if f.name.is_empty() { return (false, 0, false) }
+        }
+        return (true, ofields.len(), true)
+    }
+    let fields = type_fields(c, u)
+    for f in fields {
+        if f.name.is_empty() { return (false, 0, false) }
+    }
+    (true, fields.len(), false)
+}
+
+priv fn concrete_key_domain_eligible(c: Checker, keys: u32) -> bool {
+    let ku = underlying(c, keys)
+    if ku <= OBJECT || type_at(c, ku).form != .Union { return false }
+    let parts = type_parts(c, ku)
+    if parts.len() < MAPPED_SHELL_MIN_FIELDS { return false }
+    for p in parts {
+        let pu = underlying(c, p)
+        if pu == STRING || pu == NUMBER || pu == SYMBOL { continue }
+        let pt = type_at(c, pu)
+        if pt.form == .Literal && pt.base is STRING | NUMBER | SYMBOL { continue }
+        return false
+    }
+    true
+}
+
+priv fn mapped_source_has_index_field(c: Checker, src: u32, depth: u64 = 0) -> bool {
+    if depth > 6 || src <= OBJECT { return false }
+    let u = underlying(c, src)
+    if u <= OBJECT { return false }
+    let t = type_at(c, u)
+    if t.form == .Intersection {
+        for p in type_parts(c, u) {
+            if mapped_source_has_index_field(c, p, depth + 1) { return true }
+        }
+        return false
+    }
+    if t.form != .Record { return false }
+    if type_flag(t, TF_MAPPED_SHELL) {
+        let te = type_extra(c, t)
+        if te.mapped_source != BAD { return mapped_source_has_index_field(c, te.mapped_source, depth + 1) }
+        return false
+    }
+    let check_id = if type_flag(t, TF_IS_SHELL) && type_extra(c, t).generic_origin != BAD &&
+        type_at(c, type_extra(c, t).generic_origin).form == .Record {
+        type_extra(c, t).generic_origin
+    } else { u }
+    for f in type_fields(c, check_id) {
+        if f.index_signature || is_index_name(f.name) || plain_symbol_key(c, f) ||
+            deferred_key_type(c, f.name) is STRING | NUMBER {
+            return true
+        }
+    }
+    false
+}
+
+priv fn try_make_utility_mapped_shell(
+    mut c: Checker,
+    ty: u32,
+    optional: u8,
+    readonly: u8,
+    display: str,
+) -> Option<u32> {
+    let (ok, count, is_shell) = record_source_eligible_stats(c, ty, 0)
+    if !ok || (!is_shell && count < MAPPED_SHELL_MIN_FIELDS) { return .None }
+    let tag = mapped_shell_cache_tag(MS_UTILITY, optional, readonly)
+    let key = (tag, ty, BAD)
+    let can_cache = !c.body.eval.instantiation_overflow && !c.body.eval.saw_in_progress_dep &&
+        mapped_part_internable(c, ty)
+    if can_cache {
+        if lookup_mapped_shell(c, key) is .Some(prior) && type_at(c, prior).name == display {
+            return .Some(prior)
+        }
+    }
+    let shell = add_type_extra(
+        mut c,
+        Type {
+            form: .Record,
+            flags: TF_IS_SHELL | TF_MAPPED_SHELL,
+            optional_mode: optional,
+            readonly_mode: readonly,
+            name: display.clone(),
+        },
+        TypeExtra {
+            mapped_source: ty,
+            mapped_kind: MS_UTILITY,
+        },
+    )
+    c.store.has_shells = true
+    if can_cache { cache_mapped_shell(mut c, key, shell) }
+    .Some(shell)
+}
+
+priv fn try_make_select_mapped_shell(
+    mut c: Checker,
+    is_pick: bool,
+    source_id: u32,
+    keys: u32,
+    display: str,
+) -> Option<u32> {
+    let (ok, count, is_shell) = record_source_eligible_stats(c, source_id, 0)
+    if !ok || (!is_shell && count < MAPPED_SHELL_MIN_FIELDS) { return .None }
+    let kind = if is_pick { MS_PICK } else { MS_OMIT }
+    let tag = mapped_shell_cache_tag(kind, 0u8, 0u8)
+    let key = (tag, source_id, keys)
+    let can_cache = !c.body.eval.instantiation_overflow && !c.body.eval.saw_in_progress_dep &&
+        mapped_part_internable(c, source_id) && mapped_part_internable(c, keys)
+    if can_cache {
+        if lookup_mapped_shell(c, key) is .Some(prior) && type_at(c, prior).name == display {
+            return .Some(prior)
+        }
+    }
+    let shell = add_type_extra(
+        mut c,
+        Type {
+            form: .Record,
+            flags: TF_IS_SHELL | TF_MAPPED_SHELL,
+            name: display.clone(),
+        },
+        TypeExtra {
+            mapped_source: source_id,
+            mapped_keys: keys,
+            mapped_kind: kind,
+        },
+    )
+    c.store.has_shells = true
+    if can_cache { cache_mapped_shell(mut c, key, shell) }
+    .Some(shell)
+}
+
+priv fn try_make_explicit_mapped_shell(
+    mut c: Checker,
+    t: Type,
+    keys: u32,
+    mapped_source: u32,
+    modifiers: u32,
+    depth: u64 = 0,
+) -> Option<u32> {
+    if t.parts.len() != 2 || keys == BAD || keys == NEVER || keys == ANY || deferred(c, keys) {
+        return .None
+    }
+    if mapped_source != BAD {
+        if deferred(c, mapped_source) { return .None }
+        let src = identity_type(c, mapped_source)
+        if src <= OBJECT { return .None }
+        let (ok, count, is_shell) = record_source_eligible_stats(c, src, 0)
+        if !ok || (!is_shell && count < MAPPED_SHELL_MIN_FIELDS) { return .None }
+        // If `src` has an index signature that `keys` might drop, fall back to eager
+        // `collect_mapped_keys` so the fallback to `keys` matches verbatim.
+        if mapped_source_has_index_field(c, src) { return .None }
+    } else {
+        if !concrete_key_domain_eligible(c, keys) { return .None }
+        if modifiers != BAD && deferred(c, modifiers) { return .None }
+    }
+    let stored_depth = std.num.min(depth, 255).to_u8()
+    let shell = add_type_extra(
+        mut c,
+        Type {
+            form: .Record,
+            flags: TF_IS_SHELL | TF_MAPPED_SHELL,
+            optional_mode: t.optional_mode,
+            readonly_mode: t.readonly_mode,
+            name: t.name.clone(),
+            parts: [t.parts[0], t.parts[1]],
+        },
+        TypeExtra {
+            mapped_source: if mapped_source != BAD { identity_type(c, mapped_source) } else { BAD },
+            mapped_keys: keys,
+            mapped_modifiers: modifiers,
+            mapped_kind: MS_EXPLICIT,
+            mapped_depth: stored_depth,
+        },
+    )
+    c.store.has_shells = true
+    .Some(shell)
+}
+
+// Probe member(s) named `name` on `src` WITHOUT materializing `src`.
+priv fn mapped_source_members(mut c: Checker, src: u32, name: str, depth: u64 = 0) -> Vec<Field> {
+    if depth > 8 || src <= OBJECT { return [] }
+    let u = underlying(c, src)
+    if u <= OBJECT { return [] }
+    let t = type_at(c, u)
+    if t.form == .Intersection {
+        let parts = type_parts_owned(c, u)
+        let out: Vec<Field> = []
+        for p in parts {
+            let found = mapped_source_members(mut c, p, name, depth + 1)
+            for f in move found { out.push(move f) }
+        }
+        return move out
+    }
+    if t.form != .Record { return [] }
+    if type_flag(t, TF_IS_SHELL) {
+        if shell_member(mut c, u, name) is .Some(_) {
+            let out: Vec<Field> = []
+            for f in type_fields(c, u) {
+                if f.name == name { out.push(f.clone()) }
+            }
+            return move out
+        }
+        return []
+    }
+    let out: Vec<Field> = []
+    for f in type_fields(c, u) {
+        if f.name == name { out.push(f.clone()) }
+    }
+    if !out.is_empty() { return move out }
+    if field_of(c, u, name) is .Some(f) { return [f] }
+    []
+}
+
+priv fn find_literal_key_in_union(c: Checker, keys: u32, name: str) -> u32 {
+    let ku = underlying(c, keys)
+    if type_at(c, ku).form == .Literal {
+        if type_at(c, ku).base is STRING | NUMBER && literal_text(c, ku) == name { return ku }
+        return BAD
+    }
+    if type_at(c, ku).form == .Union {
+        for kp in type_parts(c, ku) {
+            let kpu = underlying(c, kp)
+            if type_at(c, kpu).form == .Literal && type_at(c, kpu).base is STRING | NUMBER &&
+                literal_text(c, kpu) == name {
+                return kpu
+            }
+        }
+    }
+    BAD
+}
+
+priv fn find_explicit_key_part(c: Checker, keys: u32, name: str) -> u32 {
+    let ku = underlying(c, keys)
+    if name == "[string]" {
+        if ku == STRING { return STRING }
+        if type_at(c, ku).form == .Union && slice_contains_id(type_parts(c, ku), STRING) { return STRING }
+        return BAD
+    }
+    if name == "[number]" {
+        if ku == NUMBER { return NUMBER }
+        if type_at(c, ku).form == .Union && slice_contains_id(type_parts(c, ku), NUMBER) { return NUMBER }
+        return BAD
+    }
+    if name == "[symbol]" {
+        if ku == SYMBOL { return SYMBOL }
+        if type_at(c, ku).form == .Union && slice_contains_id(type_parts(c, ku), SYMBOL) { return SYMBOL }
+        return BAD
+    }
+    if type_at(c, ku).form == .Literal && literal_text(c, ku) == name { return ku }
+    if type_at(c, ku).form == .Union {
+        for p in type_parts(c, ku) {
+            let pu = underlying(c, p)
+            if type_at(c, pu).form == .Literal && literal_text(c, pu) == name { return pu }
+        }
+    }
+    BAD
+}
+
+priv fn select_key_matches(mut c: Checker, keys: u32, name: str, symbol_key: bool) -> bool {
+    let key_ty = member_key_type(mut c, name, symbol_key)
+    if accepts_demand(mut c, keys, key_ty) { return true }
+    if !symbol_key && numeric_key(name) {
+        let num_key = literal_type(mut c, NUMBER, name.clone())
+        if accepts_demand(mut c, keys, num_key) { return true }
+    }
+    false
+}
+
+priv fn eval_explicit_mapped_field(
+    mut c: Checker,
+    shell_id: u32,
+    name: str,
+    part: u32,
+    param: u32,
+    body: u32,
+    opt_mode: u8,
+    ro_mode: u8,
+    src: u32,
+    modifiers: u32,
+    stored_depth: u64,
+) -> Field {
+    let ty = substitute(mut c, body, mapper_single(param, part), stored_depth + 1)
+    let original_name = if type_at(c, part).form == .Literal { literal_text(c, part) } else { name.clone() }
+    let optional = opt_mode == 1u8
+    let readonly = ro_mode == 1u8
+    let mod_source = if src != BAD { src } else { modifiers }
+    if mod_source != BAD {
+        let mods = mapped_source_members(mut c, mod_source, original_name)
+        if !mods.is_empty() {
+            let original = mods[0]
+            if opt_mode == 0u8 { optional = original.optional }
+            if ro_mode == 0u8 { readonly = original.readonly }
+            if original.optional && is_plain_indexed_body(c, body, mod_source, param) {
+                ty = original.ty
+            }
+        }
+    }
+    let is_idx = name == "[string]" || name == "[number]" || name == "[symbol]"
+    let symbol_key = name == "[symbol]" ||
+        (part != BAD && type_at(c, part).form == .Literal && type_at(c, part).base == SYMBOL)
+    if is_idx { set_field_display(mut c, shell_id, name.clone(), "[x: ${name[1..name.len() - 1]}]") }
+    Field { name: name.clone(), ty, optional, readonly, index_signature: is_idx, symbol_key }
+}
+
+@derive(Copy)
+priv struct MappedShellMeta {
+    kind: u8 = 0u8
+    depth: u8 = 0u8
+    src: u32 = BAD
+    keys: u32 = BAD
+    modifiers: u32 = BAD
+    opt_mode: u8 = 0u8
+    ro_mode: u8 = 0u8
+}
+
+priv fn read_mapped_shell_meta(c: Checker, id: u32) -> MappedShellMeta {
+    let t = type_at(c, id)
+    let te = type_extra(c, t)
+    MappedShellMeta {
+        kind: te.mapped_kind,
+        depth: te.mapped_depth,
+        src: te.mapped_source,
+        keys: te.mapped_keys,
+        modifiers: te.mapped_modifiers,
+        opt_mode: t.optional_mode,
+        ro_mode: t.readonly_mode,
+    }
+}
+
+priv fn push_ordered_or_cached(
+    mut ordered: Vec<Field>,
+    cached_by_name: Map<str, Vec<Field>>,
+    mut used_cached: Set<str>,
+    move f: Field,
+) {
+    if cached_by_name.lookup(f.name) is .Some(list) {
+        if used_cached.insert(f.name.clone()) {
+            for cf in list { ordered.push(cf.clone()) }
+        }
+    } else {
+        ordered.push(move f)
+    }
+}
+
+priv fn eval_mapped_shell_fields(mut c: Checker, id: u32, name: str) -> Vec<Field> {
+    if name.is_empty() { return [] }
+    let meta = read_mapped_shell_meta(c, id)
+    let kind = meta.kind
+    let src = meta.src
+    let keys = meta.keys
+    let modifiers = meta.modifiers
+    let opt_mode = meta.opt_mode
+    let ro_mode = meta.ro_mode
+
+    if kind == MS_UTILITY {
+        let fields = mapped_source_members(mut c, src, name)
+        for f in mut fields {
+            if ro_mode != 0u8 { f.readonly = ro_mode == 1u8 }
+            if opt_mode != 0u8 { f.optional = opt_mode == 1u8 }
+        }
+        return move fields
+    }
+
+    if kind == MS_PICK || kind == MS_OMIT {
+        let is_pick = kind == MS_PICK
+        // Fast O(1) key-filter pre-check for non-index/non-symbol property names.
+        if !name.starts_with("[") {
+            if select_key_matches(mut c, keys, name, false) != is_pick { return [] }
+        }
+        let fields = mapped_source_members(mut c, src, name)
+        if !fields.is_empty() {
+            let out: Vec<Field> = []
+            for f in move fields {
+                if f.index_signature {
+                    let idx_key = if f.name == "[string]" { STRING }
+                        else if f.name == "[number]" { NUMBER }
+                        else if f.name == "[symbol]" { SYMBOL }
+                        else { BAD }
+                    if idx_key != BAD && accepts_demand(mut c, keys, idx_key) == is_pick {
+                        out.push(move f)
+                    }
+                } else if select_key_matches(mut c, keys, f.name, f.symbol_key) == is_pick {
+                    out.push(move f)
+                }
+            }
+            return move out
+        }
+        if is_pick && !is_index_name(name) && mapped_source_has_index_field(c, src) {
+            let kpu = find_literal_key_in_union(c, keys, name)
+            if kpu != BAD {
+                let ty = index_type(mut c, src, kpu, 0)
+                if ty != BAD { return [Field { name: name.clone(), ty }] }
+            }
+        }
+        return []
+    }
+
+    if kind == MS_EXPLICIT {
+        let parts = type_parts(c, id)
+        if parts.len() != 2 { return [] }
+        let param = parts[0]
+        let body = parts[1]
+        let part: u32 = BAD
+        if src != BAD {
+            let origs = mapped_source_members(mut c, src, name)
+            if origs.is_empty() { return [] }
+            let orig = origs[0]
+            if orig.private_owner != 0 || orig.protected_owner != 0 { return [] }
+            let k_id = if name == "[string]" { STRING }
+                else if name == "[number]" { NUMBER }
+                else if name == "[symbol]" { SYMBOL }
+                else { member_key_type(mut c, orig.name, orig.symbol_key) }
+            if keys != BAD && !accepts_cached(mut c, keys, k_id) { return [] }
+            part = k_id
+        } else {
+            part = find_explicit_key_part(c, keys, name)
+            if part == BAD { return [] }
+        }
+        return [eval_explicit_mapped_field(mut c, id, name, part, param, body, opt_mode, ro_mode, src, modifiers, meta.depth.to_u64())]
+    }
+
+    []
+}
+
+priv fn mapped_shell_member(mut c: Checker, id: u32, name: str) -> Option<Field> {
+    for f in type_fields(c, id) {
+        if f.name == name { return .Some(f.clone()) }
+    }
+    if c.body.eval.mapped_missing.contains((id, name.clone())) { return .None }
+    let resolved = eval_mapped_shell_fields(mut c, id, name)
+    if resolved.is_empty() {
+        if type_flag(type_at(c, id), TF_IS_SHELL) && !demand_missed(c) {
+            c.body.eval.mapped_missing.insert((id, name.clone()))
+        }
+        return .None
+    }
+    let first = resolved[0].clone()
+    if type_flag(type_at(c, id), TF_IS_SHELL) {
+        let already = for f in type_fields(c, id) { if f.name == name { break true } } else { false }
+        if !already {
+            for mf in move resolved {
+                push_type_field(mut c, id, move mf)
+            }
+            bump_materialized_count(mut c)
+        }
+    }
+    .Some(move first)
+}
+
+priv fn materialize_mapped_shell(mut c: Checker, id: u32) {
+    if id <= OBJECT || !type_flag(type_at(c, id), TF_MAPPED_SHELL) { return }
+    // Snapshot any previously probed fields so canonical materialization reuses
+    // them verbatim and remains 100% invariant to probe order.
+    let cached_by_name: Map<str, Vec<Field>> = Map.new()
+    for f in type_fields_owned(c, id) {
+        if cached_by_name.remove(f.name) is .Some(list) {
+            list.push(f.clone())
+            cached_by_name.insert(list[0].name.clone(), move list)
+        } else {
+            let fname = f.name.clone()
+            cached_by_name.insert(move fname, [f.clone()])
+        }
+    }
+    let t0 = type_at(c, id)
+    let te0 = type_extra(c, t0)
+    let kind = te0.mapped_kind
+    let stored_depth = te0.mapped_depth.to_u64()
+    let src = te0.mapped_source
+    let keys = te0.mapped_keys
+    let modifiers = te0.mapped_modifiers
+    let opt_mode = t0.optional_mode
+    let ro_mode = t0.readonly_mode
+    let explicit_parts = type_parts_owned(c, id)
+
+    // Clear shell flags immediately and mark TF_INSTANTIATING so relation_cache
+    // treats `id` as unsettled until final fields are committed.
+    with_type_mut(mut c, id) { mut _t =>
+        set_type_flag(mut _t, TF_IS_SHELL, false)
+        set_type_flag(mut _t, TF_MAPPED_SHELL, false)
+        set_type_flag(mut _t, TF_INSTANTIATING, true)
+    }
+
+    let ordered: Vec<Field> = []
+    let used_cached: Set<str> = Set.new()
+
+    if kind == MS_UTILITY {
+        materialize_shells_in(mut c, src)
+        let src_fields = record_fields(c, src)
+        ordered.reserve(src_fields.len())
+        for f in move src_fields {
+            if cached_by_name.lookup(f.name) is .Some(list) {
+                if used_cached.insert(f.name.clone()) {
+                    for cf in list { ordered.push(cf.clone()) }
+                }
+            } else {
+                if ro_mode != 0u8 { f.readonly = ro_mode == 1u8 }
+                if opt_mode != 0u8 { f.optional = opt_mode == 1u8 }
+                ordered.push(move f)
+            }
+        }
+        copy_field_displays(mut c, src, id)
+    } else if kind == MS_PICK || kind == MS_OMIT {
+        let is_pick = kind == MS_PICK
+        materialize_shells_in(mut c, src)
+        let src_fields = record_fields(c, src)
+        let seen_names: Set<str> = Set.new()
+        let has_index = false
+        for f in move src_fields {
+            if f.index_signature {
+                has_index = true
+                let idx_key = if f.name == "[string]" { STRING }
+                    else if f.name == "[number]" { NUMBER }
+                    else if f.name == "[symbol]" { SYMBOL }
+                    else { BAD }
+                if idx_key != BAD && accepts_demand(mut c, keys, idx_key) == is_pick {
+                    push_ordered_or_cached(mut ordered, cached_by_name, mut used_cached, move f)
+                }
+                continue
+            }
+            if select_key_matches(mut c, keys, f.name, f.symbol_key) == is_pick {
+                seen_names.insert(f.name.clone())
+                push_ordered_or_cached(mut ordered, cached_by_name, mut used_cached, move f)
+            }
+        }
+        if is_pick && has_index {
+            let ku = underlying(c, keys)
+            let key_parts: Vec<u32> = if type_at(c, ku).form == .Union { type_parts_owned(c, ku) } else { [ku] }
+            for kp in key_parts {
+                let kpu = underlying(c, kp)
+                if type_at(c, kpu).form == .Literal && type_at(c, kpu).base is STRING | NUMBER {
+                    let kname = literal_text(c, kpu)
+                    if seen_names.insert(kname.clone()) {
+                        if cached_by_name.lookup(kname) is .Some(list) {
+                            for cf in list { ordered.push(cf.clone()) }
+                        } else {
+                            let ty = index_type(mut c, src, kpu, 0)
+                            if ty != BAD { ordered.push(Field { name: move kname, ty }) }
+                        }
+                    }
+                }
+            }
+        }
+        copy_field_displays(mut c, src, id)
+    } else if kind == MS_EXPLICIT && explicit_parts.len() == 2 {
+        if src != BAD { materialize_shells_in(mut c, src) }
+        let names = collect_mapped_keys(mut c, keys, src)
+        let (order, by_key) = remap_keys(mut c, explicit_parts.view_of(), names, stored_depth)
+        ordered.reserve(order.len())
+        let param = explicit_parts[0]
+        let body = explicit_parts[1]
+        for name in move order {
+            if cached_by_name.lookup(name) is .Some(list) {
+                for cf in list { ordered.push(cf.clone()) }
+            } else {
+                let part = by_key.lookup(name) ?? BAD
+                let f = eval_explicit_mapped_field(mut c, id, name, part, param, body, opt_mode, ro_mode, src, modifiers, stored_depth)
+                ordered.push(move f)
+            }
+        }
+    }
+
+    set_type_fields(mut c, id, move ordered)
+    with_type_mut(mut c, id) { mut _t =>
+        _t.parts = TypeSlice {}
+        set_type_flag(mut _t, TF_INSTANTIATING, false)
+    }
+    bump_materialized_count(mut c)
+}
+
+priv fn mapped_shell_key_set(mut c: Checker, id: u32) -> u32 {
+    let te = extra_of(c, id)
+    let kind = te.mapped_kind
+    let src = te.mapped_source
+    let keys = te.mapped_keys
+    if kind == MS_EXPLICIT && keys != BAD { return keys }
+    if kind == MS_UTILITY && src != BAD { return key_set(mut c, src) }
+    if kind == MS_OMIT && src != BAD {
+        let src_keys = key_set(mut c, src)
+        return filter_union(mut c, src_keys, keys, false)
+    }
+    if kind == MS_PICK && src != BAD {
+        let src_keys = key_set(mut c, src)
+        let from_src = filter_union(mut c, src_keys, keys, true)
+        let has_wide = accepts_demand(mut c, src_keys, STRING) || accepts_demand(mut c, src_keys, NUMBER) ||
+            mapped_source_has_index_field(c, src)
+        if !has_wide {
+            let sk = underlying(c, src_keys)
+            if type_at(c, sk).form == .Template || is_mapping(type_at(c, sk).form) {
+                has_wide = true
+            } else if type_at(c, sk).form == .Union {
+                for p in type_parts(c, sk) {
+                    let pu = underlying(c, p)
+                    if type_at(c, pu).form == .Template || is_mapping(type_at(c, pu).form) {
+                        has_wide = true
+                        break
+                    }
+                }
+            }
+        }
+        if has_wide {
+            let from_lit = filter_union(mut c, keys, src_keys, true)
+            return union_of(mut c, [from_src, from_lit])
+        }
+        return from_src
+    }
+    materialize_mapped_shell(mut c, id)
+    key_set(mut c, id)
+}
+
+priv fn instantiate_mapped_shell(mut c: Checker, id: u32, args: TypeMapper, mut memo: MemoFrame, depth: u64) -> u32 {
+    let meta = read_mapped_shell_meta(c, id)
+    let name = type_at(c, id).name.clone()
+    let new_src = if meta.src != BAD { instantiate(mut c, meta.src, args, mut memo, depth + 1) } else { BAD }
+    let new_keys = if meta.keys != BAD { instantiate(mut c, meta.keys, args, mut memo, depth + 1) } else { BAD }
+    let new_mods = if meta.modifiers != BAD { instantiate(mut c, meta.modifiers, args, mut memo, depth + 1) } else { BAD }
+    if meta.kind == MS_UTILITY && new_src != BAD {
+        return apply_utility_modifiers(mut c, underlying(c, new_src), meta.opt_mode, meta.ro_mode, move name)
+    }
+    if (meta.kind == MS_PICK || meta.kind == MS_OMIT) && new_src != BAD && new_keys != BAD {
+        let op = if meta.kind == MS_PICK { "Pick" } else { "Omit" }
+        return select_keys(mut c, op, new_src, new_keys)
+    }
+    if meta.kind == MS_EXPLICIT {
+        let parts = type_parts_owned(c, id)
+        if parts.len() == 2 {
+            let param = parts[0]
+            let body = parts[1]
+            let new_body = if mapper_contains(c, args, param) {
+                let (outer, omark) = mapper_without_keys(mut c, args, [param])
+                let nb = instantiate(mut c, body, outer, mut memo, depth + 1)
+                mapper_restore(mut c, omark)
+                nb
+            } else {
+                instantiate(mut c, body, args, mut memo, depth + 1)
+            }
+            let mapped = Type {
+                form: .Mapped,
+                optional_mode: meta.opt_mode,
+                readonly_mode: meta.ro_mode,
+                base: new_keys,
+                name: move name,
+                parts: [param, new_body],
+            }
+            return mapped_result(mut c, move mapped, new_src, depth + 1, new_mods)
+        }
+    }
+    materialize_mapped_shell(mut c, id)
+    instantiate(mut c, id, args, mut memo, depth + 1)
+}
+
+priv fn materialize_mapped_shells_in(mut c: Checker, id: u32, depth: u64 = 0) {
+    if depth > 6 || id <= OBJECT || !c.store.has_shells { return }
+    let u = identity_type(c, id)
+    if u <= OBJECT { return }
+    let t = type_at(c, u)
+    if type_flag(t, TF_MAPPED_SHELL) {
+        materialize_mapped_shell(mut c, u)
+        return
+    }
+    if t.form is .Union | .Intersection {
+        for p in type_parts_owned(c, u) {
+            materialize_mapped_shells_in(mut c, p, depth + 1)
+        }
+    }
+}
