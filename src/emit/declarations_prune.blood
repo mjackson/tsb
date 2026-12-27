@@ -4,8 +4,113 @@ priv fn is_omitted_name(w: DeclarationWriter, name: str) -> bool {
     !w.omitted.is_empty() && w.omitted.contains("${w.scope}:$name")
 }
 
+priv fn file_has_module_augmentation(dep: LinkedFile) -> bool {
+    if !dep.module_file || dep.root == NODE_NONE { return false }
+    for stmt in node_children(dep.tree, dep.root) {
+        if node_kind(dep.tree, stmt) == .ModuleDeclaration && is_ambient_module(dep.tree, stmt) { return true }
+    }
+    false
+}
+
+priv fn sym_owner_file(prog: LinkedProgram, sym: u64) -> Option<u64> {
+    if sym == 0 { return .None }
+    for i in 0..prog.files.len() {
+        let f = prog.files[i]
+        if sym >= f.sym_start && sym < f.sym_end { return .Some(i) }
+    }
+    if sym < prog.decl_index.heads.len() {
+        let head = prog.decl_index.heads[sym]
+        if head != 0 { return .Some(prog.decl_index.sites[head.to_u64() - 1].file.to_u64()) }
+    }
+    .None
+}
+
+priv fn sym_decl_file_has_augmentation(c: Checker, prog: LinkedProgram, sym: u64) -> bool {
+    let .Some(dep_idx) = sym_owner_file(prog, sym) else { return false }
+    dep_idx < prog.files.len() && dep_idx != current_file_index(c) && file_has_module_augmentation(prog.files[dep_idx])
+}
+
+priv fn ns_file_has_augmentation(c: Checker, prog: LinkedProgram, ns: u32) -> bool {
+    if ns == BAD { return false }
+    let .Some(members) = module_members_view(c, ns) else { return false }
+    for key in members.keys_view() {
+        let msym = members.lookup(key) ?? 0
+        if sym_decl_file_has_augmentation(c, prog, msym) { return true }
+    }
+    false
+}
+
+priv fn sym_file_has_augmentation(c: Checker, sym: u64) -> bool {
+    if sym == 0 { return false }
+    let prog = linked_prog(c)
+    let cur_sym = sym
+    for _ in 0..8 {
+        if sym_decl_file_has_augmentation(c, prog, cur_sym) { return true }
+        let .Some(next) = prog.alias_targets.lookup(cur_sym) else { break }
+        if next == 0 || next == cur_sym { break }
+        cur_sym = next
+    }
+    ns_file_has_augmentation(c, prog, symbol_namespace_type(c, sym))
+}
+
+priv fn import_clause_is_type_only(tree: SyntaxTree, clause: NodeId) -> bool {
+    if node_op(tree, clause) == .Type { return true }
+    let saw_spec = false
+    for ch in node_children(tree, clause) {
+        let ck = node_kind(tree, ch)
+        if ck is .Identifier | .NamespaceImport { return false }
+        if ck == .NamedImports {
+            for spec in node_children(tree, ch) {
+                if node_kind(tree, spec) != .ImportSpecifier { continue }
+                saw_spec = true
+                if node_op(tree, spec) != .Type { return false }
+            }
+        }
+    }
+    saw_spec
+}
+
+priv fn import_target_has_augmentation(c: Checker, clause: NodeId, mod_spec: NodeId) -> bool {
+    let tree = checker_tree(c)
+    let prog = linked_prog(c)
+    if node_kind(tree, mod_spec) == .StringLiteral {
+        if checker_import_types(c).lookup(name_span(tree, mod_spec).start) is .Some(ns) {
+            if ns_file_has_augmentation(c, prog, ns) { return true }
+        }
+    }
+    for ch in node_children(tree, clause) {
+        let ck = node_kind(tree, ch)
+        if ck == .Identifier {
+            if sym_file_has_augmentation(c, symbol_at(c, ch)) { return true }
+        } else if ck == .NamespaceImport && node_has_children(tree, ch) {
+            if sym_file_has_augmentation(c, symbol_at(c, node_first_child(tree, ch))) { return true }
+        } else if ck == .NamedImports {
+            for spec in node_children(tree, ch) {
+                if node_kind(tree, spec) == .ImportSpecifier && node_op(tree, spec) != .Type && node_has_children(tree, spec) {
+                    if sym_file_has_augmentation(c, symbol_at(c, node_last_child(tree, spec))) { return true }
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn emit_import_tail(mut w: DeclarationWriter, c: Checker, n: NodeId, mod_spec: NodeId) {
+    let tree = checker_tree(c)
+    declaration_text(mut w, safe_slice(checker_text(c), node_start(tree, mod_spec), node_end(tree, mod_spec)))
+    for ch in node_children(tree, n) {
+        if node_kind(tree, ch) == .ImportAttributes {
+            declaration_text(mut w, " ")
+            declaration_text(mut w, safe_slice(checker_text(c), node_start(tree, ch), node_end(tree, ch)))
+            break
+        }
+    }
+    declaration_text(mut w, ";\n")
+}
+
 priv fn declaration_import(mut w: DeclarationWriter, c: Checker, n: NodeId) -> bool {
     let tree = checker_tree(c)
+    let has_export = has_child(tree, n, .ExportKeyword)
     let clause_idx: Option<u64> = for i in 0..node_child_count(tree, n) {
         if node_kind(tree, node_child(tree, n, i)) == .ImportClause { break .Some(i) }
     } else { .None }
@@ -42,14 +147,22 @@ priv fn declaration_import(mut w: DeclarationWriter, c: Checker, n: NodeId) -> b
     }
     let sc = Scanner { pos: node_start(tree, clause) }
     let has_defer = scan(mut sc, checker_text(c)).value == "defer"
-    if !any_omitted && !has_defer {
+    if !any_omitted && !has_defer && !has_export {
         copy_declaration(mut w, c, n)
         return true
     }
-    if def_idx.is_none() && ns_idx.is_none() && kept_specs.is_empty() { return false }
     let spec_idx = module_specifier(tree, n)
     if spec_idx >= node_child_count(tree, n) { return false }
     let mod_spec = node_child(tree, n, spec_idx)
+    if def_idx.is_none() && ns_idx.is_none() && kept_specs.is_empty() {
+        if !import_clause_is_type_only(tree, clause) && import_target_has_augmentation(c, clause, mod_spec) {
+            mark_declaration(mut w, c, n)
+            declaration_text(mut w, "import ")
+            emit_import_tail(mut w, c, n, mod_spec)
+            return true
+        }
+        return false
+    }
     mark_declaration(mut w, c, n)
     declaration_text(mut w, "import ")
     if node_op(tree, clause) == .Type { declaration_text(mut w, "type ") }
@@ -77,15 +190,7 @@ priv fn declaration_import(mut w: DeclarationWriter, c: Checker, n: NodeId) -> b
         declaration_text(mut w, " }")
     }
     declaration_text(mut w, " from ")
-    declaration_text(mut w, safe_slice(checker_text(c), node_start(tree, mod_spec), node_end(tree, mod_spec)))
-    for ch in node_children(tree, n) {
-        if node_kind(tree, ch) == .ImportAttributes {
-            declaration_text(mut w, " ")
-            declaration_text(mut w, safe_slice(checker_text(c), node_start(tree, ch), node_end(tree, ch)))
-            break
-        }
-    }
-    declaration_text(mut w, ";\n")
+    emit_import_tail(mut w, c, n, mod_spec)
     true
 }
 
@@ -110,6 +215,20 @@ priv fn single_var_name(text: str, tree: SyntaxTree, stmt: NodeId) -> str {
         }
     }
     ""
+}
+
+priv fn private_var_names(text: str, tree: SyntaxTree, stmt: NodeId) -> Vec<str> {
+    let names: Vec<str> = []
+    if node_kind(tree, stmt) != .VariableStatement || has_child(tree, stmt, .ExportKeyword) { return move names }
+    for list in node_children(tree, stmt) {
+        if node_kind(tree, list) != .VariableDeclarationList { continue }
+        for decl in node_children(tree, list) {
+            if node_has_children(tree, decl) && node_kind(tree, node_first_child(tree, decl)) == .Identifier {
+                names.push(spelling(text, tree, node_first_child(tree, decl)))
+            }
+        }
+    }
+    move names
 }
 
 priv fn private_surface_name(text: str, tree: SyntaxTree, stmt: NodeId) -> str {
@@ -168,18 +287,21 @@ priv fn register_import_bindings(text: str, tree: SyntaxTree, stmt: NodeId, mut 
 priv enum RefSpace {
     Type,
     Value,
+    Namespace,
     Both,
 }
 
 priv struct ShadowScope {
     types: Set<str> = Set.new()
     values: Set<str> = Set.new()
+    namespaces: Set<str> = Set.new()
 }
 
 priv fn activate_ref(name: str, space: RefSpace, shadow: ShadowScope, mut groups: Map<str, Vec<u64>>, mut pending: Vec<u64>) {
     let shadowed = match space {
         .Type => shadow.types.contains(name),
         .Value => shadow.values.contains(name),
+        .Namespace => shadow.namespaces.contains(name),
         .Both => shadow.types.contains(name) && shadow.values.contains(name),
     }
     if shadowed { return }
@@ -229,7 +351,16 @@ priv fn walk_surface_refs(text: str, tree: SyntaxTree, n: NodeId, space: RefSpac
     if groups.is_empty() { return }
     match node_kind(tree, n) {
         .Identifier => activate_ref(spelling(text, tree, n), space, shadow, mut groups, mut pending),
-        .QualifiedName | .PropertyAccessExpression => {
+        .QualifiedName => {
+            if node_has_children(tree, n) {
+                let left_space: RefSpace = match space {
+                    .Value => .Value,
+                    _ => .Namespace,
+                }
+                walk_surface_refs(text, tree, node_first_child(tree, n), left_space, scope, omitted, mut shadow, mut groups, mut pending)
+            }
+        },
+        .PropertyAccessExpression => {
             if node_has_children(tree, n) {
                 walk_surface_refs(text, tree, node_first_child(tree, n), space, scope, omitted, mut shadow, mut groups, mut pending)
             }
@@ -359,6 +490,7 @@ priv fn walk_surface_refs(text: str, tree: SyntaxTree, n: NodeId, space: RefSpac
                 if bk == .ModuleBlock {
                     let added_types: Vec<str> = []
                     let added_values: Vec<str> = []
+                    let added_namespaces: Vec<str> = []
                     for stmt in node_children(tree, body) {
                         let dname = declared_stmt_name(text, tree, stmt)
                         if dname.is_empty() || (!omitted.is_empty() && omitted.contains("$sub_scope:$dname")) { continue }
@@ -367,8 +499,10 @@ priv fn walk_surface_refs(text: str, tree: SyntaxTree, n: NodeId, space: RefSpac
                             .ClassDeclaration | .EnumDeclaration | .ModuleDeclaration | .ImportEqualsDeclaration
                         let shadows_value = sk is .VariableStatement | .FunctionDeclaration |
                             .ClassDeclaration | .EnumDeclaration | .ModuleDeclaration | .ImportEqualsDeclaration
+                        let shadows_ns = sk is .ModuleDeclaration | .EnumDeclaration | .ImportEqualsDeclaration
                         if shadows_type && shadow.types.insert(dname.clone()) { added_types.push(dname.clone()) }
-                        if shadows_value && shadow.values.insert(dname.clone()) { added_values.push(move dname) }
+                        if shadows_value && shadow.values.insert(dname.clone()) { added_values.push(dname.clone()) }
+                        if shadows_ns && shadow.namespaces.insert(dname.clone()) { added_namespaces.push(move dname) }
                     }
                     for stmt in node_children(tree, body) {
                         let dname = declared_stmt_name(text, tree, stmt)
@@ -377,6 +511,7 @@ priv fn walk_surface_refs(text: str, tree: SyntaxTree, n: NodeId, space: RefSpac
                     }
                     pop_shadows(added_types, mut shadow.types)
                     pop_shadows(added_values, mut shadow.values)
+                    pop_shadows(added_namespaces, mut shadow.namespaces)
                     break
                 }
                 if bk != .ModuleDeclaration { break }
@@ -438,6 +573,11 @@ priv fn collect_unused_in_block(text: str, tree: SyntaxTree, block: NodeId, scop
                 add_group_binding(mut groups, key, .Some(i))
                 continue
             }
+            let vnames = private_var_names(text, tree, stmt)
+            if !vnames.is_empty() {
+                for vname in vnames { add_group_binding(mut groups, vname, .Some(i)) }
+                continue
+            }
         }
         pending.push(i)
     }
@@ -479,18 +619,178 @@ priv fn omit_declaration(w: DeclarationWriter, c: Checker, n: NodeId) -> bool {
     false
 }
 
-// Types can refer to these constants, as in `typeof key` and `[key]: string`.
+priv fn collect_decl_bound_names(text: view str, tree: SyntaxTree, key: NodeId, mut out: Vec<str>) {
+    let kk = node_kind(tree, key)
+    if kk == .Identifier {
+        let name = spelling(text, tree, key)
+        if !name.is_empty() { out.push(move name) }
+        return
+    }
+    if kk is .ObjectBindingPattern | .ArrayBindingPattern {
+        for ch in node_children(tree, key) {
+            if node_kind(tree, ch) != .BindingElement { continue }
+            if binding_element_target(tree, ch) is .Some(target) {
+                collect_decl_bound_names(text, tree, target, mut out)
+            }
+        }
+    }
+}
+
+priv fn root_expr_ident(text: view str, tree: SyntaxTree, n: NodeId) -> str {
+    let cur = n
+    loop {
+        let ck = node_kind(tree, cur)
+        if ck == .Identifier { return spelling(text, tree, cur) }
+        if ck is .QualifiedName | .PropertyAccessExpression && node_has_children(tree, cur) {
+            cur = node_first_child(tree, cur)
+            continue
+        }
+        return ""
+    }
+}
+
+// Check whether `target_name` is referenced in a value position that survives
+// declaration emit (`typeof x`, `extends x`, `[x]`, `export { x }`, `export default x`,
+// `import y = x`), skipping runtime statement blocks.
+priv fn surface_uses_value(text: view str, tree: SyntaxTree, n: NodeId, target_name: str, in_decl_container: bool) -> bool {
+    match node_kind(tree, n) {
+        .Block | .CaseBlock | .EmptyStatement => false,
+        .TypeQuery => {
+            if node_has_children(tree, n) && root_expr_ident(text, tree, node_first_child(tree, n)) == target_name {
+                return true
+            }
+            for i in 1..node_child_count(tree, n) {
+                if surface_uses_value(text, tree, node_child(tree, n, i), target_name, false) { return true }
+            }
+            false
+        },
+        .HeritageClause => {
+            if node_op(tree, n) == .Extends {
+                for ch in node_children(tree, n) {
+                    if node_kind(tree, ch) == .ExpressionWithTypeArguments && node_has_children(tree, ch) {
+                        if root_expr_ident(text, tree, node_first_child(tree, ch)) == target_name { return true }
+                    }
+                    if surface_uses_value(text, tree, ch, target_name, false) { return true }
+                }
+                return false
+            }
+            for ch in node_children(tree, n) {
+                if surface_uses_value(text, tree, ch, target_name, false) { return true }
+            }
+            false
+        },
+        .ComputedPropertyName => {
+            if in_decl_container && node_has_children(tree, n) && root_expr_ident(text, tree, node_first_child(tree, n)) == target_name {
+                return true
+            }
+            false
+        },
+        .ExportDeclaration => {
+            if has_child(tree, n, .StringLiteral) { return false }
+            for group in node_children(tree, n) {
+                if node_kind(tree, group) != .NamedExports { continue }
+                for item in node_children(tree, group) {
+                    if node_has_children(tree, item) && node_kind(tree, node_first_child(tree, item)) == .Identifier &&
+                        spelling(text, tree, node_first_child(tree, item)) == target_name {
+                        return true
+                    }
+                }
+            }
+            false
+        },
+        .ExportAssignment => {
+            let idx = name_index(tree, n)
+            idx < node_child_count(tree, n) && node_kind(tree, node_child(tree, n, idx)) == .Identifier &&
+                spelling(text, tree, node_child(tree, n, idx)) == target_name
+        },
+        .ImportEqualsDeclaration => {
+            let i = name_index(tree, n)
+            i + 1 < node_child_count(tree, n) && root_expr_ident(text, tree, node_child(tree, n, i + 1)) == target_name
+        },
+        .EnumDeclaration => false,
+        .ClassDeclaration | .ClassExpression | .InterfaceDeclaration | .TypeLiteral => {
+            for ch in node_children(tree, n) {
+                if surface_uses_value(text, tree, ch, target_name, true) { return true }
+            }
+            false
+        },
+        .VariableDeclaration | .PropertyDeclaration => {
+            let count = node_child_count(tree, n)
+            let is_eq = node_op(tree, n) == .Equals
+            for i in 0..count {
+                let ch = node_child(tree, n, i)
+                let ck = node_kind(tree, ch)
+                if i == 0 && ck == .ComputedPropertyName {
+                    if surface_uses_value(text, tree, ch, target_name, in_decl_container) { return true }
+                } else if annotation_node(ck) {
+                    if surface_uses_value(text, tree, ch, target_name, false) { return true }
+                } else if is_eq && i + 1 == count && ck is .ArrowFunction | .FunctionExpression | .ClassExpression | .AsExpression | .TypeAssertionExpression {
+                    if surface_uses_value(text, tree, ch, target_name, false) { return true }
+                }
+            }
+            false
+        },
+        .FunctionDeclaration | .MethodDeclaration | .GetAccessor | .SetAccessor | .Constructor |
+        .ArrowFunction | .FunctionExpression => {
+            for ch in node_children(tree, n) {
+                let ck = node_kind(tree, ch)
+                if ck == .Block { continue }
+                if ck == .ComputedPropertyName {
+                    if surface_uses_value(text, tree, ch, target_name, in_decl_container) { return true }
+                } else if ck is .Parameter | .TypeParameter || annotation_node(ck) {
+                    if surface_uses_value(text, tree, ch, target_name, false) { return true }
+                }
+            }
+            false
+        },
+        _ => {
+            for ch in node_children(tree, n) {
+                if surface_uses_value(text, tree, ch, target_name, in_decl_container) { return true }
+            }
+            false
+        },
+    }
+}
+
+priv fn name_appears_elsewhere(text: view str, name: str, decl_start: u64, decl_end: u64) -> bool {
+    if name.is_empty() { return false }
+    if decl_start >= name.len() && text[0..decl_start].contains(name) { return true }
+    decl_end < text.len() && text[decl_end..text.len()].contains(name)
+}
+
+// Types can refer to these constants/variables, as in `typeof key`, `extends Base`,
+// `[key]: string`, or a destructured name exported via `export { name }`.
 priv fn retained_symbol(w: DeclarationWriter, c: Checker, decl: NodeId) -> bool {
     let tree = checker_tree(c)
-    node_has_children(tree, decl) && unique_symbol_type(c, value_at(c, symbol_at(c, node_first_child(tree, decl))) ?? BAD) &&
-        !is_omitted_name(w, spelling(checker_text(c), tree, node_first_child(tree, decl)))
+    if !node_has_children(tree, decl) { return false }
+    let key = node_first_child(tree, decl)
+    let text = checker_text(c)
+    if node_kind(tree, key) == .Identifier {
+        let name = spelling(text, tree, key)
+        if is_omitted_name(w, name) { return false }
+        if unique_symbol_type(c, value_at(c, symbol_at(c, key)) ?? BAD) { return true }
+        if !name_appears_elsewhere(text, name, node_start(tree, key), node_end(tree, key)) { return false }
+        let root = linked_prog(c).files[current_file_index(c)].root
+        return root != NODE_NONE && surface_uses_value(text, tree, root, name, false)
+    }
+    let names: Vec<str> = []
+    collect_decl_bound_names(text, tree, key, mut names)
+    if names.is_empty() { return false }
+    let root = linked_prog(c).files[current_file_index(c)].root
+    if root == NODE_NONE { return false }
+    for name in names {
+        if is_omitted_name(w, name) { continue }
+        if !name_appears_elsewhere(text, name, node_start(tree, key), node_end(tree, key)) { continue }
+        if surface_uses_value(text, tree, root, name, false) { return true }
+    }
+    false
 }
 
 priv fn declares_symbols(w: DeclarationWriter, c: Checker, n: NodeId) -> bool {
     let tree = checker_tree(c)
     if node_kind(tree, n) != .VariableStatement || has_child(tree, n, .ExportKeyword) { return false }
     for list in node_children(tree, n) {
-        if node_kind(tree, list) != .VariableDeclarationList || node_op(tree, list) != .Const { continue }
+        if node_kind(tree, list) != .VariableDeclarationList { continue }
         for decl in node_children(tree, list) { if retained_symbol(w, c, decl) { return true } }
     }
     false
@@ -585,7 +885,7 @@ priv fn find_unnameable_type(c: Checker, b: Bindings, ty: u32, known_tp: Set<str
     if ty == BAD || depth >= 16 || !visited.insert(ty) { return .None }
     if c.store.known.jsx_namespace != BAD && jsx_type(c, "Element") == ty { return .None }
     let t = type_at(c, ty)
-    if (t.form is .Record | .ClassValue | .Enum) && !t.name.is_empty() {
+    if (t.form is .Record | .ClassValue | .Enum || (t.form == .Alias && extra_of(c, ty).generic_origin == BAD && type_references_self(c, ty))) && !t.name.is_empty() {
         let root = root_type_ident(t.name)
         if !root.is_empty() && !builtin_type_name(root) && !known_tp.contains(root) &&
             !lookup_global(c, root).is_some() && !declared_or_imported_in_file(c, b, ty, root) {
