@@ -1,0 +1,284 @@
+namespace tsb
+
+priv fn make_test_read_obs(path: str, text: str) -> ReadObs {
+    ReadObs {
+        path: path.clone(),
+        stat: FileStatSig { len: text.len(), settled: false },
+        content_hash: hash32_from_bytes(std.hash.blake3(text)),
+    }
+}
+
+test "validate_observations_diff classifies unchanged, 1..16 source edits, non-source edits, >16 edits, and structural changes" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        std.test.with_temp_dir("tsb-sel-diff") { dir =>
+            let src_dir = "$dir/src"
+            std.sys.Fs.make_dir_all(src_dir)?
+            let cfg_path = "$dir/tsconfig.json"
+            let cfg_text = "{\"compilerOptions\":{\"strict\":true}}"
+            std.sys.write_text(cfg_path, cfg_text)?
+
+            let reads: Vec<ReadObs> = [make_test_read_obs(cfg_path, cfg_text)]
+            let probes: Vec<ProbeObs> = []
+            for i in 0..18 {
+                let p = "$src_dir/f$i.ts"
+                let t = "export const v$i: number = $i;\n"
+                std.sys.write_text(p, t)?
+                reads.push(make_test_read_obs(p, t))
+                probes.push(ProbeObs { path: p.clone(), follow: false, kind: .File(t.len()) })
+            }
+            let obs = ObservationSet { reads: move reads, probes: move probes }
+            let non_source: Set<str> = Set.new()
+            non_source.insert(cfg_path.clone())
+
+            // Unchanged -> AllMatch.
+            assert validate_observations_diff(obs, non_source) is .AllMatch
+
+            // Size-changing edit to 1 source file -> SourceOnlyChanged([f0.ts]).
+            let f0 = "$src_dir/f0.ts"
+            std.sys.write_text(f0, "export const v0: number = 123456789;\n")?
+            let d1 = validate_observations_diff(obs, non_source)
+            assert d1 is .SourceOnlyChanged(list) && list.len() == 1 && list[0] == f0
+
+            // Restore f0, edit non-source tsconfig.json -> StructuralMismatch.
+            std.sys.write_text(f0, "export const v0: number = 0;\n")?
+            std.sys.write_text(cfg_path, "{\"compilerOptions\":{\"strict\":false}}")?
+            assert validate_observations_diff(obs, non_source) is .StructuralMismatch
+            std.sys.write_text(cfg_path, cfg_text)?
+            assert validate_observations_diff(obs, non_source) is .AllMatch
+
+            // Edit 17 source files (> 16 limit) -> StructuralMismatch.
+            for i in 0..17 {
+                std.sys.write_text("$src_dir/f$i.ts", "export const v$i: number = ${i + 100};\n")?
+            }
+            assert validate_observations_diff(obs, non_source) is .StructuralMismatch
+
+            // Restore all, then delete f0 -> StructuralMismatch.
+            for i in 0..17 {
+                std.sys.write_text("$src_dir/f$i.ts", "export const v$i: number = $i;\n")?
+            }
+            std.sys.Fs.remove(f0)?
+            assert validate_observations_diff(obs, non_source) is .StructuralMismatch
+        }?
+    }
+}
+
+test "extract_selective_state marks reusable, const enum, and global-contributing modules accurately" {
+    let p = new_program()
+    let _ = add_source(mut p, "src/util.ts", "export function double(n: number): number { return n * 2; }\n")?
+    let _ = add_source(mut p, "src/ce.ts", "export const enum Mode { A = 1, B = 2 }\n")?
+    let _ = add_source(mut p, "src/amb.ts", "declare global { interface Window { tag?: string; } }\nexport {};\n")?
+    let _ = add_source(mut p, "src/script.ts", "const scriptLocal = 42;\n")?
+    let _ = add_source(mut p, "src/app.ts", "import { double } from './util';\nexport function run(x: number): number { return double(x); }\n")?
+
+    let opts = CheckOptions { strict_nulls: true, declaration: true }
+    let results = check_program_with_facts(mut p, opts, false, true)
+    let state = extract_selective_state(p, results, "/proj")
+    assert state.ordered_source_paths.len() == 5
+    assert state.modules.len() == 5
+
+    let by_path: Map<str, u64> = Map.new()
+    for i in 0..state.modules.len() { by_path.insert(state.modules[i].path.clone(), i) }
+
+    let m_util = state.modules[by_path.lookup("src/util.ts") ?? 0]
+    assert m_util.reusable && !m_util.global_contributing && !m_util.api_decl.is_empty() && m_util.deps.is_empty()
+
+    let m_app = state.modules[by_path.lookup("src/app.ts") ?? 0]
+    assert m_app.reusable && !m_app.global_contributing && m_app.deps.len() == 1 && m_app.deps[0] == "src/util.ts"
+
+    let m_ce = state.modules[by_path.lookup("src/ce.ts") ?? 0]
+    assert !m_ce.reusable && !m_ce.global_contributing
+
+    let m_amb = state.modules[by_path.lookup("src/amb.ts") ?? 0]
+    assert !m_amb.reusable && m_amb.global_contributing
+
+    let m_script = state.modules[by_path.lookup("src/script.ts") ?? 0]
+    assert !m_script.reusable && m_script.global_contributing
+}
+
+test "unchanged_diags_reference_changed rejects selective reuse when RelatedInformation points into edited file" {
+    let result = CachedCheckResult {
+        status: 2,
+        file_diags: [CachedDiagFile {
+            path: "src/consumer.ts",
+            source: "export const bad = 1;",
+            diagnostics: [Diagnostic {
+                code: 2322,
+                span: Span { start: 0, end: 5 },
+                message: "mismatch",
+                related: [RelatedInformation {
+                    file: "src/dep.ts",
+                    span: Span { start: 0, end: 5 },
+                    message: "declared here",
+                }],
+            }],
+        }],
+    }
+    let changed_prog: Set<str> = Set.new()
+    changed_prog.insert("src/dep.ts")
+    let changed_obs: Set<str> = Set.new()
+    changed_obs.insert("/proj/src/dep.ts")
+    assert unchanged_diags_reference_changed(result, changed_prog, changed_obs, "/proj")
+
+    let other_prog: Set<str> = Set.new()
+    other_prog.insert("src/other.ts")
+    let other_obs: Set<str> = Set.new()
+    other_obs.insert("/proj/src/other.ts")
+    assert !unchanged_diags_reference_changed(result, other_prog, other_obs, "/proj")
+}
+
+test "two-blob summary store uses sharded s/<2-hex>/<62-hex>.bin with TSBX magic and unchanged hits skip s/" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        assert ensure_cache_root("/cache")
+        let clean = CachedCheckResult { status: 0 }
+        let obs = ObservationSet {}
+        let state = CachedSelectiveState {
+            cwd: "/proj",
+            ordered_source_paths: ["src/a.ts"],
+            non_source_reads: ["/proj/tsconfig.json"],
+            modules: [CachedModuleSummary {
+                path: "src/a.ts",
+                api_hash: Hash32 { w0: 99 },
+                api_decl: "export declare const a: number;\n",
+                deps: [],
+                requests_hash: Hash32 {},
+                reusable: true,
+                global_contributing: false,
+            }],
+        }
+        store_check_cache("/cache", "k_two_blob", move obs, move clean, DEFAULT_CACHE_SIZE_BYTES, false, .Some(move state))
+
+        let mpath = manifest_file_path("/cache", "k_two_blob")
+        let .Some(manifest) = read_cache_envelope<CheckManifest>(mpath, CACHE_MAGIC_MANIFEST, CACHE_SCHEMA_V2) else {
+            assert false
+            return
+        }
+        assert manifest.candidates.len() == 1
+        let .Some(shash) = manifest.candidates[0].summary_hash else {
+            assert false
+            return
+        }
+        let spath = summary_file_path("/cache", shash)
+        assert spath.starts_with("/cache/s/") && spath.ends_with(".bin")
+        assert std.sys.Fs.exists(spath)?
+
+        // Corrupt s/ blob and prove an UNCHANGED lookup still hits without reading s/!
+        std.sys.Fs.write(spath, [0xdeu8, 0xadu8, 0xbeu8, 0xefu8])?
+        provide { std.sys.Stdio.Capture } {
+            let lookup = try_check_cache_lookup("/cache", "k_two_blob", CacheRunRequest {}, false)?
+            assert lookup is .Hit(0)
+        }
+        // Reading the corrupted s/ blob directly fails closed and removes it.
+        assert read_cache_envelope<CachedSelectiveState>(spath, CACHE_MAGIC_SUMMARY, CACHE_SCHEMA_V1).is_none()
+        assert !std.sys.Fs.exists(spath)?
+    }
+}
+
+test "try_selective_cached_check handles body-only clean -> error -> clean and falls back on API, import, and ambient edits" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        std.test.with_temp_dir("tsb-sel-e2e") { root =>
+            let proj = "$root/proj"
+            let cache_root = "$root/cache"
+            let lib_dir = "$root/libs"
+            let src_dir = "$proj/src"
+            std.sys.Fs.make_dir_all(src_dir)?
+            std.sys.Fs.make_dir_all(lib_dir)?
+            std.sys.write_text("$lib_dir/lib.es5.d.ts", "interface Array<T> { length: number; }\ninterface Boolean {}\ninterface CallableFunction {}\ninterface Function {}\ninterface IArguments {}\ninterface NewableFunction {}\ninterface Number {}\ninterface Object {}\ninterface RegExp {}\ninterface String {}\ndeclare function String(v?: any): string;\n")?
+            assert ensure_cache_root(cache_root)
+
+            let dep_path = "$src_dir/dep.ts"
+            let app_path = "$src_dir/app.ts"
+            let cfg_path = "$proj/tsconfig.json"
+            std.sys.write_text(cfg_path, "{\"compilerOptions\":{\"strict\":true,\"noEmit\":true,\"skipLibCheck\":true,\"lib\":[\"es5\"]},\"files\":[\"src/app.ts\"]}")?
+            std.sys.write_text(dep_path, "export function double(n: number): number { return n * 2; }\n")?
+            std.sys.write_text(app_path, "import { double } from './dep';\nexport function run(x: number): number { return double(x) + 1; }\n")?
+
+            let args: Vec<str> = ["-p", proj.clone(), "--noEmit", "--libDir", lib_dir.clone()]
+            let default_lib_dir = lib_dir.clone()
+            let cwd = std.sys.Fs.resolve(".")?
+            let shared_log = std.sync.Shared.new_mutex(new_fs_observation_log(cwd))
+            let load_res = try {
+                provide { FsObserver(std.sync.Shared.share(shared_log)) } {
+                    let config = parse_project_args(args)?
+                    load_cacheable_project_captured(move config, default_lib_dir)?
+                }
+            }
+            let log = match std.sync.Shared.try_unwrap_mutex(move shared_log) {
+                .Ok(l) => l,
+                .Err(s) => { std.sync.Shared.release_mutex(move s); assert false; return },
+            }
+            let .Ok(load_pair) = move load_res else { assert false; return }
+            let .Loaded(loaded_config, loaded_program) = move load_pair.0 else { assert false; return }
+            let (status, cached_opt, sel_opt, _, _) = check_cacheable_project_captured(loaded_config, mut loaded_program, false, cwd)?
+            assert status == 0
+            let .Some(cached) = move cached_opt else { assert false; return }
+            let .Some(obs) = finalize_observations(move log) else { assert false; return }
+            let final_sel = attach_non_source_reads(move sel_opt, obs, cwd)
+            assert final_sel.is_some()
+            store_check_cache(cache_root, "k_e2e", move obs, move cached, DEFAULT_CACHE_SIZE_BYTES, false, move final_sel)
+
+            let req = CacheRunRequest {}
+
+            // 1. Body-only edit introducing TS2322 -> selective hit returning status 2!
+            std.sys.write_text(app_path, "import { double } from './dep';\nexport function run(x: number): number { const bad: number = 'oops'; return double(x); }\n")?
+            provide { std.sys.Stdio.Capture } {
+                let lookup1 = try_check_cache_lookup(cache_root, "k_e2e", req, false)?
+                let .Selective(cand1, changed1) = move lookup1 else { assert false; return }
+                let sel1 = try_selective_cached_check(
+                    cache_root, "k_e2e", args, cwd, req, false,
+                    DEFAULT_CACHE_SIZE_BYTES, false, move cand1, changed1,
+                )?
+                assert sel1 == .Some(2)
+                let err_text = std.sys.Stdio.Capture.stderr_text() ?? ""
+                assert err_text.contains("TS2322")
+            }
+
+            // 2. Body-only edit fixing TS2322 -> selective hit returning status 0!
+            std.sys.write_text(app_path, "import { double } from './dep';\nexport function run(x: number): number { return double(x) + 42; }\n")?
+            provide { std.sys.Stdio.Capture } {
+                let lookup2 = try_check_cache_lookup(cache_root, "k_e2e", req, false)?
+                let .Selective(cand2, changed2) = move lookup2 else { assert false; return }
+                let sel2 = try_selective_cached_check(
+                    cache_root, "k_e2e", args, cwd, req, false,
+                    DEFAULT_CACHE_SIZE_BYTES, false, move cand2, changed2,
+                )?
+                assert sel2 == .Some(0)
+            }
+
+            // 3. Exported API signature change -> selective rejects (.None) for cold fallback!
+            std.sys.write_text(app_path, "import { double } from './dep';\nexport function run(x: number): string { return String(double(x)); }\n")?
+            provide { std.sys.Stdio.Capture } {
+                let lookup3 = try_check_cache_lookup(cache_root, "k_e2e", req, false)?
+                let .Selective(cand3, changed3) = move lookup3 else { assert false; return }
+                let sel3 = try_selective_cached_check(
+                    cache_root, "k_e2e", args, cwd, req, false,
+                    DEFAULT_CACHE_SIZE_BYTES, false, move cand3, changed3,
+                )?
+                assert sel3.is_none()
+            }
+
+            // 4. Adding an unresolved import -> selective rejects (.None) for cold fallback!
+            std.sys.write_text(app_path, "import { double } from './dep';\nimport './missing';\nexport function run(x: number): number { return double(x); }\n")?
+            provide { std.sys.Stdio.Capture } {
+                let lookup4 = try_check_cache_lookup(cache_root, "k_e2e", req, false)?
+                let .Selective(cand4, changed4) = move lookup4 else { assert false; return }
+                let sel4 = try_selective_cached_check(
+                    cache_root, "k_e2e", args, cwd, req, false,
+                    DEFAULT_CACHE_SIZE_BYTES, false, move cand4, changed4,
+                )?
+                assert sel4.is_none()
+            }
+
+            // 5. Introducing declare global -> selective rejects (.None) for cold fallback!
+            std.sys.write_text(app_path, "import { double } from './dep';\ndeclare global { var addedGlobal: number; }\nexport function run(x: number): number { return double(x); }\n")?
+            provide { std.sys.Stdio.Capture } {
+                let lookup5 = try_check_cache_lookup(cache_root, "k_e2e", req, false)?
+                let .Selective(cand5, changed5) = move lookup5 else { assert false; return }
+                let sel5 = try_selective_cached_check(
+                    cache_root, "k_e2e", args, cwd, req, false,
+                    DEFAULT_CACHE_SIZE_BYTES, false, move cand5, changed5,
+                )?
+                assert sel5.is_none()
+            }
+        }?
+    }
+}

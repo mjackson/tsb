@@ -54,10 +54,11 @@ priv fn file_kind_tag(k: std.sys.FileKind) -> u8 {
     match k { .File => 0u8, .Dir => 1u8, .Symlink => 2u8, .Other => 3u8 }
 }
 
-priv fn hash_dir_entries(entries: [std.sys.DirEntry]) -> Hash32 {
-    let items: Vec<(str, u8)> = Vec.with_capacity(entries.len())
-    for e in entries { items.push((e.name.clone(), file_kind_tag(e.kind))) }
-    items.sort_by { a, b => a.0.cmp(b.0) }
+priv fn hash_tagged_strings(mut items: Vec<(str, u8)>) -> Hash32 {
+    items.sort_by { a, b =>
+        let c = a.0.cmp(b.0)
+        if c is .Equal { a.1.cmp(b.1) } else { c }
+    }
     let h = std.hash.Blake3.new()
     for item in items {
         h.update(item.0)
@@ -65,6 +66,12 @@ priv fn hash_dir_entries(entries: [std.sys.DirEntry]) -> Hash32 {
         h.update(sep)
     }
     hash32_from_bytes(h.finish())
+}
+
+priv fn hash_dir_entries(entries: [std.sys.DirEntry]) -> Hash32 {
+    let items: Vec<(str, u8)> = Vec.with_capacity(entries.len())
+    for e in entries { items.push((e.name.clone(), file_kind_tag(e.kind))) }
+    hash_tagged_strings(mut items)
 }
 
 priv fn abs_obs_path(cwd: str, path: str) -> str {
@@ -479,38 +486,86 @@ priv fn validate_one_canon(obs: CanonObs) -> bool needs { std.sys.Fs } {
     }
 }
 
-priv fn validate_one_probe(obs: ProbeObs) -> bool needs { std.sys.Fs } {
+priv const MAX_SELECTIVE_CHANGED_FILES: u64 = 16
+priv const READ_MATCH: u8 = 0u8
+priv const READ_CHANGED: u8 = 1u8
+priv const READ_MISSING: u8 = 2u8
+
+priv enum ObservationDiff {
+    AllMatch
+    SourceOnlyChanged(Vec<str>)
+    StructuralMismatch
+}
+
+priv fn reads_contain_path(reads: [ReadObs], path: str) -> bool {
+    for r in reads {
+        if r.path == path { return true }
+    }
+    false
+}
+
+priv fn validate_one_probe_diff(obs: ProbeObs, reads: [ReadObs], non_source_reads: Set<str>) -> bool needs { std.sys.Fs } {
     let os = std.path.OsPath.from_str(obs.path)
     let res = if obs.follow { try std.sys.Fs.stat_follow_os(os) } else { try std.sys.Fs.stat_os(os) }
     match res {
-        .Ok(st) => stat_to_probe_kind(st) == obs.kind,
+        .Ok(st) => {
+            let live = stat_to_probe_kind(st)
+            if live == obs.kind { return true }
+            if (obs.kind is .File(_)) && (live is .File(_)) &&
+                !non_source_reads.contains(obs.path) && reads_contain_path(reads, obs.path) {
+                return true
+            }
+            false
+        },
         .Err(e) => (e.kind == .NotFound || e.kind == .NotDir) && obs.kind == .Missing,
     }
 }
 
-priv fn validate_one_read(obs: ReadObs, now_ns: i64) -> bool needs { std.sys.Fs } {
-    let .Ok(st) = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(obs.path)) else { return false }
-    if st.kind != .File { return false }
-    if obs.stat.settled && is_stat_settled(st, now_ns) && stat_sig_matches(obs.stat, st) { return true }
-    let .Ok(bytes) = try std.sys.Fs.read_regular_bounded(obs.path, 128 * 1024 * 1024) else { return false }
-    hash32_from_bytes(std.hash.blake3(bytes.view_of())) == obs.content_hash
+priv fn validate_one_read_status(obs: ReadObs, now_ns: i64) -> u8 needs { std.sys.Fs } {
+    let .Ok(st) = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(obs.path)) else { return READ_MISSING }
+    if st.kind != .File { return READ_MISSING }
+    if obs.stat.settled && is_stat_settled(st, now_ns) && stat_sig_matches(obs.stat, st) { return READ_MATCH }
+    let .Ok(bytes) = try std.sys.Fs.read_regular_bounded(obs.path, 128 * 1024 * 1024) else { return READ_MISSING }
+    if hash32_from_bytes(std.hash.blake3(bytes.view_of())) == obs.content_hash { READ_MATCH } else { READ_CHANGED }
 }
 
-priv fn validate_observations(obs: ObservationSet) -> bool needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
-    for d in obs.dirs { if !validate_one_dir(d) { return false } }
-    for c in obs.canons { if !validate_one_canon(c) { return false } }
-    if obs.probes.len() >= PAR_VALIDATE_THRESHOLD {
-        let res = std.tasks.par_map(obs.probes.view_of()) { p => validate_one_probe(p) }
-        for ok in res { if !ok { return false } }
-    } else {
-        for p in obs.probes { if !validate_one_probe(p) { return false } }
+priv fn validate_observations_diff(obs: ObservationSet, non_source_reads: Set<str>) -> ObservationDiff
+    needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    for d in obs.dirs { if !validate_one_dir(d) { return .StructuralMismatch } }
+    for c in obs.canons { if !validate_one_canon(c) { return .StructuralMismatch } }
+    if !obs.probes.is_empty() {
+        let reads_view = obs.reads.view_of()
+        if obs.probes.len() >= PAR_VALIDATE_THRESHOLD {
+            let res = std.tasks.par_map(obs.probes.view_of()) { p => validate_one_probe_diff(p, reads_view, non_source_reads) }
+            for ok in res { if !ok { return .StructuralMismatch } }
+        } else {
+            for p in obs.probes { if !validate_one_probe_diff(p, reads_view, non_source_reads) { return .StructuralMismatch } }
+        }
     }
     let now_ns = std.sys.Clock.wall().ns
+    let changed: Vec<str> = []
     if obs.reads.len() >= PAR_VALIDATE_THRESHOLD {
-        let res = std.tasks.par_map(obs.reads.view_of()) { r => validate_one_read(r, now_ns) }
-        for ok in res { if !ok { return false } }
+        let statuses = std.tasks.par_map(obs.reads.view_of()) { r => validate_one_read_status(r, now_ns) }
+        for i in 0..statuses.len() {
+            let st = statuses[i]
+            if st == READ_MISSING { return .StructuralMismatch }
+            if st == READ_CHANGED {
+                let p = obs.reads[i].path
+                if non_source_reads.contains(p) { return .StructuralMismatch }
+                changed.push(p.clone())
+                if changed.len() > MAX_SELECTIVE_CHANGED_FILES { return .StructuralMismatch }
+            }
+        }
     } else {
-        for r in obs.reads { if !validate_one_read(r, now_ns) { return false } }
+        for r in obs.reads {
+            let st = validate_one_read_status(r, now_ns)
+            if st == READ_MISSING { return .StructuralMismatch }
+            if st == READ_CHANGED {
+                if non_source_reads.contains(r.path) { return .StructuralMismatch }
+                changed.push(r.path.clone())
+                if changed.len() > MAX_SELECTIVE_CHANGED_FILES { return .StructuralMismatch }
+            }
+        }
     }
-    true
+    if changed.is_empty() { .AllMatch } else { .SourceOnlyChanged(move changed) }
 }

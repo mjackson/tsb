@@ -40,14 +40,20 @@ function snapshotTree(root) {
 
 function listCacheFiles(cacheDir) {
   const files = []
-  for (const sub of ['id', 'm', 'r', 's']) {
-    const dir = join(cacheDir, sub)
-    if (!existsSync(dir)) continue
-    for (const name of readdirSync(dir)) {
-      const full = join(dir, name)
-      const st = statSync(full)
-      if (st.isFile()) files.push({ sub, name, path: full, size: st.size, mtimeMs: st.mtimeMs })
+  function walk(dir, sub) {
+    if (!existsSync(dir)) return
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const full = join(dir, entry.name)
+      if (entry.isDirectory()) {
+        walk(full, sub)
+      } else if (entry.isFile()) {
+        const st = statSync(full)
+        files.push({ sub, name: entry.name, path: full, size: st.size, mtimeMs: st.mtimeMs })
+      }
     }
+  }
+  for (const sub of ['id', 'm', 'r', 's']) {
+    walk(join(cacheDir, sub), sub)
   }
   return files
 }
@@ -558,4 +564,414 @@ test('15. incremental + noEmit bypasses stateless check cache and regenerates .t
   unlinkSync(infoB)
   runTsb(['-p', '.', '--noEmit', '--incremental', '--tsBuildInfoFile', 'cli.tsbbuildinfo'], projB, cacheB, 0)
   assert.ok(existsSync(infoB), 'expected cli.tsbbuildinfo to be regenerated after deletion')
+})
+
+test('16. body-only edit clean -> TS2322 -> clean has exact byte parity across formats and reuses s/ blob', t => {
+  const proj = makeTemp(t, 'tsb-cache-sel-body-')
+  const cacheDir = makeTemp(t, 'tsb-cache-sel-body-root-')
+  writeFiles(proj, {
+    'tsconfig.json': {
+      compilerOptions: {
+        strict: true, noEmit: true, module: 'esnext', moduleResolution: 'bundler',
+        lib: ['es2022'], skipLibCheck: true,
+      },
+      files: ['src/app.ts'],
+    },
+    'src/dep.ts': 'export function twice(n: number): number { return n * 2; }\n',
+    'src/app.ts': "import { twice } from './dep.js';\nexport function run(x: number): number { return twice(x) + 1; }\n",
+  })
+  // Cold fill via tsconfig noEmit: true (no --noEmit CLI flag).
+  runTsb(['-p', '.'], proj, cacheDir, 0)
+  const sBefore = listCacheFiles(cacheDir).filter(f => f.sub === 's')
+  assert.equal(sBefore.length, 1, 'expected exactly one s/ summary blob after cold fill')
+  const sPath = sBefore[0].path
+  const sBytesBefore = readFileSync(sPath)
+
+  // Body-only edit introducing TS2322.
+  writeFileSync(
+    join(proj, 'src/app.ts'),
+    "import { twice } from './dep.js';\nexport function run(x: number): number { const bad: number = 'oops'; return twice(x); }\n",
+  )
+  const modes = [
+    { args: ['-p', '.'], env: {} },
+    { args: ['-p', '.', '--pretty'], env: {} },
+    { args: ['-p', '.', '--pretty'], env: { NO_COLOR: '1' } },
+    { args: ['-p', '.', '--diagnosticsFormat', 'compact'], env: {} },
+    { args: ['-p', '.', '--diagnosticsFormat', 'pretty'], env: { NO_COLOR: '1' } },
+    { args: ['-p', '.', '--diagnosticsFormat', 'json'], env: {} },
+    { args: ['-p', '.', '--diagnosticsFormat', 'sarif'], env: {} },
+  ]
+  for (const m of modes) {
+    const warm = runTsb(m.args, proj, cacheDir, 2, m.env)
+    const cold = runTsb([...m.args, '--noCache'], proj, cacheDir, 2, m.env)
+    assert.equal(warm.stdout, cold.stdout, `stdout mismatch for ${m.args.join(' ')}`)
+    assert.equal(warm.stderr, cold.stderr, `stderr mismatch for ${m.args.join(' ')}`)
+  }
+  // Summary blob must be reused unchanged across body-only edits!
+  const sAfterErr = listCacheFiles(cacheDir).filter(f => f.sub === 's')
+  assert.equal(sAfterErr.length, 1)
+  assert.equal(sAfterErr[0].path, sPath)
+  assert.deepEqual(readFileSync(sPath), sBytesBefore)
+
+  // Body-only edit fixing TS2322 back to clean.
+  writeFileSync(
+    join(proj, 'src/app.ts'),
+    "import { twice } from './dep.js';\nexport function run(x: number): number { return twice(x) + 99; }\n",
+  )
+  for (const extra of [[], ['--diagnosticsFormat', 'json'], ['--diagnosticsFormat', 'sarif']]) {
+    const warm = runTsb(['-p', '.', ...extra], proj, cacheDir, 0)
+    const cold = runTsb(['-p', '.', '--noCache', ...extra], proj, cacheDir, 0)
+    assert.equal(warm.stdout, cold.stdout)
+    assert.equal(warm.stderr, cold.stderr)
+  }
+  const sAfterFix = listCacheFiles(cacheDir).filter(f => f.sub === 's')
+  assert.equal(sAfterFix.length, 1)
+  assert.equal(sAfterFix[0].path, sPath)
+})
+
+test('17. exported API signature change falls back to full check and reports downstream error', t => {
+  const proj = makeTemp(t, 'tsb-cache-sel-api-')
+  const cacheDir = makeTemp(t, 'tsb-cache-sel-api-root-')
+  writeFiles(proj, {
+    'tsconfig.json': {
+      compilerOptions: { strict: true, module: 'esnext', moduleResolution: 'bundler', lib: ['es2022'], skipLibCheck: true },
+      files: ['src/consumer.ts'],
+    },
+    'src/dep.ts': 'export function makeValue(): number { return 1; }\n',
+    'src/consumer.ts': "import { makeValue } from './dep.js';\nexport const n: number = makeValue();\n",
+  })
+  runTsb(['-p', '.', '--noEmit'], proj, cacheDir, 0)
+
+  // Change exported return type of dep.ts -> must fall back and report TS2322 in consumer.ts!
+  writeFileSync(join(proj, 'src/dep.ts'), 'export function makeValue(): string { return "hi"; }\n')
+  const warm = runTsb(['-p', '.', '--noEmit'], proj, cacheDir, 2)
+  const cold = runTsb(['-p', '.', '--noEmit', '--noCache'], proj, cacheDir, 2)
+  assert.match(warm.stderr, /consumer\.ts.*TS2322/)
+  assert.equal(warm.stdout, cold.stdout)
+  assert.equal(warm.stderr, cold.stderr)
+})
+
+test('18. import/dependency list change falls back and tracks newly probed missing imports', t => {
+  const proj = makeTemp(t, 'tsb-cache-sel-dep-')
+  const cacheDir = makeTemp(t, 'tsb-cache-sel-dep-root-')
+  writeFiles(proj, {
+    'tsconfig.json': {
+      compilerOptions: { strict: true, module: 'esnext', moduleResolution: 'bundler', lib: ['es2022'], skipLibCheck: true },
+      files: ['src/app.ts'],
+    },
+    'src/extra.ts': 'export const extra: string = "text";\n',
+    'src/app.ts': 'export const out: number = 1;\n',
+  })
+  runTsb(['-p', '.', '--noEmit'], proj, cacheDir, 0)
+
+  // Adding an unresolved import must fall back and record negative probes!
+  writeFileSync(join(proj, 'src/app.ts'), "import { x } from './later.js';\nexport const out: number = x;\n")
+  const warmMissing = runTsb(['-p', '.', '--noEmit'], proj, cacheDir, 2)
+  const coldMissing = runTsb(['-p', '.', '--noEmit', '--noCache'], proj, cacheDir, 2)
+  assert.match(warmMissing.stderr, /TS2307/)
+  assert.equal(warmMissing.stderr, coldMissing.stderr)
+
+  // Creating src/later.ts must invalidate the cached TS2307 error cleanly!
+  writeFileSync(join(proj, 'src/later.ts'), 'export const x: number = 42;\n')
+  runTsb(['-p', '.', '--noEmit'], proj, cacheDir, 0)
+
+  // Swapping import to ./extra.js with wrong type must also fall back accurately.
+  writeFileSync(join(proj, 'src/app.ts'), "import { extra } from './extra.js';\nexport const out: number = extra;\n")
+  const warmExtra = runTsb(['-p', '.', '--noEmit'], proj, cacheDir, 2)
+  const coldExtra = runTsb(['-p', '.', '--noEmit', '--noCache'], proj, cacheDir, 2)
+  assert.match(warmExtra.stderr, /TS2322/)
+  assert.equal(warmExtra.stderr, coldExtra.stderr)
+})
+
+test('19. const enum edit falls back and updates downstream consumers', t => {
+  const proj = makeTemp(t, 'tsb-cache-sel-enum-')
+  const cacheDir = makeTemp(t, 'tsb-cache-sel-enum-root-')
+  writeFiles(proj, {
+    'tsconfig.json': {
+      compilerOptions: { strict: true, module: 'esnext', moduleResolution: 'bundler', lib: ['es2022'], skipLibCheck: true },
+      files: ['src/use.ts'],
+    },
+    'src/enums.ts': 'export const enum Kind { A = 1, B = 2 }\n',
+    'src/use.ts': "import { Kind } from './enums.js';\nexport const v: 1 = Kind.A;\n",
+  })
+  runTsb(['-p', '.', '--noEmit'], proj, cacheDir, 0)
+
+  writeFileSync(join(proj, 'src/enums.ts'), 'export const enum Kind { A = 99, B = 2 }\n')
+  const warm = runTsb(['-p', '.', '--noEmit'], proj, cacheDir, 2)
+  const cold = runTsb(['-p', '.', '--noEmit', '--noCache'], proj, cacheDir, 2)
+  assert.match(warm.stderr, /TS2322/)
+  assert.equal(warm.stderr, cold.stderr)
+})
+
+test('20. declare global and ambient file edits fall back cleanly', t => {
+  const proj = makeTemp(t, 'tsb-cache-sel-global-')
+  const cacheDir = makeTemp(t, 'tsb-cache-sel-global-root-')
+  writeFiles(proj, {
+    'tsconfig.json': {
+      compilerOptions: { strict: true, module: 'esnext', moduleResolution: 'bundler', lib: ['es2022'], skipLibCheck: true },
+      include: ['src/**/*.ts'],
+    },
+    'src/globals.d.ts': 'declare const GLOBAL_FLAG: number;\n',
+    'src/app.ts': 'export function readFlag(): number { return GLOBAL_FLAG; }\n',
+  })
+  runTsb(['-p', '.', '--noEmit'], proj, cacheDir, 0)
+
+  // Body-only edit in app.ts must still see GLOBAL_FLAG from globals.d.ts!
+  writeFileSync(join(proj, 'src/app.ts'), 'export function readFlag(): number { return GLOBAL_FLAG + 1; }\n')
+  runTsb(['-p', '.', '--noEmit'], proj, cacheDir, 0)
+
+  // Editing globals.d.ts changes global type -> must fall back and report TS2322 in app.ts!
+  writeFileSync(join(proj, 'src/globals.d.ts'), 'declare const GLOBAL_FLAG: string;\n')
+  const warm = runTsb(['-p', '.', '--noEmit'], proj, cacheDir, 2)
+  const cold = runTsb(['-p', '.', '--noEmit', '--noCache'], proj, cacheDir, 2)
+  assert.match(warm.stderr, /app\.ts.*TS2322/)
+  assert.equal(warm.stderr, cold.stderr)
+})
+
+test('21. cross-file RelatedInformation pointing into edited file or stubbed dep has exact byte parity', t => {
+  const proj = makeTemp(t, 'tsb-cache-sel-rel-')
+  const cacheDir = makeTemp(t, 'tsb-cache-sel-rel-root-')
+  writeFiles(proj, {
+    'tsconfig.json': {
+      compilerOptions: { strict: true, module: 'esnext', moduleResolution: 'bundler', lib: ['es2022'], skipLibCheck: true },
+      files: ['src/consumer.ts'],
+    },
+    'src/dep.ts': '// comment 1\n// comment 2\n// comment 3\nexport interface Config {\n  port: number;\n}\n',
+    'src/consumer.ts': "import { Config } from './dep.js';\nexport function make(): Config { return { port: 8080 }; }\n",
+  })
+  runTsb(['-p', '.', '--noEmit'], proj, cacheDir, 0)
+
+  // Case A: Edited file triggers error with RelatedInformation pointing to stubbed dep.ts line 5.
+  writeFileSync(
+    join(proj, 'src/consumer.ts'),
+    "import { Config } from './dep.js';\nexport function make(): Config { return { port: 'bad' }; }\n",
+  )
+  for (const extra of [[], ['--pretty'], ['--diagnosticsFormat', 'json']]) {
+    const warm = runTsb(['-p', '.', '--noEmit', ...extra], proj, cacheDir, 2, { NO_COLOR: '1' })
+    const cold = runTsb(['-p', '.', '--noEmit', '--noCache', ...extra], proj, cacheDir, 2, { NO_COLOR: '1' })
+    assert.equal(warm.stdout, cold.stdout)
+    assert.equal(warm.stderr, cold.stderr)
+  }
+
+  // Case B: consumer.ts now has a cached error whose RelatedInformation points into dep.ts;
+  // editing dep.ts (moving lines) must fall back so RelatedInformation line numbers update!
+  writeFileSync(
+    join(proj, 'src/dep.ts'),
+    '// c1\n// c2\n// c3\n// c4\n// c5\n// c6\nexport interface Config {\n  port: number;\n}\n',
+  )
+  const warmMoved = runTsb(['-p', '.', '--noEmit', '--pretty'], proj, cacheDir, 2, { NO_COLOR: '1' })
+  const coldMoved = runTsb(['-p', '.', '--noEmit', '--pretty', '--noCache'], proj, cacheDir, 2, { NO_COLOR: '1' })
+  assert.equal(warmMoved.stderr, coldMoved.stderr)
+})
+
+test('22. editing >16 files falls back transparently with exact diagnostic parity', t => {
+  const proj = makeTemp(t, 'tsb-cache-sel-many-')
+  const cacheDir = makeTemp(t, 'tsb-cache-sel-many-root-')
+  fixtureApp(proj, 20)
+  runTsb(['-p', '.', '--noEmit'], proj, cacheDir, 0)
+
+  // Edit 17 files (>16 cap), injecting an error into m16.ts.
+  for (let i = 0; i < 17; i++) {
+    const extra = i === 16 ? "const bad: number = 'err';\n" : ''
+    writeFileSync(
+      join(proj, `src/m${i}.ts`),
+      `import { twice } from 'scale';\nexport function calculate(x: number): number {\n${extra}  return twice(x + ${i + 10});\n}\n`,
+    )
+  }
+  const warm = runTsb(['-p', '.', '--noEmit'], proj, cacheDir, 2)
+  const cold = runTsb(['-p', '.', '--noEmit', '--noCache'], proj, cacheDir, 2)
+  assert.match(warm.stderr, /m16\.ts.*TS2322/)
+  assert.equal(warm.stderr, cold.stderr)
+})
+
+test('23. corrupt or truncated s/ blob leaves unchanged hits fast and falls back cleanly on edit', t => {
+  const proj = makeTemp(t, 'tsb-cache-sel-corrupt-')
+  const cacheDir = makeTemp(t, 'tsb-cache-sel-corrupt-root-')
+  writeFiles(proj, {
+    'tsconfig.json': {
+      compilerOptions: { strict: true, module: 'esnext', moduleResolution: 'bundler', lib: ['es2022'], skipLibCheck: true },
+      files: ['src/app.ts'],
+    },
+    'src/dep.ts': 'export function id(n: number): number { return n; }\n',
+    'src/app.ts': "import { id } from './dep.js';\nexport function run(x: number): number { return id(x); }\n",
+  })
+  runTsb(['-p', '.', '--noEmit'], proj, cacheDir, 0)
+  const sFiles = listCacheFiles(cacheDir).filter(f => f.sub === 's')
+  assert.equal(sFiles.length, 1)
+
+  // Corrupt the s/ summary blob!
+  writeFileSync(sFiles[0].path, Buffer.from([0x54, 0x53, 0x42, 0x58, 0x00]))
+
+  // Unchanged warm hit MUST still succeed without touching/removing s/!
+  runTsb(['-p', '.', '--noEmit'], proj, cacheDir, 0)
+  assert.ok(existsSync(sFiles[0].path), 'unchanged hit must not read or remove s/ blob')
+
+  // Body-only edit reads s/, detects corruption, fails closed to full cold check, and heals s/!
+  writeFileSync(join(proj, 'src/app.ts'), "import { id } from './dep.js';\nexport function run(x: number): number { return id(x) + 1; }\n")
+  runTsb(['-p', '.', '--noEmit'], proj, cacheDir, 0)
+  const healed = listCacheFiles(cacheDir).filter(f => f.sub === 's')
+  assert.equal(healed.length, 1)
+  assert.ok(healed[0].size > 40)
+})
+
+test('24. warm body-only 1-file edit finishes in <10 ms median on app-512 and large-2048', t => {
+  spawnSync(tsb, ['--version'], { encoding: 'utf8' })
+  const editBudgetMs = process.env.CI ? 50.0 : 10.0
+
+  function measureBodyEdit(name, setupFn, editRelPath, renderEdited) {
+    const proj = makeTemp(t, `tsb-cache-edit-${name}-`)
+    const cacheDir = makeTemp(t, `tsb-cache-edit-root-${name}-`)
+    setupFn(proj)
+    sleepMs(25)
+
+    // Cold noCache vs cold cache-fill timing (informational).
+    const tColdNoCache0 = process.hrtime.bigint()
+    runTsb(['-p', '.', '--noEmit', '--noCache'], proj, cacheDir, 0)
+    const coldNoCacheMs = Number(process.hrtime.bigint() - tColdNoCache0) / 1e6
+
+    const tColdFill0 = process.hrtime.bigint()
+    runTsb(['-p', '.', '--noEmit'], proj, cacheDir, 0)
+    const coldFillMs = Number(process.hrtime.bigint() - tColdFill0) / 1e6
+
+    const sBefore = listCacheFiles(cacheDir).filter(f => f.sub === 's')
+    assert.equal(sBefore.length, 1, `expected 1 s/ blob on ${name}`)
+    const sPath = sBefore[0].path
+
+    const target = join(proj, editRelPath)
+    // Warmup selective edits
+    for (let w = 0; w < 2; w++) {
+      writeFileSync(target, renderEdited(w))
+      runTsb(['-p', '.', '--noEmit'], proj, cacheDir, 0)
+    }
+
+    const times = []
+    for (let i = 0; i < 7; i++) {
+      writeFileSync(target, renderEdited(100 + i))
+      const t0 = process.hrtime.bigint()
+      runTsb(['-p', '.', '--noEmit'], proj, cacheDir, 0)
+      const dtMs = Number(process.hrtime.bigint() - t0) / 1e6
+      times.push(dtMs)
+    }
+    times.sort((a, b) => a - b)
+    const median = times[Math.floor(times.length / 2)]
+    console.log(
+      `cache body-edit ${name}: median=${median.toFixed(2)}ms min=${times[0].toFixed(2)}ms ` +
+      `coldNoCache=${coldNoCacheMs.toFixed(2)}ms coldFill=${coldFillMs.toFixed(2)}ms ` +
+      `samples=[${times.map(x => x.toFixed(2)).join(', ')}]`,
+    )
+    // Verify s/ blob was reused across all body-only edits (proving selective path ran!).
+    const sAfter = listCacheFiles(cacheDir).filter(f => f.sub === 's')
+    assert.equal(sAfter.length, 1)
+    assert.equal(sAfter[0].path, sPath)
+    assert.ok(median < editBudgetMs, `Expected body-edit ${name} median < ${editBudgetMs}ms, got ${median.toFixed(2)}ms`)
+  }
+
+  measureBodyEdit(
+    'app-512',
+    dir => fixtureApp(dir, 512),
+    'src/m0.ts',
+    k => {
+      let text = "import { twice } from 'scale';\n"
+      let value = 'x'
+      for (let j = 0; j < 8; j++) {
+        text += `function add${j}(x: number): number { return x + ${j}; }\n`
+        value = `add${j}(${value})`
+      }
+      text += `export function calculate(x: number): number { return twice(${value} + ${k}); }\n`
+      return text
+    },
+  )
+
+  measureBodyEdit(
+    'large-2048',
+    dir => fixtureLargeDag(dir, 2048, 16),
+    'src/mod_1000.ts',
+    k => {
+      const i = 1000
+      const width = 16
+      const layer = Math.floor(i / width)
+      const a = (layer - 1) * width + (i % width)
+      const b = (layer - 1) * width + ((i + 1) % width)
+      return (
+        `import { val_${a}, fn_${a} } from './mod_${a}.js';\n` +
+        `import { val_${b}, fn_${b} } from './mod_${b}.js';\n` +
+        `export interface Data_${i} { id: number; value: number; tag: string; }\n` +
+        `export const val_${i}: number = (val_${a} + val_${b} + ${i + k}) % 1000003;\n` +
+        `export function fn_${i}(x: number): number { return (val_${i} + (typeof fn_${a} === 'function' ? 0 : 1) + (typeof fn_${b} === 'function' ? 0 : 1) + x + ${k}) % 1000003; }\n`
+      )
+    },
+  )
+})
+
+test('25. unchanged module with /// <reference lib="dom" /> preserves referenced lib in selective mode', t => {
+  const proj = makeTemp(t, 'tsb-cache-sel-reflib-')
+  const cacheDir = makeTemp(t, 'tsb-cache-sel-reflib-root-')
+  writeFiles(proj, {
+    'tsconfig.json': {
+      compilerOptions: {
+        strict: true, module: 'esnext', moduleResolution: 'bundler', lib: ['es2022'], skipLibCheck: true,
+      },
+      include: ['src/**/*.ts'],
+    },
+    'src/env.ts': '/// <reference lib="dom" />\nexport const envReady: boolean = true;\n',
+    'src/app.ts': 'export function getTitle(): string { return document.title; }\n',
+  })
+  runTsb(['-p', '.', '--noEmit'], proj, cacheDir, 0)
+  const sBefore = listCacheFiles(cacheDir).filter(f => f.sub === 's')
+  assert.equal(sBefore.length, 1)
+
+  // Body-only edit in src/app.ts referencing DOM global pulled in via unchanged module src/env.ts.
+  writeFileSync(
+    join(proj, 'src/app.ts'),
+    'export function getTitle(): string { return document.title + "!"; }\n',
+  )
+  const warm = runTsb(['-p', '.', '--noEmit'], proj, cacheDir, 0)
+  const cold = runTsb(['-p', '.', '--noEmit', '--noCache'], proj, cacheDir, 0)
+  assert.equal(warm.stdout, cold.stdout)
+  assert.equal(warm.stderr, cold.stderr)
+  const sAfter = listCacheFiles(cacheDir).filter(f => f.sub === 's')
+  assert.equal(sAfter.length, 1)
+  assert.equal(sAfter[0].path, sBefore[0].path)
+})
+
+test('26. importHelpers with npm tslib package.json preserves tslib resolution in selective mode', t => {
+  const proj = makeTemp(t, 'tsb-cache-sel-tslib-')
+  const cacheDir = makeTemp(t, 'tsb-cache-sel-tslib-root-')
+  writeFiles(proj, {
+    'tsconfig.json': {
+      compilerOptions: {
+        target: 'es5',
+        module: 'esnext',
+        moduleResolution: 'bundler',
+        lib: ['es2015'],
+        importHelpers: true,
+        skipLibCheck: true,
+        strict: true,
+      },
+      include: ['src/**/*.ts'],
+    },
+    'node_modules/tslib/package.json': { name: 'tslib', types: 'tslib.d.ts' },
+    'node_modules/tslib/tslib.d.ts': [
+      'export declare function __awaiter(thisArg: any, _arguments: any, P: any, generator: any): any;',
+      'export declare function __generator(thisArg: any, body: any): any;',
+    ].join('\n') + '\n',
+    'src/other.ts': "import { __awaiter } from 'tslib';\nexport const hasAwaiter: boolean = typeof __awaiter === 'function';\n",
+    'src/app.ts': 'export async function run(): Promise<number> { return 1; }\n',
+  })
+  runTsb(['-p', '.', '--noEmit'], proj, cacheDir, 0)
+  const sBefore = listCacheFiles(cacheDir).filter(f => f.sub === 's')
+  assert.equal(sBefore.length, 1)
+
+  // Body-only edit to async function in src/app.ts must still resolve npm tslib via package.json without false TS2354.
+  writeFileSync(
+    join(proj, 'src/app.ts'),
+    'export async function run(): Promise<number> { return 42; }\n',
+  )
+  const warm = runTsb(['-p', '.', '--noEmit'], proj, cacheDir, 0)
+  const cold = runTsb(['-p', '.', '--noEmit', '--noCache'], proj, cacheDir, 0)
+  assert.equal(warm.stdout, cold.stdout)
+  assert.equal(warm.stderr, cold.stderr)
+  const sAfter = listCacheFiles(cacheDir).filter(f => f.sub === 's')
+  assert.equal(sAfter.length, 1)
+  assert.equal(sAfter[0].path, sBefore[0].path)
 })

@@ -6,6 +6,7 @@ priv const CACHE_MAX_CANDIDATES: u64 = 8
 priv struct ManifestCandidate {
     observations: ObservationSet
     result_hash: Hash32
+    summary_hash: Option<Hash32> = .None
     last_used_ns: i64 = 0
 }
 
@@ -210,28 +211,123 @@ priv fn result_file_path(cache_root: str, hash: Hash32) -> str {
     std.path.join(std.path.join(cache_root, "r"), "${hash32_hex(hash)}.bin")
 }
 
-priv fn try_check_cache_hit(
+priv fn summary_file_path(cache_root: str, hash: Hash32) -> str {
+    let hex = hash32_hex(hash)
+    let shard = hex[0..2].clone()
+    let rest = hex[2..hex.len()].clone()
+    std.path.join(std.path.join(std.path.join(cache_root, "s"), shard), "$rest.bin")
+}
+
+priv enum CacheLookup {
+    Hit(u8)
+    Selective(ManifestCandidate, Vec<str>)
+    Miss
+}
+
+priv fn try_check_cache_lookup(
     cache_root: str,
     manifest_key: str,
     req: CacheRunRequest,
     no_color: bool,
-) -> Option<u8> needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+) -> CacheLookup needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
     let mpath = manifest_file_path(cache_root, manifest_key)
-    let .Some(manifest) = read_cache_envelope<CheckManifest>(mpath, CACHE_MAGIC_MANIFEST, CACHE_SCHEMA_V1) else {
-        return .None
+    let .Some(manifest) = read_cache_envelope<CheckManifest>(mpath, CACHE_MAGIC_MANIFEST, CACHE_SCHEMA_V2) else {
+        return .Miss
     }
-    for cand in manifest.candidates {
-        if !validate_observations(cand.observations) { continue }
-        let rpath = result_file_path(cache_root, cand.result_hash)
-        let .Some(result) = read_cache_envelope<CachedCheckResult>(rpath, CACHE_MAGIC_RESULT, CACHE_SCHEMA_V1) else {
+    let first_selective: Option<(u64, Vec<str>)> = .None
+    let empty_non_source: Set<str> = Set.new()
+    for i in 0..manifest.candidates.len() {
+        let cand = manifest.candidates[i]
+        match validate_observations_diff(cand.observations, empty_non_source) {
+            .AllMatch => {
+                let rpath = result_file_path(cache_root, cand.result_hash)
+                let .Some(result) = read_cache_envelope<CachedCheckResult>(rpath, CACHE_MAGIC_RESULT, CACHE_SCHEMA_V1) else {
+                    continue
+                }
+                let _ = touch_cache_entry(rpath)
+                let _ = touch_cache_entry(mpath)
+                let status = report_cached_check(move result, req.cli_pretty, req.cli_diagnostics_format, no_color)?
+                return .Hit(status)
+            },
+            .SourceOnlyChanged(changed) => {
+                if first_selective.is_none() && cand.summary_hash.is_some() {
+                    first_selective = .Some((i, move changed))
+                }
+            },
+            .StructuralMismatch => (),
+        }
+    }
+    if first_selective is .Some((idx, changed)) {
+        if (try manifest.candidates.swap_remove(idx)) is .Ok(chosen) {
+            return .Selective(move chosen, move changed)
+        }
+    }
+    .Miss
+}
+
+priv fn store_selective_state_blob(
+    cache_root: str,
+    move selective_opt: Option<CachedSelectiveState>,
+) -> Option<Hash32> needs { std.sys.Fs } {
+    let .Some(state) = move selective_opt else { return .None }
+    let payload = pack_value(state)
+    let shash = hash32_from_bytes(std.hash.blake3(payload.view_of()))
+    let spath = summary_file_path(cache_root, shash)
+    if std.sys.Fs.exists(spath) ?? false {
+        let _ = touch_cache_entry(spath)
+        return .Some(shash)
+    }
+    let parent = std.path.parent(spath) ?? ""
+    if !parent.is_empty() {
+        let ok = try { std.sys.Fs.make_dir_all(parent)?; true } catch { std.sys.IoError { .. } => false }
+        if !ok { return .None }
+    }
+    if write_cache_envelope_raw(spath, CACHE_MAGIC_SUMMARY, CACHE_SCHEMA_V1, payload.view_of()) {
+        .Some(shash)
+    } else {
+        .None
+    }
+}
+
+priv fn store_check_cache_with_summary_hash(
+    cache_root: str,
+    manifest_key: str,
+    move obs: ObservationSet,
+    move result: CachedCheckResult,
+    summary_hash: Option<Hash32>,
+    budget_bytes: u64,
+    force_evict_check: bool,
+) needs { std.sys.Fs, std.sys.Clock } {
+    let payload = pack_value(result)
+    let result_hash = hash32_from_bytes(std.hash.blake3(payload.view_of()))
+    let rpath = result_file_path(cache_root, result_hash)
+    if std.sys.Fs.exists(rpath) ?? false {
+        let _ = touch_cache_entry(rpath)
+    } else if !write_cache_envelope_raw(rpath, CACHE_MAGIC_RESULT, CACHE_SCHEMA_V1, payload.view_of()) {
+        return
+    }
+    let mpath = manifest_file_path(cache_root, manifest_key)
+    let existing = read_cache_envelope<CheckManifest>(mpath, CACHE_MAGIC_MANIFEST, CACHE_SCHEMA_V2) ?? CheckManifest {}
+    let now_ns = std.sys.Clock.wall().ns
+    let fresh = ManifestCandidate {
+        observations: move obs,
+        result_hash,
+        summary_hash,
+        last_used_ns: now_ns,
+    }
+    let next: Vec<ManifestCandidate> = [move fresh]
+    for cand in move existing.candidates {
+        if next.len() >= CACHE_MAX_CANDIDATES { break }
+        if cand.result_hash == next[0].result_hash && cand.summary_hash == next[0].summary_hash && cand.observations == next[0].observations {
             continue
         }
-        let _ = touch_cache_entry(rpath)
-        let _ = touch_cache_entry(mpath)
-        let status = report_cached_check(move result, req.cli_pretty, req.cli_diagnostics_format, no_color)?
-        return .Some(status)
+        if next[0].summary_hash.is_some() && cand.summary_hash == next[0].summary_hash {
+            continue
+        }
+        next.push(move cand)
     }
-    .None
+    let _ = write_cache_envelope(mpath, CACHE_MAGIC_MANIFEST, CACHE_SCHEMA_V2, CheckManifest { candidates: move next })
+    maybe_evict_lru(cache_root, budget_bytes, force_evict_check)
 }
 
 priv fn store_check_cache(
@@ -241,25 +337,13 @@ priv fn store_check_cache(
     move result: CachedCheckResult,
     budget_bytes: u64,
     force_evict_check: bool,
+    move selective_opt: Option<CachedSelectiveState> = .None,
 ) needs { std.sys.Fs, std.sys.Clock } {
-    let payload = pack_value(result)
-    let result_hash = hash32_from_bytes(std.hash.blake3(payload.view_of()))
-    let rpath = result_file_path(cache_root, result_hash)
-    if !write_cache_envelope_raw(rpath, CACHE_MAGIC_RESULT, CACHE_SCHEMA_V1, payload.view_of()) {
-        return
-    }
-    let mpath = manifest_file_path(cache_root, manifest_key)
-    let existing = read_cache_envelope<CheckManifest>(mpath, CACHE_MAGIC_MANIFEST, CACHE_SCHEMA_V1) ?? CheckManifest {}
-    let now_ns = std.sys.Clock.wall().ns
-    let fresh = ManifestCandidate { observations: move obs, result_hash, last_used_ns: now_ns }
-    let next: Vec<ManifestCandidate> = [fresh.clone()]
-    for cand in move existing.candidates {
-        if next.len() >= CACHE_MAX_CANDIDATES { break }
-        if cand.result_hash == fresh.result_hash && cand.observations == fresh.observations { continue }
-        next.push(move cand)
-    }
-    let _ = write_cache_envelope(mpath, CACHE_MAGIC_MANIFEST, CACHE_SCHEMA_V1, CheckManifest { candidates: move next })
-    maybe_evict_lru(cache_root, budget_bytes, force_evict_check)
+    let summary_hash = store_selective_state_blob(cache_root, move selective_opt)
+    store_check_cache_with_summary_hash(
+        cache_root, manifest_key, move obs, move result, summary_hash,
+        budget_bytes, force_evict_check,
+    )
 }
 
 priv fn run_project_with_check_cache(args: Vec<str>) -> Option<u8>
@@ -275,8 +359,22 @@ priv fn run_project_with_check_cache(args: Vec<str>) -> Option<u8>
     let lib_dir_env = std.os.env("TSB_LIB_DIR") ?? ""
     let manifest_key = compute_manifest_key(build_id, exe_path, cwd, req.key_args, lib_dir_env)
     let no_color = !(std.os.env("NO_COLOR") ?? "").is_empty()
-    if try_check_cache_hit(cache_root, manifest_key, req, no_color)? is .Some(status) {
-        return .Some(status)
+    let force_evict = cache_size_env_is_set()
+    match try_check_cache_lookup(cache_root, manifest_key, req, no_color)? {
+        .Hit(status) => {
+            std.sys.Process.exit(status)
+            return .Some(status)
+        },
+        .Selective(cand, changed) => {
+            if try_selective_cached_check(
+                cache_root, manifest_key, args, cwd, req, no_color,
+                budget_bytes, force_evict, move cand, changed,
+            )? is .Some(status) {
+                std.sys.Process.exit(status)
+                return .Some(status)
+            }
+        },
+        .Miss => (),
     }
     let t0 = std.perf.now_ns()
     let shared_log = std.sync.Shared.new_mutex(new_fs_observation_log(cwd))
@@ -328,10 +426,15 @@ priv fn run_project_with_check_cache(args: Vec<str>) -> Option<u8>
                 .Ok(log) => .Some(move log),
                 .Err(s) => { std.sync.Shared.release_mutex(move s); .None },
             }
-            let (status, cached_check, out, err) = check_cacheable_project_captured(loaded_config, mut loaded_program, no_color)?
+            let (status, cached_check, selective_state, out, err) =
+                check_cacheable_project_captured(loaded_config, mut loaded_program, no_color, cwd)?
             if cached_check is .Some(cached) && unwrapped_log is .Some(log) {
                 if finalize_observations(move log) is .Some(obs) {
-                    store_check_cache(cache_root, manifest_key, move obs, move cached, budget_bytes, cache_size_env_is_set())
+                    let final_selective = attach_non_source_reads(move selective_state, obs, cwd)
+                    store_check_cache(
+                        cache_root, manifest_key, move obs, move cached,
+                        budget_bytes, force_evict, move final_selective,
+                    )
                 }
             }
             flush_captured_stdio(load_out, load_err)?
