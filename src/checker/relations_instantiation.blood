@@ -24,11 +24,14 @@ priv fn store_cached_instance(mut c: Checker, origin: u32, args: [u32], result: 
     else if n > 3 { cache_multi_instance(mut c, origin, multi_instance_key(origin, args), result) }
 }
 
-priv fn generic_env(generics: [u32], arguments: [u32], self_id: u32 = BAD, self_replacement: u32 = BAD) -> Map<u32,u32> {
-    let env: Map<u32,u32> = Map.new()
-    for i in 0..generics.len() { env.insert(generics[i], arguments[i]) }
-    if self_id != BAD && self_replacement != BAD { env.insert(self_id, self_replacement) }
-    move env
+priv fn generic_mapper(
+    mut c: Checker,
+    generics: [u32],
+    arguments: [u32],
+    self_id: u32 = BAD,
+    self_replacement: u32 = BAD,
+) -> (TypeMapper, u64) {
+    mapper_from_slices(mut c, generics, arguments, self_id, self_replacement)
 }
 
 priv fn should_lazy_shell(c: Checker, origin: u32) -> bool {
@@ -85,7 +88,7 @@ priv fn shell_member(mut c: Checker, id: u32, name: str) -> Option<Field> {
     let orig_field = field_of(c, origin, name) ?? { return .None }
     let generics = extra_generics_owned(c, origin)
     if shell_args.len() != generics.len() { return .Some(orig_field) }
-    let env = generic_env(generics, shell_args, extra_of(c, origin).self_id, id)
+    let (env, mark) = generic_mapper(mut c, generics, shell_args, extra_of(c, origin).self_id, id)
     let matches: Vec<Field> = []
     for f in type_fields(c, origin) {
         if f.name == name { matches.push(f.clone()) }
@@ -103,6 +106,7 @@ priv fn shell_member(mut c: Checker, id: u32, name: str) -> Option<Field> {
             bump_materialized_count(mut c)
         }
     }
+    mapper_restore(mut c, mark)
     first_resolved
 }
 
@@ -115,15 +119,15 @@ priv fn materialize_shell(mut c: Checker, id: u32) {
     let generics = extra_generics_owned(c, origin)
     with_type_mut(mut c, id) { mut _t => set_type_flag(mut _t, TF_IS_SHELL, false) }
     if origin == BAD || shell_args.len() != generics.len() { return }
-    let env = generic_env(generics, shell_args)
+    let (env, mark) = generic_mapper(mut c, generics, shell_args)
     let orig_t = type_to_builder(c, origin)
     let orig_te = extra_to_builder(c, orig_t.extra)
-    let memo: Map<u32,u32> = Map.new()
-    memo.insert(origin, id)
+    let memo = memo_begin(c)
+    memo_insert(mut c, mut memo, origin, id)
     c.body.eval.instantiating_origins.push(origin)
     if orig_te.self_id != BAD {
         let receiver = add_type(mut c, Type { form: .SelfType, base: id, name: "this" })
-        memo.insert(orig_te.self_id, receiver)
+        memo_insert(mut c, mut memo, orig_te.self_id, receiver)
         orig_te.self_id = receiver
     }
     if orig_te.predicate != BAD { orig_te.predicate = instantiate(mut c, orig_te.predicate, env, mut memo, 1) }
@@ -137,6 +141,8 @@ priv fn materialize_shell(mut c: Checker, id: u32) {
     for f in mut orig_t.parameters { f.ty = instantiate(mut c, f.ty, env, mut memo, 1) }
     for parent in mut orig_te.bases { parent = instantiate(mut c, parent, env, mut memo, 1) }
     let _ = c.body.eval.instantiating_origins.pop() ?? 0
+    memo_end(mut c, memo)
+    mapper_restore(mut c, mark)
     orig_te.generic_origin = origin
     orig_te.arguments = move shell_args
     orig_te.generics = []
@@ -192,12 +198,13 @@ priv fn ensure_shell_bases(mut c: Checker, id: u32, depth: u64 = 0) {
     let args = extra_arguments_owned(c, u)
     let generics = extra_generics_owned(c, origin)
     if args.len() != generics.len() { return }
-    let env = generic_env(generics, args, extra_of(c, origin).self_id, u)
+    let (env, mark) = generic_mapper(mut c, generics, args, extra_of(c, origin).self_id, u)
     let resolved: Vec<u32> = Vec.with_capacity(orig_bases.len())
     for b in orig_bases {
         let rb = substitute(mut c, b, env, 0)
         resolved.push(rb)
     }
+    mapper_restore(mut c, mark)
     set_extra_bases(mut c, ex_idx, resolved.clone())
     bump_materialized_count(mut c)
     for rb in resolved {
@@ -268,46 +275,51 @@ priv fn current_record(mut c: Checker, id: u32) -> u32 {
     let origin = extra_of(c, id).generic_origin
     if t.form != .Record || origin == BAD || type_fields(c, id).len() >= type_fields(c, origin).len() ||
         extra_arguments(c, id).len() != extra_generics(c, origin).len() { return id }
-    let env = generic_env(extra_generics(c, origin), extra_arguments(c, id))
+    let (env, mark) = mapper_from_instance(mut c, origin, id)
     let out = substitute(mut c, origin, env, 0)
+    mapper_restore(mut c, mark)
     if type_flag(type_at(c, out), TF_IS_SHELL) { materialize_shell(mut c, out) }
     out
 }
 
-priv fn substitute_cached(mut c: Checker, id: u32, form: Form, args: Map<u32,u32>) -> Option<u32> {
+priv fn instantiate_fresh(mut c: Checker, id: u32, args: TypeMapper, depth: u64) -> u32 {
+    let memo = memo_begin(c)
+    let out = instantiate(mut c, id, args, mut memo, depth)
+    memo_end(mut c, memo)
+    out
+}
+
+priv fn substitute_cached(mut c: Checker, id: u32, form: Form, args: TypeMapper) -> Option<u32> {
     let gens = extra_generics(c, id)
     let params = if !gens.is_empty() { gens } else { extra_arguments(c, id) }
     let n = params.len()
-    let can_multi = args.len() == 1 || form == .Alias || !type_fields(c, id).is_empty()
-    if !can_multi || n == 0 || n != args.len() { return .None }
+    let can_multi = mapper_len(args) == 1 || form == .Alias || !type_fields(c, id).is_empty()
+    if !can_multi || n == 0 || n != mapper_len(args) { return .None }
     if n == 1 {
-        let .Some(v0) = args.lookup(params[0]) else { return .None }
+        let .Some(v0) = mapper_lookup(c, args, params[0]) else { return .None }
         if lookup_instance(c, (id, v0)) is .Some(prior) { return .Some(prior) }
-        let memo: Map<u32,u32> = Map.new()
-        let result = instantiate(mut c, id, args, mut memo, 0)
+        let result = instantiate_fresh(mut c, id, args, 0)
         if !c.body.eval.instantiation_overflow && !c.body.eval.saw_in_progress_dep && (form != .Record || !type_fields(c, id).is_empty()) {
             cache_instance(mut c, id, v0, result)
         }
         return .Some(result)
     }
     if n == 2 {
-        let .Some(v0) = args.lookup(params[0]) else { return .None }
-        let .Some(v1) = args.lookup(params[1]) else { return .None }
+        let .Some(v0) = mapper_lookup(c, args, params[0]) else { return .None }
+        let .Some(v1) = mapper_lookup(c, args, params[1]) else { return .None }
         if lookup_instance2(c, (id, v0, v1)) is .Some(prior) { return .Some(prior) }
-        let memo: Map<u32,u32> = Map.new()
-        let result = instantiate(mut c, id, args, mut memo, 0)
+        let result = instantiate_fresh(mut c, id, args, 0)
         if !c.body.eval.instantiation_overflow && !c.body.eval.saw_in_progress_dep && (form != .Record || !type_fields(c, id).is_empty()) {
             cache_instance2(mut c, id, v0, v1, result)
         }
         return .Some(result)
     }
     if n == 3 {
-        let .Some(v0) = args.lookup(params[0]) else { return .None }
-        let .Some(v1) = args.lookup(params[1]) else { return .None }
-        let .Some(v2) = args.lookup(params[2]) else { return .None }
+        let .Some(v0) = mapper_lookup(c, args, params[0]) else { return .None }
+        let .Some(v1) = mapper_lookup(c, args, params[1]) else { return .None }
+        let .Some(v2) = mapper_lookup(c, args, params[2]) else { return .None }
         if lookup_instance3(c, (id, v0, v1, v2)) is .Some(prior) { return .Some(prior) }
-        let memo: Map<u32,u32> = Map.new()
-        let result = instantiate(mut c, id, args, mut memo, 0)
+        let result = instantiate_fresh(mut c, id, args, 0)
         if !c.body.eval.instantiation_overflow && !c.body.eval.saw_in_progress_dep && (form != .Record || !type_fields(c, id).is_empty()) {
             cache_instance3(mut c, id, v0, v1, v2, result)
         }
@@ -315,12 +327,11 @@ priv fn substitute_cached(mut c: Checker, id: u32, form: Form, args: Map<u32,u32
     }
     let values: Vec<u32> = Vec.with_capacity(n)
     for i in 0..n {
-        let .Some(v) = args.lookup(params[i]) else { return .None }
+        let .Some(v) = mapper_lookup(c, args, params[i]) else { return .None }
         values.push(v)
     }
     if lookup_cached_instance(c, id, values) is .Some(prior) { return .Some(prior) }
-    let memo: Map<u32,u32> = Map.new()
-    let result = instantiate(mut c, id, args, mut memo, 0)
+    let result = instantiate_fresh(mut c, id, args, 0)
     if !c.body.eval.instantiation_overflow && !c.body.eval.saw_in_progress_dep && (form != .Record || !type_fields(c, id).is_empty()) {
         store_cached_instance(mut c, id, values, result)
     }
@@ -328,22 +339,29 @@ priv fn substitute_cached(mut c: Checker, id: u32, form: Form, args: Map<u32,u32
 }
 
 // Instantiate a type without modifying the declaration shared by other calls.
-priv fn substitute(mut c: Checker, id: u32, args: Map<u32,u32>, depth: u64) -> u32 {
-    if id <= OBJECT || args.is_empty() { return id }
+priv fn substitute(mut c: Checker, id: u32, args: TypeMapper, depth: u64) -> u32 {
+    if id <= OBJECT || mapper_is_empty(args) { return id }
     let form = type_at(c, id).form
-    if form is .Parameter | .SelfType { return args.lookup(id) ?? id }
+    if form is .Parameter | .SelfType { return mapper_lookup(c, args, id) ?? id }
     // Cache only complete outer substitutions. Nested substitutions depend
     // on the recursion path in memo.
     if depth == 0 && (form == .Record || (form == .Alias && type_at(c, id).base != BAD && !c.body.eval.saw_in_progress_dep)) {
         if substitute_cached(mut c, id, form, args) is .Some(res) { return res }
     }
-    let memo: Map<u32,u32> = Map.new()
-    instantiate(mut c, id, args, mut memo, depth)
+    instantiate_fresh(mut c, id, args, depth)
 }
 
-priv fn instantiate_record_fast(mut c: Checker, id: u32, rec_origin: u32, allow_rec_cache: bool, args: Map<u32,u32>, mut memo: Map<u32,u32>, depth: u64) -> Option<u32> {
+priv fn substitute_map(mut c: Checker, id: u32, env: Map<u32, u32>, depth: u64) -> u32 {
+    if id <= OBJECT || env.is_empty() { return id }
+    let (m, mark) = mapper_from_map(mut c, env)
+    let out = substitute(mut c, id, m, depth)
+    mapper_restore(mut c, mark)
+    out
+}
+
+priv fn instantiate_record_fast(mut c: Checker, id: u32, rec_origin: u32, allow_rec_cache: bool, args: TypeMapper, mut memo: MemoFrame, depth: u64) -> Option<u32> {
     let te0 = extra_of(c, id)
-    let no_self_sub = te0.self_id == BAD || !args.contains(te0.self_id)
+    let no_self_sub = te0.self_id == BAD || !mapper_contains(c, args, te0.self_id)
     let can_shell = no_self_sub && should_lazy_shell(c, rec_origin)
     let nested_shell = depth >= 1 && !c.body.eval.instantiating_origins.is_empty() &&
         (type_fields(c, rec_origin).len() >= 10 || extra_bases(c, rec_origin).len() >= 2)
@@ -360,12 +378,12 @@ priv fn instantiate_record_fast(mut c: Checker, id: u32, rec_origin: u32, allow_
     }
     if is_specialized && !args_changed && !new_args.is_empty() && no_self_sub &&
         !type_flag(type_at(c, rec_origin), TF_CAPTURES_OUTER) {
-        memo.insert(id, id)
+        memo_insert(mut c, mut memo, id, id)
         return .Some(id)
     }
     if allow_rec_cache {
         if lookup_cached_instance(c, rec_origin, new_args) is .Some(prior) {
-            memo.insert(id, prior)
+            memo_insert(mut c, mut memo, id, prior)
             return .Some(prior)
         }
     }
@@ -374,23 +392,24 @@ priv fn instantiate_record_fast(mut c: Checker, id: u32, rec_origin: u32, allow_
         type_at(c, rec_origin).base == BAD && !type_at(c, rec_origin).construct)
     if lazy_ok && new_args.len() == orig_generic_len {
         let shell = make_record_shell(mut c, rec_origin, move new_args)
-        memo.insert(id, shell)
+        memo_insert(mut c, mut memo, id, shell)
         return .Some(shell)
     }
     if c.body.eval.instantiating_origins.is_empty() &&
         ((depth == 0 && allow_rec_cache) ||
          (!type_flag(type_at(c, id), TF_IS_SHELL) && type_fields(c, id).len() < type_fields(c, rec_origin).len())) &&
         is_specialized && new_args.len() == orig_generic_len {
-        let fresh_env = generic_env(extra_generics(c, rec_origin), new_args)
+        let (fresh_env, fmark) = mapper_from_origin(mut c, rec_origin, new_args)
         let fresh = substitute(mut c, rec_origin, fresh_env, depth)
-        memo.insert(id, fresh)
+        mapper_restore(mut c, fmark)
+        memo_insert(mut c, mut memo, id, fresh)
         return .Some(fresh)
     }
     if should_shell {
         let shell_name = type_at(c, rec_origin).name.clone()
         let shell = add_type_extra(mut c, Type { form: .Record, name: move shell_name },
             TypeExtra { generic_origin: rec_origin, arguments: move new_args })
-        memo.insert(id, shell)
+        memo_insert(mut c, mut memo, id, shell)
         return .Some(shell)
     }
     .None
@@ -480,7 +499,7 @@ priv fn should_unwrap_instantiated_alias(c: Checker, id: u32, t: Type) -> bool {
         (orig_form == .Conditional && !deferred(c, t.base))
 }
 
-priv fn instantiate_parts_list(mut c: Checker, id: u32, args: Map<u32,u32>, mut memo: Map<u32,u32>, depth: u64) -> (Vec<u32>, bool) {
+priv fn instantiate_parts_list(mut c: Checker, id: u32, args: TypeMapper, mut memo: MemoFrame, depth: u64) -> (Vec<u32>, bool) {
     let count = type_parts(c, id).len()
     let new_parts: Vec<u32> = []
     let changed = false
@@ -501,33 +520,33 @@ priv fn instantiate_parts_list(mut c: Checker, id: u32, args: Map<u32,u32>, mut 
     (move new_parts, changed)
 }
 
-priv fn instantiate(mut c: Checker, id: u32, args: Map<u32,u32>, mut memo: Map<u32,u32>, depth: u64) -> u32 {
-    if id <= OBJECT || args.len() == 0 { return id }
+priv fn instantiate(mut c: Checker, id: u32, args: TypeMapper, mut memo: MemoFrame, depth: u64) -> u32 {
+    if id <= OBJECT || mapper_is_empty(args) { return id }
     let tag = type_at(c, id).form
     if tag is .Parameter | .SelfType {
-        if args.lookup(id) is .Some(actual) { return actual }
-        if memo.lookup(id) is .Some(prior) { return prior }
+        if mapper_lookup(c, args, id) is .Some(actual) { return actual }
+        if memo_lookup(c, memo, id) is .Some(prior) { return prior }
         return id
     }
     if tag is .Literal | .Enum | .ClassValue | .Namespace { return id }
     if depth > 16 { return id }
-    if memo.lookup(id) is .Some(prior) { return prior }
+    if memo_lookup(c, memo, id) is .Some(prior) { return prior }
     if tag == .Array {
         let base = type_at(c, id).base
         let nb = instantiate(mut c, base, args, mut memo, depth + 1)
         if nb == base {
-            memo.insert(id, id)
+            memo_insert(mut c, mut memo, id, id)
             return id
         }
         let ro = type_flag(type_at(c, id), TF_READONLY_COLLECTION)
         let out = array_of_readonly(mut c, nb, ro)
-        memo.insert(id, out)
+        memo_insert(mut c, mut memo, id, out)
         return out
     }
     if tag is .Union | .Intersection {
         let (new_parts, changed) = instantiate_parts_list(mut c, id, args, mut memo, depth)
         if !changed {
-            memo.insert(id, id)
+            memo_insert(mut c, mut memo, id, id)
             return id
         }
         let out: u32 = if tag == .Union {
@@ -535,13 +554,13 @@ priv fn instantiate(mut c: Checker, id: u32, args: Map<u32,u32>, mut memo: Map<u
         } else {
             intersection_of(mut c, new_parts)
         }
-        memo.insert(id, out)
+        memo_insert(mut c, mut memo, id, out)
         return out
     }
     if tag == .Tuple && type_at(c, id).extra == 0 && !type_at(c, id).rest {
         let (new_parts, changed) = instantiate_parts_list(mut c, id, args, mut memo, depth)
         if !changed {
-            memo.insert(id, id)
+            memo_insert(mut c, mut memo, id, id)
             return id
         }
         let out = add_type(mut c, Type {
@@ -550,7 +569,7 @@ priv fn instantiate(mut c: Checker, id: u32, args: Map<u32,u32>, mut memo: Map<u
             name: type_at(c, id).name.clone(),
             parts: move new_parts,
         })
-        memo.insert(id, out)
+        memo_insert(mut c, mut memo, id, out)
         return out
     }
     if tag == .Function && type_at(c, id).extra == 0 && !type_flag(type_at(c, id), TF_CAPTURES_OUTER) {
@@ -573,7 +592,7 @@ priv fn instantiate(mut c: Checker, id: u32, args: Map<u32,u32>, mut memo: Map<u
                 new_ptys.push(nty)
             }
             if !changed {
-                memo.insert(id, id)
+                memo_insert(mut c, mut memo, id, id)
                 return id
             }
             let params = type_params_owned(c, id)
@@ -587,7 +606,7 @@ priv fn instantiate(mut c: Checker, id: u32, args: Map<u32,u32>, mut memo: Map<u
                 name: type_at(c, id).name.clone(),
                 parameters: move params,
             })
-            memo.insert(id, out)
+            memo_insert(mut c, mut memo, id, out)
             return out
         }
     }
@@ -595,15 +614,15 @@ priv fn instantiate(mut c: Checker, id: u32, args: Map<u32,u32>, mut memo: Map<u
     if tag == .Function && depth > 0 && !extra_generics(c, id).is_empty() && !type_flag(type_at(c, id), TF_SUBSTITUTED) {
         // The type parameters of an inner function hide those of the same
         // name outside, as in `function f<T>(x: T): typeof f`.
-        let outer: Map<u32,u32> = Map.new()
-        let fn_gens = extra_generics(c, id)
-        for key in args.keys_view() {
-            if !slice_contains_id(fn_gens, key) && args.lookup(key) is .Some(ty) { outer.insert(key, ty) }
-        }
-        if outer.len() != args.len() {
-            let inner: Map<u32,u32> = Map.new()
-            let out = instantiate(mut c, id, outer, mut inner, depth)
-            memo.insert(id, out)
+        let has_shadow = for g in extra_generics(c, id) {
+            if mapper_contains(c, args, g) { break true }
+        } else { false }
+        if has_shadow {
+            let shadowed = extra_generics_owned(c, id)
+            let (outer, omark) = mapper_without_keys(mut c, args, shadowed)
+            let out = instantiate_fresh(mut c, id, outer, depth)
+            mapper_restore(mut c, omark)
+            memo_insert(mut c, mut memo, id, out)
             return out
         }
     }
@@ -620,15 +639,20 @@ priv fn instantiate(mut c: Checker, id: u32, args: Map<u32,u32>, mut memo: Map<u
         else { BAD }
     } else { BAD }
     let allow_rec_cache = rec_origin != BAD && !type_flag(type_at(c, rec_origin), TF_CAPTURES_OUTER) &&
-        !type_fields(c, rec_origin).is_empty() && (te0.self_id == BAD || !args.contains(te0.self_id))
+        !type_fields(c, rec_origin).is_empty() && (te0.self_id == BAD || !mapper_contains(c, args, te0.self_id))
     if check_unchanged {
-        let visited: Set<u32> = Set.new()
-        let order: Vec<u32> = []
-        if unchanged_argument(c, id, args, memo, 0, mut visited, mut order) {
-            memo.insert(id, id)
-            for v in order { memo.insert(v, v) }
+        let vmark = visited_begin(c)
+        if unchanged_argument(mut c, id, args, memo, 0, vmark) {
+            memo_insert(mut c, mut memo, id, id)
+            let vend = c.body.eval.visited_scratch.len()
+            for vi in vmark..vend {
+                let v = c.body.eval.visited_scratch[vi]
+                memo_insert(mut c, mut memo, v, v)
+            }
+            visited_end(mut c, vmark)
             return id
         }
+        visited_end(mut c, vmark)
     }
     if rec_origin != BAD {
         if instantiate_record_fast(mut c, id, rec_origin, allow_rec_cache, args, mut memo, depth) is .Some(fast) {
@@ -636,9 +660,9 @@ priv fn instantiate(mut c: Checker, id: u32, args: Map<u32,u32>, mut memo: Map<u
         }
     }
     if is_mapping(tag) || tag is .Awaited | .Template | .Conditional | .KeySet | .Mapped | .Indexed | .Extract | .Exclude {
-        memo.insert(id, id)
+        memo_insert(mut c, mut memo, id, id)
         let reduced = instantiate_operator(mut c, id, args, mut memo, depth)
-        memo.insert(id, reduced)
+        memo_insert(mut c, mut memo, id, reduced)
         return reduced
     }
     let t = type_to_builder(c, id)
@@ -646,53 +670,62 @@ priv fn instantiate(mut c: Checker, id: u32, args: Map<u32,u32>, mut memo: Map<u
     let te = extra_to_builder(c, t.extra)
     t.extra = 0
     let result = add_type(mut c, Type { form: tag, flags: TF_INSTANTIATING })
-    memo.insert(id, result)
+    memo_insert(mut c, mut memo, id, result)
     if rec_origin != BAD { c.body.eval.instantiating_origins.push(rec_origin) }
-    if tag == .Record && te.self_id != BAD && !args.contains(te.self_id) {
+    if tag == .Record && te.self_id != BAD && !mapper_contains(c, args, te.self_id) {
         // A polymorphic receiver in a generic member belongs to the
         // specialized record, including when reached through a callback.
         let receiver = add_type(mut c, Type { form: .SelfType, base: result, name: "this" })
-        memo.insert(te.self_id, receiver)
+        memo_insert(mut c, mut memo, te.self_id, receiver)
         te.self_id = receiver
     }
     // A method can introduce its own parameter bounded by an outer generic, or
     // shadowed/captured by an outer substitution argument (e.g. Cons<U>.map<U>).
     // Give that parameter a fresh identity when its constraint changes or it
     // would be captured.
-    let fresh_map: Map<u32,u32> = Map.new()
-    for g in mut te.generics {
-        if args.contains(g) { continue }
-        let bound = type_at(c, g).base
-        let captured = tag == .Function && (for v in args.values() {
-            if type_mentions_id(c, v, g, 0) { break true }
-        } else { false })
-        if bound == BAD {
-            if captured {
+    if !te.generics.is_empty() {
+        let fresh_map = mapper_empty()
+        let fresh_mark = mapper_mark(c)
+        let args_len = mapper_len(args)
+        for g in mut te.generics {
+            if mapper_contains(c, args, g) { continue }
+            let bound = type_at(c, g).base
+            let captured = tag == .Function && (for i in 0..args_len {
+                let (_, v) = mapper_entry_at(c, args, i)
+                if type_mentions_id(c, v, g, 0) { break true }
+            } else { false })
+            if bound == BAD {
+                if captured {
+                    let name = type_at(c, g).name.clone()
+                    let fresh = add_type(mut c, Type { form: .Parameter, name: move name })
+                    memo_insert(mut c, mut memo, g, fresh)
+                    let (next_fresh, _) = mapper_with(mut c, fresh_map, g, fresh)
+                    fresh_map = next_fresh
+                    g = fresh
+                }
+                continue
+            }
+            let snap = memo_snapshot(c, mut memo)
+            let new_bound = instantiate(mut c, bound, args, mut memo, depth + 1)
+            memo_truncate(mut c, mut memo, move snap)
+            if captured || (new_bound != bound && !equivalent_types(c, new_bound, bound)) {
                 let name = type_at(c, g).name.clone()
-                let fresh = add_type(mut c, Type { form: .Parameter, name: move name })
-                memo.insert(g, fresh)
-                fresh_map.insert(g, fresh)
+                let fresh = add_type(mut c, Type { form: .Parameter, name: move name, base: new_bound })
+                memo_insert(mut c, mut memo, g, fresh)
+                let (next_fresh, _) = mapper_with(mut c, fresh_map, g, fresh)
+                fresh_map = next_fresh
                 g = fresh
             }
-            continue
         }
-        let probe_memo = memo.clone()
-        let new_bound = instantiate(mut c, bound, args, mut probe_memo, depth + 1)
-        if captured || (new_bound != bound && !equivalent_types(c, new_bound, bound)) {
-            let name = type_at(c, g).name.clone()
-            let fresh = add_type(mut c, Type { form: .Parameter, name: move name, base: new_bound })
-            memo.insert(g, fresh)
-            fresh_map.insert(g, fresh)
-            g = fresh
-        }
-    }
-    if !fresh_map.is_empty() {
-        for g in te.generics {
-            if type_at(c, g).base != BAD && fresh_map.values().any(|f| f == g) {
-                let updated = substitute(mut c, type_at(c, g).base, fresh_map, depth + 1)
-                with_type_mut(mut c, g) { mut _t => _t.base = updated }
+        if !mapper_is_empty(fresh_map) {
+            for g in te.generics {
+                if type_at(c, g).base != BAD && mapper_has_value(c, fresh_map, g) {
+                    let updated = substitute(mut c, type_at(c, g).base, fresh_map, depth + 1)
+                    with_type_mut(mut c, g) { mut _t => _t.base = updated }
+                }
             }
         }
+        mapper_restore(mut c, fresh_mark)
     }
     if te.predicate != BAD { te.predicate = instantiate(mut c, te.predicate, args, mut memo, depth + 1) }
     if te.receiver != 0 { te.receiver = instantiate(mut c, te.receiver, args, mut memo, depth + 1) }
@@ -708,23 +741,23 @@ priv fn instantiate(mut c: Checker, id: u32, args: Map<u32,u32>, mut memo: Map<u
         for arg in mut te.arguments { arg = instantiate(mut c, arg, args, mut memo, depth + 1) }
     } else if !te.generics.is_empty() && !t.name.is_empty() {
         te.generic_origin = id
-        for g in te.generics { te.arguments.push(args.lookup(g) ?? g) }
+        for g in te.generics { te.arguments.push(mapper_lookup(c, args, g) ?? g) }
     }
     if rec_origin != BAD { let _ = c.body.eval.instantiating_origins.pop() ?? 0 }
     if tag == .Tuple {
         if expand_instantiated_tuple(mut c, mut t, mut te) is .Some(arr) {
-            memo.insert(id, arr)
+            memo_insert(mut c, mut memo, id, arr)
             return arr
         }
     }
     if tag == .Alias && should_unwrap_instantiated_alias(c, id, t) {
-        memo.insert(id, t.base)
+        memo_insert(mut c, mut memo, id, t.base)
         return t.base
     }
     if te.generic_origin != BAD {
         t.name = type_at(c, te.generic_origin).name.clone()
     }
-    te.generics = [g for g in te.generics if !args.contains(g)]
+    te.generics = [g for g in te.generics if !mapper_contains(c, args, g)]
     let keep_origin_display = te.generic_origin != BAD &&
         (te.generic_origin == id || te.generic_origin == extra_of(c, id).generic_origin)
     if had_extra || te.generic_origin != BAD || te.self_id != BAD || te.predicate != BAD ||
@@ -751,63 +784,83 @@ priv fn instantiate(mut c: Checker, id: u32, args: Map<u32,u32>, mut memo: Map<u
 // external inputs. A surrounding substitution that leaves them alone can
 // share the whole instance. Local declarations may also close over type
 // parameters of the containing function, so take the full path for those.
-priv fn unchanged_argument(c: Checker, id: u32, args: Map<u32,u32>, memo: Map<u32,u32>, depth: u64, mut visited: Set<u32>, mut order: Vec<u32>) -> bool {
-    if id <= OBJECT { return true }
+priv fn unchanged_argument(mut c: Checker, id: u32, args: TypeMapper, memo: MemoFrame, depth: u64, vmark: u64) -> bool {
+    if id <= OBJECT || mapper_is_empty(args) { return true }
     if depth > 8 { return false }
-    let t = type_at(c, id)
-    if t.form is .Parameter | .SelfType {
-        if args.lookup(id) is .Some(replacement) { return replacement == id }
-        if !memo.is_empty() && memo.lookup(id) is .Some(prior) { return prior == id }
+    let form = type_at(c, id).form
+    if form is .Parameter | .SelfType {
+        if mapper_lookup(c, args, id) is .Some(replacement) { return replacement == id }
+        if !memo_is_empty(c, memo) && memo_lookup(c, memo, id) is .Some(prior) { return prior == id }
         return true
     }
-    if t.form is .Intrinsic | .Literal | .Enum | .ClassValue | .Namespace { return true }
-    if !memo.is_empty() && memo.lookup(id) is .Some(prior) { return prior == id }
-    if !visited.insert(id) { return true }
-    order.push(id)
-    let te = type_extra(c, t)
-    if te.generic_origin != BAD {
-        let te_args = extra_arguments(c, id)
-        if type_flag(type_at(c, te.generic_origin), TF_CAPTURES_OUTER) || te_args.is_empty() { return false }
-        if te.self_id != BAD && args.contains(te.self_id) { return false }
-        for part in te_args {
-            if !unchanged_argument(c, part, args, memo, depth + 1, mut visited, mut order) { return false }
+    if form is .Intrinsic | .Literal | .Enum | .ClassValue | .Namespace { return true }
+    if !memo_is_empty(c, memo) && memo_lookup(c, memo, id) is .Some(prior) { return prior == id }
+    if visited_contains(c, vmark, id) { return true }
+    c.body.eval.visited_scratch.push(id)
+    let base = type_at(c, id).base
+    let has_name = !type_at(c, id).name.is_empty()
+    let captures_outer = type_flag(type_at(c, id), TF_CAPTURES_OUTER)
+    let generic_origin = extra_of(c, id).generic_origin
+    let self_id = extra_of(c, id).self_id
+    if generic_origin != BAD {
+        let n_args = extra_arguments(c, id).len()
+        if type_flag(type_at(c, generic_origin), TF_CAPTURES_OUTER) || n_args == 0 { return false }
+        if self_id != BAD && mapper_contains(c, args, self_id) { return false }
+        for i in 0..n_args {
+            let part = extra_arguments(c, id)[i]
+            if !unchanged_argument(mut c, part, args, memo, depth + 1, vmark) { return false }
         }
         return true
     }
-    if t.form == .Alias && extra_generics(c, id).is_empty() && t.base != BAD {
-        return unchanged_argument(c, t.base, args, memo, depth + 1, mut visited, mut order)
+    if form == .Alias && extra_generics(c, id).is_empty() && base != BAD {
+        return unchanged_argument(mut c, base, args, memo, depth + 1, vmark)
     }
-    if t.form == .KeySet { return unchanged_argument(c, t.base, args, memo, depth + 1, mut visited, mut order) }
-    if t.form == .Array { return unchanged_argument(c, t.base, args, memo, depth + 1, mut visited, mut order) }
-    if t.form is .Union | .Intersection | .Tuple {
-        for part in type_parts(c, id) {
-            if !unchanged_argument(c, part, args, memo, depth + 1, mut visited, mut order) { return false }
+    if form == .KeySet { return unchanged_argument(mut c, base, args, memo, depth + 1, vmark) }
+    if form == .Array { return unchanged_argument(mut c, base, args, memo, depth + 1, vmark) }
+    if form is .Union | .Intersection | .Tuple {
+        let n_parts = type_parts(c, id).len()
+        for i in 0..n_parts {
+            let part = type_parts(c, id)[i]
+            if !unchanged_argument(mut c, part, args, memo, depth + 1, vmark) { return false }
         }
         return true
     }
-    if t.form == .Function {
-        for g in extra_generics(c, id) {
-            if args.contains(g) { return false }
-            if type_at(c, g).base != BAD && !unchanged_argument(c, type_at(c, g).base, args, memo, depth + 1, mut visited, mut order) { return false }
+    if form == .Function {
+        let n_gens = extra_generics(c, id).len()
+        for i in 0..n_gens {
+            let g = extra_generics(c, id)[i]
+            if mapper_contains(c, args, g) { return false }
+            let gbase = type_at(c, g).base
+            if gbase != BAD && !unchanged_argument(mut c, gbase, args, memo, depth + 1, vmark) { return false }
         }
-        if te.receiver != 0 && !unchanged_argument(c, te.receiver, args, memo, depth + 1, mut visited, mut order) { return false }
-        if t.base != 0 && !unchanged_argument(c, t.base, args, memo, depth + 1, mut visited, mut order) { return false }
-        if te.predicate != BAD && !unchanged_argument(c, te.predicate, args, memo, depth + 1, mut visited, mut order) { return false }
-        for p in type_params(c, id) {
-            if !unchanged_argument(c, p.ty, args, memo, depth + 1, mut visited, mut order) { return false }
+        let receiver = extra_of(c, id).receiver
+        let predicate = extra_of(c, id).predicate
+        if receiver != 0 && !unchanged_argument(mut c, receiver, args, memo, depth + 1, vmark) { return false }
+        if base != 0 && !unchanged_argument(mut c, base, args, memo, depth + 1, vmark) { return false }
+        if predicate != BAD && !unchanged_argument(mut c, predicate, args, memo, depth + 1, vmark) { return false }
+        let n_params = type_params(c, id).len()
+        for i in 0..n_params {
+            let pty = type_params(c, id)[i].ty
+            if !unchanged_argument(mut c, pty, args, memo, depth + 1, vmark) { return false }
         }
         return true
     }
-    if t.form == .Record && te.generic_origin == BAD && !t.name.is_empty() && !type_flag(t, TF_CAPTURES_OUTER) {
-        if te.self_id != BAD && args.contains(te.self_id) { return false }
-        for g in extra_generics(c, id) { if args.contains(g) { return false } }
+    if form == .Record && generic_origin == BAD && has_name && !captures_outer {
+        if self_id != BAD && mapper_contains(c, args, self_id) { return false }
+        let n_gens = extra_generics(c, id).len()
+        for i in 0..n_gens {
+            if mapper_contains(c, args, extra_generics(c, id)[i]) { return false }
+        }
         return true
     }
-    if t.form == .Record && te.generic_origin == BAD && te.self_id == BAD && extra_generics(c, id).is_empty() &&
+    if form == .Record && generic_origin == BAD && self_id == BAD && extra_generics(c, id).is_empty() &&
         extra_bases(c, id).is_empty() && type_fields(c, id).len() <= 16 {
-        for f in type_fields(c, id) {
-            if !unchanged_argument(c, f.ty, args, memo, depth + 1, mut visited, mut order) { return false }
-            if f.write_type != 0 && !unchanged_argument(c, f.write_type, args, memo, depth + 1, mut visited, mut order) { return false }
+        let n_fields = type_fields(c, id).len()
+        for i in 0..n_fields {
+            let fty = type_fields(c, id)[i].ty
+            let fw = type_fields(c, id)[i].write_type
+            if !unchanged_argument(mut c, fty, args, memo, depth + 1, vmark) { return false }
+            if fw != 0 && !unchanged_argument(mut c, fw, args, memo, depth + 1, vmark) { return false }
         }
         return true
     }
