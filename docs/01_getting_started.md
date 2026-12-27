@@ -9,7 +9,7 @@ Microsoft TypeScript 7.1.2 (`tsgo`) and runs without Node.js or Go.
 ### npm
 
 ```sh
-npm install -D @mjackson/tsb
+npm install -D tsb
 ```
 
 ### Prebuilt release

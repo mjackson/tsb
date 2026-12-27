@@ -102,7 +102,7 @@ All downloaded toolchains, fixtures, and build artifacts live under `.cache/`
 | `tools/` | Verification (`verify.mjs`), PGO (`pgo.mjs`), packaging (`package.mjs`), real-world runner (`realworld.mjs`), and Unicode table generator (`unicode.mjs`) |
 | `bench/` | In-memory (`run.mjs`) and native CLI (`build.mjs`) benchmark harnesses |
 | `docs/` | End-user and architecture documentation ([`docs/README.md`](docs/README.md)) |
-| `npm/` | Published `@mjackson/tsb` npm package (`package.json`, CLI wrapper `bin/tsb.mjs`, and SHA-256 verified release downloader `bin/install.mjs`) |
+| `npm/` | Published `tsb` npm package (`package.json`, CLI wrapper `bin/tsb.mjs`, and SHA-256 verified release downloader `bin/install.mjs`) |
 | `scripts/` | Release automation (`.changes/` validation, preview, versioning, release PR, and publish) |
 | `.changes/` | Pending user-facing release notes consumed by the Release PR workflow |
 | `.githooks/` | Pre-commit hook running `bandage` on staged Blood changes |
@@ -267,7 +267,7 @@ Merging the Release PR triggers `.github/workflows/publish.yml`, which builds
 PGO release archives for all three platforms, verifies byte-for-byte
 reproducibility, generates `SHA256SUMS.txt` and a CycloneDX SBOM, attaches
 SLSA build provenance attestations, publishes the GitHub Release, and publishes
-`@mjackson/tsb` to npm.
+`tsb` to npm.
 
 ### Maintenance tasks
 

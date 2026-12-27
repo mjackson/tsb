@@ -29,7 +29,7 @@ embedded directly in Blood programs as an in-memory compiler library.
 Install via npm:
 
 ```sh
-npm install -D @mjackson/tsb
+npm install -D tsb
 ```
 
 Or download a standalone prebuilt archive for `darwin-arm64`, `linux-x64`, or

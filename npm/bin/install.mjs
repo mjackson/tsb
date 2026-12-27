@@ -109,7 +109,7 @@ function parseExpectedSha256(checksumsText, archiveName) {
 async function fetchBuffer(url) {
   const response = await fetch(url, {
     redirect: 'follow',
-    headers: { 'User-Agent': '@mjackson/tsb-installer' },
+    headers: { 'User-Agent': 'tsb-installer' },
   })
   if (!response.ok) {
     throw new Error(`Failed to download ${url}: HTTP ${response.status} ${response.statusText}`)
@@ -208,7 +208,7 @@ async function runPostinstall() {
 const isMain = process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href
 if (isMain) {
   runPostinstall().catch((error) => {
-    console.error(`@mjackson/tsb: ${error instanceof Error ? error.message : String(error)}`)
+    console.error(`tsb: ${error instanceof Error ? error.message : String(error)}`)
     process.exit(1)
   })
 }

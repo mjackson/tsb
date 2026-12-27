@@ -20,9 +20,9 @@ Write concise release notes that match this repository's root `.changes/` conven
 ## Bump Rules
 
 - While on `0.x`, use `minor` for new features and breaking changes, and `patch` for bug fixes.
-- Do not use `major` on `0.x` unless explicitly instructed to cut `1.0.0`.
-- For `1.x+`, use standard semver (`major` for breaking changes, `minor` for features, `patch` for fixes).
-- Breaking changes must begin with `BREAKING CHANGE: ` (`minor.` on `0.x`, `major.` on `1.x+`).
+- Do not use `major` on `0.x` unless explicitly instructed to cut `2.0.0` (the first stable release skips `1.x`, which was used by a legacy 2015 package on npm).
+- For `2.x+`, use standard semver (`major` for breaking changes, `minor` for features, `patch` for fixes).
+- Breaking changes must begin with `BREAKING CHANGE: ` (`minor.` on `0.x`, `major.` on `2.x+`).
 
 ## Placement And Naming
 

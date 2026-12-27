@@ -17,7 +17,7 @@ async function main() {
   }
 
   child.on('error', (error) => {
-    console.error(`@mjackson/tsb: failed to start tsb: ${error.message}`)
+    console.error(`tsb: failed to start tsb: ${error.message}`)
     process.exit(1)
   })
 
@@ -31,6 +31,6 @@ async function main() {
 }
 
 main().catch((error) => {
-  console.error(`@mjackson/tsb: ${error instanceof Error ? error.message : String(error)}`)
+  console.error(`tsb: ${error instanceof Error ? error.message : String(error)}`)
   process.exit(1)
 })

@@ -8,7 +8,9 @@ Blood compiler APIs.
 - **`0.x` releases:** Minor releases may refine internal Blood structs and add
   CLI flags. Documented CLI behaviors, exit codes (`0`, `1`, `2`, `3`), and
   release archive layouts remain backward-compatible across patch versions.
-- **`1.0+` releases:** Breaking changes to documented CLI flags, exit codes, or
+- **`2.0+` releases:** The first stable release will jump directly from `0.x`
+  to `2.0.0` (skipping `1.x`, which was used by a legacy 2015 package under the
+  `tsb` name on npm). Breaking changes to documented CLI flags, exit codes, or
   public Blood APIs require a major version bump and at least one minor release
   cycle of deprecation warnings.
 

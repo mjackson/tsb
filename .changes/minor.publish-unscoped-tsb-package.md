@@ -1,0 +1,1 @@
+BREAKING CHANGE: The npm package is now published as unscoped `tsb` instead of `@mjackson/tsb`. Replace `@mjackson/tsb` with `tsb` in your `package.json` dependencies and install with `npm install -D tsb`.

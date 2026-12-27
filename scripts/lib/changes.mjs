@@ -11,7 +11,7 @@ import {
 import { basename, dirname, join, resolve } from 'node:path'
 
 export const BUMP_TYPES = ['major', 'minor', 'patch']
-export const PACKAGE_NAME = '@mjackson/tsb'
+export const PACKAGE_NAME = 'tsb'
 export const GITHUB_REPO = process.env.GITHUB_REPOSITORY || 'mjackson/tsb'
 export const GITHUB_REPO_URL = `https://github.com/${GITHUB_REPO}`
 
@@ -39,7 +39,12 @@ export function parseSemver(version) {
 
 export function incSemver(version, bump) {
   const parsed = parseSemver(version)
-  if (bump === 'major') return `${parsed.major + 1}.0.0`
+  if (bump === 'major') {
+    // Legacy 1.x versions of `tsb` already exist on npm (from 2015), so the
+    // first stable major release jumps directly from 0.x to 2.0.0.
+    const nextMajor = parsed.major === 0 ? 2 : parsed.major + 1
+    return `${nextMajor}.0.0`
+  }
   if (bump === 'minor') return `${parsed.major}.${parsed.minor + 1}.0`
   if (bump === 'patch') return `${parsed.major}.${parsed.minor}.${parsed.patch + 1}`
   throw new Error(`Invalid bump type: "${bump}"`)
@@ -189,7 +194,7 @@ export function parseChangeFiles(rootDir = getRootDir()) {
       if (isV1Plus && bump !== 'major') {
         errors.push({
           file: `.changes/${file}`,
-          error: `Breaking changes in v1+ must use "major." prefix (current version: ${currentVersion}). Rename to "major.${rest}".`,
+          error: `Breaking changes in v2+ must use "major." prefix (current version: ${currentVersion}). Rename to "major.${rest}".`,
         })
         continue
       }
