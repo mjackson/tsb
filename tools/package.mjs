@@ -66,6 +66,7 @@ function smoke() {
   assert.equal(readFileSync(join(cwd,'out/read.d.ts'),'utf8'),'export declare function read(n: number): number;\n')
   assert.deepEqual(JSON.parse(readFileSync(join(cwd,'out/read.js.map'))).sources,['../src/read.ts'])
   assert.ok(existsSync(join(checkout,'lib/tsb/lib.dom.d.ts.tsb-index')))
+  assert.ok(existsSync(join(checkout,'lib/tsb/lib.tsb-slab')))
   const listed = run(['--noEmit','--skipLibCheck','--listFiles'],0,true)
   assert.ok(listed.stdout.includes('lib/tsb/lib.es2026.full.d.ts'))
   const prior = readFileSync(join(cwd,'out/main.js'),'utf8')
@@ -109,6 +110,9 @@ try {
   for (const file of indexTargets) {
     put(file + '.tsb-index',execFileSync(bin,['--index-lib',join(root,file)],smokeOptions))
   }
+  const bundleOut = join(root,'lib/tsb/lib.tsb-slab')
+  execFileSync(bin,['--index-lib-bundle',join(root,'lib','tsb'),bundleOut],smokeOptions)
+  files.push('lib/tsb/lib.tsb-slab')
   for (const file of ['LICENSE.txt','NOTICE.txt']) put('lib/tsb/' + file,git('show',revision + ':' + file))
   for (const file of ['LICENSE','THIRD-PARTY-NOTICES.md']) put('share/doc/tsb/blood/' + file,readFileSync(join(home,file)))
   put('share/doc/tsb/LICENSE',readFileSync('LICENSE'))

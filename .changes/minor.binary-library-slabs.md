@@ -1,0 +1,1 @@
+Pre-bake compressed binary AST and binding slabs (`lib.tsb-slab` and upgraded v2 `.tsb-index` files) for bundled standard library declarations so cold-start checks materialize standard library syntax trees and bindings directly without re-scanning or re-parsing UTF-8 source text, while failing closed to source parsing whenever a slab is missing, corrupt, or out of date.

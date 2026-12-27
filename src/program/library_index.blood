@@ -3,8 +3,6 @@ namespace tsb
 // Installed libraries can ship a dependency index. No AST or type IDs
 // survive the installation step. Check the original bytes on every build,
 // and use the ordinary parser if either input changes or is incomplete.
-priv const INDEX_VERSION: u64 = 1
-
 priv fn indexed_name(text: str, tree: SyntaxTree, stmt: NodeId) -> Option<u64> {
     let kind = node_kind(tree, stmt)
     if kind == .VariableStatement {
@@ -24,60 +22,11 @@ priv fn indexed_name(text: str, tree: SyntaxTree, stmt: NodeId) -> Option<u64> {
 }
 
 priv fn library_index(text: str) -> Option<std.bytes.Bytes> {
-    let parsed = parse(text) ?? { return .None }
-    for stmt in node_children(parsed.tree, parsed.root) {
-        if node_kind(parsed.tree, stmt) == .VariableStatement {
-            for list in node_children(parsed.tree, stmt) {
-                if node_kind(parsed.tree, list) == .VariableDeclarationList { check_declaration_list(text, parsed.tree, list, mut parsed.errors) }
-            }
-        }
-    }
-    if !parsed.errors.is_empty() { return .None }
-    let b = bind(text, parsed.tree, parsed.root, false, true)
-    if b.module_file || !b.type_imports.is_empty() || b.ranges.len() != node_child_count(parsed.tree, parsed.root) { return .None }
-    b.ranges.sort_by_key { range => range.index }
-    let bytes = std.bytes.Bytes.new()
-    bytes.push_u64_le(INDEX_VERSION)
-    bytes.push_u64_le(std.hash.xxh64(text, 0))
-    bytes.push_u64_le(0)
-    for range in b.ranges {
-        let stmt = node_child(parsed.tree, parsed.root, range.index.to_u64())
-        let sd = node_data(parsed.tree, stmt)
-        if sd.kind == .EndOfFile { continue }
-        let name = indexed_name(text, parsed.tree, stmt) ?? { return .None }
-        bytes.push_u64_le(name)
-        bytes.push_u64_le(sd.span_start.to_u64())
-        bytes.push_u64_le(sd.span_end.to_u64())
-        bytes.push_u64_le((range.end - range.first).to_u64())
-        for i in range.first.to_u64()..range.end.to_u64() {
-            let r = b.references[i]
-            let ref = text[r.span.start.to_u64()..r.span.end.to_u64()]
-            if ref.contains("\\") || (ref == "globalThis" && r.meaning.to_u64() != VALUES) { return .None }
-            bytes.push_u64_le(std.hash.xxh64(ref, 0))
-        }
-    }
-    let checksum = std.hash.xxh64(bytes.view_range(24, bytes.len()), 0)
-    bytes.put_u64_le(16, checksum)
-    .Some(move bytes)
+    build_library_slab(text, 24u64, false)
 }
 
 priv fn valid_library_index(data: [u8], text: str) -> bool {
-    if data.len() < 56 || std.bytes.load_u64_le(data, 0) != INDEX_VERSION ||
-        std.bytes.load_u64_le(data, 8) != std.hash.xxh64(text, 0) ||
-        std.bytes.load_u64_le(data, 16) != std.hash.xxh64(data[24..data.len()], 0) { return false }
-    let at: u64 = 24
-    let prior: u64 = 0
-    while at < data.len() {
-        if data.len()-at < 32 { return false }
-        let start = std.bytes.load_u64_le(data, at+8)
-        let end = std.bytes.load_u64_le(data, at+16)
-        let count = std.bytes.load_u64_le(data, at+24)
-        if start != prior || end <= start || end > text.len() || !std.text.is_char_boundary(text, end) ||
-            count > (data.len()-at-32)/8 { return false }
-        prior = end
-        at += 32 + count*8
-    }
-    true
+    slab_is_selective(data) && valid_library_slab(data, text)
 }
 
 priv struct IndexedLibrary {
@@ -197,28 +146,38 @@ priv fn seed_library_index_roots(
     true
 }
 
+@derive(Copy)
+priv struct SelectedStmt {
+    index: u32
+    span: Span
+}
+
 // Every declaration with the same name participates, including merged
 // declarations in other libraries. A hash collision adds work only.
-priv fn library_selections(program: Program, indexes: Vec<IndexedLibrary>, shared_libs: Map<str,SharedLibEntry> = Map.new()) -> Option<Vec<Vec<Span>>> {
+priv fn library_selections(program: Program, indexes: Vec<IndexedLibrary>, shared_libs: Map<str,SharedLibEntry> = Map.new()) -> Option<Vec<Vec<SelectedStmt>>> {
+    let dirs: Vec<SlabDirInfo> = Vec.with_capacity(indexes.len())
     let est_sites: u64 = 0
-    for idx in indexes { est_sites += index_bytes_view(idx, shared_libs).len() / 48 }
+    for idx in indexes {
+        let dir = slab_stmt_dir(index_bytes_view(idx, shared_libs))?
+        est_sites += dir.stmt_count
+        dirs.push(dir)
+    }
     for file in program.files {
         if splittable_library(file, true) { est_sites += file.bindings.ranges.len() }
     }
     let heads: Map<u64,u64> = Map.with_capacity(est_sites)
     let sites: Vec<IndexSite> = Vec.with_capacity(est_sites)
-    let selected: Vec<Vec<Span>> = Vec.with_capacity(indexes.len())
+    let selected: Vec<Vec<SelectedStmt>> = Vec.with_capacity(indexes.len())
     for i in 0..indexes.len() {
         selected.push([])
         let data = index_bytes_view(indexes[i], shared_libs)
-        if data.len() < 24 { return .None }
-        let at: u64 = 24
-        while at < data.len() {
-            let key = std.bytes.load_u64_le(data, at)
+        let dir = dirs[i]
+        for si in 0..dir.stmt_count {
+            let off = dir.entries_offset + si * STMT_ENTRY_SIZE
+            let key = std.bytes.load_u64_le(data, off)
             let previous = heads.lookup(key) ?? 0
-            sites.push(IndexSite { library: i, offset: at, previous })
+            sites.push(IndexSite { library: i, offset: si, previous })
             heads.insert(key, sites.len())
-            at += 32 + 8 * std.bytes.load_u64_le(data, at + 24)
         }
     }
     let pending: Vec<u64> = Vec.with_capacity(256)
@@ -235,8 +194,14 @@ priv fn library_selections(program: Program, indexes: Vec<IndexedLibrary>, share
                 if !push_file_ref_hashes(file, range.first.to_u64(), range.end.to_u64(), mut pending) { return .None }
             } else {
                 let data = index_bytes_view(indexes[site.library], shared_libs)
-                let count = std.bytes.load_u64_le(data, site.offset + 24)
-                for i in 0..count { pending.push(std.bytes.load_u64_le(data, site.offset + 32 + 8 * i)) }
+                let dir = dirs[site.library]
+                let off = dir.entries_offset + site.offset * STMT_ENTRY_SIZE
+                let ref_offset = std.bytes.load_u32_le(data, off + 32u64).to_u64()
+                let ref_count = std.bytes.load_u32_le(data, off + 36u64).to_u64()
+                if ref_offset > dir.ref_pool_len || ref_count > dir.ref_pool_len - ref_offset { return .None }
+                for r in 0..ref_count {
+                    pending.push(std.bytes.load_u64_le(data, dir.ref_pool_offset + (ref_offset + r) * 8u64))
+                }
             }
             link = site.previous
         }
@@ -244,8 +209,11 @@ priv fn library_selections(program: Program, indexes: Vec<IndexedLibrary>, share
     for site in sites {
         if !site.live || site.parsed { continue }
         let data = index_bytes_view(indexes[site.library], shared_libs)
-        selected[site.library].push(Span { start: std.bytes.load_u64_le(data, site.offset + 8),
-            end: std.bytes.load_u64_le(data, site.offset + 16) })
+        let dir = dirs[site.library]
+        let off = dir.entries_offset + site.offset * STMT_ENTRY_SIZE
+        let start = std.bytes.load_u32_le(data, off + 8u64).to_u64()
+        let end = std.bytes.load_u32_le(data, off + 12u64).to_u64()
+        selected[site.library].push(SelectedStmt { index: site.offset.to_u32(), span: Span { start, end } })
     }
     .Some(move selected)
 }
@@ -336,9 +304,16 @@ priv struct FinishedLibrary {
     bindings: Option<Bindings> = .None
 }
 
-priv fn finish_one_library(text: str, spans: [Span], has_selected: bool, parallel: bool = false) -> FinishedLibrary needs { std.tasks.Tasks } {
+priv fn finish_one_library(text: str, index_bytes: [u8], selected: [SelectedStmt], has_selected: bool, parallel: bool = false) -> FinishedLibrary needs { std.tasks.Tasks } {
     let partial: Option<Parsed> = if has_selected {
-        if parallel { parse_selected_parallel(text, spans) } else { parse_selected(text, spans) }
+        let indices: Vec<u32> = [s.index for s in selected]
+        match materialize_slab_selected(index_bytes, text, indices.view_of()) {
+            .Some(parsed) => .Some(move parsed),
+            .None => {
+                let spans: Vec<Span> = [s.span for s in selected]
+                if parallel { parse_selected_parallel(text, spans.view_of()) } else { parse_selected(text, spans.view_of()) }
+            },
+        }
     } else { .None }
     let tree = try { partial ?? parse(text)? } catch {
         Unsupported { .. } => { return FinishedLibrary {} },
@@ -367,15 +342,17 @@ priv fn finish_libraries(mut program: Program, indexes: Vec<IndexedLibrary>, sha
         let slots: Vec<u64> = [i for i in 0..indexes.len()]
         std.tasks.par_map(slots.view_of()) { i =>
             let id = indexes[i].id
-            let spans: [Span] = if has_selected { selected[i].view_of() } else { [] }
-            finish_one_library(program.files[id].text, spans, has_selected, true)
+            let sel: [SelectedStmt] = if has_selected { selected[i].view_of() } else { [] }
+            let idx_bytes = index_bytes_view(indexes[i], shared_libs)
+            finish_one_library(program.files[id].text, idx_bytes, sel, has_selected, true)
         }
     } else {
         let out: Vec<FinishedLibrary> = []
         for i in 0..indexes.len() {
             let id = indexes[i].id
-            let spans: [Span] = if has_selected { selected[i].view_of() } else { [] }
-            out.push(finish_one_library(program.files[id].text, spans, has_selected, parallel))
+            let sel: [SelectedStmt] = if has_selected { selected[i].view_of() } else { [] }
+            let idx_bytes = index_bytes_view(indexes[i], shared_libs)
+            out.push(finish_one_library(program.files[id].text, idx_bytes, sel, has_selected, parallel))
         }
         move out
     }

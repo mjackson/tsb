@@ -1,0 +1,821 @@
+namespace tsb
+
+priv const TSBS_MAGIC: u32 = 0x5342_5354u32
+priv const TSBL_MAGIC: u32 = 0x4C42_5354u32
+priv const SLAB_VERSION: u32 = 2u32
+priv const TSBS_HEADER_LEN: u64 = 48u64
+priv const TSBL_HEADER_LEN: u64 = 32u64
+priv const STMT_ENTRY_SIZE: u64 = 40u64
+priv const CHUNK_ENTRY_SIZE: u64 = 12u64
+priv const MAX_DECOMPRESSED_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+
+priv const SLAB_FLAG_HAS_CHUNKED_AST: u32 = 1u32
+priv const SLAB_FLAG_HAS_FULL_BINDINGS: u32 = 2u32
+priv const SLAB_FLAG_SELECTIVE: u32 = 4u32
+priv const STMT_FLAG_SELECTIVE: u16 = 1u16
+
+@derive(Copy)
+priv struct SlabDirInfo {
+    stmt_count: u64
+    entries_offset: u64
+    ref_pool_offset: u64
+    ref_pool_len: u64
+}
+
+priv struct SlabLayout {
+    flags: u32
+    text_len: u64
+    stmt_count: u64
+    entries_offset: u64
+    ref_pool_offset: u64
+    ref_pool_len: u64
+    chunk_count: u64
+    chunk_dir_offset: u64
+    chunks_blob_offset: u64
+    chunks_blob_len: u64
+    bindings_offset: u64
+    bindings_comp_len: u64
+    bindings_raw_len: u64
+}
+
+@derive(Copy)
+priv struct AstParentFrame {
+    write_pos: u32
+    remaining: u32
+}
+
+priv fn collect_preorder_nodes(tree: SyntaxTree, root: NodeId, mut out: Vec<NodeId>) {
+    let stack: Vec<NodeId> = [root]
+    while !stack.is_empty() {
+        let id = stack.pop() ?? { break }
+        out.push(id)
+        let children = node_children(tree, id)
+        let count = children.len()
+        for i in 0..count {
+            stack.push(children[count - 1u64 - i])
+        }
+    }
+}
+
+priv fn encode_stmt_ast(mut out: std.bytes.Bytes, tree: SyntaxTree, root: NodeId, text_len: u64) -> bool {
+    let nodes: Vec<NodeId> = Vec.with_capacity(32)
+    collect_preorder_nodes(tree, root, mut nodes)
+    if nodes.is_empty() { return false }
+    let base_span = node_span_start(tree, root)
+    if base_span > text_len { return false }
+    push_uleb128(mut out, nodes.len())
+    push_uleb128(mut out, base_span)
+    for id in nodes { out.push_byte(syntax_to_u8(node_kind(tree, id))) }
+    for id in nodes { out.push_byte(operator_to_u8(node_op(tree, id))) }
+    for id in nodes { push_uleb128(mut out, node_child_count(tree, id)) }
+    let prev_start = base_span
+    for id in nodes {
+        let nd = node_data(tree, id)
+        let ss = nd.span_start.to_u64()
+        let se = nd.span_end.to_u64()
+        let st = nd.start.to_u64()
+        if ss > se || se > text_len || st > text_len { return false }
+        push_uleb128(mut out, zigzag_encode(ss.to_i64() - prev_start.to_i64()))
+        prev_start = ss
+    }
+    for id in nodes {
+        let nd = node_data(tree, id)
+        let delta = nd.start.to_u64().to_i64() - nd.span_start.to_u64().to_i64()
+        push_uleb128(mut out, zigzag_encode(delta))
+    }
+    for id in nodes {
+        let nd = node_data(tree, id)
+        push_uleb128(mut out, (nd.span_end - nd.span_start).to_u64())
+    }
+    true
+}
+
+priv fn decode_stmt_ast_structure(
+    data: [u8],
+    mut pos: u64,
+    node_count: u64,
+    kinds_off: u64,
+    ops_off: u64,
+    mut tree: SyntaxTree,
+    mut stack: Vec<AstParentFrame>,
+) -> Option<u64> {
+    let node_base = tree.nodes.len()
+    let child_base = tree.children.len()
+    let total_edges = node_count - 1u64
+    tree.nodes.reserve(node_count)
+    tree.children.reserve(total_edges)
+    for _ in 0..total_edges { tree.children.push(NODE_NONE) }
+    let next_child = child_base
+    let child_end = child_base + total_edges
+    stack.clear()
+    for i in 0..node_count {
+        let kind = u8_to_syntax(data[kinds_off + i])?
+        let op = u8_to_operator(data[ops_off + i])?
+        let cl = read_uleb128(data, mut pos)?
+        if cl > child_end - next_child { return .None }
+        let id = NodeId { raw: (node_base + i).to_u32() }
+        if i > 0u64 {
+            if stack.is_empty() { return .None }
+            let top = stack.len() - 1u64
+            let frame = stack[top]
+            tree.children[frame.write_pos.to_u64()] = id
+            if frame.remaining == 1u32 {
+                stack.truncate(top)
+            } else {
+                stack[top] = AstParentFrame { write_pos: frame.write_pos + 1u32, remaining: frame.remaining - 1u32 }
+            }
+        }
+        let first_child: u32 = if cl != 0u64 { next_child.to_u32() } else { 0u32 }
+        next_child += cl
+        if cl != 0u64 {
+            stack.push(AstParentFrame { write_pos: first_child, remaining: cl.to_u32() })
+        }
+        tree.nodes.push(NodeData {
+            kind,
+            operator: op,
+            span_start: 0u32,
+            span_end: 0u32,
+            start: 0u32,
+            first_child,
+            child_len: cl.to_u32(),
+        })
+    }
+    if next_child != child_end || !stack.is_empty() { return .None }
+    .Some(pos)
+}
+
+priv fn decode_stmt_ast_spans(
+    data: [u8],
+    mut pos: u64,
+    node_base: u64,
+    node_count: u64,
+    base_span: u64,
+    text: str,
+    mut tree: SyntaxTree,
+) -> Option<u64> {
+    let text_len = text.len()
+    let prev_start = base_span
+    for i in 0..node_count {
+        let dz = read_uleb128(data, mut pos)?
+        let ss = add_signed_offset(prev_start, zigzag_decode(dz), text_len)?
+        if !std.text.is_char_boundary(text, ss) { return .None }
+        tree.nodes[node_base + i].span_start = ss.to_u32()
+        prev_start = ss
+    }
+    for i in 0..node_count {
+        let tz = read_uleb128(data, mut pos)?
+        let ss = tree.nodes[node_base + i].span_start.to_u64()
+        let st = add_signed_offset(ss, zigzag_decode(tz), text_len)?
+        if !std.text.is_char_boundary(text, st) { return .None }
+        tree.nodes[node_base + i].start = st.to_u32()
+    }
+    for i in 0..node_count {
+        let slen = read_uleb128(data, mut pos)?
+        let ss = tree.nodes[node_base + i].span_start.to_u64()
+        if slen > text_len - ss { return .None }
+        let se = ss + slen
+        if !std.text.is_char_boundary(text, se) { return .None }
+        tree.nodes[node_base + i].span_end = se.to_u32()
+    }
+    .Some(pos)
+}
+
+priv fn decode_stmt_ast(
+    data: [u8],
+    text: str,
+    mut tree: SyntaxTree,
+    mut stack: Vec<AstParentFrame>,
+) -> Option<NodeId> {
+    let pos: u64 = 0u64
+    let node_count = read_uleb128(data, mut pos)?
+    let base_span = read_uleb128(data, mut pos)?
+    if node_count == 0u64 || base_span > text.len() || node_count > (data.len() - pos) / 6u64 { return .None }
+    let node_base = tree.nodes.len()
+    if node_base > 0x7FFF_FFFFu64 || node_count > 0x7FFF_FFFFu64 - node_base { return .None }
+    let kinds_off = pos
+    let ops_off = pos + node_count
+    pos = ops_off + node_count
+    pos = decode_stmt_ast_structure(data, mut pos, node_count, kinds_off, ops_off, mut tree, mut stack)?
+    pos = decode_stmt_ast_spans(data, mut pos, node_base, node_count, base_span, text, mut tree)?
+    if pos != data.len() { return .None }
+    .Some(NodeId { raw: node_base.to_u32() })
+}
+
+priv fn encode_ast_chunk(
+    tree: SyntaxTree,
+    stmts: [NodeId],
+    text_len: u64,
+    mut scratch: std.compress.zstd.CompressScratch,
+) -> Option<(Vec<u8>, u32)> {
+    let raw = std.bytes.Bytes.with_capacity(stmts.len() * 128u64 + 64u64)
+    raw.push_u32_le(stmts.len().to_u32())
+    let table_at = raw.len()
+    for _ in 0..stmts.len() { raw.push_u32_le(0u32) }
+    for i in 0..stmts.len() {
+        raw.put_u32_le(table_at + i * 4u64, raw.len().to_u32())
+        if !encode_stmt_ast(mut raw, tree, stmts[i], text_len) { return .None }
+    }
+    if raw.len() > MAX_DECOMPRESSED_BYTES { return .None }
+    let compressed = std.compress.zstd.compress_with_scratch(raw.view_of(), mut scratch)
+    .Some((move compressed, raw.len().to_u32()))
+}
+
+priv fn build_slab_directory(
+    text: str,
+    tree: SyntaxTree,
+    root: NodeId,
+    b: Bindings,
+    chunk_size: u64,
+    include_bindings: bool,
+    mut out: std.bytes.Bytes,
+) -> Option<(Vec<NodeId>, bool)> {
+    let stmts: Vec<NodeId> = Vec.with_capacity(b.ranges.len())
+    let ref_pool: Vec<u64> = Vec.with_capacity(b.references.len())
+    let entries = std.bytes.Bytes.with_capacity(b.ranges.len() * STMT_ENTRY_SIZE)
+    let all_selective = true
+    for range in b.ranges {
+        let stmt = node_child(tree, root, range.index.to_u64())
+        let sd = node_data(tree, stmt)
+        if sd.kind == .EndOfFile { continue }
+        let stmt_idx = stmts.len()
+        stmts.push(stmt)
+        let name_opt = indexed_name(text, tree, stmt)
+        let stmt_selective = name_opt.is_some()
+        let ref_offset = ref_pool.len()
+        for i in range.first.to_u64()..range.end.to_u64() {
+            let r = b.references[i]
+            let ref_text = text[r.span.start.to_u64()..r.span.end.to_u64()]
+            if ref_text.contains("\\") || (ref_text == "globalThis" && r.meaning.to_u64() != VALUES) {
+                stmt_selective = false
+            } else {
+                ref_pool.push(std.hash.xxh64(ref_text, 0))
+            }
+        }
+        if !stmt_selective {
+            if !include_bindings { return .None }
+            all_selective = false
+            ref_pool.truncate(ref_offset)
+        }
+        let name_hash = name_opt ?? 0u64
+        let ref_count = ref_pool.len() - ref_offset
+        let (open_brace, close_brace) = find_top_level_braces(text, sd.span_start.to_u64(), sd.span_end.to_u64())
+        let chunk_id = stmt_idx / chunk_size
+        let stmt_in_chunk = stmt_idx % chunk_size
+        entries.push_u64_le(name_hash)
+        entries.push_u32_le(sd.span_start)
+        entries.push_u32_le(sd.span_end)
+        entries.push_u32_le(open_brace)
+        entries.push_u32_le(close_brace)
+        entries.push_u32_le(chunk_id.to_u32())
+        entries.push_u16_le(stmt_in_chunk.to_u16())
+        entries.push_u16_le(if stmt_selective { STMT_FLAG_SELECTIVE } else { 0u16 })
+        entries.push_u32_le(ref_offset.to_u32())
+        entries.push_u32_le(ref_count.to_u32())
+    }
+    let chunk_count: u64 = if stmts.is_empty() { 0u64 } else { (stmts.len() + chunk_size - 1u64) / chunk_size }
+    out.push_u32_le(stmts.len().to_u32())
+    out.push_u32_le(ref_pool.len().to_u32())
+    out.push_u32_le(chunk_count.to_u32())
+    out.push_bytes(entries.view_of())
+    for rh in ref_pool { out.push_u64_le(rh) }
+    .Some((move stmts, all_selective))
+}
+
+priv fn build_library_slab(text: str, chunk_size: u64 = 24u64, include_bindings: bool = false) -> Option<std.bytes.Bytes> {
+    if chunk_size == 0u64 || chunk_size > 65535u64 || text.len() > 0x7FFF_FFFFu64 { return .None }
+    let parsed = parse(text) ?? { return .None }
+    for stmt in node_children(parsed.tree, parsed.root) {
+        if node_kind(parsed.tree, stmt) == .VariableStatement {
+            for list in node_children(parsed.tree, stmt) {
+                if node_kind(parsed.tree, list) == .VariableDeclarationList {
+                    check_declaration_list(text, parsed.tree, list, mut parsed.errors)
+                }
+            }
+        }
+    }
+    if !parsed.errors.is_empty() { return .None }
+    if leading_check_directive(text, parsed.comments.view_of()).is_some() { return .None }
+    let b = bind(text, parsed.tree, parsed.root, false, true)
+    if (!include_bindings && b.module_file) || !b.type_imports.is_empty() ||
+        b.ranges.len() != node_child_count(parsed.tree, parsed.root) {
+        return .None
+    }
+    if include_bindings {
+        if !can_encode_bindings(b) { return .None }
+        if !extract_module_requests("lib.d.ts", text, parsed, b, ResolutionOptions {}).is_empty() { return .None }
+    }
+    let deps = library_references(text)
+    if deps.len() > 65535u64 { return .None }
+    let is_module = b.module_file
+    let sorted_b = Bindings {
+        scopes: b.scopes, indexes: b.indexes, symbols: b.symbols, merged_sites: b.merged_sites,
+        tables: b.tables, references: b.references, ranges: b.ranges.clone(), module_ranges: b.module_ranges,
+        module_file: is_module,
+    }
+    sorted_b.ranges.sort_by_key { range => range.index }
+    let out = std.bytes.Bytes.with_capacity(text.len() / 2u64 + 256u64)
+    out.push_u32_le(TSBS_MAGIC)
+    out.push_u32_le(SLAB_VERSION)
+    out.push_u64_le(SLAB_SCHEMA_HASH)
+    out.push_u64_le(std.hash.xxh64(text, 0))
+    out.push_u64_le(text.len())
+    out.push_u64_le(0u64)
+    out.push_u32_le(0u32)
+    out.push_u32_le(0u32)
+    // Section 1: LibDeps
+    out.push_u16_le(deps.len().to_u16())
+    for dep in deps {
+        if dep.len() > 65535u64 { return .None }
+        out.push_u16_le(dep.len().to_u16())
+        out.push_str(dep)
+    }
+    // Section 2: Statement Directory
+    let (stmts, all_selective) = build_slab_directory(text, parsed.tree, parsed.root, sorted_b, chunk_size, include_bindings, mut out)?
+    // Section 3: Chunk Directory + Zstd Chunks
+    let chunk_count: u64 = if stmts.is_empty() { 0u64 } else { (stmts.len() + chunk_size - 1u64) / chunk_size }
+    let chunk_dir_at = out.len()
+    for _ in 0..chunk_count {
+        out.push_u32_le(0u32)
+        out.push_u32_le(0u32)
+        out.push_u32_le(0u32)
+    }
+    let blob_len_at = out.len()
+    out.push_u32_le(0u32)
+    let blob_start = out.len()
+    let scratch = std.compress.zstd.CompressScratch.new()
+    for ci in 0..chunk_count {
+        let lo = ci * chunk_size
+        let hi = std.num.min(lo + chunk_size, stmts.len())
+        let (comp, raw_len) = encode_ast_chunk(parsed.tree, stmts.view_of()[lo..hi], text.len(), mut scratch)?
+        let comp_off = out.len() - blob_start
+        out.push_bytes(comp.view_of())
+        let entry_at = chunk_dir_at + ci * CHUNK_ENTRY_SIZE
+        out.put_u32_le(entry_at, comp_off.to_u32())
+        out.put_u32_le(entry_at + 4u64, comp.len().to_u32())
+        out.put_u32_le(entry_at + 8u64, raw_len)
+    }
+    out.put_u32_le(blob_len_at, (out.len() - blob_start).to_u32())
+    // Section 4: Optional Whole-File Bindings (with original bind range order preserved)
+    let flags: u32 = SLAB_FLAG_HAS_CHUNKED_AST | (if all_selective && !is_module { SLAB_FLAG_SELECTIVE } else { 0u32 })
+    if include_bindings {
+        sorted_b.ranges = move b.ranges
+        let raw_b = encode_bindings(text, sorted_b)?
+        if raw_b.len() > MAX_DECOMPRESSED_BYTES { return .None }
+        let comp_b = std.compress.zstd.compress_with_scratch(raw_b.view_of(), mut scratch)
+        out.push_u32_le(comp_b.len().to_u32())
+        out.push_u32_le(raw_b.len().to_u32())
+        out.push_bytes(comp_b.view_of())
+        flags = flags | SLAB_FLAG_HAS_FULL_BINDINGS
+    }
+    out.put_u32_le(40u64, flags)
+    let payload_hash = std.hash.xxh64(out.view_range(TSBS_HEADER_LEN, out.len()), 0)
+    out.put_u64_le(32u64, payload_hash)
+    .Some(move out)
+}
+
+priv fn skip_slab_deps(data: [u8], validate_utf8: bool) -> Option<u64> {
+    if data.len() < TSBS_HEADER_LEN + 2u64 { return .None }
+    let dep_count = std.bytes.load_u16_le(data, TSBS_HEADER_LEN).to_u64()
+    let at = TSBS_HEADER_LEN + 2u64
+    for _ in 0..dep_count {
+        if data.len() - at < 2u64 { return .None }
+        let n = std.bytes.load_u16_le(data, at).to_u64()
+        at += 2u64
+        if data.len() - at < n { return .None }
+        if validate_utf8 {
+            try { std.bytes.validate_utf8(data[at..at + n])? } catch {
+                std.Malformed { .. } => { return .None },
+            }
+        }
+        at += n
+    }
+    .Some(at)
+}
+
+priv fn parse_slab_layout_sections(data: [u8], flags: u32, text_len: u64, at: u64) -> Option<SlabLayout> {
+    if data.len() - at < 12u64 { return .None }
+    let stmt_count = std.bytes.load_u32_le(data, at).to_u64()
+    let ref_pool_len = std.bytes.load_u32_le(data, at + 4u64).to_u64()
+    let chunk_count = std.bytes.load_u32_le(data, at + 8u64).to_u64()
+    let entries_offset = at + 12u64
+    if stmt_count > (data.len() - entries_offset) / STMT_ENTRY_SIZE { return .None }
+    let ref_pool_offset = entries_offset + stmt_count * STMT_ENTRY_SIZE
+    if ref_pool_len > (data.len() - ref_pool_offset) / 8u64 { return .None }
+    let chunk_dir_offset = ref_pool_offset + ref_pool_len * 8u64
+    if chunk_count > (data.len() - chunk_dir_offset) / CHUNK_ENTRY_SIZE { return .None }
+    let blob_len_at = chunk_dir_offset + chunk_count * CHUNK_ENTRY_SIZE
+    if data.len() - blob_len_at < 4u64 { return .None }
+    let chunks_blob_len = std.bytes.load_u32_le(data, blob_len_at).to_u64()
+    let chunks_blob_offset = blob_len_at + 4u64
+    if chunks_blob_len > data.len() - chunks_blob_offset { return .None }
+    let expected_coff: u64 = 0u64
+    let total_raw: u64 = 0u64
+    for ci in 0..chunk_count {
+        let e = chunk_dir_offset + ci * CHUNK_ENTRY_SIZE
+        let coff = std.bytes.load_u32_le(data, e).to_u64()
+        let clen = std.bytes.load_u32_le(data, e + 4u64).to_u64()
+        let rlen = std.bytes.load_u32_le(data, e + 8u64).to_u64()
+        if coff != expected_coff || clen > chunks_blob_len - coff || rlen > MAX_DECOMPRESSED_BYTES - total_raw {
+            return .None
+        }
+        expected_coff += clen
+        total_raw += rlen
+    }
+    if expected_coff != chunks_blob_len { return .None }
+    let after_chunks = chunks_blob_offset + chunks_blob_len
+    let bindings_offset: u64 = 0u64
+    let bindings_comp_len: u64 = 0u64
+    let bindings_raw_len: u64 = 0u64
+    let end_pos = after_chunks
+    if (flags & SLAB_FLAG_HAS_FULL_BINDINGS) != 0u32 {
+        if data.len() - after_chunks < 8u64 { return .None }
+        bindings_comp_len = std.bytes.load_u32_le(data, after_chunks).to_u64()
+        bindings_raw_len = std.bytes.load_u32_le(data, after_chunks + 4u64).to_u64()
+        bindings_offset = after_chunks + 8u64
+        if bindings_comp_len > data.len() - bindings_offset || bindings_raw_len > MAX_DECOMPRESSED_BYTES {
+            return .None
+        }
+        end_pos = bindings_offset + bindings_comp_len
+    }
+    if end_pos != data.len() { return .None }
+    .Some(SlabLayout {
+        flags, text_len, stmt_count, entries_offset, ref_pool_offset, ref_pool_len,
+        chunk_count, chunk_dir_offset, chunks_blob_offset, chunks_blob_len,
+        bindings_offset, bindings_comp_len, bindings_raw_len,
+    })
+}
+
+priv fn parse_slab_layout_hashed(data: [u8], text: str, text_hash: u64, check_entries: bool) -> Option<SlabLayout> {
+    if data.len() < TSBS_HEADER_LEN || text.len() > 0x7FFF_FFFFu64 { return .None }
+    if std.bytes.load_u32_le(data, 0u64) != TSBS_MAGIC ||
+        std.bytes.load_u32_le(data, 4u64) != SLAB_VERSION ||
+        std.bytes.load_u64_le(data, 8u64) != SLAB_SCHEMA_HASH ||
+        std.bytes.load_u64_le(data, 24u64) != text.len() ||
+        std.bytes.load_u32_le(data, 44u64) != 0u32 {
+        return .None
+    }
+    let flags = std.bytes.load_u32_le(data, 40u64)
+    if (flags & SLAB_FLAG_HAS_CHUNKED_AST) == 0u32 || (flags & (~7u32)) != 0u32 { return .None }
+    if std.bytes.load_u64_le(data, 16u64) != text_hash ||
+        std.bytes.load_u64_le(data, 32u64) != std.hash.xxh64(data[TSBS_HEADER_LEN..data.len()], 0) {
+        return .None
+    }
+    let at = skip_slab_deps(data, check_entries)?
+    let layout = parse_slab_layout_sections(data, flags, text.len(), at)?
+    if check_entries {
+        let prior: u64 = 0u64
+        for si in 0..layout.stmt_count {
+            let e = layout.entries_offset + si * STMT_ENTRY_SIZE
+            let ss = std.bytes.load_u32_le(data, e + 8u64).to_u64()
+            let se = std.bytes.load_u32_le(data, e + 12u64).to_u64()
+            let bo = std.bytes.load_u32_le(data, e + 16u64).to_u64()
+            let bc = std.bytes.load_u32_le(data, e + 20u64).to_u64()
+            let cid = std.bytes.load_u32_le(data, e + 24u64).to_u64()
+            let roff = std.bytes.load_u32_le(data, e + 32u64).to_u64()
+            let rcnt = std.bytes.load_u32_le(data, e + 36u64).to_u64()
+            if ss != prior || se <= ss || se > text.len() || !std.text.is_char_boundary(text, se) { return .None }
+            if (bo != 0u64 || bc != 0u64) && (bo < ss || bc <= bo || bc >= se) { return .None }
+            if cid >= layout.chunk_count || roff > layout.ref_pool_len || rcnt > layout.ref_pool_len - roff {
+                return .None
+            }
+            prior = se
+        }
+    }
+    .Some(layout)
+}
+
+priv fn parse_slab_layout(data: [u8], text: str, check_entries: bool) -> Option<SlabLayout> {
+    parse_slab_layout_hashed(data, text, std.hash.xxh64(text, 0), check_entries)
+}
+
+priv struct SlabDecodeScratch {
+    zstd: std.compress.zstd.DecompressScratch
+    raw: Vec<u8>
+    stack: Vec<AstParentFrame>
+}
+
+priv fn new_slab_decode_scratch() -> SlabDecodeScratch {
+    SlabDecodeScratch {
+        zstd: std.compress.zstd.DecompressScratch.new(),
+        raw: Vec.with_capacity(8192),
+        stack: Vec.with_capacity(32),
+    }
+}
+
+priv fn valid_library_slab(data: [u8], text: str) -> bool {
+    parse_slab_layout(data, text, true).is_some()
+}
+
+priv fn slab_is_selective(data: [u8]) -> bool {
+    data.len() >= TSBS_HEADER_LEN && (std.bytes.load_u32_le(data, 40u64) & SLAB_FLAG_SELECTIVE) != 0u32
+}
+
+priv fn slab_lib_deps(data: [u8]) -> Option<Vec<str>> {
+    if data.len() < TSBS_HEADER_LEN + 2u64 ||
+        std.bytes.load_u32_le(data, 0u64) != TSBS_MAGIC ||
+        std.bytes.load_u32_le(data, 4u64) != SLAB_VERSION ||
+        std.bytes.load_u64_le(data, 8u64) != SLAB_SCHEMA_HASH {
+        return .None
+    }
+    let count = std.bytes.load_u16_le(data, TSBS_HEADER_LEN).to_u64()
+    let at = TSBS_HEADER_LEN + 2u64
+    let deps: Vec<str> = Vec.with_capacity(count)
+    for _ in 0..count {
+        if data.len() - at < 2u64 { return .None }
+        let n = std.bytes.load_u16_le(data, at).to_u64()
+        at += 2u64
+        if data.len() - at < n { return .None }
+        let s = try { std.bytes.to_str(data[at..at + n])? } catch {
+            std.Malformed { .. } => { return .None },
+        }
+        deps.push(move s)
+        at += n
+    }
+    .Some(move deps)
+}
+
+priv fn slab_stmt_dir(data: [u8]) -> Option<SlabDirInfo> {
+    if !slab_is_selective(data) ||
+        std.bytes.load_u32_le(data, 0u64) != TSBS_MAGIC ||
+        std.bytes.load_u32_le(data, 4u64) != SLAB_VERSION ||
+        std.bytes.load_u64_le(data, 8u64) != SLAB_SCHEMA_HASH {
+        return .None
+    }
+    let at = skip_slab_deps(data, false)?
+    if data.len() - at < 12u64 { return .None }
+    let stmt_count = std.bytes.load_u32_le(data, at).to_u64()
+    let ref_pool_len = std.bytes.load_u32_le(data, at + 4u64).to_u64()
+    let entries_offset = at + 12u64
+    if stmt_count > (data.len() - entries_offset) / STMT_ENTRY_SIZE { return .None }
+    let ref_pool_offset = entries_offset + stmt_count * STMT_ENTRY_SIZE
+    if ref_pool_len > (data.len() - ref_pool_offset) / 8u64 { return .None }
+    .Some(SlabDirInfo { stmt_count, entries_offset, ref_pool_offset, ref_pool_len })
+}
+
+priv fn decompress_slab_chunk(
+    data: [u8],
+    layout: SlabLayout,
+    chunk_id: u64,
+    mut scratch: std.compress.zstd.DecompressScratch,
+    mut raw: Vec<u8>,
+) -> Option<u64> {
+    if chunk_id >= layout.chunk_count { return .None }
+    let e = layout.chunk_dir_offset + chunk_id * CHUNK_ENTRY_SIZE
+    let coff = std.bytes.load_u32_le(data, e).to_u64()
+    let clen = std.bytes.load_u32_le(data, e + 4u64).to_u64()
+    let rlen = std.bytes.load_u32_le(data, e + 8u64).to_u64()
+    let src = data[layout.chunks_blob_offset + coff..layout.chunks_blob_offset + coff + clen]
+    raw.clear()
+    let written = std.compress.zstd.decompress_with_scratch_into(src, rlen, mut scratch, mut raw) ?? { return .None }
+    if written != rlen || rlen < 4u64 { return .None }
+    let ccount = std.bytes.load_u32_le(raw.view_of(), 0u64).to_u64()
+    if ccount == 0u64 || ccount > (rlen - 4u64) / 4u64 { return .None }
+    .Some(ccount)
+}
+
+priv fn decode_chunk_statement(
+    raw: [u8],
+    chunk_stmt_count: u64,
+    stmt_in_chunk: u64,
+    text: str,
+    mut tree: SyntaxTree,
+    mut stack: Vec<AstParentFrame>,
+) -> Option<NodeId> {
+    if stmt_in_chunk >= chunk_stmt_count { return .None }
+    let table_end = 4u64 + chunk_stmt_count * 4u64
+    let soff = std.bytes.load_u32_le(raw, 4u64 + stmt_in_chunk * 4u64).to_u64()
+    let send = if stmt_in_chunk + 1u64 < chunk_stmt_count {
+        std.bytes.load_u32_le(raw, 4u64 + (stmt_in_chunk + 1u64) * 4u64).to_u64()
+    } else { raw.len() }
+    if soff < table_end || send <= soff || send > raw.len() { return .None }
+    decode_stmt_ast(raw[soff..send], text, mut tree, mut stack)
+}
+
+priv fn materialize_slab_selected(data: [u8], text: str, selected_indices: [u32]) -> Option<Parsed> {
+    if selected_indices.is_empty() {
+        if data.len() < TSBS_HEADER_LEN ||
+            std.bytes.load_u32_le(data, 0u64) != TSBS_MAGIC ||
+            std.bytes.load_u32_le(data, 4u64) != SLAB_VERSION ||
+            std.bytes.load_u64_le(data, 8u64) != SLAB_SCHEMA_HASH {
+            return .None
+        }
+        let tree = SyntaxTree { nodes: Vec.with_capacity(2), children: Vec.with_capacity(1) }
+        let eof = alloc_node(mut tree, .EndOfFile, .None, Span { start: text.len(), end: text.len() }, text.len())
+        let root = alloc_node(mut tree, .SourceFile, .None, Span { start: 0u64, end: text.len() }, 0u64, [eof])
+        return .Some(Parsed { tree: move tree, root, comments: [], errors: [] })
+    }
+    let layout = parse_slab_layout(data, text, false)?
+    let est = selected_indices.len() * 16u64 + 8u64
+    let tree = SyntaxTree { nodes: Vec.with_capacity(est), children: Vec.with_capacity(est) }
+    let top: Vec<NodeId> = Vec.with_capacity(selected_indices.len() + 1u64)
+    let stack: Vec<AstParentFrame> = Vec.with_capacity(32)
+    let scratch = std.compress.zstd.DecompressScratch.new()
+    let raw_chunk: Vec<u8> = []
+    let loaded_chunk: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+    let loaded_count: u64 = 0u64
+    for raw_idx in selected_indices {
+        let si = raw_idx.to_u64()
+        if si >= layout.stmt_count { return .None }
+        let e = layout.entries_offset + si * STMT_ENTRY_SIZE
+        let ss = std.bytes.load_u32_le(data, e + 8u64).to_u64()
+        let se = std.bytes.load_u32_le(data, e + 12u64).to_u64()
+        let cid = std.bytes.load_u32_le(data, e + 24u64).to_u64()
+        let sic = std.bytes.load_u16_le(data, e + 28u64).to_u64()
+        if cid != loaded_chunk {
+            loaded_count = decompress_slab_chunk(data, layout, cid, mut scratch, mut raw_chunk)?
+            loaded_chunk = cid
+        }
+        let stmt_id = decode_chunk_statement(raw_chunk.view_of(), loaded_count, sic, text, mut tree, mut stack)?
+        if node_span_start(tree, stmt_id) != ss || node_end(tree, stmt_id) != se { return .None }
+        top.push(stmt_id)
+    }
+    let eof = alloc_node(mut tree, .EndOfFile, .None, Span { start: text.len(), end: text.len() }, text.len())
+    top.push(eof)
+    let root = alloc_node(mut tree, .SourceFile, .None, Span { start: 0u64, end: text.len() }, 0u64, top.view_of())
+    .Some(Parsed { tree: move tree, root, comments: [], errors: [] })
+}
+
+priv fn materialize_slab_whole_file(
+    data: [u8],
+    text: str,
+    text_hash: u64,
+    mut scratch: SlabDecodeScratch,
+) -> Option<(Parsed, Bindings, Vec<str>)> {
+    let layout = parse_slab_layout_hashed(data, text, text_hash, false)?
+    if (layout.flags & SLAB_FLAG_HAS_FULL_BINDINGS) == 0u32 { return .None }
+    let deps = slab_lib_deps(data)?
+    let est = layout.stmt_count * 16u64 + 8u64
+    let tree = SyntaxTree { nodes: Vec.with_capacity(est), children: Vec.with_capacity(est) }
+    let top: Vec<NodeId> = Vec.with_capacity(layout.stmt_count + 1u64)
+    for ci in 0..layout.chunk_count {
+        let ccount = decompress_slab_chunk(data, layout, ci, mut scratch.zstd, mut scratch.raw)?
+        if ccount > layout.stmt_count - top.len() { return .None }
+        for sic in 0..ccount {
+            let stmt_id = decode_chunk_statement(scratch.raw.view_of(), ccount, sic, text, mut tree, mut scratch.stack)?
+            top.push(stmt_id)
+        }
+    }
+    if top.len() != layout.stmt_count { return .None }
+    let eof_span_start: u64 = if top.is_empty() { 0u64 } else { node_end(tree, top[top.len() - 1u64]) }
+    let root_start: u64 = if top.is_empty() { text.len() } else { node_start(tree, top[0]) }
+    let eof = alloc_node(mut tree, .EndOfFile, .None, Span { start: eof_span_start, end: text.len() }, text.len())
+    top.push(eof)
+    let root = alloc_node(mut tree, .SourceFile, .None, Span { start: 0u64, end: text.len() }, root_start, top.view_of())
+    let root_child_count = node_child_count(tree, root)
+    let parsed = Parsed { tree: move tree, root, comments: [], errors: [] }
+    scratch.raw.clear()
+    let bsrc = data[layout.bindings_offset..layout.bindings_offset + layout.bindings_comp_len]
+    let bwritten = std.compress.zstd.decompress_with_scratch_into(bsrc, layout.bindings_raw_len, mut scratch.zstd, mut scratch.raw) ?? { return .None }
+    if bwritten != layout.bindings_raw_len { return .None }
+    let bindings = decode_bindings(scratch.raw.view_of(), text, root_child_count)?
+    .Some((move parsed, move bindings, move deps))
+}
+
+priv struct SlabBundleInput {
+    name: str
+    text_xxh64: u64
+    slab: std.bytes.Bytes
+}
+
+@derive(Copy)
+priv struct SlabBundleEntry {
+    name_offset: u32
+    name_len: u16
+    text_xxh64: u64
+    slab_offset: u32
+    slab_len: u32
+}
+
+priv struct SlabBundle {
+    data: std.bytes.Bytes = std.bytes.Bytes.new()
+    entries: Vec<SlabBundleEntry> = []
+}
+
+priv fn compare_name_bytes(a: [u8], b: [u8]) -> i64 {
+    let n = std.num.min(a.len(), b.len())
+    for i in 0..n {
+        if a[i] != b[i] { return a[i].to_i64() - b[i].to_i64() }
+    }
+    if a.len() < b.len() { -1i64 } else if a.len() > b.len() { 1i64 } else { 0i64 }
+}
+
+priv fn build_slab_bundle(inputs: [SlabBundleInput]) -> Option<std.bytes.Bytes> {
+    let order: Vec<u64> = [i for i in 0..inputs.len()]
+    // Insertion sort on indices avoids extra generic sort_by_key monomorphizations.
+    for i in 1..order.len() {
+        let key_idx = order[i]
+        let j = i
+        while j > 0u64 && compare_name_bytes(inputs[order[j - 1u64]].name, inputs[key_idx].name) > 0i64 {
+            order[j] = order[j - 1u64]
+            j -= 1u64
+        }
+        order[j] = key_idx
+    }
+    let dir_size: u64 = 0u64
+    let blobs_size: u64 = 0u64
+    for pos in 0..order.len() {
+        let item = inputs[order[pos]]
+        if pos > 0u64 && compare_name_bytes(inputs[order[pos - 1u64]].name, item.name) == 0i64 { return .None }
+        if item.name.len() > 65535u64 || item.slab.len() > 0xFFFF_FFFFu64 { return .None }
+        dir_size += 18u64 + item.name.len()
+        blobs_size += item.slab.len()
+    }
+    let blobs_start = TSBL_HEADER_LEN + dir_size
+    if blobs_start + blobs_size > 0xFFFF_FFFFu64 { return .None }
+    let out = std.bytes.Bytes.with_capacity(blobs_start + blobs_size)
+    out.push_u32_le(TSBL_MAGIC)
+    out.push_u32_le(SLAB_VERSION)
+    out.push_u64_le(SLAB_SCHEMA_HASH)
+    out.push_u32_le(order.len().to_u32())
+    out.push_u32_le(0u32)
+    out.push_u64_le(0u64)
+    let cursor = blobs_start
+    for idx in order {
+        let item = inputs[idx]
+        out.push_u16_le(item.name.len().to_u16())
+        out.push_str(item.name)
+        out.push_u64_le(item.text_xxh64)
+        out.push_u32_le(cursor.to_u32())
+        out.push_u32_le(item.slab.len().to_u32())
+        cursor += item.slab.len()
+    }
+    let dir_hash = std.hash.xxh64(out.view_range(TSBL_HEADER_LEN, blobs_start), 0)
+    out.put_u64_le(24u64, dir_hash)
+    for idx in order { out.push_bytes(inputs[idx].slab.view_of()) }
+    .Some(move out)
+}
+
+priv fn parse_slab_bundle(move data: std.bytes.Bytes) -> Option<SlabBundle> {
+    let view = data.view_of()
+    if view.len() < TSBL_HEADER_LEN || view.len() > 0xFFFF_FFFFu64 ||
+        std.bytes.load_u32_le(view, 0u64) != TSBL_MAGIC ||
+        std.bytes.load_u32_le(view, 4u64) != SLAB_VERSION ||
+        std.bytes.load_u64_le(view, 8u64) != SLAB_SCHEMA_HASH ||
+        std.bytes.load_u32_le(view, 20u64) != 0u32 {
+        return .None
+    }
+    let count = std.bytes.load_u32_le(view, 16u64).to_u64()
+    if count > (view.len() - TSBL_HEADER_LEN) / 18u64 { return .None }
+    let expected_hash = std.bytes.load_u64_le(view, 24u64)
+    let at = TSBL_HEADER_LEN
+    let entries: Vec<SlabBundleEntry> = Vec.with_capacity(count)
+    let prev_off: u64 = 0u64
+    let prev_len: u64 = 0u64
+    for i in 0..count {
+        if view.len() - at < 2u64 { return .None }
+        let nlen = std.bytes.load_u16_le(view, at).to_u64()
+        at += 2u64
+        if view.len() - at < nlen + 16u64 { return .None }
+        let name_off = at
+        try { std.bytes.validate_utf8(view[name_off..name_off + nlen])? } catch {
+            std.Malformed { .. } => { return .None },
+        }
+        if i > 0u64 && compare_name_bytes(view[prev_off..prev_off + prev_len], view[name_off..name_off + nlen]) >= 0i64 {
+            return .None
+        }
+        prev_off = name_off
+        prev_len = nlen
+        at += nlen
+        let text_xxh64 = std.bytes.load_u64_le(view, at)
+        let slab_offset = std.bytes.load_u32_le(view, at + 8u64)
+        let slab_len = std.bytes.load_u32_le(view, at + 12u64)
+        at += 16u64
+        entries.push(SlabBundleEntry {
+            name_offset: name_off.to_u32(),
+            name_len: nlen.to_u16(),
+            text_xxh64,
+            slab_offset,
+            slab_len,
+        })
+    }
+    let dir_end = at
+    if std.hash.xxh64(view[TSBL_HEADER_LEN..dir_end], 0) != expected_hash { return .None }
+    for entry in entries {
+        let off = entry.slab_offset.to_u64()
+        let len = entry.slab_len.to_u64()
+        if off < dir_end || off > view.len() || len > view.len() - off { return .None }
+    }
+    .Some(SlabBundle { data: move data, entries: move entries })
+}
+
+priv fn lookup_bundle_slab(bundle: SlabBundle, name: str, text_hash: u64) -> Option<[u8]> from { bundle } {
+    let lo: u64 = 0u64
+    let hi = bundle.entries.len()
+    let view = bundle.data.view_of()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let entry = bundle.entries[mid]
+        let noff = entry.name_offset.to_u64()
+        let cmp = compare_name_bytes(view[noff..noff + entry.name_len.to_u64()], name)
+        if cmp < 0i64 {
+            lo = mid + 1u64
+        } else if cmp > 0i64 {
+            hi = mid
+        } else {
+            if entry.text_xxh64 != text_hash { return .None }
+            let off = entry.slab_offset.to_u64()
+            return .Some(bundle.data.view_range(off, off + entry.slab_len.to_u64()))
+        }
+    }
+    .None
+}

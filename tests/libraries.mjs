@@ -30,17 +30,20 @@ if (!existsSync(revStamp) || readFileSync(revStamp, 'utf8').trim() !== revision 
 function buildIndexes(force = false) {
   const tsbHash = createHash('sha256').update(revision + '\n').update(readFileSync(tsbBin)).digest('hex')
   const indexStamp = join(dir, '.index.sha256')
+  const bundlePath = join(dir, 'lib.tsb-slab')
   const large = paths.map(p => join(dir, basename(p))).filter(file => statSync(file).size >= 65536)
   assert.equal(large.length, 3)
   if (!force && existsSync(indexStamp) && readFileSync(indexStamp, 'utf8').trim() === tsbHash &&
-      large.every(file => existsSync(file + '.tsb-index'))) {
+      existsSync(bundlePath) && large.every(file => existsSync(file + '.tsb-index'))) {
     return large.length
   }
   for (const file of large) {
     const data = execFileSync(tsbBin, ['--index-lib', file], { ...options, encoding: 'buffer' })
-    assert.ok(data.length > 24)
+    assert.ok(data.length > 48)
     writeFileSync(file + '.tsb-index', data)
   }
+  execFileSync(tsbBin, ['--index-lib-bundle', dir, bundlePath], options)
+  assert.ok(existsSync(bundlePath) && statSync(bundlePath).size > 32)
   writeFileSync(indexStamp, tsbHash + '\n')
   return large.length
 }
@@ -240,6 +243,24 @@ try {
   const staleRun = spawnSync('./tsb', ['--check', '--lib', 'es5', '--libDir', eager, '--skipLibCheck', probe], options)
   assert.equal(staleRun.status, 2, staleRun.stderr)
   assert.match(staleRun.stderr, /lib\.es5\.d\.ts.*error TS1110/)
+
+  // Verify byte-for-byte determinism of --index-lib-bundle across repeated runs.
+  const bundleA = join(work, 'bundle-a.tsb-slab')
+  const bundleB = join(work, 'bundle-b.tsb-slab')
+  execFileSync('./tsb', ['--index-lib-bundle', dir, bundleA], options)
+  execFileSync('./tsb', ['--index-lib-bundle', dir, bundleB], options)
+  assert.equal(Buffer.compare(readFileSync(bundleA), readFileSync(bundleB)), 0, 'lib.tsb-slab must be byte-for-byte deterministic')
+
+  // Reuse a copied small-library slab bundle after modifying a small lib on disk.
+  // text_xxh64 mismatch must fail closed to UTF-8 parsing and still report TS1110.
+  const staleBundleDir = join(work, 'stale-bundle')
+  mkdirSync(staleBundleDir)
+  for (const path of paths) copyFileSync(join(dir, basename(path)), join(staleBundleDir, basename(path)))
+  copyFileSync(join(dir, 'lib.tsb-slab'), join(staleBundleDir, 'lib.tsb-slab'))
+  writeFileSync(join(staleBundleDir, 'lib.es2015.core.d.ts'), '\ninterface BrokenSmall { value: }\n', { flag: 'a' })
+  const staleBundleRun = spawnSync('./tsb', ['--check', '--lib', 'es2015', '--libDir', staleBundleDir, '--skipLibCheck', probe], options)
+  assert.equal(staleBundleRun.status, 2, staleBundleRun.stderr)
+  assert.match(staleBundleRun.stderr, /lib\.es2015\.core\.d\.ts.*error TS1110/)
 
   // A declaration fragment can depend on types supplied by other libraries.
   // Exercise the loader for every selectable name with a self-contained
