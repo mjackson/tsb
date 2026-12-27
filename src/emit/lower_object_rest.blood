@@ -1,0 +1,1313 @@
+namespace tsb
+
+// ES2018 Object Rest Destructuring (`const { a, ...r } = o`, `({ a, ...r } = o)`,
+// parameter/for-of/catch object rest) AST lowering matching TypeScript 7.1.2
+// (`tsgo` `estransforms/objectrestspread.go` and `transformers/destructuring.go`).
+
+priv fn pattern_contains_object_rest(tree: SyntaxTree, n: NodeId) -> bool {
+    match node_kind(tree, n) {
+        .ObjectBindingPattern => {
+            for ch in node_children(tree, n) {
+                if node_kind(tree, ch) != .BindingElement || !node_has_children(tree, ch) { continue }
+                if node_kind(tree, node_first_child(tree, ch)) == .DotDotDotToken { return true }
+                let count = node_child_count(tree, ch)
+                let target_idx: u64 = if node_op(tree, ch) == .Colon && count >= 2 { 1 } else { 0 }
+                if target_idx < count && pattern_contains_object_rest(tree, node_child(tree, ch, target_idx)) {
+                    return true
+                }
+            }
+            false
+        },
+        .ArrayBindingPattern => {
+            for ch in node_children(tree, n) {
+                if node_kind(tree, ch) != .BindingElement || !node_has_children(tree, ch) { continue }
+                let idx: u64 = if node_kind(tree, node_first_child(tree, ch)) == .DotDotDotToken { 1 } else { 0 }
+                if idx < node_child_count(tree, ch) && pattern_contains_object_rest(tree, node_child(tree, ch, idx)) {
+                    return true
+                }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn assign_target_contains_object_rest(tree: SyntaxTree, n: NodeId) -> bool {
+    let cur = skip_outer_parens(tree, n)
+    match node_kind(tree, cur) {
+        .ObjectLiteralExpression => {
+            for ch in node_children(tree, cur) {
+                let ck = node_kind(tree, ch)
+                if ck == .SpreadAssignment { return true }
+                if ck == .PropertyAssignment && node_child_count(tree, ch) >= 2 {
+                    if assign_target_contains_object_rest(tree, node_child(tree, ch, 1)) { return true }
+                }
+            }
+            false
+        },
+        .ArrayLiteralExpression => {
+            for ch in node_children(tree, cur) {
+                let ck = node_kind(tree, ch)
+                if ck == .SpreadElement && node_has_children(tree, ch) {
+                    if assign_target_contains_object_rest(tree, node_first_child(tree, ch)) { return true }
+                } else if ck == .BinaryExpression && node_child_count(tree, ch) == 3 &&
+                    node_kind(tree, node_child(tree, ch, 1)) == .EqualsToken {
+                    if assign_target_contains_object_rest(tree, node_first_child(tree, ch)) { return true }
+                } else if assign_target_contains_object_rest(tree, ch) {
+                    return true
+                }
+            }
+            false
+        },
+        .BinaryExpression if node_child_count(tree, cur) == 3 &&
+            node_kind(tree, node_child(tree, cur, 1)) == .EqualsToken => {
+            assign_target_contains_object_rest(tree, node_first_child(tree, cur))
+        },
+        _ => false,
+    }
+}
+
+priv fn node_contains_object_rest(tree: SyntaxTree, root: NodeId) -> bool {
+    let stack: Vec<NodeId> = [root]
+    while !stack.is_empty() {
+        let n = stack.pop() ?? { break }
+        let nk = node_kind(tree, n)
+        if nk == .ObjectBindingPattern {
+            for ch in node_children(tree, n) {
+                if node_kind(tree, ch) == .BindingElement && node_has_children(tree, ch) &&
+                    node_kind(tree, node_first_child(tree, ch)) == .DotDotDotToken {
+                    return true
+                }
+            }
+        } else if nk == .BinaryExpression && node_child_count(tree, n) == 3 &&
+            node_kind(tree, node_child(tree, n, 1)) == .EqualsToken {
+            if assign_target_contains_object_rest(tree, node_first_child(tree, n)) {
+                return true
+            }
+        } else if nk is .ForOfStatement | .ForInStatement && node_has_children(tree, n) {
+            let head = if node_kind(tree, node_first_child(tree, n)) == .AwaitKeyword { 1 } else { 0 }
+            if head < node_child_count(tree, n) {
+                let lhs = node_child(tree, n, head)
+                if node_kind(tree, lhs) != .VariableDeclarationList && assign_target_contains_object_rest(tree, lhs) {
+                    return true
+                }
+            }
+        }
+        let count = node_child_count(tree, n)
+        for i in 0..count {
+            stack.push(node_child(tree, n, i))
+        }
+    }
+    false
+}
+
+priv fn make_string_lit(mut tree: SyntaxTree, raw_quoted: str) -> NodeId {
+    alloc_node(mut tree, .StringLiteral, .None, Span { start: 0, end: 0 }, 0, EMPTY_NODE_IDS, raw_quoted)
+}
+
+priv fn make_quoted_key(mut tree: SyntaxTree, text: str) -> NodeId {
+    let out = "\""
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == '"' || b == '\\' {
+            out.push("\\")
+        }
+        out.push(text[i..i + 1])
+        i += 1
+    }
+    out.push("\"")
+    make_string_lit(mut tree, out)
+}
+
+priv fn make_ident(mut tree: SyntaxTree, name: str) -> NodeId {
+    alloc_node(mut tree, .Identifier, .None, Span { start: 0, end: 0 }, 0, EMPTY_NODE_IDS, name)
+}
+
+priv fn make_rest_call(mut tree: SyntaxTree, src_expr: NodeId, excluded: [NodeId]) -> NodeId {
+    let callee = make_ident(mut tree, "__rest")
+    let arr = alloc_node(mut tree, .ArrayLiteralExpression, .None, Span { start: 0, end: 0 }, 0, excluded)
+    alloc_node(mut tree, .CallExpression, .None, Span { start: 0, end: 0 }, 0, [callee, src_expr, arr])
+}
+
+// `typeof _k === "symbol" ? _k : _k + ""`
+priv fn make_prop_key_string_expr(mut tree: SyntaxTree, mut st: LogicalAssignState, key_temp: u32) -> NodeId {
+    let k1 = make_temp_ref(mut tree, mut st, key_temp)
+    let typeof_k = alloc_node(mut tree, .TypeOfExpression, .None, Span { start: 0, end: 0 }, 0, [k1])
+    let sym_str = make_string_lit(mut tree, "\"symbol\"")
+    let cond = make_binary(mut tree, typeof_k, .EqualsEqualsEqualsToken, sym_str)
+    let q_tok = alloc_node(mut tree, .QuestionToken)
+    let k2 = make_temp_ref(mut tree, mut st, key_temp)
+    let c_tok = alloc_node(mut tree, .ColonToken)
+    let k3 = make_temp_ref(mut tree, mut st, key_temp)
+    let empty_str = make_string_lit(mut tree, "\"\"")
+    let concat = make_binary(mut tree, k3, .PlusToken, empty_str)
+    alloc_node(mut tree, .ConditionalExpression, .None, Span { start: 0, end: 0 }, 0, [cond, q_tok, k2, c_tok, concat])
+}
+
+priv fn make_default_check(mut tree: SyntaxTree, mut st: LogicalAssignState, val_temp: u32, default_expr: NodeId) -> NodeId {
+    let v1 = make_temp_ref(mut tree, mut st, val_temp)
+    let vz = make_void_zero(mut tree)
+    let cond = make_binary(mut tree, v1, .EqualsEqualsEqualsToken, vz)
+    let q_tok = alloc_node(mut tree, .QuestionToken)
+    let c_tok = alloc_node(mut tree, .ColonToken)
+    let v2 = make_temp_ref(mut tree, mut st, val_temp)
+    alloc_node(mut tree, .ConditionalExpression, .None, Span { start: 0, end: 0 }, 0, [cond, q_tok, default_expr, c_tok, v2])
+}
+
+priv fn make_comma_list(mut tree: SyntaxTree, exprs: [NodeId]) -> NodeId {
+    if exprs.is_empty() { return make_void_zero(mut tree) }
+    let cur = exprs[0]
+    for i in 1..exprs.len() {
+        cur = make_binary(mut tree, cur, .CommaToken, exprs[i])
+    }
+    cur
+}
+
+priv fn node_spelling_or_text(source: str, tree: SyntaxTree, n: NodeId) -> str {
+    let text = node_text(source, tree, n)
+    if !text.is_empty() { return text.to_owned() }
+    spelling(source, tree, n)
+}
+
+priv fn collect_binding_ident_names(source: str, tree: SyntaxTree, n: NodeId, mut out: Set<str>) {
+    match node_kind(tree, n) {
+        .Identifier => {
+            let name = node_spelling_or_text(source, tree, n)
+            if !name.is_empty() { let _ = out.insert(move name) }
+        },
+        .ObjectBindingPattern | .ArrayBindingPattern => {
+            for ch in node_children(tree, n) {
+                if node_kind(tree, ch) != .BindingElement || !node_has_children(tree, ch) { continue }
+                let count = node_child_count(tree, ch)
+                let i: u64 = if node_kind(tree, node_first_child(tree, ch)) == .DotDotDotToken { 1 } else { 0 }
+                if node_op(tree, ch) == .Colon && i + 1 < count {
+                    collect_binding_ident_names(source, tree, node_child(tree, ch, i + 1), mut out)
+                } else if i < count {
+                    collect_binding_ident_names(source, tree, node_child(tree, ch, i), mut out)
+                }
+            }
+        },
+        _ => {},
+    }
+}
+
+priv fn collect_assign_target_ident_names(source: str, tree: SyntaxTree, n: NodeId, mut out: Set<str>) {
+    let cur = skip_outer_parens(tree, n)
+    match node_kind(tree, cur) {
+        .Identifier => {
+            let name = node_spelling_or_text(source, tree, cur)
+            if !name.is_empty() { let _ = out.insert(move name) }
+        },
+        .ObjectLiteralExpression => {
+            for ch in node_children(tree, cur) {
+                match node_kind(tree, ch) {
+                    .ShorthandPropertyAssignment | .SpreadAssignment if node_has_children(tree, ch) => {
+                        collect_assign_target_ident_names(source, tree, node_first_child(tree, ch), mut out)
+                    },
+                    .PropertyAssignment if node_child_count(tree, ch) >= 2 => {
+                        collect_assign_target_ident_names(source, tree, node_child(tree, ch, 1), mut out)
+                    },
+                    _ => {},
+                }
+            }
+        },
+        .ArrayLiteralExpression => {
+            for ch in node_children(tree, cur) {
+                if node_kind(tree, ch) == .SpreadElement && node_has_children(tree, ch) {
+                    collect_assign_target_ident_names(source, tree, node_first_child(tree, ch), mut out)
+                } else if node_kind(tree, ch) == .BinaryExpression && node_child_count(tree, ch) == 3 &&
+                    node_kind(tree, node_child(tree, ch, 1)) == .EqualsToken {
+                    collect_assign_target_ident_names(source, tree, node_first_child(tree, ch), mut out)
+                } else {
+                    collect_assign_target_ident_names(source, tree, ch, mut out)
+                }
+            }
+        },
+        .BinaryExpression if node_child_count(tree, cur) == 3 &&
+            node_kind(tree, node_child(tree, cur, 1)) == .EqualsToken => {
+            collect_assign_target_ident_names(source, tree, node_first_child(tree, cur), mut out)
+        },
+        _ => {},
+    }
+}
+
+priv fn make_var_decl_init(mut tree: SyntaxTree, name: NodeId, init: NodeId) -> NodeId {
+    alloc_node(mut tree, .VariableDeclaration, .Equals, Span { start: 0, end: 0 }, 0, [name, init])
+}
+
+priv fn make_prop_access_expr(source: str, mut tree: SyntaxTree, obj: NodeId, prop_name: NodeId) -> NodeId {
+    match node_kind(tree, prop_name) {
+        .Identifier => {
+            let prop_clone = clone_subtree(mut tree, prop_name)
+            alloc_node(mut tree, .PropertyAccessExpression, .None, Span { start: 0, end: 0 }, 0, [obj, prop_clone])
+        },
+        .ComputedPropertyName if node_has_children(tree, prop_name) => {
+            let key_expr = clone_subtree(mut tree, node_first_child(tree, prop_name))
+            alloc_node(mut tree, .ElementAccessExpression, .None, Span { start: 0, end: 0 }, 0, [obj, key_expr])
+        },
+        .StringLiteral | .NumericLiteral => {
+            let key_expr = clone_subtree(mut tree, prop_name)
+            alloc_node(mut tree, .ElementAccessExpression, .None, Span { start: 0, end: 0 }, 0, [obj, key_expr])
+        },
+        _ => {
+            let raw = node_spelling_or_text(source, tree, prop_name)
+            let key_expr = make_quoted_key(mut tree, raw)
+            alloc_node(mut tree, .ElementAccessExpression, .None, Span { start: 0, end: 0 }, 0, [obj, key_expr])
+        },
+    }
+}
+
+// Format a finite positive f64's shortest decimal representation from
+// `push_f64_shortest_compact` according to ECMA-262 `Number::toString`.
+priv fn canonical_numeric_key(raw: str) -> str {
+    let v = numeric_value(raw)
+    if !std.f64.is_finite(v) {
+        return if v != v { "NaN" } else if v < 0.0 { "-Infinity" } else { "Infinity" }
+    }
+    if v == 0.0 { return "0" }
+    let neg = v < 0.0
+    let abs_v = if neg { -v } else { v }
+    let compact = ""
+    std.text.push_f64_shortest_compact(mut compact, abs_v)
+
+    let e_pos = compact.len()
+    for i in 0..compact.len() {
+        let b = compact.byte(i)
+        if b == 'e' || b == 'E' { e_pos = i; break }
+    }
+    let exp: i64 = 0
+    if e_pos < compact.len() {
+        let es = compact[e_pos + 1..compact.len()]
+        let esign: i64 = 1
+        let ei: u64 = 0
+        if ei < es.len() && es.byte(ei) == '-' { esign = -1; ei += 1 }
+        else if ei < es.len() && es.byte(ei) == '+' { ei += 1 }
+        let eval: i64 = 0
+        while ei < es.len() {
+            let d = es.byte(ei)
+            if d >= '0' && d <= '9' { eval = eval * 10 + (d - '0').to_i64() }
+            ei += 1
+        }
+        exp = esign * eval
+    }
+
+    let digits = ""
+    let seen_dot = false
+    let first_nz = false
+    let n: i64 = 0
+    for i in 0..e_pos {
+        let b = compact.byte(i)
+        if b == '.' {
+            seen_dot = true
+            continue
+        }
+        if b < '0' || b > '9' { continue }
+        if !first_nz {
+            if b == '0' {
+                if seen_dot { n -= 1 }
+                continue
+            }
+            first_nz = true
+        }
+        if !seen_dot { n += 1 }
+        digits.push_byte(b)
+    }
+    let k = digits.len()
+    while k > 1 && digits.byte(k - 1) == '0' { k -= 1 }
+    if k == 0 { return "0" }
+    let s = digits[0..k]
+    n += exp
+
+    let out = if neg { "-" } else { "" }
+    let ki = k.to_i64()
+    if ki <= n && n <= 21 {
+        out.push(s)
+        for _ in 0..(n - ki).to_u64() { out.push("0") }
+    } else if 0 < n && n <= 21 {
+        let nu = n.to_u64()
+        out.push(s[0..nu])
+        out.push(".")
+        out.push(s[nu..k])
+    } else if -6 < n && n <= 0 {
+        out.push("0.")
+        for _ in 0..(-n).to_u64() { out.push("0") }
+        out.push(s)
+    } else {
+        if k == 1 {
+            out.push(s)
+        } else {
+            out.push(s[0..1])
+            out.push(".")
+            out.push(s[1..k])
+        }
+        let e_adj = n - 1
+        if e_adj >= 0 {
+            out.push("e+")
+            out.push("$e_adj")
+        } else {
+            let e_pos_adj = -e_adj
+            out.push("e-")
+            out.push("$e_pos_adj")
+        }
+    }
+    move out
+}
+
+// Convert a non-computed property name into its `__rest` exclusion literal.
+priv fn static_prop_exclusion(source: str, mut tree: SyntaxTree, prop_name: NodeId) -> Option<NodeId> {
+    match node_kind(tree, prop_name) {
+        .Identifier => {
+            let name = node_spelling_or_text(source, tree, prop_name)
+            .Some(make_quoted_key(mut tree, name))
+        },
+        .StringLiteral => .Some(clone_subtree(mut tree, prop_name)),
+        .NumericLiteral => {
+            let raw = node_spelling_or_text(source, tree, prop_name)
+            .Some(make_quoted_key(mut tree, canonical_numeric_key(raw)))
+        },
+        .ComputedPropertyName if node_has_children(tree, prop_name) => {
+            let inner = skip_outer_parens(tree, node_first_child(tree, prop_name))
+            match node_kind(tree, inner) {
+                .StringLiteral => .Some(clone_subtree(mut tree, inner)),
+                .NumericLiteral => {
+                    let raw = node_spelling_or_text(source, tree, inner)
+                    .Some(make_quoted_key(mut tree, canonical_numeric_key(raw)))
+                },
+                _ => .None,
+            }
+        },
+        _ => .None,
+    }
+}
+
+// Unpack a `BindingElement` inside `ObjectBindingPattern`:
+// returns `(is_rest, prop_name_opt, target_node, default_opt)`.
+priv fn unpack_obj_binding_elem(tree: SyntaxTree, elem: NodeId) -> (bool, Option<NodeId>, NodeId, Option<NodeId>) {
+    let count = node_child_count(tree, elem)
+    if count == 0 { return (false, .None, NODE_NONE, .None) }
+    let i: u64 = 0
+    let is_rest = false
+    if node_kind(tree, node_child(tree, elem, 0)) == .DotDotDotToken {
+        is_rest = true
+        i = 1
+    }
+    let prop_name: Option<NodeId> = .None
+    let target = NODE_NONE
+    if node_op(tree, elem) == .Colon && i + 1 < count {
+        prop_name = .Some(node_child(tree, elem, i))
+        target = node_child(tree, elem, i + 1)
+        i += 2
+    } else if i < count {
+        target = node_child(tree, elem, i)
+        prop_name = if !is_rest { .Some(target) } else { .None }
+        i += 1
+    }
+    let def_expr: Option<NodeId> = if i < count { .Some(node_child(tree, elem, i)) } else { .None }
+    (is_rest, prop_name, target, def_expr)
+}
+
+// Lower a binding pattern `pattern = value_expr` into a sequence of flat
+// `VariableDeclaration` nodes.
+// When `is_exported` is true, any needed root/intermediate temp vars are hoisted
+// via `hoist_temp_var` (so we never emit `export const _a = ...`) and assigned
+// inline inside `(_a = expr, _a)`.
+priv fn flush_binding_batch(
+    mut tree: SyntaxTree,
+    mut st: LogicalAssignState,
+    mut pending_batch: Vec<NodeId>,
+    reuse_ident: bool,
+    value_expr: NodeId,
+    src_temp_id: u32,
+    mut exported_init_pending: bool,
+    mut decls: Vec<NodeId>,
+) {
+    if pending_batch.is_empty() { return }
+    let obj_pat = alloc_node(mut tree, .ObjectBindingPattern, .None, Span { start: 0, end: 0 }, 0, pending_batch.view_of())
+    let rhs = make_source_ref_for_binding(mut tree, mut st, reuse_ident, value_expr, src_temp_id, mut exported_init_pending)
+    decls.push(make_var_decl_init(mut tree, obj_pat, rhs))
+    pending_batch = []
+}
+
+priv fn flush_assign_batch(
+    mut tree: SyntaxTree,
+    mut st: LogicalAssignState,
+    mut pending_batch: Vec<NodeId>,
+    reuse_ident: bool,
+    value_expr: NodeId,
+    src_tid: u32,
+    mut exprs: Vec<NodeId>,
+) {
+    if pending_batch.is_empty() { return }
+    let obj = alloc_node(mut tree, .ObjectLiteralExpression, .None, Span { start: 0, end: 0 }, 0, pending_batch.view_of())
+    let rhs = if reuse_ident { clone_subtree_preserving_temps(mut tree, mut st, value_expr) } else { make_temp_ref(mut tree, mut st, src_tid) }
+    exprs.push(make_binary(mut tree, obj, .EqualsToken, rhs))
+    pending_batch = []
+}
+
+priv fn flatten_binding_pattern(
+    source: str,
+    mut tree: SyntaxTree,
+    mut st: LogicalAssignState,
+    mut helpers: Es2018Helpers,
+    pattern: NodeId,
+    value_expr: NodeId,
+    is_exported: bool,
+    mut decls: Vec<NodeId>,
+) {
+    let pk = node_kind(tree, pattern)
+    if !pattern_contains_object_rest(tree, pattern) {
+        decls.push(make_var_decl_init(mut tree, pattern, value_expr))
+        return
+    }
+    if pk == .ArrayBindingPattern {
+        let count = node_child_count(tree, pattern)
+        let new_elems: Vec<NodeId> = Vec.with_capacity(count)
+        let deferred: Vec<(u32, NodeId, Option<NodeId>)> = []
+        for i in 0..count {
+            let elem = node_child(tree, pattern, i)
+            if node_kind(tree, elem) != .BindingElement || !node_has_children(tree, elem) {
+                new_elems.push(elem)
+                continue
+            }
+            let ecount = node_child_count(tree, elem)
+            let is_rest = node_kind(tree, node_first_child(tree, elem)) == .DotDotDotToken
+            let target_idx: u64 = if is_rest { 1 } else { 0 }
+            let target = if target_idx < ecount { node_child(tree, elem, target_idx) } else { NODE_NONE }
+            if target != NODE_NONE && pattern_contains_object_rest(tree, target) {
+                let def_opt: Option<NodeId> = if target_idx + 1 < ecount {
+                    .Some(node_child(tree, elem, target_idx + 1))
+                } else { .None }
+                let tid = if is_exported { hoist_temp_var(mut st) } else { alloc_temp_id(mut st) }
+                let tref = make_temp_ref(mut tree, mut st, tid)
+                let new_ch: Vec<NodeId> = []
+                if is_rest { new_ch.push(alloc_node(mut tree, .DotDotDotToken)) }
+                new_ch.push(tref)
+                new_elems.push(alloc_node(mut tree, .BindingElement, .None, Span { start: 0, end: 0 }, 0, new_ch.view_of()))
+                deferred.push((tid, target, def_opt))
+            } else {
+                new_elems.push(elem)
+            }
+        }
+        let new_arr = alloc_node(mut tree, .ArrayBindingPattern, .None, Span { start: 0, end: 0 }, 0, new_elems.view_of())
+        decls.push(make_var_decl_init(mut tree, new_arr, value_expr))
+        for (tid, target, def_opt) in deferred {
+            let rhs = match def_opt {
+                .Some(def_expr) => make_default_check(mut tree, mut st, tid, def_expr),
+                .None => make_temp_ref(mut tree, mut st, tid),
+            }
+            flatten_binding_pattern(source, mut tree, mut st, mut helpers, target, rhs, is_exported, mut decls)
+        }
+        return
+    }
+
+    // ObjectBindingPattern containing object rest (directly or nested).
+    let count = node_child_count(tree, pattern)
+    let has_direct_rest = false
+    let non_rest_count: u64 = 0
+    for i in 0..count {
+        let elem = node_child(tree, pattern, i)
+        if node_kind(tree, elem) != .BindingElement || !node_has_children(tree, elem) { continue }
+        if node_kind(tree, node_first_child(tree, elem)) == .DotDotDotToken {
+            has_direct_rest = true
+        } else {
+            non_rest_count += 1
+        }
+    }
+
+    // Case: `{ ...rest }` with zero non-rest properties -> `rest = __rest(value_expr, [])`!
+    if has_direct_rest && non_rest_count == 0 {
+        for i in 0..count {
+            let elem = node_child(tree, pattern, i)
+            let (is_rest, _, target, _) = unpack_obj_binding_elem(tree, elem)
+            if is_rest && target != NODE_NONE {
+                request_es2018_rest(mut helpers)
+                let rest_call = make_rest_call(mut tree, value_expr, EMPTY_NODE_IDS)
+                flatten_binding_pattern(source, mut tree, mut st, mut helpers, target, rest_call, is_exported, mut decls)
+                return
+            }
+        }
+    }
+
+    // Determine whether we can reuse `value_expr` directly (simple Identifier
+    // not shadowed by any binding in `pattern`) or need a temp var `_a`.
+    let bound_names: Set<str> = Set.new()
+    collect_binding_ident_names(source, tree, pattern, mut bound_names)
+    let reuse_ident = node_kind(tree, value_expr) == .Identifier &&
+        !bound_names.contains(node_spelling_or_text(source, tree, value_expr))
+
+    let src_temp_id: u32 = 0u32
+    let exported_init_pending = false
+    if !reuse_ident {
+        if is_exported {
+            src_temp_id = hoist_temp_var(mut st)
+            exported_init_pending = true
+        } else {
+            src_temp_id = alloc_temp_id(mut st)
+            let t_decl_name = make_temp_ref(mut tree, mut st, src_temp_id)
+            decls.push(make_var_decl_init(mut tree, t_decl_name, value_expr))
+        }
+    }
+
+    let excluded_keys: Vec<NodeId> = []
+    let pending_batch: Vec<NodeId> = []
+
+    for i in 0..count {
+        let elem = node_child(tree, pattern, i)
+        if node_kind(tree, elem) != .BindingElement || !node_has_children(tree, elem) { continue }
+        let (is_rest, prop_opt, target, def_opt) = unpack_obj_binding_elem(tree, elem)
+        if is_rest {
+            flush_binding_batch(mut tree, mut st, mut pending_batch, reuse_ident, value_expr, src_temp_id, mut exported_init_pending, mut decls)
+            if target != NODE_NONE {
+                request_es2018_rest(mut helpers)
+                let src_ref = make_source_ref_for_binding(mut tree, mut st, reuse_ident, value_expr, src_temp_id, mut exported_init_pending)
+                let rest_call = make_rest_call(mut tree, src_ref, excluded_keys.view_of())
+                flatten_binding_pattern(source, mut tree, mut st, mut helpers, target, rest_call, is_exported, mut decls)
+            }
+            continue
+        }
+        let prop_name = prop_opt ?? target
+        let target_has_rest = target != NODE_NONE && pattern_contains_object_rest(tree, target)
+        let static_excl: Option<NodeId> = if has_direct_rest { static_prop_exclusion(source, mut tree, prop_name) } else { .None }
+        let is_dynamic_computed = has_direct_rest && static_excl.is_none() && node_kind(tree, prop_name) == .ComputedPropertyName && node_has_children(tree, prop_name)
+
+        if !target_has_rest && !is_dynamic_computed {
+            if static_excl is .Some(excl_node) {
+                excluded_keys.push(excl_node)
+            }
+            pending_batch.push(elem)
+            continue
+        }
+
+        flush_binding_batch(mut tree, mut st, mut pending_batch, reuse_ident, value_expr, src_temp_id, mut exported_init_pending, mut decls)
+
+        // Emit property access (evaluating dynamic computed key once if needed).
+        let prop_access = if is_dynamic_computed {
+            let key_expr = node_first_child(tree, prop_name)
+            let key_tid = if is_exported { hoist_temp_var(mut st) } else { alloc_temp_id(mut st) }
+            if !is_exported {
+                let k_decl = make_temp_ref(mut tree, mut st, key_tid)
+                decls.push(make_var_decl_init(mut tree, k_decl, key_expr))
+            }
+            let src_ref = make_source_ref_for_binding(mut tree, mut st, reuse_ident, value_expr, src_temp_id, mut exported_init_pending)
+            let k_idx = if is_exported {
+                let k_set = make_binary(mut tree, make_temp_ref(mut tree, mut st, key_tid), .EqualsToken, key_expr)
+                alloc_node(mut tree, .ParenthesizedExpression, .None, Span { start: 0, end: 0 }, 0, [k_set])
+            } else {
+                make_temp_ref(mut tree, mut st, key_tid)
+            }
+            excluded_keys.push(make_prop_key_string_expr(mut tree, mut st, key_tid))
+            alloc_node(mut tree, .ElementAccessExpression, .None, Span { start: 0, end: 0 }, 0, [src_ref, k_idx])
+        } else {
+            if static_excl is .Some(excl_node) {
+                excluded_keys.push(excl_node)
+            }
+            let src_ref = make_source_ref_for_binding(mut tree, mut st, reuse_ident, value_expr, src_temp_id, mut exported_init_pending)
+            make_prop_access_expr(source, mut tree, src_ref, prop_name)
+        }
+
+        // Apply optional default initializer before flattening `target`.
+        let final_rhs = match def_opt {
+            .Some(def_expr) => {
+                if is_exported {
+                    let v_tid = hoist_temp_var(mut st)
+                    let assign_v = make_binary(mut tree, make_temp_ref(mut tree, mut st, v_tid), .EqualsToken, prop_access)
+                    let chk = make_default_check(mut tree, mut st, v_tid, def_expr)
+                    let seq = make_binary(mut tree, assign_v, .CommaToken, chk)
+                    alloc_node(mut tree, .ParenthesizedExpression, .None, Span { start: 0, end: 0 }, 0, [seq])
+                } else {
+                    let v_tid = alloc_temp_id(mut st)
+                    let v_decl = make_temp_ref(mut tree, mut st, v_tid)
+                    decls.push(make_var_decl_init(mut tree, v_decl, prop_access))
+                    make_default_check(mut tree, mut st, v_tid, def_expr)
+                }
+            },
+            .None => prop_access,
+        }
+        flatten_binding_pattern(source, mut tree, mut st, mut helpers, target, final_rhs, is_exported, mut decls)
+    }
+
+    flush_binding_batch(mut tree, mut st, mut pending_batch, reuse_ident, value_expr, src_temp_id, mut exported_init_pending, mut decls)
+}
+
+priv fn make_source_ref_for_binding(
+    mut tree: SyntaxTree,
+    mut st: LogicalAssignState,
+    reuse_ident: bool,
+    value_expr: NodeId,
+    src_temp_id: u32,
+    mut exported_init_pending: bool,
+) -> NodeId {
+    if reuse_ident {
+        return clone_subtree_preserving_temps(mut tree, mut st, value_expr)
+    }
+    if exported_init_pending {
+        exported_init_pending = false
+        let lhs = make_temp_ref(mut tree, mut st, src_temp_id)
+        let assign = make_binary(mut tree, lhs, .EqualsToken, value_expr)
+        let ref2 = make_temp_ref(mut tree, mut st, src_temp_id)
+        let seq = make_binary(mut tree, assign, .CommaToken, ref2)
+        return alloc_node(mut tree, .ParenthesizedExpression, .None, Span { start: 0, end: 0 }, 0, [seq])
+    }
+    make_temp_ref(mut tree, mut st, src_temp_id)
+}
+
+// Flatten an assignment destructuring `target = value_expr` into a list of expressions.
+priv fn flatten_assign_target(
+    source: str,
+    mut tree: SyntaxTree,
+    mut st: LogicalAssignState,
+    mut helpers: Es2018Helpers,
+    target: NodeId,
+    value_expr: NodeId,
+    mut exprs: Vec<NodeId>,
+) {
+    let cur = skip_outer_parens(tree, target)
+    if !assign_target_contains_object_rest(tree, cur) {
+        exprs.push(make_binary(mut tree, cur, .EqualsToken, value_expr))
+        return
+    }
+    let tk = node_kind(tree, cur)
+    if tk == .ArrayLiteralExpression {
+        let count = node_child_count(tree, cur)
+        let new_elems: Vec<NodeId> = Vec.with_capacity(count)
+        let deferred: Vec<(u32, NodeId, Option<NodeId>)> = []
+        for i in 0..count {
+            let elem = node_child(tree, cur, i)
+            let ek = node_kind(tree, elem)
+            let is_rest = ek == .SpreadElement && node_has_children(tree, elem)
+            let inner = if is_rest { node_first_child(tree, elem) } else { elem }
+            let sub_target = inner
+            let def_opt: Option<NodeId> = .None
+            if !is_rest && node_kind(tree, inner) == .BinaryExpression && node_child_count(tree, inner) == 3 &&
+                node_kind(tree, node_child(tree, inner, 1)) == .EqualsToken {
+                sub_target = node_first_child(tree, inner)
+                def_opt = .Some(node_child(tree, inner, 2))
+            }
+            if assign_target_contains_object_rest(tree, sub_target) {
+                let tid = hoist_temp_var(mut st)
+                let tref = make_temp_ref(mut tree, mut st, tid)
+                if is_rest {
+                    new_elems.push(alloc_node(mut tree, .SpreadElement, .None, Span { start: 0, end: 0 }, 0, [tref]))
+                } else {
+                    new_elems.push(tref)
+                }
+                deferred.push((tid, sub_target, def_opt))
+            } else {
+                new_elems.push(elem)
+            }
+        }
+        let new_arr = alloc_node(mut tree, .ArrayLiteralExpression, .None, Span { start: 0, end: 0 }, 0, new_elems.view_of())
+        exprs.push(make_binary(mut tree, new_arr, .EqualsToken, value_expr))
+        for (tid, sub_target, def_opt) in deferred {
+            let rhs = match def_opt {
+                .Some(def_expr) => make_default_check(mut tree, mut st, tid, def_expr),
+                .None => make_temp_ref(mut tree, mut st, tid),
+            }
+            flatten_assign_target(source, mut tree, mut st, mut helpers, sub_target, rhs, mut exprs)
+        }
+        return
+    }
+
+    // ObjectLiteralExpression assignment target containing object rest.
+    let count = node_child_count(tree, cur)
+    let has_direct_rest = false
+    let non_rest_count: u64 = 0
+    for i in 0..count {
+        let ch = node_child(tree, cur, i)
+        if node_kind(tree, ch) == .SpreadAssignment {
+            has_direct_rest = true
+        } else {
+            non_rest_count += 1
+        }
+    }
+
+    if has_direct_rest && non_rest_count == 0 {
+        for i in 0..count {
+            let ch = node_child(tree, cur, i)
+            if node_kind(tree, ch) == .SpreadAssignment && node_has_children(tree, ch) {
+                request_es2018_rest(mut helpers)
+                let rest_target = node_first_child(tree, ch)
+                let rest_call = make_rest_call(mut tree, value_expr, EMPTY_NODE_IDS)
+                flatten_assign_target(source, mut tree, mut st, mut helpers, rest_target, rest_call, mut exprs)
+                return
+            }
+        }
+    }
+
+    let written_names: Set<str> = Set.new()
+    collect_assign_target_ident_names(source, tree, cur, mut written_names)
+    let reuse_ident = !assign_target_has_computed_key(tree, cur) &&
+        node_kind(tree, value_expr) == .Identifier &&
+        !written_names.contains(node_spelling_or_text(source, tree, value_expr))
+
+    let src_tid: u32 = 0u32
+    if !reuse_ident {
+        src_tid = hoist_temp_var(mut st)
+        exprs.push(make_binary(mut tree, make_temp_ref(mut tree, mut st, src_tid), .EqualsToken, value_expr))
+    }
+
+    let excluded_keys: Vec<NodeId> = []
+    let pending_batch: Vec<NodeId> = []
+
+    for i in 0..count {
+        let ch = node_child(tree, cur, i)
+        let ck = node_kind(tree, ch)
+        if ck == .SpreadAssignment {
+            flush_assign_batch(mut tree, mut st, mut pending_batch, reuse_ident, value_expr, src_tid, mut exprs)
+            if node_has_children(tree, ch) {
+                request_es2018_rest(mut helpers)
+                let src_ref = if reuse_ident { clone_subtree_preserving_temps(mut tree, mut st, value_expr) } else { make_temp_ref(mut tree, mut st, src_tid) }
+                let rest_call = make_rest_call(mut tree, src_ref, excluded_keys.view_of())
+                flatten_assign_target(source, mut tree, mut st, mut helpers, node_first_child(tree, ch), rest_call, mut exprs)
+            }
+            continue
+        }
+
+        let prop_name = if node_has_children(tree, ch) { node_first_child(tree, ch) } else { NODE_NONE }
+        let val_node = if ck == .PropertyAssignment && node_child_count(tree, ch) >= 2 {
+            node_child(tree, ch, 1)
+        } else if ck == .ShorthandPropertyAssignment && node_has_children(tree, ch) {
+            node_first_child(tree, ch)
+        } else {
+            NODE_NONE
+        }
+        let sub_target = val_node
+        let def_opt: Option<NodeId> = .None
+        if ck == .PropertyAssignment && val_node != NODE_NONE && node_kind(tree, val_node) == .BinaryExpression &&
+            node_child_count(tree, val_node) == 3 && node_kind(tree, node_child(tree, val_node, 1)) == .EqualsToken {
+            sub_target = node_first_child(tree, val_node)
+            def_opt = .Some(node_child(tree, val_node, 2))
+        } else if ck == .ShorthandPropertyAssignment && node_child_count(tree, ch) >= 2 {
+            def_opt = .Some(node_child(tree, ch, 1))
+        }
+
+        let target_has_rest = sub_target != NODE_NONE && assign_target_contains_object_rest(tree, sub_target)
+        let static_excl: Option<NodeId> = if has_direct_rest && prop_name != NODE_NONE { static_prop_exclusion(source, mut tree, prop_name) } else { .None }
+        let is_dynamic_computed = has_direct_rest && static_excl.is_none() &&
+            prop_name != NODE_NONE && node_kind(tree, prop_name) == .ComputedPropertyName && node_has_children(tree, prop_name)
+
+        if !target_has_rest && !is_dynamic_computed {
+            if static_excl is .Some(excl_node) {
+                excluded_keys.push(excl_node)
+            }
+            pending_batch.push(ch)
+            continue
+        }
+
+        flush_assign_batch(mut tree, mut st, mut pending_batch, reuse_ident, value_expr, src_tid, mut exprs)
+
+        let prop_access = if is_dynamic_computed {
+            let key_expr = node_first_child(tree, prop_name)
+            let key_tid = hoist_temp_var(mut st)
+            exprs.push(make_binary(mut tree, make_temp_ref(mut tree, mut st, key_tid), .EqualsToken, key_expr))
+            let src_ref = if reuse_ident { clone_subtree_preserving_temps(mut tree, mut st, value_expr) } else { make_temp_ref(mut tree, mut st, src_tid) }
+            excluded_keys.push(make_prop_key_string_expr(mut tree, mut st, key_tid))
+            alloc_node(mut tree, .ElementAccessExpression, .None, Span { start: 0, end: 0 }, 0, [src_ref, make_temp_ref(mut tree, mut st, key_tid)])
+        } else {
+            if static_excl is .Some(excl_node) {
+                excluded_keys.push(excl_node)
+            }
+            let src_ref = if reuse_ident { clone_subtree_preserving_temps(mut tree, mut st, value_expr) } else { make_temp_ref(mut tree, mut st, src_tid) }
+            make_prop_access_expr(source, mut tree, src_ref, prop_name)
+        }
+
+        let final_rhs = match def_opt {
+            .Some(def_expr) => {
+                let v_tid = hoist_temp_var(mut st)
+                exprs.push(make_binary(mut tree, make_temp_ref(mut tree, mut st, v_tid), .EqualsToken, prop_access))
+                make_default_check(mut tree, mut st, v_tid, def_expr)
+            },
+            .None => prop_access,
+        }
+        flatten_assign_target(source, mut tree, mut st, mut helpers, sub_target, final_rhs, mut exprs)
+    }
+
+    flush_assign_batch(mut tree, mut st, mut pending_batch, reuse_ident, value_expr, src_tid, mut exprs)
+}
+
+priv fn assign_target_has_computed_key(tree: SyntaxTree, obj: NodeId) -> bool {
+    for i in 0..node_child_count(tree, obj) {
+        let ch = node_child(tree, obj, i)
+        if node_kind(tree, ch) == .PropertyAssignment && node_has_children(tree, ch) &&
+            node_kind(tree, node_first_child(tree, ch)) == .ComputedPropertyName {
+            return true
+        }
+    }
+    false
+}
+
+// Lower nested object-rest expressions inside a destructuring assignment LHS
+// (computed property keys, default initializers, and member/index targets)
+// without mistaking destructuring `sub_target = default_expr` pairs for
+// standalone assignment expressions.
+priv fn lower_assign_target_nested_exprs(
+    source: str,
+    mut tree: SyntaxTree,
+    mut st: LogicalAssignState,
+    mut helpers: Es2018Helpers,
+    target: NodeId,
+) -> NodeId {
+    match node_kind(tree, target) {
+        .ParenthesizedExpression if node_has_children(tree, target) => {
+            let inner = lower_assign_target_nested_exprs(source, mut tree, mut st, mut helpers, node_first_child(tree, target))
+            replace_child(mut tree, target, 0, inner)
+            target
+        },
+        .ArrayLiteralExpression => {
+            for i in 0..node_child_count(tree, target) {
+                let elem = node_child(tree, target, i)
+                let ek = node_kind(tree, elem)
+                if ek == .OmittedExpression { continue }
+                if ek == .SpreadElement && node_has_children(tree, elem) {
+                    let inner = lower_assign_target_nested_exprs(source, mut tree, mut st, mut helpers, node_first_child(tree, elem))
+                    replace_child(mut tree, elem, 0, inner)
+                    continue
+                }
+                if ek == .BinaryExpression && node_child_count(tree, elem) == 3 &&
+                    node_kind(tree, node_child(tree, elem, 1)) == .EqualsToken {
+                    let sub = lower_assign_target_nested_exprs(source, mut tree, mut st, mut helpers, node_first_child(tree, elem))
+                    let def = visit_obj_rest_node(source, mut tree, mut st, mut helpers, node_child(tree, elem, 2), true)
+                    replace_child(mut tree, elem, 0, sub)
+                    replace_child(mut tree, elem, 2, def)
+                    continue
+                }
+                let ne = lower_assign_target_nested_exprs(source, mut tree, mut st, mut helpers, elem)
+                replace_child(mut tree, target, i, ne)
+            }
+            target
+        },
+        .ObjectLiteralExpression => {
+            for i in 0..node_child_count(tree, target) {
+                let ch = node_child(tree, target, i)
+                let ck = node_kind(tree, ch)
+                if ck == .SpreadAssignment && node_has_children(tree, ch) {
+                    let inner = lower_assign_target_nested_exprs(source, mut tree, mut st, mut helpers, node_first_child(tree, ch))
+                    replace_child(mut tree, ch, 0, inner)
+                    continue
+                }
+                if ck == .PropertyAssignment && node_child_count(tree, ch) >= 2 {
+                    let prop_name = node_first_child(tree, ch)
+                    if node_kind(tree, prop_name) == .ComputedPropertyName && node_has_children(tree, prop_name) {
+                        let new_key = visit_obj_rest_node(source, mut tree, mut st, mut helpers, node_first_child(tree, prop_name), true)
+                        replace_child(mut tree, prop_name, 0, new_key)
+                    }
+                    let val = node_child(tree, ch, 1)
+                    if node_kind(tree, val) == .BinaryExpression && node_child_count(tree, val) == 3 &&
+                        node_kind(tree, node_child(tree, val, 1)) == .EqualsToken {
+                        let sub = lower_assign_target_nested_exprs(source, mut tree, mut st, mut helpers, node_first_child(tree, val))
+                        let def = visit_obj_rest_node(source, mut tree, mut st, mut helpers, node_child(tree, val, 2), true)
+                        replace_child(mut tree, val, 0, sub)
+                        replace_child(mut tree, val, 2, def)
+                    } else {
+                        let nv = lower_assign_target_nested_exprs(source, mut tree, mut st, mut helpers, val)
+                        replace_child(mut tree, ch, 1, nv)
+                    }
+                    continue
+                }
+                if ck == .ShorthandPropertyAssignment && node_child_count(tree, ch) >= 2 {
+                    let def = visit_obj_rest_node(source, mut tree, mut st, mut helpers, node_child(tree, ch, 1), true)
+                    replace_child(mut tree, ch, 1, def)
+                }
+            }
+            target
+        },
+        _ => visit_obj_rest_children(source, mut tree, mut st, mut helpers, target),
+    }
+}
+
+priv fn lower_obj_rest_assign_expr(
+    source: str,
+    mut tree: SyntaxTree,
+    mut st: LogicalAssignState,
+    mut helpers: Es2018Helpers,
+    n: NodeId,
+    value_needed: bool,
+) -> NodeId {
+    let lhs = lower_assign_target_nested_exprs(source, mut tree, mut st, mut helpers, node_first_child(tree, n))
+    let rhs = visit_obj_rest_node(source, mut tree, mut st, mut helpers, node_child(tree, n, 2), true)
+    let exprs: Vec<NodeId> = []
+    if value_needed {
+        let res_tid = hoist_temp_var(mut st)
+        let res_l = make_temp_ref(mut tree, mut st, res_tid)
+        exprs.push(make_binary(mut tree, res_l, .EqualsToken, rhs))
+        let res_v = make_temp_ref(mut tree, mut st, res_tid)
+        flatten_assign_target(source, mut tree, mut st, mut helpers, lhs, res_v, mut exprs)
+        exprs.push(make_temp_ref(mut tree, mut st, res_tid))
+    } else {
+        flatten_assign_target(source, mut tree, mut st, mut helpers, lhs, rhs, mut exprs)
+    }
+    let seq = make_comma_list(mut tree, exprs.view_of())
+    alloc_node(mut tree, .ParenthesizedExpression, .None, node_span_of(tree, n), node_start(tree, n), [seq])
+}
+
+priv fn lower_obj_rest_var_list(
+    source: str,
+    mut tree: SyntaxTree,
+    mut st: LogicalAssignState,
+    mut helpers: Es2018Helpers,
+    list: NodeId,
+    is_exported: bool,
+) -> NodeId {
+    let count = node_child_count(tree, list)
+    let new_decls: Vec<NodeId> = Vec.with_capacity(count)
+    let changed = false
+    for i in 0..count {
+        let decl = node_child(tree, list, i)
+        if node_kind(tree, decl) == .VariableDeclaration && node_op(tree, decl) == .Equals && node_child_count(tree, decl) >= 2 {
+            let pat = node_first_child(tree, decl)
+            let init_idx = node_child_count(tree, decl) - 1
+            let init = visit_obj_rest_node(source, mut tree, mut st, mut helpers, node_child(tree, decl, init_idx), true)
+            replace_child(mut tree, decl, init_idx, init)
+            if pattern_contains_object_rest(tree, pat) {
+                changed = true
+                // Lower any nested object rest inside default initializers of `pat`.
+                let lowered_pat = visit_obj_rest_children(source, mut tree, mut st, mut helpers, pat)
+                flatten_binding_pattern(source, mut tree, mut st, mut helpers, lowered_pat, init, is_exported, mut new_decls)
+                continue
+            }
+        }
+        new_decls.push(visit_obj_rest_children(source, mut tree, mut st, mut helpers, decl))
+    }
+    if !changed { return list }
+    alloc_node(mut tree, .VariableDeclarationList, node_op(tree, list), node_span_of(tree, list), node_start(tree, list), new_decls.view_of())
+}
+
+priv fn wrap_body_with_prologue(mut tree: SyntaxTree, body: NodeId, prologue: [NodeId]) -> NodeId {
+    if prologue.is_empty() { return body }
+    if node_kind(tree, body) == .Block {
+        insert_stmts_after_directives(mut tree, body, prologue)
+        return body
+    }
+    let stmts: Vec<NodeId> = Vec.with_capacity(prologue.len() + 1)
+    for s in prologue { stmts.push(s) }
+    stmts.push(body)
+    alloc_node(mut tree, .Block, .None, Span { start: 0, end: 0 }, 0, stmts.view_of())
+}
+
+priv fn lower_obj_rest_for_of_or_in(
+    source: str,
+    mut tree: SyntaxTree,
+    mut st: LogicalAssignState,
+    mut helpers: Es2018Helpers,
+    n: NodeId,
+) -> NodeId {
+    let head: u64 = if node_has_children(tree, n) && node_kind(tree, node_first_child(tree, n)) == .AwaitKeyword { 1 } else { 0 }
+    let count = node_child_count(tree, n)
+    if head + 2 >= count { return visit_obj_rest_children(source, mut tree, mut st, mut helpers, n) }
+    let lhs = node_child(tree, n, head)
+    let rhs = visit_obj_rest_node(source, mut tree, mut st, mut helpers, node_child(tree, n, head + 1), true)
+    let body = visit_obj_rest_node(source, mut tree, mut st, mut helpers, node_child(tree, n, head + 2), false)
+    replace_child(mut tree, n, head + 1, rhs)
+    replace_child(mut tree, n, head + 2, body)
+
+    if node_kind(tree, lhs) == .VariableDeclarationList && node_has_children(tree, lhs) {
+        let decl = node_first_child(tree, lhs)
+        if node_kind(tree, decl) == .VariableDeclaration && node_has_children(tree, decl) {
+            let pat = node_first_child(tree, decl)
+            if pattern_contains_object_rest(tree, pat) {
+                let lowered_pat = visit_obj_rest_children(source, mut tree, mut st, mut helpers, pat)
+                let loop_tid = alloc_temp_id(mut st)
+                let loop_id = make_temp_ref(mut tree, mut st, loop_tid)
+                let loop_decl = alloc_node(mut tree, .VariableDeclaration, .None, Span { start: 0, end: 0 }, 0, [loop_id])
+                let orig_op = node_op(tree, lhs)
+                let loop_op: Operator = if orig_op == .Var { .Var } else { .Let }
+                let new_lhs = alloc_node(mut tree, .VariableDeclarationList, loop_op, Span { start: 0, end: 0 }, 0, [loop_decl])
+                replace_child(mut tree, n, head, new_lhs)
+
+                let flat_decls: Vec<NodeId> = []
+                let loop_val_ref = make_temp_ref(mut tree, mut st, loop_tid)
+                flatten_binding_pattern(source, mut tree, mut st, mut helpers, lowered_pat, loop_val_ref, false, mut flat_decls)
+                let body_list = alloc_node(mut tree, .VariableDeclarationList, orig_op, Span { start: 0, end: 0 }, 0, flat_decls.view_of())
+                let body_stmt = alloc_node(mut tree, .VariableStatement, .None, Span { start: 0, end: 0 }, 0, [body_list])
+                let new_body = wrap_body_with_prologue(mut tree, body, [body_stmt])
+                replace_child(mut tree, n, head + 2, new_body)
+            }
+        }
+        return n
+    }
+
+    if assign_target_contains_object_rest(tree, lhs) {
+        let lowered_lhs = lower_assign_target_nested_exprs(source, mut tree, mut st, mut helpers, lhs)
+        let loop_tid = hoist_temp_var(mut st)
+        let loop_lhs_ref = make_temp_ref(mut tree, mut st, loop_tid)
+        replace_child(mut tree, n, head, loop_lhs_ref)
+        let assign_exprs: Vec<NodeId> = []
+        let loop_val_ref = make_temp_ref(mut tree, mut st, loop_tid)
+        flatten_assign_target(source, mut tree, mut st, mut helpers, lowered_lhs, loop_val_ref, mut assign_exprs)
+        let seq = make_comma_list(mut tree, assign_exprs.view_of())
+        let paren = alloc_node(mut tree, .ParenthesizedExpression, .None, Span { start: 0, end: 0 }, 0, [seq])
+        let stmt = alloc_node(mut tree, .ExpressionStatement, .None, Span { start: 0, end: 0 }, 0, [paren])
+        let new_body = wrap_body_with_prologue(mut tree, body, [stmt])
+        replace_child(mut tree, n, head + 2, new_body)
+    }
+    n
+}
+
+priv fn lower_obj_rest_catch(
+    source: str,
+    mut tree: SyntaxTree,
+    mut st: LogicalAssignState,
+    mut helpers: Es2018Helpers,
+    n: NodeId,
+) -> NodeId {
+    if node_child_count(tree, n) < 2 { return visit_obj_rest_children(source, mut tree, mut st, mut helpers, n) }
+    let decl = node_first_child(tree, n)
+    let body = visit_obj_rest_node(source, mut tree, mut st, mut helpers, node_child(tree, n, 1), false)
+    replace_child(mut tree, n, 1, body)
+    if node_kind(tree, decl) == .VariableDeclaration && node_has_children(tree, decl) {
+        let pat = node_first_child(tree, decl)
+        if pattern_contains_object_rest(tree, pat) {
+            let lowered_pat = visit_obj_rest_children(source, mut tree, mut st, mut helpers, pat)
+            let tid = alloc_temp_id(mut st)
+            let catch_id = make_temp_ref(mut tree, mut st, tid)
+            let new_decl = alloc_node(mut tree, .VariableDeclaration, .None, Span { start: 0, end: 0 }, 0, [catch_id])
+            replace_child(mut tree, n, 0, new_decl)
+            let flat_decls: Vec<NodeId> = []
+            let catch_val_ref = make_temp_ref(mut tree, mut st, tid)
+            flatten_binding_pattern(source, mut tree, mut st, mut helpers, lowered_pat, catch_val_ref, false, mut flat_decls)
+            let list = alloc_node(mut tree, .VariableDeclarationList, .Var, Span { start: 0, end: 0 }, 0, flat_decls.view_of())
+            let stmt = alloc_node(mut tree, .VariableStatement, .None, Span { start: 0, end: 0 }, 0, [list])
+            insert_stmts_after_directives(mut tree, body, [stmt])
+        }
+    }
+    n
+}
+
+priv fn lower_obj_rest_fn(
+    source: str,
+    mut tree: SyntaxTree,
+    mut st: LogicalAssignState,
+    mut helpers: Es2018Helpers,
+    n: NodeId,
+    is_arrow: bool,
+) -> NodeId {
+    let layout = scan_fn_layout(tree, n, is_arrow)
+    for i in 0..layout.pre_end {
+        let c = node_child(tree, n, i)
+        let nc = visit_obj_rest_node(source, mut tree, mut st, mut helpers, c, true)
+        replace_child(mut tree, n, i, nc)
+    }
+
+    st.scopes.push(LowerVarScope { in_parameters: true })
+    let param_prologue: Vec<NodeId> = []
+    let saw_rest_param = false
+
+    for i in layout.param_start..layout.param_end {
+        let p = node_child(tree, n, i)
+        if node_kind(tree, p) != .Parameter { continue }
+        let pcount = node_child_count(tree, p)
+        let has_init = node_op(tree, p) == .Equals && pcount >= 2
+        let limit = if has_init { pcount - 1 } else { pcount }
+        let is_rest_param = limit > 0 && node_kind(tree, node_first_child(tree, p)) == .DotDotDotToken
+        let pat_idx: u64 = if is_rest_param { 1 } else { 0 }
+        if pat_idx >= limit { continue }
+        let pat = node_child(tree, p, pat_idx)
+        let init_opt: Option<NodeId> = if has_init {
+            let init_v = visit_obj_rest_node(source, mut tree, mut st, mut helpers, node_child(tree, p, pcount - 1), true)
+            replace_child(mut tree, p, pcount - 1, init_v)
+            .Some(init_v)
+        } else { .None }
+
+        if pattern_contains_object_rest(tree, pat) {
+            saw_rest_param = true
+            let lowered_pat = visit_obj_rest_children(source, mut tree, mut st, mut helpers, pat)
+            let ptid = alloc_temp_id(mut st)
+            let new_p_ch: Vec<NodeId> = []
+            if is_rest_param { new_p_ch.push(alloc_node(mut tree, .DotDotDotToken)) }
+            new_p_ch.push(make_temp_ref(mut tree, mut st, ptid))
+            let new_p_op: Operator = .None
+            let value_for_flat = make_temp_ref(mut tree, mut st, ptid)
+            if init_opt is .Some(init_v) {
+                if param_prologue.is_empty() {
+                    new_p_ch.push(init_v)
+                    new_p_op = .Equals
+                } else {
+                    // Hoist default check into body to preserve left-to-right ordering with prior lowered params.
+                    let cond = make_binary(mut tree, make_temp_ref(mut tree, mut st, ptid), .EqualsEqualsEqualsToken, make_void_zero(mut tree))
+                    let set_def = make_binary(mut tree, make_temp_ref(mut tree, mut st, ptid), .EqualsToken, init_v)
+                    let assign_stmt = alloc_node(mut tree, .ExpressionStatement, .None, Span { start: 0, end: 0 }, 0, [set_def])
+                    let then_blk = alloc_node(mut tree, .Block, .None, Span { start: 0, end: 0 }, 0, [assign_stmt])
+                    param_prologue.push(alloc_node(mut tree, .IfStatement, .None, Span { start: 0, end: 0 }, 0, [cond, then_blk]))
+                }
+            }
+            let new_p = alloc_node(mut tree, .Parameter, new_p_op, node_span_of(tree, p), node_start(tree, p), new_p_ch.view_of())
+            replace_child(mut tree, n, i, new_p)
+
+            let flat_decls: Vec<NodeId> = []
+            flatten_binding_pattern(source, mut tree, mut st, mut helpers, lowered_pat, value_for_flat, false, mut flat_decls)
+            let list = alloc_node(mut tree, .VariableDeclarationList, .Var, Span { start: 0, end: 0 }, 0, flat_decls.view_of())
+            param_prologue.push(alloc_node(mut tree, .VariableStatement, .None, Span { start: 0, end: 0 }, 0, [list]))
+        } else if saw_rest_param && (init_opt.is_some() || node_kind(tree, pat) is .ObjectBindingPattern | .ArrayBindingPattern) {
+            // Subsequent parameters after an object-rest param may reference the
+            // bindings lowered into the body; hoist their defaults / destructuring!
+            let lowered_pat = visit_obj_rest_children(source, mut tree, mut st, mut helpers, pat)
+            if node_kind(tree, lowered_pat) == .Identifier {
+                let new_p_ch: Vec<NodeId> = []
+                if is_rest_param { new_p_ch.push(alloc_node(mut tree, .DotDotDotToken)) }
+                new_p_ch.push(clone_subtree(mut tree, lowered_pat))
+                let new_p = alloc_node(mut tree, .Parameter, .None, node_span_of(tree, p), node_start(tree, p), new_p_ch.view_of())
+                replace_child(mut tree, n, i, new_p)
+                if init_opt is .Some(init_v) {
+                    let cond = make_binary(mut tree, clone_subtree(mut tree, lowered_pat), .EqualsEqualsEqualsToken, make_void_zero(mut tree))
+                    let set_def = make_binary(mut tree, clone_subtree(mut tree, lowered_pat), .EqualsToken, init_v)
+                    let assign_stmt = alloc_node(mut tree, .ExpressionStatement, .None, Span { start: 0, end: 0 }, 0, [set_def])
+                    let then_blk = alloc_node(mut tree, .Block, .None, Span { start: 0, end: 0 }, 0, [assign_stmt])
+                    param_prologue.push(alloc_node(mut tree, .IfStatement, .None, Span { start: 0, end: 0 }, 0, [cond, then_blk]))
+                }
+            } else {
+                let ptid = alloc_temp_id(mut st)
+                let new_p_ch: Vec<NodeId> = []
+                if is_rest_param { new_p_ch.push(alloc_node(mut tree, .DotDotDotToken)) }
+                new_p_ch.push(make_temp_ref(mut tree, mut st, ptid))
+                let new_p = alloc_node(mut tree, .Parameter, .None, node_span_of(tree, p), node_start(tree, p), new_p_ch.view_of())
+                replace_child(mut tree, n, i, new_p)
+                let rhs = match init_opt {
+                    .Some(init_v) => make_default_check(mut tree, mut st, ptid, init_v),
+                    .None => make_temp_ref(mut tree, mut st, ptid),
+                }
+                let decl = make_var_decl_init(mut tree, lowered_pat, rhs)
+                let list = alloc_node(mut tree, .VariableDeclarationList, .Var, Span { start: 0, end: 0 }, 0, [decl])
+                param_prologue.push(alloc_node(mut tree, .VariableStatement, .None, Span { start: 0, end: 0 }, 0, [list]))
+            }
+        } else {
+            let new_p = visit_obj_rest_children(source, mut tree, mut st, mut helpers, p)
+            replace_child(mut tree, n, i, new_p)
+        }
+    }
+
+    if !st.scopes.is_empty() {
+        let top = st.scopes.len() - 1
+        st.scopes[top].in_parameters = false
+    }
+
+    let body_count = node_child_count(tree, n)
+    if layout.body_idx < body_count {
+        let body = node_child(tree, n, layout.body_idx)
+        let new_body = visit_obj_rest_node(source, mut tree, mut st, mut helpers, body, is_arrow && node_kind(tree, body) != .Block)
+        replace_child(mut tree, n, layout.body_idx, new_body)
+    }
+
+    let scope = st.scopes.pop() ?? LowerVarScope {}
+    let var_prologue = build_scope_prologue(mut tree, mut st, scope)
+    let all_prologue: Vec<NodeId> = Vec.with_capacity(var_prologue.len() + param_prologue.len())
+    for s in var_prologue { all_prologue.push(s) }
+    for s in param_prologue { all_prologue.push(s) }
+
+    if !all_prologue.is_empty() && layout.body_idx < node_child_count(tree, n) {
+        let body = node_child(tree, n, layout.body_idx)
+        if node_kind(tree, body) == .Block {
+            insert_stmts_after_directives(mut tree, body, all_prologue.view_of())
+        } else if is_arrow {
+            let ret_stmt = alloc_node(mut tree, .ReturnStatement, .None, Span { start: 0, end: 0 }, 0, [body])
+            let stmts: Vec<NodeId> = Vec.with_capacity(all_prologue.len() + 1)
+            for s in all_prologue { stmts.push(s) }
+            stmts.push(ret_stmt)
+            let blk = alloc_node(mut tree, .Block, .None, Span { start: 0, end: 0 }, 0, stmts.view_of())
+            replace_child(mut tree, n, layout.body_idx, blk)
+        }
+    }
+    n
+}
+
+priv fn visit_obj_rest_children(
+    source: str,
+    mut tree: SyntaxTree,
+    mut st: LogicalAssignState,
+    mut helpers: Es2018Helpers,
+    n: NodeId,
+) -> NodeId {
+    let count = node_child_count(tree, n)
+    for i in 0..count {
+        let ch = node_child(tree, n, i)
+        let nch = visit_obj_rest_node(source, mut tree, mut st, mut helpers, ch, true)
+        replace_child(mut tree, n, i, nch)
+    }
+    n
+}
+
+priv fn visit_obj_rest_node(
+    source: str,
+    mut tree: SyntaxTree,
+    mut st: LogicalAssignState,
+    mut helpers: Es2018Helpers,
+    n: NodeId,
+    value_needed: bool,
+) -> NodeId {
+    match node_kind(tree, n) {
+        .SourceFile => {
+            st.scopes.push(LowerVarScope {})
+            let _ = visit_obj_rest_children(source, mut tree, mut st, mut helpers, n)
+            close_scope_into(mut tree, mut st, n)
+            n
+        },
+        .ArrowFunction => lower_obj_rest_fn(source, mut tree, mut st, mut helpers, n, true),
+        .FunctionDeclaration | .FunctionExpression | .MethodDeclaration |
+        .GetAccessor | .SetAccessor | .Constructor => lower_obj_rest_fn(source, mut tree, mut st, mut helpers, n, false),
+        .ClassStaticBlockDeclaration => {
+            st.scopes.push(LowerVarScope {})
+            let _ = visit_obj_rest_children(source, mut tree, mut st, mut helpers, n)
+            close_scope_into(mut tree, mut st, n)
+            n
+        },
+        .VariableStatement => {
+            let is_exported = has_child(tree, n, .ExportKeyword)
+            let count = node_child_count(tree, n)
+            for i in 0..count {
+                let ch = node_child(tree, n, i)
+                if node_kind(tree, ch) == .VariableDeclarationList {
+                    let nl = lower_obj_rest_var_list(source, mut tree, mut st, mut helpers, ch, is_exported)
+                    replace_child(mut tree, n, i, nl)
+                }
+            }
+            n
+        },
+        .VariableDeclarationList => lower_obj_rest_var_list(source, mut tree, mut st, mut helpers, n, false),
+        .ForOfStatement | .ForInStatement => lower_obj_rest_for_of_or_in(source, mut tree, mut st, mut helpers, n),
+        .CatchClause => lower_obj_rest_catch(source, mut tree, mut st, mut helpers, n),
+        .ExpressionStatement if node_has_children(tree, n) => {
+            let inner = visit_obj_rest_node(source, mut tree, mut st, mut helpers, node_first_child(tree, n), false)
+            replace_child(mut tree, n, 0, inner)
+            n
+        },
+        .ParenthesizedExpression if node_has_children(tree, n) => {
+            let inner = node_first_child(tree, n)
+            if node_kind(tree, inner) == .BinaryExpression && node_child_count(tree, inner) == 3 &&
+                node_kind(tree, node_child(tree, inner, 1)) == .EqualsToken &&
+                assign_target_contains_object_rest(tree, node_first_child(tree, inner)) {
+                return lower_obj_rest_assign_expr(source, mut tree, mut st, mut helpers, inner, value_needed)
+            }
+            let ninner = visit_obj_rest_node(source, mut tree, mut st, mut helpers, inner, value_needed)
+            replace_child(mut tree, n, 0, ninner)
+            n
+        },
+        .BinaryExpression if node_child_count(tree, n) == 3 => {
+            let op_k = node_kind(tree, node_child(tree, n, 1))
+            if op_k == .EqualsToken && assign_target_contains_object_rest(tree, node_first_child(tree, n)) {
+                return lower_obj_rest_assign_expr(source, mut tree, mut st, mut helpers, n, value_needed)
+            }
+            if op_k == .CommaToken {
+                let l = visit_obj_rest_node(source, mut tree, mut st, mut helpers, node_first_child(tree, n), false)
+                let r = visit_obj_rest_node(source, mut tree, mut st, mut helpers, node_child(tree, n, 2), value_needed)
+                replace_child(mut tree, n, 0, l)
+                replace_child(mut tree, n, 2, r)
+                return n
+            }
+            visit_obj_rest_children(source, mut tree, mut st, mut helpers, n)
+        },
+        _ => visit_obj_rest_children(source, mut tree, mut st, mut helpers, n),
+    }
+}
+
+priv fn lower_object_rest(
+    source: str,
+    mut tree: SyntaxTree,
+    root: NodeId,
+    bindings: Bindings,
+    mut helpers: Es2018Helpers,
+) -> NodeId {
+    if !node_contains_object_rest(tree, root) { return root }
+    let st = LogicalAssignState {}
+    let cur = visit_obj_rest_node(source, mut tree, mut st, mut helpers, root, false)
+    finalize_es2020_temps(source, mut tree, cur, bindings, st.temp_nodes)
+}
