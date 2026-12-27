@@ -975,3 +975,58 @@ test('26. importHelpers with npm tslib package.json preserves tslib resolution i
   assert.equal(sAfter.length, 1)
   assert.equal(sAfter[0].path, sBefore[0].path)
 })
+
+test('27. same-length edit to skipped node_modules .d.ts on warm .tsb-index invalidates check_cache immediately', t => {
+  const proj = makeTemp(t, 'tsb-cache-nm-samelen-')
+  const cacheDir = makeTemp(t, 'tsb-cache-nm-samelen-root-')
+  // Pad to exact identical byte length while introducing a global type conflict on `MY_GLOBAL`.
+  const g1 = 'export declare const unusedB: number;                 \n'
+  const g2 = 'export {}; declare global { var MY_GLOBAL: string; }  \n'
+  assert.equal(Buffer.byteLength(g1), Buffer.byteLength(g2))
+
+  writeFiles(proj, {
+    'package.json': { type: 'module' },
+    'tsconfig.json': {
+      compilerOptions: {
+        target: 'es2022',
+        module: 'esnext',
+        moduleResolution: 'bundler',
+        lib: ['es2022'],
+        skipLibCheck: true,
+        strict: true,
+      },
+      include: ['src'],
+    },
+    'node_modules/p6/package.json': { name: 'p6', types: './index.d.ts' },
+    'node_modules/p6/index.d.ts': "export * from './a.js';\nexport * from './b.js';\n",
+    'node_modules/p6/a.d.ts': 'export declare const usedA: number;\n',
+    'node_modules/p6/b.d.ts': g1,
+    'src/app.ts': [
+      "import { usedA } from 'p6';",
+      'declare global { var MY_GLOBAL: number; }',
+      'export const out: number = usedA + MY_GLOBAL;',
+    ].join('\n') + '\n',
+  })
+
+  // Wait >20ms so node_modules/p6/b.d.ts has a settled stat on disk, then warm BOTH .tsb-index and check_cache.
+  sleepMs(30)
+  runTsb(['-p', '.', '--noEmit'], proj, cacheDir, 0)
+  // Second run with warm .tsb-index (after touching app.ts so check_cache records lstat-only probe on skipped b.d.ts).
+  writeFileSync(
+    join(proj, 'src/app.ts'),
+    [
+      "import { usedA } from 'p6';",
+      'declare global { var MY_GLOBAL: number; }',
+      'export const out: number = usedA + MY_GLOBAL + 1;',
+    ].join('\n') + '\n',
+  )
+  runTsb(['-p', '.', '--noEmit'], proj, cacheDir, 0)
+  // Confirm warm hit works before the edit.
+  runTsb(['-p', '.', '--noEmit'], proj, cacheDir, 0)
+
+  // Now perform an exact same-length edit to skipped node_modules/p6/b.d.ts that conflicts with MY_GLOBAL: number.
+  sleepMs(30)
+  writeFileSync(join(proj, 'node_modules/p6/b.d.ts'), g2)
+  const afterEdit = runTsb(['-p', '.', '--noEmit'], proj, cacheDir, 2)
+  assert.match(afterEdit.stderr, /TS2403/)
+})
