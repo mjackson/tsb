@@ -99,6 +99,14 @@ func writeBindings(file *ast.SourceFile, out io.Writer) {
 					key = "\xfe" + tail
 				}
 			}
+			// Pattern ambient modules with import attributes carry a process-global
+			// NodeId suffix (`pattern@<nodeId>`) to prevent merging. Normalize that
+			// compiler-specific counter to the declaration's deterministic start offset.
+			if strings.HasPrefix(key, "\xfe\"") {
+				if idx := strings.LastIndex(key, "\"pattern@"); idx >= 0 && len(s.Declarations()) > 0 {
+					key = fmt.Sprintf("%s\"@%d", key[:idx], s.Declarations()[0].Pos())
+				}
+			}
 			if strings.HasPrefix(key, "@") {
 				key = "@" + key
 			}
