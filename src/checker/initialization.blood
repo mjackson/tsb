@@ -6,6 +6,10 @@ priv struct FieldOrder {
     hint: u32 = BAD
     optional: bool = false
     parameter: bool = false
+    has_initializer: bool = false
+    definite: bool = false
+    is_static: bool = false
+    static_init_pos: u64 = 0
 }
 
 @derive(Copy)
@@ -79,6 +83,42 @@ priv fn add_deferred_locals(mut c: Checker, list: NodeId) {
     }
 }
 
+priv fn note_static_block_assignments(mut c: Checker, part: NodeId, ctor: u32) {
+    let block_start = c_start(c, part)
+    for bi in 0..c_child_count(c, part) {
+        let block_node = c_child(c, part, bi)
+        if c_kind(c, block_node) != .Block { continue }
+        for si in 0..c_child_count(c, block_node) {
+            let stmt = c_child(c, block_node, si)
+            let sk = c_kind(c, stmt)
+            if !(sk is .ExpressionStatement | .ReturnStatement) || !c_has_children(c, stmt) { continue }
+            let expr = c_first_child(c, stmt)
+            while c_kind(c, expr) == .ParenthesizedExpression && c_has_children(c, expr) {
+                expr = c_first_child(c, expr)
+            }
+            if c_kind(c, expr) != .BinaryExpression || c_child_count(c, expr) < 3 ||
+                c_kind(c, c_child(c, expr, 1)) != .EqualsToken { continue }
+            let lhs = unwrap_target(checker_tree(c), c_first_child(c, expr))
+            let lk = c_kind(c, lhs)
+            let key: str = ""
+            if lk == .PropertyAccessExpression && c_child_count(c, lhs) >= 2 &&
+                c_kind(c, c_first_child(c, lhs)) == .ThisKeyword {
+                key = c_spelling(c, c_child(c, lhs, 1))
+            } else if lk == .ElementAccessExpression && c_child_count(c, lhs) >= 2 &&
+                c_kind(c, c_first_child(c, lhs)) == .ThisKeyword {
+                let ks = key_spelling(checker_text(c), checker_tree(c), c_child(c, lhs, 1))
+                key = if c.store.field_order.lookup((ctor, ks.clone())).is_some() { ks } else { "[$ks]" }
+            }
+            if key.is_empty() { continue }
+            if c.store.field_order.lookup((ctor, key.clone())) is .Some(existing) && existing.static_init_pos == 0 {
+                let updated = existing
+                updated.static_init_pos = block_start
+                c.store.field_order.insert((ctor, move key), updated)
+            }
+        }
+    }
+}
+
 // Predeclare the field slots without checking initializers twice. A
 // parameter property is assigned in the constructor body, after native
 // instance fields, even if its parameter appears first in the source.
@@ -100,14 +140,19 @@ priv fn reserve_fields(mut c: Checker, n: NodeId, instance: u32, ctor: u32) {
             let i = c_name_index(c, part)
             if i >= c_child_count(c, part) { continue }
             let key = c_key_name(c, c_child(c, part, i)) ?? { continue }
-            let owner = if c_has_child(c, part, .StaticKeyword) { ctor } else { instance }
-            let hint = if c_op(c, part) == .Equals { field_hint(checker_tree(c), c_last_child(c, part)) } else { BAD }
+            let is_static = c_has_child(c, part, .StaticKeyword)
+            let owner = if is_static { ctor } else { instance }
+            let has_initializer = c_op(c, part) == .Equals
+            let hint = if has_initializer { field_hint(checker_tree(c), c_last_child(c, part)) } else { BAD }
             for chi in 0..c_child_count(c, part) {
                 let ck = c_kind(c, c_child(c, part, chi))
                 if annotation_node(ck) { hint = primitive_keyword(ck); break }
             }
             let optional = c_has_child(c, part, .QuestionToken)
-            c.store.field_order.insert((owner, move key), FieldOrder { start: c_start(c, part), hint, optional })
+            let definite = c_has_child(c, part, .ExclamationToken)
+            c.store.field_order.insert((owner, move key), FieldOrder { start: c_start(c, part), hint, optional, has_initializer, definite, is_static })
+        } else if pk == .ClassStaticBlockDeclaration {
+            note_static_block_assignments(mut c, part, ctor)
         }
     }
 }
@@ -194,14 +239,33 @@ priv fn field_initializer(mut c: Checker, part: NodeId, owner: u32, ty: u32) -> 
     inferred
 }
 
+priv fn inherited_from_ancestor_class(c: Checker, base: u32, name: str, depth: u64 = 0) -> bool {
+    if depth > 16 { return false }
+    for parent in extra_bases(c, base) {
+        let p = underlying(c, parent)
+        if p == BAD || p == base { continue }
+        if field_meta_of(c, p, name).is_some() { return true }
+        if inherited_from_ancestor_class(c, p, name, depth + 1) { return true }
+    }
+    false
+}
+
 priv fn early_access(mut c: Checker, obj: NodeId, base: u32, key: NodeId, name: str) -> Option<FieldOrder> {
     let active = c.body.eval.initializing_field
     if active.owner == BAD || active.owner != base { return .None }
     let ok = c_kind(c, obj)
     if ok != .ThisKeyword && !(ok == .Identifier && type_at(c, base).form == .ClassValue) { return .None }
     let field = lookup_field_order(c, (base, name.clone())) ?? { return .None }
-    let early = if field.parameter { c.prog.options.native_fields } else { field.start >= active.start }
-    if early && !field.optional && c.body.eval.function_depth == active.depth {
+    let early = if field.parameter { c.prog.options.native_fields }
+        else if field.start >= active.start { true }
+        else if ok == .ThisKeyword && !field.has_initializer && !field.definite {
+            if !field.is_static { true }
+            else if c.body.eval.static_block_depth > 0 { false }
+            else { field.static_init_pos == 0 || field.static_init_pos >= active.start }
+        } else { false }
+    if early && !field.optional && c.body.eval.function_depth == active.depth &&
+        (c.prog.options.native_fields || ok != .ThisKeyword || field.is_static ||
+         c.body.eval.super_context.home != .Derived || !inherited_from_ancestor_class(c, base, name)) {
         let label = c_text(c, key)
         problem(mut c, key, 2729, "Property '$label' is used before its initialization.")
     }
