@@ -296,7 +296,7 @@ simpler.
   cross-file cases resolve in a single pass.
 
 ### 1.4 Two-tier parallel checking (frozen shared exports + disposable body workers)
-- [ ] **Goal:** Scale checking across all CPU cores on unannotated real-world
+- [x] **Goal:** Scale checking across all CPU cores on unannotated real-world
   TypeScript **without** `FrozenChecker` hash-map overlays and **without**
   `tsgo`'s 4–8× duplicated type instantiation across isolated checkers.
 - **Scope:**

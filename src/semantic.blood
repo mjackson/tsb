@@ -59,6 +59,43 @@ pub fn check_program_semantic(mut program: Program, options: CheckOptions = Chec
     check_semantic_pass(mut program, options, lazy)
 }
 
+/// Parallel variant of `check_program_semantic`: settles cross-file exports in Tier 1,
+/// checks file bodies in lock-free Tier 2 workers with compact reachable-only semantic
+/// deltas, and deterministically merges body-local types back into the unified arena.
+// bandage-ignore-next-line test-only-definition -- public Blood API
+pub fn check_program_semantic_parallel(
+    mut program: Program,
+    options: CheckOptions = CheckOptions {},
+) -> SemanticProgram needs { std.tasks.Tasks } {
+    if program.files.len() < 8 {
+        return check_program_semantic(mut program, options)
+    }
+    let lazy = options.skip_lib_check && program.libraries != 0
+    let (sem, missed) = check_semantic_parallel_pass(mut program, options, lazy)
+    if missed && lazy {
+        let (retry, _) = check_semantic_parallel_pass(mut program, options, false)
+        return move retry
+    }
+    move sem
+}
+
+// bandage-ignore-next-line test-only-definition -- helper for public Blood API
+priv struct SemanticWorkerResult {
+    index: u64 = 0
+    delta: BodySemanticDelta = empty_body_semantic_delta(0)
+    demand_miss: bool = false
+}
+
+priv fn empty_semantic_file() -> SemanticFile {
+    SemanticFile {
+        diagnostics: [],
+        unsupported: .None,
+        expression_types: [],
+        symbol_types: Map.new(),
+        observations: [],
+    }
+}
+
 priv fn collect_symbol_types(c: Checker, ids: [u32]) -> Map<u64, u32> {
     let symbol_types: Map<u64, u32> = Map.new()
     for binder_id in 1..ids.len() {
@@ -72,9 +109,13 @@ priv fn collect_symbol_types(c: Checker, ids: [u32]) -> Map<u64, u32> {
     move symbol_types
 }
 
-priv fn finalize_semantic_file(mut c: Checker, file: SourceFile, i: u64, options: CheckOptions) -> SemanticFile {
+priv fn finalize_semantic_output(
+    mut c: Checker,
+    file: SourceFile,
+    i: u64,
+    options: CheckOptions,
+) -> SemanticFile {
     let syntax_count = file.tree.errors.len()
-    checkout_file_output(mut c, i)
     let _ = prepare_file_diagnostics(mut c, file, options, syntax_count)
     sort_diagnostics(mut c.body.out.errors)
     let observations: Vec<SemanticObservation> = Vec.with_capacity(c.body.out.observations.len())
@@ -83,36 +124,87 @@ priv fn finalize_semantic_file(mut c: Checker, file: SourceFile, i: u64, options
             start: obs.start, end: obs.end, ty: obs.ty, inferred: obs.inferred,
         })
     }
-    let symbol_types = collect_symbol_types(c, c.prog.files[i].ids.view_of())
-    let file_sem = SemanticFile {
+    let symbol_types = if c.shared is .Some(s) {
+        collect_symbol_types(c, s.prog.files[i].ids.view_of())
+    } else {
+        collect_symbol_types(c, c.prog.files[i].ids.view_of())
+    }
+    let depends = if c.shared is .Some(s) {
+        s.prog.files[i].depends.clone()
+    } else {
+        c.prog.files[i].depends.clone()
+    }
+    SemanticFile {
         diagnostics: std.mem.take(mut c.body.out.errors),
         unsupported: c.body.out.unsupported,
         expression_types: std.mem.take(mut c.body.out.expression_types),
         expression_spans: std.mem.take(mut c.body.out.expression_spans),
         symbol_types: move symbol_types,
         observations: move observations,
-        dependencies: c.prog.files[i].depends.clone(),
+        dependencies: move depends,
     }
+}
+
+priv fn finalize_semantic_file(mut c: Checker, file: SourceFile, i: u64, options: CheckOptions) -> SemanticFile {
+    checkout_file_output(mut c, i)
+    let file_sem = finalize_semantic_output(mut c, file, i, options)
     checkin_file_output(mut c, i)
     move file_sem
 }
 
-priv fn check_semantic_pass(mut program: Program, options: CheckOptions, lazy: bool) -> SemanticProgram {
-    let c = run_program_passes(mut program, options, true, true, lazy)
-    let files: Vec<SemanticFile> = Vec.with_capacity(program.files.len())
-    for _ in 0..program.files.len() {
-        files.push(SemanticFile {
-            diagnostics: [],
-            unsupported: .None,
-            expression_types: [],
-            symbol_types: Map.new(),
-            observations: [],
-        })
+// bandage-ignore-next-line test-only-definition -- helper for public Blood API
+priv fn finalize_worker_semantic_file(
+    mut local: Checker,
+    file: SourceFile,
+    i: u64,
+    mut out: FileCheckOutput,
+    options: CheckOptions,
+) -> SemanticFile {
+    std.mem.swap(mut local.body.out, mut out)
+    let file_sem = finalize_semantic_output(mut local, file, i, options)
+    std.mem.swap(mut local.body.out, mut out)
+    move file_sem
+}
+
+// bandage-ignore-next-line test-only-definition -- helper for public Blood API
+priv fn run_semantic_worker(
+    shared: view SharedTypeArena,
+    files: [SourceFile],
+    tasks: [u64],
+    pre_outputs: [FileCheckOutput],
+    next_idx: std.sync.Atomic<u64>,
+    options: CheckOptions,
+    lazy: bool,
+) -> Vec<SemanticWorkerResult> {
+    let done: Vec<SemanticWorkerResult> = []
+    let local = new_worker_checker(shared)
+    loop {
+        let slot = next_idx.fetch_add(1u64, .Relaxed)
+        if slot >= tasks.len() { break }
+        let fidx = tasks[slot]
+        let st = run_worker_body_file(mut local, shared, files[fidx], fidx, pre_outputs[fidx])
+        if lazy && demand_missed(local) {
+            done.push(SemanticWorkerResult { index: fidx, demand_miss: true })
+            break
+        }
+        let file_sem = finalize_worker_semantic_file(mut local, files[fidx], fidx, mut st, options)
+        if lazy && demand_missed(local) {
+            done.push(SemanticWorkerResult { index: fidx, demand_miss: true })
+            break
+        }
+        let delta = extract_body_semantic_delta(local, fidx, move file_sem)
+        done.push(SemanticWorkerResult { index: fidx, delta: move delta, demand_miss: false })
     }
-    for i in 0..program.files.len() {
-        if program.files[i].library { continue }
-        files[i] = finalize_semantic_file(mut c, program.files[i], i, options)
-    }
+    move done
+}
+
+priv fn finalize_semantic_libraries(
+    mut c: Checker,
+    mut program: Program,
+    mut files: Vec<SemanticFile>,
+    options: CheckOptions,
+    lazy: bool,
+) {
     if lazy { restore_interfaces(mut c, mut program) }
     for i in 0..program.files.len() {
         if !program.files[i].library { continue }
@@ -120,6 +212,95 @@ priv fn check_semantic_pass(mut program: Program, options: CheckOptions, lazy: b
     }
     c.file_outputs = []
     detach_program_texts(mut c.prog, mut program)
+}
+
+priv fn finish_semantic_files(
+    mut c: Checker,
+    mut program: Program,
+    options: CheckOptions,
+    lazy: bool,
+) -> Vec<SemanticFile> {
+    let files: Vec<SemanticFile> = Vec.with_capacity(program.files.len())
+    for _ in 0..program.files.len() { files.push(empty_semantic_file()) }
+    for i in 0..program.files.len() {
+        if program.files[i].library { continue }
+        files[i] = finalize_semantic_file(mut c, program.files[i], i, options)
+    }
+    finalize_semantic_libraries(mut c, mut program, mut files, options, lazy)
+    move files
+}
+
+// bandage-ignore-next-line test-only-definition -- helper for public Blood API
+priv fn check_semantic_parallel_pass(
+    mut program: Program,
+    options: CheckOptions,
+    lazy: bool,
+) -> (SemanticProgram, bool) needs { std.tasks.Tasks } {
+    let (c, order) = prepare_parallel_tier1(mut program, options, true, true, lazy)
+    let (task_indices, total_bytes) = build_lpt_tasks(c, program, order.view_of())
+    let workers = compute_worker_count(task_indices.len(), total_bytes)
+    if workers <= 1 {
+        for i in order {
+            if program.files[i].library { continue }
+            check_file_single_pass(mut c, program.files[i], i)
+        }
+        let files = finish_semantic_files(mut c, mut program, options, lazy)
+        return (SemanticProgram { files: move files, checker: [move c] }, false)
+    }
+
+    settle_tier1_exports(mut c, program, order.view_of(), options)
+    let pre_outputs = std.mem.take(mut c.file_outputs)
+
+    let next_idx = std.sync.Atomic.new(0u64)
+    let files_view = program.files.view_of()
+    let tasks_view = task_indices.view_of()
+    let outputs_view = pre_outputs.view_of()
+    let shared = freeze_shared_arena(mut c)
+    let worker_outs = std.tasks.run_workers(workers) { _ =>
+        run_semantic_worker(shared, files_view, tasks_view, outputs_view, next_idx, options, lazy)
+    }
+    unfreeze_shared_arena(mut c, move shared)
+    c.file_outputs = move pre_outputs
+
+    let any_miss = false
+    for w in 0..worker_outs.len() {
+        for r in worker_outs[w] {
+            if r.demand_miss { any_miss = true }
+        }
+    }
+    if any_miss {
+        abort_parallel_miss(mut c, mut program, lazy)
+        return (SemanticProgram { files: [] }, true)
+    }
+
+    let slots: Vec<Option<BodySemanticDelta>> = Vec.with_capacity(program.files.len())
+    for _ in 0..program.files.len() { slots.push(.None) }
+    for w in 0..worker_outs.len() {
+        for k in 0..worker_outs[w].len() {
+            let idx = worker_outs[w][k].index
+            let placeholder = empty_body_semantic_delta(0)
+            let delta = std.mem.replace(mut worker_outs[w][k].delta, move placeholder)
+            slots[idx] = .Some(move delta)
+        }
+    }
+
+    let files: Vec<SemanticFile> = Vec.with_capacity(program.files.len())
+    for _ in 0..program.files.len() { files.push(empty_semantic_file()) }
+    for i in 0..program.files.len() {
+        if slots[i].is_some() {
+            let delta = std.mem.replace(mut slots[i], .None)
+            if delta is .Some(dd) {
+                files[i] = merge_body_delta_into_arena(mut c, move dd)
+            }
+        }
+    }
+    finalize_semantic_libraries(mut c, mut program, mut files, options, lazy)
+    (SemanticProgram { files: move files, checker: [move c] }, false)
+}
+
+priv fn check_semantic_pass(mut program: Program, options: CheckOptions, lazy: bool) -> SemanticProgram {
+    let c = run_program_passes(mut program, options, true, true, lazy)
+    let files = finish_semantic_files(mut c, mut program, options, lazy)
     SemanticProgram { files: move files, checker: [move c] }
 }
 

@@ -1,0 +1,566 @@
+namespace tsb
+
+priv fn assert_diagnostics_equal(a: [Diagnostic], b: [Diagnostic]) {
+    assert a.len() == b.len()
+    for i in 0..a.len() {
+        assert a[i].code == b[i].code
+        assert a[i].span.start == b[i].span.start
+        assert a[i].span.end == b[i].span.end
+        assert a[i].message == b[i].message
+    }
+}
+
+priv fn assert_emit_facts_equal(a: EmitFacts, b: EmitFacts) {
+    assert a.preserve_enums == b.preserve_enums
+    assert a.isolated == b.isolated
+    assert a.keep_imports == b.keep_imports
+    assert a.values.len() == b.values.len()
+    for k in a.values.keys_view() {
+        assert a.values.lookup(k) == b.values.lookup(k)
+    }
+    assert a.enum_references.len() == b.enum_references.len()
+    for k in a.enum_references.keys_view() {
+        let av = a.enum_references.lookup(k)
+        let bv = b.enum_references.lookup(k)
+        assert av.is_some() && bv.is_some()
+        if av is .Some(ae) && bv is .Some(be) {
+            assert ae.text == be.text && ae.number == be.number
+        }
+    }
+    assert a.erased_exports.len() == b.erased_exports.len()
+    assert a.type_exports.len() == b.type_exports.len()
+    assert a.erased_aliases.len() == b.erased_aliases.len()
+    for name in ["Kind", "Box", "Named", "Point"] {
+        assert a.erased_exports.contains(name) == b.erased_exports.contains(name)
+        assert a.type_exports.contains(name) == b.type_exports.contains(name)
+    }
+    assert a.passed_aliases.len() == b.passed_aliases.len()
+    for k in a.passed_aliases.keys_view() {
+        assert a.passed_aliases.lookup(k) == b.passed_aliases.lookup(k)
+    }
+}
+
+priv fn assert_checked_equal(seq: [Checked], par: [Checked]) {
+    assert seq.len() == par.len()
+    for i in 0..seq.len() {
+        assert seq[i].unsupported == par[i].unsupported
+        assert_diagnostics_equal(seq[i].diagnostics.view_of(), par[i].diagnostics.view_of())
+        assert_emit_facts_equal(seq[i].facts, par[i].facts)
+    }
+}
+
+priv fn build_determinism_program() -> Program fails { Unsupported } {
+    let p = new_program()
+    add_source(mut p, "shared/types.ts", r#"
+        export const enum Kind { Alpha = 1, Beta = 2, Gamma = "g" }
+        export interface Box<T> { value: T; tag: string }
+        export interface Named { name: string }
+        export function wrap<T>(value: T, tag: string): Box<T> {
+            return { value, tag };
+        }
+        export function pick(x: string): number;
+        export function pick(x: number): string;
+        export function pick(x: string | number): number | string {
+            return typeof x === "string" ? x.length : "n";
+        }
+    "#)?
+    for i in 0..31 {
+        let prev = if i == 0 { "shared/types" } else { "mod_${i - 1}" }
+        let imp = if i == 0 {
+            "import { Kind, Box, Named, wrap, pick } from './shared/types';\n"
+        } else {
+            "import { Kind, Box, Named, wrap, pick } from './shared/types';\nimport { out_${i - 1} } from './$prev';\n"
+        }
+        let prev_use = if i == 0 { "1" } else { "out_${i - 1}.value" }
+        let err_line = if i % 3 == 0 {
+            "    const mismatch_$i: number = pick($i);\n"
+        } else {
+            "    const ok_$i: string = pick($i);\n"
+        }
+        let src = "$imp
+export type LocalInfo_$i = Named & { idx: number };
+export const out_$i: Box<number> = wrap($prev_use + Kind.Alpha, Kind.Gamma);
+export function check_$i(input: string | number | null, info: LocalInfo_$i): string {
+    const narrow = input === null ? 'empty' : (typeof input === 'string' ? input : pick(input));
+    const boxed = wrap(narrow, info.name);
+$err_line
+    const k: Kind = Kind.Beta;
+    const summary: string = boxed.value + boxed.tag + (k === Kind.Beta ? 'b' : 'a');
+    // Padding comments to exceed the cache-locality byte threshold for multi-worker LPT scheduling.
+    // Module index $i exercises generics, overloads, flow narrowing, const enum emit facts, and errors.
+    // Additional source padding ensures real PoolTasks workers always execute Tier 2 in parallel.
+    return summary;
+}
+"
+        add_source(mut p, "mod_$i.ts", move src)?
+    }
+    move p
+}
+
+test "parallel check is byte-for-byte deterministic across 5 PoolTasks runs" {
+    let options = CheckOptions { strict_nulls: true }
+    let seq_prog = build_determinism_program()?
+    let seq_bytes: u64 = 0
+    for f in seq_prog.files { seq_bytes += f.text.len() }
+    let expected_workers = provide { std.tasks.PoolTasks } {
+        compute_worker_count(seq_prog.files.len(), seq_bytes)
+    }
+    assert seq_prog.files.len() == 32 && seq_bytes >= 16384 && expected_workers >= 2
+
+    let seq = check_program_with_facts(mut seq_prog, options, false, true)
+    let total_errors: u64 = 0
+    for r in seq { total_errors += r.diagnostics.len() }
+    assert total_errors >= 10
+
+    for _ in 0..5 {
+        let par_prog = build_determinism_program()?
+        let par = provide { std.tasks.PoolTasks } {
+            check_program_parallel(mut par_prog, options, false, true)
+        }
+        assert_checked_equal(seq.view_of(), par.view_of())
+    }
+}
+
+priv fn build_unannotated_program() -> Program fails { Unsupported } {
+    let p = new_program()
+    // Circular unannotated cross-file pair + exported var TS2403 + let TDZ.
+    add_source(mut p, "cycle_a.ts", r#"
+        import { fromB } from './cycle_b';
+        export function fromA(n: number) {
+            if (n <= 0) return { label: "zero", count: 0 };
+            return fromB(n - 1);
+        }
+        export const cfgA = { mode: "strict", retries: 3, nested: { enabled: true } };
+        export var sharedFlag = true;
+        export var sharedFlag = 123;
+        export function tdzCheck() {
+            const early = lateLet;
+            return early;
+        }
+        export let lateLet = 42;
+    "#)?
+    add_source(mut p, "cycle_b.ts", r#"
+        import { fromA, cfgA } from './cycle_a';
+        export function fromB(n: number) {
+            if (n <= 0) return { label: cfgA.mode, count: cfgA.retries };
+            return fromA(n - 1);
+        }
+        export const cfgB = { from: cfgA.mode, active: cfgA.nested.enabled };
+    "#)?
+    for i in 0..22 {
+        let src = if i == 0 {
+            r#"
+import { fromA, cfgA, lateLet } from './cycle_a';
+import { fromB, cfgB } from './cycle_b';
+export const inferred_0 = {
+    a: fromA(2),
+    b: fromB(1),
+    mode: cfgA.mode,
+    active: cfgB.active,
+    late: lateLet,
+};
+export function make_0(x: number) {
+    const local = { id: x, label: inferred_0.mode, ok: inferred_0.active };
+    const bad: string = local.id;
+    // Padding comments to keep total source bytes well above the parallel worker threshold.
+    // Unannotated exports and inferred return types are settled in Tier 1 before Tier 2 workers run.
+    // Additional source padding ensures real PoolTasks workers always execute Tier 2 in parallel.
+    return { local, bad };
+}
+"#
+        } else {
+            "import { inferred_${i - 1}, make_${i - 1} } from './u_${i - 1}';
+import { cfgA, cfgB, sharedFlag } from './cycle_a';
+export const inferred_$i = {
+    prev: inferred_${i - 1},
+    mode: cfgA.mode,
+    retries: cfgA.retries + $i,
+    flag: sharedFlag,
+};
+export function make_$i(n: number) {
+    const step = make_${i - 1}(n);
+    const local = { idx: $i, step, ok: cfgB.active };
+    const errCheck: number = inferred_$i.mode;
+    // Padding comments to keep total source bytes well above the parallel worker threshold.
+    // Unannotated exports and inferred return types are settled in Tier 1 before Tier 2 workers run.
+    // Additional source padding ensures real PoolTasks workers always execute Tier 2 in parallel.
+    return { local, errCheck };
+}
+"
+        }
+        add_source(mut p, "u_$i.ts", move src)?
+    }
+    move p
+}
+
+test "unannotated exports, circular imports, TDZ, and TS2403 match single-threaded" {
+    let options = CheckOptions { strict_nulls: true }
+    let seq_prog = build_unannotated_program()?
+    let par_prog = build_unannotated_program()?
+    let total_bytes: u64 = 0
+    for f in seq_prog.files { total_bytes += f.text.len() }
+    let workers = provide { std.tasks.PoolTasks } {
+        compute_worker_count(seq_prog.files.len(), total_bytes)
+    }
+    assert seq_prog.files.len() == 24 && total_bytes >= 16384 && workers >= 2
+
+    let seq = check_program_with_facts(mut seq_prog, options, false, true)
+    let par = provide { std.tasks.PoolTasks } {
+        check_program_parallel(mut par_prog, options, false, true)
+    }
+    assert_checked_equal(seq.view_of(), par.view_of())
+
+    // Confirm TS2403 on cycle_a.ts and type errors across unannotated modules were actually reported.
+    let saw_2403 = false
+    for d in par[0].diagnostics {
+        if d.code == 2403 { saw_2403 = true }
+    }
+    assert saw_2403
+    let total_diags: u64 = 0
+    for r in par { total_diags += r.diagnostics.len() }
+    assert total_diags >= 20
+}
+
+priv fn build_cold_lib_program() -> Program fails { Unsupported } {
+    let p = new_program()
+    let lib_src = r#"
+        interface LazyBase { id: number; tag: string; }
+        interface LazyMetrics { latencyMs: number; bytes: number; }
+        interface LazyHandle extends LazyBase {
+            metrics: LazyMetrics;
+            format(prefix: string): string;
+        }
+        interface LazyRegistry {
+            lookup(key: string): LazyHandle;
+        }
+        declare var lazyRegistry: LazyRegistry;
+    "#
+    add_library(mut p, "lib.lazy.d.ts", move lib_src)?
+    for i in 0..20 {
+        let src = "export function inspect_$i(key: string): string {
+    const handle: LazyHandle = lazyRegistry.lookup(key);
+    const ms: number = handle.metrics.latencyMs + handle.id + $i;
+    const label: string = handle.format(handle.tag);
+    const wrongType: number = handle.tag;
+    const wrongMetric: boolean = handle.metrics.bytes;
+    // Cold library interface materialization inside function bodies under parallel workers.
+    // Padding comments ensure the total source byte count exceeds the multi-worker threshold.
+    // Additional source padding ensures real PoolTasks workers always execute Tier 2 in parallel.
+    // Padding line 4 to push non-library source bytes cleanly above 16,384 bytes for PoolTasks.
+    // Padding line 5 to push non-library source bytes cleanly above 16,384 bytes for PoolTasks.
+    // Padding line 6 to push non-library source bytes cleanly above 16,384 bytes for PoolTasks.
+    // Padding line 7 to push non-library source bytes cleanly above 16,384 bytes for PoolTasks.
+    // Padding line 8 to push non-library source bytes cleanly above 16,384 bytes for PoolTasks.
+    return label + ms + wrongType + wrongMetric;
+}
+"
+        add_source(mut p, "cold_$i.ts", move src)?
+    }
+    move p
+}
+
+test "cold lazy library interface materialization matches single-threaded under PoolTasks" {
+    let options = CheckOptions { strict_nulls: true, skip_lib_check: true }
+    let seq_prog = build_cold_lib_program()?
+    let par_prog = build_cold_lib_program()?
+    let non_lib_count: u64 = 0
+    let non_lib_bytes: u64 = 0
+    for f in seq_prog.files {
+        if f.library { continue }
+        non_lib_count += 1
+        non_lib_bytes += f.text.len()
+    }
+    let workers = provide { std.tasks.PoolTasks } {
+        compute_worker_count(non_lib_count, non_lib_bytes)
+    }
+    assert non_lib_count >= 8 && non_lib_bytes >= 16384 && workers >= 2
+
+    let seq = check_program_with_facts(mut seq_prog, options, false, false)
+    let par = provide { std.tasks.PoolTasks } {
+        check_program_parallel(mut par_prog, options, false, false)
+    }
+    assert_checked_equal(seq.view_of(), par.view_of())
+
+    let total_diags: u64 = 0
+    for i in 1..par.len() {
+        assert par[i].diagnostics.len() == 2
+        total_diags += par[i].diagnostics.len()
+    }
+    assert total_diags == 40
+}
+
+priv fn build_semantic_program() -> Program fails { Unsupported } {
+    let p = new_program()
+    add_source(mut p, "base.ts", r#"
+        export interface Point { x: number; y: number }
+        export function makePoint(x: number, y: number): Point { return { x, y }; }
+    "#)?
+    for i in 0..15 {
+        let src = if i == 0 {
+            r#"
+import { Point, makePoint } from './base';
+export function buildLocalA(): number {
+    const localA = { x: 10, y: 20, label: "origin" };
+    const pt: Point = makePoint(localA.x, localA.y);
+    // Semantic retention padding so 16-file program engages parallel Tier 2 workers.
+    // Body-local object literal types must survive delta extraction and arena merge cleanly.
+    // Additional source padding ensures real PoolTasks workers always execute Tier 2 in parallel.
+    // Padding line 4 to guarantee total program source bytes exceeds the 16KB threshold.
+    // Padding line 5 to guarantee total program source bytes exceeds the 16KB threshold.
+    // Padding line 6 to guarantee total program source bytes exceeds the 16KB threshold.
+    return pt.x + pt.y;
+}
+"#
+        } else if i == 1 {
+            r#"
+import { Point, makePoint } from './base';
+export function buildLocalB(): number {
+    const localB = { x: 1, y: 2, label: "dest", extra: true };
+    const pt: Point = makePoint(localB.x, localB.y);
+    // Semantic retention padding so 16-file program engages parallel Tier 2 workers.
+    // Body-local object literal types must survive delta extraction and arena merge cleanly.
+    // Additional source padding ensures real PoolTasks workers always execute Tier 2 in parallel.
+    // Padding line 4 to guarantee total program source bytes exceeds the 16KB threshold.
+    // Padding line 5 to guarantee total program source bytes exceeds the 16KB threshold.
+    // Padding line 6 to guarantee total program source bytes exceeds the 16KB threshold.
+    return pt.x + pt.y;
+}
+"#
+        } else {
+            "import { Point, makePoint } from './base';
+export function worker_$i(dx: number): number {
+    const local_$i = { x: dx + $i, y: $i * 2, tag: 'w_$i' };
+    const pt: Point = makePoint(local_$i.x, local_$i.y);
+    const derived_$i = { left: pt.x, right: pt.y, merged: local_$i.tag, sum: pt.x + pt.y };
+    const check_$i = (v: number): { a: number; b: string } => ({ a: v + derived_$i.sum, b: derived_$i.merged });
+    const out_$i = check_$i(dx);
+    // Semantic retention padding so 16-file program engages parallel Tier 2 workers.
+    // Body-local object literal types must survive delta extraction and arena merge cleanly.
+    // Additional source padding ensures real PoolTasks workers always execute Tier 2 in parallel.
+    // Padding line 4 to guarantee total program source bytes exceeds the 16KB threshold.
+    // Padding line 5 to guarantee total program source bytes exceeds the 16KB threshold.
+    // Padding line 6 to guarantee total program source bytes exceeds the 16KB threshold.
+    // Padding line 7 to guarantee total program source bytes exceeds the 16KB threshold.
+    // Padding line 8 to guarantee total program source bytes exceeds the 16KB threshold.
+    // Padding line 9 to guarantee total program source bytes exceeds the 16KB threshold.
+    return pt.x + pt.y + out_$i.a;
+}
+"
+        }
+        add_source(mut p, "sem_$i.ts", move src)?
+    }
+    move p
+}
+
+priv fn find_symbol_id_by_name(file: SourceFile, name: str) -> u64 {
+    for sid in 1..file.bindings.symbols.len() {
+        if file.bindings.symbols[sid].name == name { return sid }
+    }
+    0
+}
+
+test "check_program_semantic_parallel retains body-local types and cross-file assignability" {
+    let options = CheckOptions { strict_nulls: true }
+    let seq_prog = build_semantic_program()?
+    let par_prog = build_semantic_program()?
+    let total_bytes: u64 = 0
+    for f in seq_prog.files { total_bytes += f.text.len() }
+    let workers = provide { std.tasks.PoolTasks } {
+        compute_worker_count(seq_prog.files.len(), total_bytes)
+    }
+    assert seq_prog.files.len() == 16 && total_bytes >= 16384 && workers >= 2
+
+    let sem_seq = check_program_semantic(mut seq_prog, options)
+    let sem_par = provide { std.tasks.PoolTasks } {
+        check_program_semantic_parallel(mut par_prog, options)
+    }
+
+    assert sem_seq.files.len() == sem_par.files.len()
+    let max_par_id = semantic_type_count(sem_par)
+    assert max_par_id > 0
+
+    for i in 0..sem_par.files.len() {
+        assert_diagnostics_equal(sem_seq.files[i].diagnostics.view_of(), sem_par.files[i].diagnostics.view_of())
+        // Verify ZERO dangling TypeIds across expression_types, symbol_types, and observations.
+        for ty in sem_par.files[i].expression_types {
+            assert ty < max_par_id
+        }
+        for sym_id in sem_par.files[i].symbol_types.keys_view() {
+            let ty = sem_par.files[i].symbol_types.lookup(sym_id) ?? TYPE_BAD
+            assert ty < max_par_id
+        }
+        for obs in sem_par.files[i].observations {
+            assert obs.ty < max_par_id
+        }
+    }
+
+    // Extract body-local TypeIds from File A (index 1: localA) and File B (index 2: localB).
+    let sym_a_seq = find_symbol_id_by_name(seq_prog.files[1], "localA")
+    let sym_b_seq = find_symbol_id_by_name(seq_prog.files[2], "localB")
+    let sym_a_par = find_symbol_id_by_name(par_prog.files[1], "localA")
+    let sym_b_par = find_symbol_id_by_name(par_prog.files[2], "localB")
+    assert sym_a_seq != 0 && sym_b_seq != 0 && sym_a_par != 0 && sym_b_par != 0
+
+    let ty_a_seq = semantic_symbol_type(sem_seq, 1, sym_a_seq) ?? TYPE_BAD
+    let ty_b_seq = semantic_symbol_type(sem_seq, 2, sym_b_seq) ?? TYPE_BAD
+    let ty_a_par = semantic_symbol_type(sem_par, 1, sym_a_par) ?? TYPE_BAD
+    let ty_b_par = semantic_symbol_type(sem_par, 2, sym_b_par) ?? TYPE_BAD
+    assert ty_a_seq != TYPE_BAD && ty_b_seq != TYPE_BAD
+    assert ty_a_par != TYPE_BAD && ty_b_par != TYPE_BAD
+
+    // Form, fields, and printable type names must match between single-threaded and parallel semantic programs.
+    assert semantic_type_form(sem_seq, ty_a_seq) == semantic_type_form(sem_par, ty_a_par)
+    assert semantic_type_form(sem_seq, ty_b_seq) == semantic_type_form(sem_par, ty_b_par)
+    assert semantic_type_fields(sem_seq, ty_a_seq).len() == semantic_type_fields(sem_par, ty_a_par).len()
+    assert semantic_type_fields(sem_seq, ty_b_seq).len() == semantic_type_fields(sem_par, ty_b_par).len()
+    assert semantic_type_name(sem_seq, ty_a_seq) == semantic_type_name(sem_par, ty_a_par)
+    assert semantic_type_name(sem_seq, ty_b_seq) == semantic_type_name(sem_par, ty_b_par)
+
+    // Cross-file assignability & type identity between body-local types from two different files:
+    // localB ({ x, y, label, extra }) is assignable to localA ({ x, y, label }), but not vice versa!
+    assert semantic_same_type(sem_par, ty_a_par, ty_a_par)
+    assert !semantic_same_type(sem_par, ty_a_par, ty_b_par)
+    assert semantic_is_assignable(sem_seq, ty_a_seq, ty_b_seq)
+    assert semantic_is_assignable(sem_par, ty_a_par, ty_b_par)
+    assert !semantic_is_assignable(sem_seq, ty_b_seq, ty_a_seq)
+    assert !semantic_is_assignable(sem_par, ty_b_par, ty_a_par)
+
+    // Also verify Point from base.ts (file 0) is assignable from both body-local types.
+    let sym_pt_par = find_symbol_id_by_name(par_prog.files[0], "Point")
+    let sym_mk_par = find_symbol_id_by_name(par_prog.files[0], "makePoint")
+    assert sym_pt_par != 0 && sym_mk_par != 0
+    let mk_ty = semantic_symbol_type(sem_par, 0, sym_mk_par) ?? TYPE_BAD
+    let pt_ty = semantic_type_return(sem_par, mk_ty)
+    assert pt_ty != TYPE_BAD
+    assert semantic_is_assignable(sem_par, pt_ty, ty_a_par)
+    assert semantic_is_assignable(sem_par, pt_ty, ty_b_par)
+}
+
+priv fn build_transitive_cold_semantic_program() -> Program fails { Unsupported } {
+    let p = new_program()
+    let lib_src = r#"
+        interface ColdBase {
+            code: number;
+            label: string;
+        }
+        interface ColdPayload extends ColdBase {
+            score: number;
+            tag: string;
+        }
+    "#
+    add_library(mut p, "lib.cold_semantic.d.ts", move lib_src)?
+    add_source(mut p, "wrapper.ts", r#"
+        export interface Wrapper {
+            payload: ColdPayload;
+            version: number;
+        }
+        export function keepWrapper(w: Wrapper): Wrapper {
+            return w;
+        }
+    "#)?
+    for i in 0..19 {
+        let src = if i == 0 {
+            r#"
+import { Wrapper, keepWrapper } from './wrapper';
+export function buildWrapped(): Wrapper {
+    const goodPayload = { code: 7, label: "ok", score: 99, tag: "v1" };
+    const badPayload = { code: 7, label: "missing-score" };
+    // Transitive cold library interface materialization through Tier-1 Wrapper interface.
+    // Neither ColdPayload nor ColdBase appears directly in symbol_types or expression_types here.
+    // Padding line 3 to push non-library source bytes cleanly above 16,384 bytes for PoolTasks.
+    // Padding line 4 to push non-library source bytes cleanly above 16,384 bytes for PoolTasks.
+    // Padding line 5 to push non-library source bytes cleanly above 16,384 bytes for PoolTasks.
+    // Padding line 6 to push non-library source bytes cleanly above 16,384 bytes for PoolTasks.
+    // Padding line 7 to push non-library source bytes cleanly above 16,384 bytes for PoolTasks.
+    const _ignore = badPayload.code;
+    return keepWrapper({ payload: goodPayload, version: _ignore });
+}
+"#
+        } else {
+            "import { Wrapper, keepWrapper } from './wrapper';
+export function useWrapped_$i(n: number): Wrapper {
+    const item = { code: n + $i, label: 'lbl_$i', score: $i * 3, tag: 'tag_$i' };
+    // Transitive cold library interface materialization through Tier-1 Wrapper interface.
+    // Padding line 2 to push non-library source bytes cleanly above 16,384 bytes for PoolTasks.
+    // Padding line 3 to push non-library source bytes cleanly above 16,384 bytes for PoolTasks.
+    // Padding line 4 to push non-library source bytes cleanly above 16,384 bytes for PoolTasks.
+    // Padding line 5 to push non-library source bytes cleanly above 16,384 bytes for PoolTasks.
+    // Padding line 6 to push non-library source bytes cleanly above 16,384 bytes for PoolTasks.
+    // Padding line 7 to push non-library source bytes cleanly above 16,384 bytes for PoolTasks.
+    // Padding line 8 to push non-library source bytes cleanly above 16,384 bytes for PoolTasks.
+    return keepWrapper({ payload: item, version: $i });
+}
+"
+        }
+        add_source(mut p, "wrap_use_$i.ts", move src)?
+    }
+    move p
+}
+
+test "check_program_semantic_parallel retains transitive cold library interface materialized through Tier-1 wrapper" {
+    let options = CheckOptions { strict_nulls: true, skip_lib_check: true }
+    let seq_prog = build_transitive_cold_semantic_program()?
+    let par_prog = build_transitive_cold_semantic_program()?
+    let non_lib_count: u64 = 0
+    let non_lib_bytes: u64 = 0
+    for f in seq_prog.files {
+        if f.library { continue }
+        non_lib_count += 1
+        non_lib_bytes += f.text.len()
+    }
+    let workers = provide { std.tasks.PoolTasks } {
+        compute_worker_count(non_lib_count, non_lib_bytes)
+    }
+    assert non_lib_count >= 8 && non_lib_bytes >= 16384 && workers >= 2
+
+    let sem_seq = check_program_semantic(mut seq_prog, options)
+    let sem_par = provide { std.tasks.PoolTasks } {
+        check_program_semantic_parallel(mut par_prog, options)
+    }
+    assert sem_seq.files.len() == sem_par.files.len()
+    for i in 0..sem_par.files.len() {
+        assert_diagnostics_equal(sem_seq.files[i].diagnostics.view_of(), sem_par.files[i].diagnostics.view_of())
+    }
+
+    // File 1 is wrapper.ts; extract Wrapper via keepWrapper's return type.
+    let sym_keep_seq = find_symbol_id_by_name(seq_prog.files[1], "keepWrapper")
+    let sym_keep_par = find_symbol_id_by_name(par_prog.files[1], "keepWrapper")
+    assert sym_keep_seq != 0 && sym_keep_par != 0
+    let wrapper_seq = semantic_type_return(sem_seq, semantic_symbol_type(sem_seq, 1, sym_keep_seq) ?? TYPE_BAD)
+    let wrapper_par = semantic_type_return(sem_par, semantic_symbol_type(sem_par, 1, sym_keep_par) ?? TYPE_BAD)
+    assert wrapper_seq != TYPE_BAD && wrapper_par != TYPE_BAD
+
+    // Reach cold library interface ColdPayload (and its base ColdBase) transitively through Wrapper.payload.
+    let payload_seq = (semantic_field_of(sem_seq, wrapper_seq, "payload") ?? { assert false; return }).ty
+    let payload_par = (semantic_field_of(sem_par, wrapper_par, "payload") ?? { assert false; return }).ty
+    assert payload_seq != TYPE_BAD && payload_par != TYPE_BAD
+
+    let score_seq = semantic_field_of(sem_seq, payload_seq, "score")
+    let score_par = semantic_field_of(sem_par, payload_par, "score")
+    let code_seq = semantic_field_of(sem_seq, payload_seq, "code")
+    let code_par = semantic_field_of(sem_par, payload_par, "code")
+    let label_seq = semantic_field_of(sem_seq, payload_seq, "label")
+    let label_par = semantic_field_of(sem_par, payload_par, "label")
+    assert score_seq.is_some() && score_par.is_some()
+    assert code_seq.is_some() && code_par.is_some()
+    assert label_seq.is_some() && label_par.is_some()
+    if score_seq is .Some(a) && score_par is .Some(b) { assert a.ty == b.ty && b.ty == TYPE_NUMBER }
+    if code_seq is .Some(a) && code_par is .Some(b) { assert a.ty == b.ty && b.ty == TYPE_NUMBER }
+    if label_seq is .Some(a) && label_par is .Some(b) { assert a.ty == b.ty && b.ty == TYPE_STRING }
+
+    // File 2 is wrap_use_0.ts; verify assignability parity for goodPayload and badPayload against ColdPayload.
+    let sym_good_seq = find_symbol_id_by_name(seq_prog.files[2], "goodPayload")
+    let sym_bad_seq = find_symbol_id_by_name(seq_prog.files[2], "badPayload")
+    let sym_good_par = find_symbol_id_by_name(par_prog.files[2], "goodPayload")
+    let sym_bad_par = find_symbol_id_by_name(par_prog.files[2], "badPayload")
+    let good_seq = semantic_symbol_type(sem_seq, 2, sym_good_seq) ?? TYPE_BAD
+    let bad_seq = semantic_symbol_type(sem_seq, 2, sym_bad_seq) ?? TYPE_BAD
+    let good_par = semantic_symbol_type(sem_par, 2, sym_good_par) ?? TYPE_BAD
+    let bad_par = semantic_symbol_type(sem_par, 2, sym_bad_par) ?? TYPE_BAD
+    assert good_seq != TYPE_BAD && bad_seq != TYPE_BAD && good_par != TYPE_BAD && bad_par != TYPE_BAD
+
+    assert semantic_is_assignable(sem_seq, payload_seq, good_seq)
+    assert semantic_is_assignable(sem_par, payload_par, good_par)
+    assert !semantic_is_assignable(sem_seq, payload_seq, bad_seq)
+    assert !semantic_is_assignable(sem_par, payload_par, bad_par)
+}
