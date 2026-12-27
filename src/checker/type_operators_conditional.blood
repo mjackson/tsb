@@ -82,6 +82,538 @@ priv enum ConditionalMatch {
     Unknown
 }
 
+priv fn materialize_callable_shells(mut c: Checker, id: u32, depth: u64) {
+    if depth > 4 || id <= OBJECT { return }
+    let u = underlying(c, id)
+    if u <= OBJECT { return }
+    let t = type_at(c, u)
+    if t.form == .Record && type_flag(t, TF_IS_SHELL) {
+        materialize_shell(mut c, u)
+        return
+    }
+    if t.form == .Intersection {
+        for part in type_parts_owned(c, u) {
+            materialize_callable_shells(mut c, part, depth + 1)
+        }
+    }
+}
+
+priv fn collect_conditional_sigs(mut c: Checker, id: u32, construct: bool, mut out: Vec<u32>, depth: u64) {
+    if depth > 6 || id == BAD { return }
+    let u = underlying(c, id)
+    let t = type_at(c, u)
+    let form = t.form
+    if form == .Function && t.construct == construct && !type_flag(t, TF_IMPLEMENTATION) {
+        out.push(u)
+        return
+    }
+    if form == .ClassValue && construct {
+        let cbase = t.base
+        let is_abs = type_flag(t, TF_ABSTRACT_CONSTRUCTOR)
+        let sigs = type_parts_owned(c, u)
+        if !sigs.is_empty() {
+            for sig in sigs {
+                let su = underlying(c, sig)
+                let st = type_at(c, su)
+                if st.form == .Function && !type_flag(st, TF_IMPLEMENTATION) {
+                    if cbase != BAD && (st.base != cbase || !st.construct) {
+                        let b = type_to_builder(c, su)
+                        b.construct = true
+                        b.base = cbase
+                        if is_abs { set_builder_flag(mut b, TF_ABSTRACT_CONSTRUCTOR, true) }
+                        out.push(add_type(mut c, move b))
+                    } else {
+                        out.push(sig)
+                    }
+                }
+            }
+        } else if cbase != BAD && type_at(c, cbase).form != .Enum {
+            let def_ctor = add_type(mut c, Type { form: .Function, construct: true, base: cbase, flags: type_flag_or(is_abs, TF_ABSTRACT_CONSTRUCTOR) })
+            out.push(def_ctor)
+        }
+        return
+    }
+    if form == .Record {
+        let before = out.len()
+        let base_id = t.base
+        for f in type_fields_owned(c, u) {
+            if !f.name.is_empty() { continue }
+            let fu = underlying(c, f.ty)
+            let ft = type_at(c, fu)
+            if ft.form == .Function && ft.construct == construct && !type_flag(ft, TF_IMPLEMENTATION) {
+                out.push(f.ty)
+            }
+        }
+        if out.len() == before && base_id != BAD {
+            collect_conditional_sigs(mut c, base_id, construct, mut out, depth + 1)
+        }
+        if out.len() == before {
+            let parents: Vec<u32> = [p for p in extra_bases(c, u)]
+            for parent in parents {
+                collect_conditional_sigs(mut c, parent, construct, mut out, depth + 1)
+            }
+        }
+        return
+    }
+    if form == .Intersection {
+        for part in type_parts_owned(c, u) {
+            collect_conditional_sigs(mut c, part, construct, mut out, depth + 1)
+        }
+    }
+}
+
+priv fn generic_variance_in_type(c: Checker, ty: u32, g: u32, contra: bool, depth: u64) -> (bool, bool) {
+    if ty == BAD || depth > 8 { return (false, false) }
+    let u = underlying(c, ty)
+    if ty == g || u == g {
+        return if contra { (false, true) } else { (true, false) }
+    }
+    if u <= OBJECT { return (false, false) }
+    let t = type_at(c, u)
+    let cov = false
+    let con = false
+    if t.form == .Function {
+        let e = extra_of(c, u)
+        if e.receiver != BAD {
+            let (sc, sn) = generic_variance_in_type(c, e.receiver, g, !contra, depth + 1)
+            cov = cov || sc; con = con || sn
+        }
+        for p in type_params(c, u) {
+            let (sc, sn) = generic_variance_in_type(c, p.ty, g, !contra, depth + 1)
+            cov = cov || sc; con = con || sn
+        }
+        if e.predicate != BAD {
+            let (sc, sn) = generic_variance_in_type(c, e.predicate, g, contra, depth + 1)
+            cov = cov || sc; con = con || sn
+        }
+        if t.base != BAD {
+            let (sc, sn) = generic_variance_in_type(c, t.base, g, contra, depth + 1)
+            cov = cov || sc; con = con || sn
+        }
+        return (cov, con)
+    }
+    if t.form == .Record {
+        for f in type_fields(c, u) {
+            let (sc, sn) = generic_variance_in_type(c, f.ty, g, contra, depth + 1)
+            cov = cov || sc; con = con || sn
+        }
+        return (cov, con)
+    }
+    if t.form == .Alias {
+        for a in extra_arguments(c, u) {
+            let (sc, sn) = generic_variance_in_type(c, a, g, contra, depth + 1)
+            cov = cov || sc; con = con || sn
+        }
+    }
+    if t.base != BAD {
+        let (sc, sn) = generic_variance_in_type(c, t.base, g, contra, depth + 1)
+        cov = cov || sc; con = con || sn
+    }
+    for part in type_parts(c, u) {
+        let (sc, sn) = generic_variance_in_type(c, part, g, contra, depth + 1)
+        cov = cov || sc; con = con || sn
+    }
+    (cov, con)
+}
+
+// Mirror tsgo's `inferFromSignatures` (`inference.go:850-861`): match source and target
+// signatures from the bottom up, and if source has fewer signatures than target, infer
+// excess leading target signatures from `source[0]`. When multiple target signatures share
+// an `infer` parameter, combine candidates via union (covariant) or intersection (contravariant).
+priv fn infer_conditional_from_sigs(mut c: Checker, target_sigs: Vec<u32>, source_sigs: Vec<u32>,
+    generics: Vec<u32>, mut env: Map<u32,u32>) {
+    let src_len = source_sigs.len()
+    let tgt_len = target_sigs.len()
+    if src_len == 0 || tgt_len == 0 { return }
+    if tgt_len == 1 {
+        let tgt_sig = target_sigs[0]
+        let src_sig = if extra_generics(c, underlying(c, tgt_sig)).is_empty() {
+            base_signature(mut c, source_sigs[src_len - 1])
+        } else {
+            source_sigs[src_len - 1]
+        }
+        infer_template(mut c, tgt_sig, src_sig, generics, mut env)
+        infer_rest_tuple(mut c, tgt_sig, src_sig, generics, mut env)
+        infer_arguments_demand(mut c, tgt_sig, src_sig, generics, mut env, false, true)
+        return
+    }
+    let cands: Vec<Vec<u32>> = []
+    for _ in 0..generics.len() { cands.push([]) }
+    for i in 0..tgt_len {
+        let src_idx = if src_len + i >= tgt_len { src_len + i - tgt_len } else { 0 }
+        let tgt_sig = target_sigs[i]
+        let src_sig = if extra_generics(c, underlying(c, tgt_sig)).is_empty() {
+            base_signature(mut c, source_sigs[src_idx])
+        } else {
+            source_sigs[src_idx]
+        }
+        let sig_env: Map<u32,u32> = Map.new()
+        infer_template(mut c, tgt_sig, src_sig, generics, mut sig_env)
+        infer_rest_tuple(mut c, tgt_sig, src_sig, generics, mut sig_env)
+        infer_arguments_demand(mut c, tgt_sig, src_sig, generics, mut sig_env, false, true)
+        for gi in 0..generics.len() {
+            if sig_env.lookup(generics[gi]) is .Some(v) && v != BAD {
+                if !cands[gi].contains(v) { cands[gi].push(v) }
+            }
+        }
+    }
+    for gi in 0..generics.len() {
+        let g = generics[gi]
+        if cands[gi].is_empty() { continue }
+        if env.lookup(g) is .Some(existing) && existing != NEVER { continue }
+        let combined = if cands[gi].len() == 1 {
+            cands[gi][0]
+        } else {
+            let cov = false
+            let con = false
+            for tgt_sig in target_sigs {
+                let (sc, sn) = generic_variance_in_type(c, tgt_sig, g, false, 0)
+                cov = cov || sc
+                con = con || sn
+            }
+            let list = std.mem.take(mut cands[gi])
+            if con && !cov { intersection_of(mut c, move list) } else { union_of(mut c, list) }
+        }
+        env.insert(g, combined)
+    }
+}
+
+priv fn infer_conditional_shape(mut c: Checker, pattern: u32, tested: u32,
+    generics: Vec<u32>, mut env: Map<u32,u32>, depth: u64) {
+    if depth > 8 || pattern == BAD || tested == BAD { return }
+    let p_id = underlying(c, pattern)
+    let t_id = underlying(c, tested)
+    if p_id <= OBJECT || t_id <= OBJECT { return }
+    let p_form = type_at(c, p_id).form
+    if p_form == .Intersection {
+        for part in type_parts_owned(c, p_id) {
+            infer_conditional_shape(mut c, part, t_id, generics, mut env, depth + 1)
+        }
+        return
+    }
+    if p_form == .Tuple {
+        if type_at(c, t_id).form != .Tuple { return }
+        let p_parts = type_parts_owned(c, p_id)
+        let t_parts = type_parts_owned(c, t_id)
+        let p_rest = p_parts.len()
+        if type_at(c, p_id).rest {
+            let slots = extra_tuple_slots(c, p_id)
+            for k in 0..slots.len() { if slots[k].rest { p_rest = k; break } }
+        }
+        let t_rest = t_parts.len()
+        if type_at(c, t_id).rest {
+            let slots = extra_tuple_slots(c, t_id)
+            for k in 0..slots.len() { if slots[k].rest { t_rest = k; break } }
+        }
+        let prefix = std.num.min(p_rest, t_rest)
+        for i in 0..prefix {
+            infer_conditional_shape(mut c, p_parts[i], t_parts[i], generics, mut env, depth + 1)
+        }
+        if p_rest < p_parts.len() {
+            let p_suffix = p_parts.len() - p_rest - 1
+            let t_suffix = if t_rest < t_parts.len() { t_parts.len() - t_rest - 1 } else { t_parts.len() }
+            if p_suffix > 0 && t_suffix >= p_suffix && t_parts.len() >= prefix + p_suffix {
+                for j in 0..p_suffix {
+                    infer_conditional_shape(mut c, p_parts[p_rest + 1 + j], t_parts[t_parts.len() - p_suffix + j], generics, mut env, depth + 1)
+                }
+            }
+        }
+        return
+    }
+    if p_form == .Array {
+        let p_base = type_at(c, p_id).base
+        let t_form = type_at(c, t_id).form
+        if t_form == .Array {
+            infer_conditional_shape(mut c, p_base, type_at(c, t_id).base, generics, mut env, depth + 1)
+        } else if t_form == .Tuple && !type_parts(c, t_id).is_empty() {
+            let u_elem = union_of(mut c, type_parts_owned(c, t_id))
+            infer_conditional_shape(mut c, p_base, u_elem, generics, mut env, depth + 1)
+        }
+        return
+    }
+    if p_form == .Function {
+        materialize_callable_shells(mut c, t_id, 0)
+        let src_sigs: Vec<u32> = []
+        collect_conditional_sigs(mut c, t_id, type_at(c, p_id).construct, mut src_sigs, 0)
+        if !src_sigs.is_empty() {
+            infer_conditional_from_sigs(mut c, [p_id], src_sigs, generics, mut env)
+        }
+        return
+    }
+    if p_form != .Record { return }
+    materialize_callable_shells(mut c, p_id, 0)
+    materialize_callable_shells(mut c, t_id, 0)
+    let tgt_calls: Vec<u32> = []
+    collect_conditional_sigs(mut c, p_id, false, mut tgt_calls, 0)
+    if !tgt_calls.is_empty() {
+        let src_calls: Vec<u32> = []
+        collect_conditional_sigs(mut c, t_id, false, mut src_calls, 0)
+        infer_conditional_from_sigs(mut c, tgt_calls, src_calls, generics, mut env)
+    }
+    let tgt_ctors: Vec<u32> = []
+    collect_conditional_sigs(mut c, p_id, true, mut tgt_ctors, 0)
+    if !tgt_ctors.is_empty() {
+        let src_ctors: Vec<u32> = []
+        collect_conditional_sigs(mut c, t_id, true, mut src_ctors, 0)
+        infer_conditional_from_sigs(mut c, tgt_ctors, src_ctors, generics, mut env)
+    }
+    let t_form = type_at(c, t_id).form
+    let is_ns = t_form == .Namespace
+    let p_fields = type_fields_owned(c, p_id)
+    for f in p_fields {
+        if f.name.is_empty() || is_index_name(f.name) { continue }
+        let f_u = underlying(c, f.ty)
+        let f_form = type_at(c, f_u).form
+        if !is_ns && !(f_form is .Record | .Intersection | .Tuple | .Array | .Function) { continue }
+        let .Some(other) = member_type(mut c, t_id, f.name) else { continue }
+        if other.ty == BAD { continue }
+        let other_ty = if f.optional && c.prog.options.strict_nulls && contains_undefined(c, other.ty) {
+            without_undefined(mut c, other.ty)
+        } else {
+            other.ty
+        }
+        infer_conditional_shape(mut c, f.ty, other_ty, generics, mut env, depth + 1)
+        if is_ns {
+            let rem: Vec<u32> = [g for g in generics if !env.contains(g)]
+            if !rem.is_empty() {
+                infer_template(mut c, f.ty, other_ty, rem, mut env)
+                infer_rest_tuple(mut c, f.ty, other_ty, rem, mut env)
+                infer_arguments_demand(mut c, f.ty, other_ty, rem, mut env, false, true)
+            }
+        }
+    }
+}
+
+priv fn conditional_inferred_true_branch(mut c: Checker, id: u32, true_branch: u32) -> Option<u32> {
+    let generics = extra_generics_owned(c, id)
+    if generics.is_empty() { return .Some(true_branch) }
+    let env = mapper_empty()
+    let emark = mapper_mark(c)
+    for g in generics {
+        let bound = type_at(c, g).base
+        let val = if bound != BAD { bound } else { UNKNOWN }
+        let (next_env, _) = mapper_with(mut c, env, g, val)
+        env = next_env
+    }
+    let saved_overflow = c.body.eval.instantiation_overflow
+    let saved_steps = c.body.eval.instantiation_steps
+    c.body.eval.instantiation_overflow = false
+    let res = substitute(mut c, true_branch, env, 0)
+    let did_overflow = c.body.eval.instantiation_overflow
+    c.body.eval.instantiation_overflow = saved_overflow
+    c.body.eval.instantiation_steps = saved_steps
+    mapper_restore(mut c, emark)
+    if did_overflow { .None } else { .Some(res) }
+}
+
+priv fn conditional_distributive_constraint(mut c: Checker, cur: u32, parts: [u32]) -> u32 {
+    if !extra_generics(c, cur).is_empty() { return BAD }
+    let param = parts[0]
+    if type_at(c, param).form != .Parameter { return BAD }
+    let pbase = type_at(c, param).base
+    if pbase == BAD || pbase == param { return BAD }
+    let pbase_u = identity_type(c, pbase)
+    let ext_u = identity_type(c, parts[1])
+    if conditional_deferred(c, pbase_u, []) || conditional_deferred(c, ext_u, []) { return BAD }
+    let members: Vec<u32> = if type_at(c, pbase_u).form == .Union {
+        type_parts_owned(c, pbase_u)
+    } else {
+        [pbase_u]
+    }
+    let ext_parts: Vec<u32> = if type_at(c, ext_u).form == .Union {
+        type_parts_owned(c, ext_u)
+    } else {
+        [ext_u]
+    }
+    let saved_overflow = c.body.eval.instantiation_overflow
+    let saved_steps = c.body.eval.instantiation_steps
+    c.body.eval.instantiation_overflow = false
+    let results: Vec<u32> = []
+    for m in members {
+        let mu = identity_type(c, m)
+        if mu == NEVER { continue }
+        if mu == ANY {
+            let t_any = substitute(mut c, parts[2], mapper_single(param, ANY), 0)
+            let f_any = substitute(mut c, parts[3], mapper_single(param, ANY), 0)
+            if t_any != BAD && t_any != NEVER { results.push(t_any) }
+            if f_any != BAD && f_any != NEVER { results.push(f_any) }
+        } else if accepts_demand(mut c, ext_u, mu) {
+            let tb = substitute(mut c, parts[2], mapper_single(param, mu), 0)
+            if tb != BAD && tb != NEVER { results.push(tb) }
+        } else {
+            // Mirror tsgo's `forConstraint` check (`checker.go:25390`): include trueType
+            // whenever any extends constituent is assignable to the check constituent.
+            let may_match = ext_u != NEVER && for ep in ext_parts {
+                if accepts_demand(mut c, mu, ep) { break true }
+            } else { false }
+            if may_match {
+                let tb = substitute(mut c, parts[2], mapper_single(param, mu), 0)
+                if tb != BAD && tb != NEVER { results.push(tb) }
+            }
+            let fb = substitute(mut c, parts[3], mapper_single(param, mu), 0)
+            if fb != BAD && fb != NEVER { results.push(fb) }
+        }
+        if c.body.eval.instantiation_overflow { break }
+    }
+    let did_overflow = c.body.eval.instantiation_overflow
+    c.body.eval.instantiation_overflow = saved_overflow
+    c.body.eval.instantiation_steps = saved_steps
+    if did_overflow || results.is_empty() { return BAD }
+    union_of(mut c, results)
+}
+
+priv fn has_unresolved_alias(c: Checker, id: u32) -> bool {
+    if id <= OBJECT { return false }
+    let t = type_at(c, id)
+    if t.form == .Alias && t.base == BAD { return true }
+    if t.form is .Union | .Intersection {
+        for p in type_parts(c, id) {
+            if p > OBJECT && type_at(c, p).form == .Alias && type_at(c, p).base == BAD { return true }
+        }
+    }
+    false
+}
+
+priv fn contains_conditional(c: Checker, id: u32, mut budget: u64, depth: u64) -> bool {
+    if depth >= 10 || budget == 0 || id <= OBJECT { return false }
+    budget -= 1
+    let u = underlying(c, id)
+    if u <= OBJECT { return false }
+    let t = type_at(c, u)
+    if t.form == .Conditional { return true }
+    if t.form == .Parameter {
+        return t.base != BAD && t.base != u && contains_conditional(c, t.base, mut budget, depth + 1)
+    }
+    if t.form is .Union | .Intersection {
+        for part in type_parts(c, u) {
+            if contains_conditional(c, part, mut budget, depth + 1) { return true }
+        }
+    }
+    false
+}
+
+priv fn is_cyclic_alias(c: Checker, id: u32, visited_origins: [u32]) -> bool {
+    if id <= OBJECT { return false }
+    let t = type_at(c, id)
+    if t.form != .Alias || t.base != BAD { return false }
+    let origin = extra_of(c, id).generic_origin
+    origin != BAD && slice_contains_id(visited_origins, origin)
+}
+
+priv fn conditional_base_constraint_walk(mut c: Checker, id: u32, mut visited: Vec<u32>, mut visited_origins: Vec<u32>, mut budget: u64, depth: u64) -> u32 {
+    if depth >= 10 || budget == 0 || id <= OBJECT { return id }
+    budget -= 1
+    let pushed_origins: u64 = 0
+    let scan = id
+    for _ in 0..8 {
+        if scan <= OBJECT || type_at(c, scan).form != .Alias { break }
+        let origin = extra_of(c, scan).generic_origin
+        let abase = type_at(c, scan).base
+        if origin != BAD {
+            if abase == BAD && visited_origins.contains(origin) {
+                for _ in 0..pushed_origins { let _ = visited_origins.pop() ?? 0 }
+                return BAD
+            }
+            if !visited_origins.contains(origin) {
+                visited_origins.push(origin)
+                pushed_origins += 1
+            }
+        }
+        if abase == BAD { break }
+        scan = abase
+    }
+    let res = conditional_base_constraint_step(mut c, id, mut visited, mut visited_origins, mut budget, depth)
+    for _ in 0..pushed_origins { let _ = visited_origins.pop() ?? 0 }
+    res
+}
+
+priv fn conditional_base_constraint_step(mut c: Checker, id: u32, mut visited: Vec<u32>, mut visited_origins: Vec<u32>, mut budget: u64, depth: u64) -> u32 {
+    let cur = underlying(c, id)
+    if cur <= OBJECT { return cur }
+    let t = type_at(c, cur)
+    let form = t.form
+    if form == .Parameter && t.base != BAD {
+        let pbase = t.base
+        if visited.contains(cur) { return BAD }
+        visited.push(cur)
+        let res = conditional_base_constraint_walk(mut c, pbase, mut visited, mut visited_origins, mut budget, depth + 1)
+        let _ = visited.pop() ?? 0
+        return if res == BAD { cur } else { res }
+    }
+    if form is .Union | .Intersection {
+        let parts = type_parts_owned(c, cur)
+        let changed = false
+        let out: Vec<u32> = Vec.with_capacity(parts.len())
+        for part in parts {
+            let probe_budget: u64 = 32
+            if contains_conditional(c, part, mut probe_budget, 0) {
+                let resolved = conditional_base_constraint_walk(mut c, part, mut visited, mut visited_origins, mut budget, depth + 1)
+                if resolved != BAD && resolved != UNKNOWN && resolved != part && resolved != underlying(c, part) &&
+                    !(form == .Intersection && has_unresolved_alias(c, resolved)) {
+                    out.push(resolved)
+                    changed = true
+                    continue
+                }
+            }
+            out.push(part)
+        }
+        if !changed { return cur }
+        return if form == .Union { union_of(mut c, out) } else { intersection_of(mut c, out) }
+    }
+    if form != .Conditional { return cur }
+    let parts = type_parts_owned(c, cur)
+    if parts.len() != 4 { return BAD }
+    if visited.contains(cur) { return BAD }
+    visited.push(cur)
+    if extra_of(c, cur).distribute != BAD {
+        let dist_res = conditional_distributive_constraint(mut c, cur, parts.view_of())
+        if dist_res != BAD && dist_res != NEVER && dist_res != cur {
+            let next = conditional_base_constraint_walk(mut c, dist_res, mut visited, mut visited_origins, mut budget, depth + 1)
+            let _ = visited.pop() ?? 0
+            return if next == BAD { dist_res } else { next }
+        }
+    }
+    // Mirror tsgo's `getDefaultConstraintOfConditionalType` (`checker.go:17789-17809`):
+    // union of inferred true branch and false branch, eliding an `any` branch so it is not viral.
+    let .Some(inferred_true) = conditional_inferred_true_branch(mut c, cur, parts[2]) else {
+        let _ = visited.pop() ?? 0
+        return BAD
+    }
+    let true_probe: u64 = 32
+    let true_ty = if is_cyclic_alias(c, inferred_true, visited_origins.view_of()) {
+        BAD
+    } else if contains_conditional(c, inferred_true, mut true_probe, 0) {
+        conditional_base_constraint_walk(mut c, inferred_true, mut visited, mut visited_origins, mut budget, depth + 1)
+    } else { inferred_true }
+    let false_probe: u64 = 32
+    let false_ty = if is_cyclic_alias(c, parts[3], visited_origins.view_of()) {
+        BAD
+    } else if contains_conditional(c, parts[3], mut false_probe, 0) {
+        conditional_base_constraint_walk(mut c, parts[3], mut visited, mut visited_origins, mut budget, depth + 1)
+    } else { parts[3] }
+    let _ = visited.pop() ?? 0
+    if true_ty == BAD && false_ty == BAD { return BAD }
+    if true_ty == BAD { return false_ty }
+    if false_ty == BAD { return true_ty }
+    let tu = identity_type(c, true_ty)
+    let fu = identity_type(c, false_ty)
+    if tu == ANY { return false_ty }
+    if fu == ANY { return true_ty }
+    union_of(mut c, [true_ty, false_ty])
+}
+
+// Resolve the base constraint of a deferred conditional type (or a union/intersection
+// containing one) for member access, avoiding infinite recursion on circular conditionals.
+priv fn conditional_base_constraint(mut c: Checker, id: u32) -> u32 {
+    let probe_budget: u64 = 64
+    if !contains_conditional(c, id, mut probe_budget, 0) { return id }
+    let visited: Vec<u32> = []
+    let visited_origins: Vec<u32> = []
+    let budget: u64 = 64
+    let resolved = conditional_base_constraint_walk(mut c, id, mut visited, mut visited_origins, mut budget, 0)
+    if resolved == BAD || resolved == UNKNOWN { id } else { resolved }
+}
+
 priv fn match_conditional(mut c: Checker, tested: u32, pattern: u32, generics: Vec<u32>, depth: u64) -> ConditionalMatch {
     let env: Map<u32,u32> = Map.new()
     let test_id = tested
@@ -89,12 +621,19 @@ priv fn match_conditional(mut c: Checker, tested: u32, pattern: u32, generics: V
         let shape = identity_type(c, pattern)
         if type_at(c, shape).form == .Function && extra_generics(c, shape).is_empty() {
             // Overloads infer from the last signature, as in inferFromSignatures.
-            let choices = record_call_sigs(c, test_id, type_at(c, shape).construct)
+            materialize_callable_shells(mut c, test_id, 0)
+            let choices: Vec<u32> = []
+            collect_conditional_sigs(mut c, test_id, type_at(c, shape).construct, mut choices, 0)
             if !choices.is_empty() { test_id = base_signature(mut c, choices[choices.len() - 1]) }
+        } else if type_at(c, shape).form is .Record | .Intersection | .Tuple | .Array {
+            infer_conditional_shape(mut c, shape, test_id, generics, mut env, 0)
         }
-        infer_template(mut c, pattern, test_id, generics, mut env)
-        infer_rest_tuple(mut c, pattern, test_id, generics, mut env)
-        infer_arguments_demand(mut c, pattern, test_id, generics.clone(), mut env, false, true)
+        let remaining: Vec<u32> = [g for g in generics if !env.contains(g)]
+        if !remaining.is_empty() {
+            infer_template(mut c, pattern, test_id, remaining, mut env)
+            infer_rest_tuple(mut c, pattern, test_id, remaining, mut env)
+            infer_arguments_demand(mut c, pattern, test_id, remaining, mut env, false, true)
+        }
         for g in generics {
             let bound = type_at(c, g).base
             if env.lookup(g) is .Some(v) {
