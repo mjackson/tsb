@@ -67,15 +67,15 @@ function runCmd(cmd, args, options = {}) {
   return { ...res, ms };
 }
 
-function measureRssMiB(cmd, args, timeoutMs) {
+function measureRssMiB(cmd, args, timeoutMs, env = process.env) {
   if (process.platform === 'darwin') {
-    const r = runCmd('/usr/bin/time', ['-l', cmd, ...args], { timeout: timeoutMs });
+    const r = runCmd('/usr/bin/time', ['-l', cmd, ...args], { timeout: timeoutMs, env });
     const text = (r.stderr || '') + '\n' + (r.stdout || '');
     const m = text.match(/(\d+)\s+maximum resident set size/);
     return m ? Number(m[1]) / (1024 * 1024) : null;
   }
   if (process.platform === 'linux' && fs.existsSync('/usr/bin/time')) {
-    const r = runCmd('/usr/bin/time', ['-v', cmd, ...args], { timeout: timeoutMs });
+    const r = runCmd('/usr/bin/time', ['-v', cmd, ...args], { timeout: timeoutMs, env });
     const text = (r.stderr || '') + '\n' + (r.stdout || '');
     const m = text.match(/Maximum resident set size \(kbytes\):\s*(\d+)/);
     return m ? Number(m[1]) / 1024 : null;
@@ -135,22 +135,23 @@ function parseDiagSummary(res) {
 
 function timeCheck(bin, tsconfig, extraArgs, rounds, timeoutMs) {
   const args = ['-p', tsconfig, '--noEmit', '--incremental', 'false', '--composite', 'false', ...extraArgs];
+  const env = { ...process.env, TSB_NO_CACHE: '1' };
   const samples = [];
   let last = null;
   // Warmup when taking multi-round medians.
   if (rounds > 1) {
-    last = runCmd(bin, args, { timeout: timeoutMs });
+    last = runCmd(bin, args, { timeout: timeoutMs, env });
     if (last.signal || last.error) return { timedOut: true, samples: [last.ms], medianMs: last.ms, status: last.status, errs: 0, inc: 0 };
   }
   for (let i = 0; i < rounds; i++) {
-    last = runCmd(bin, args, { timeout: timeoutMs });
+    last = runCmd(bin, args, { timeout: timeoutMs, env });
     samples.push(last.ms);
     if (last.signal || last.error) {
       return { timedOut: true, samples, medianMs: median(samples), status: last.status, errs: 0, inc: 0 };
     }
   }
   const { errs, inc } = parseDiagSummary(last);
-  const rssMiB = measureRssMiB(bin, args, timeoutMs);
+  const rssMiB = measureRssMiB(bin, args, timeoutMs, env);
   return {
     timedOut: false,
     samples,

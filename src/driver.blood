@@ -45,6 +45,55 @@ priv struct ProjectRunOutput {
     keep_alive: Option<Program> = .None
 }
 
+priv enum CacheableLoadResult {
+    Early(u8)
+    Loaded(ProjectConfig, Program)
+}
+
+priv fn load_cacheable_project_captured(move config: ProjectConfig, default_lib_dir: str) -> (CacheableLoadResult, str, str)
+    needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    provide { std.sys.Stdio.Capture } {
+        let watch = WatchState {}
+        let (roots, early_status) = prepare_project_roots(mut config, .None, Map.new(), mut watch)?
+        let res = if early_status is .Some(code) {
+            CacheableLoadResult.Early(code)
+        } else {
+            if !config.no_lib && !config.explicit_libs { config.libs.push(default_lib(config.target)) }
+            if config.library_dir.is_empty() && !config.no_lib { config.library_dir = default_lib_dir.clone() }
+            let program = new_program(config.lookup.clone())
+            if !config.lookup.jsx { program.directory = canonicalize_virtual_path(".") }
+            let pkg_error = explicit_type_packages(mut program, mut config)?
+            if !pkg_error.is_empty() {
+                std.sys.Stdio.eprintln("tsb: $pkg_error")
+                CacheableLoadResult.Early(1)
+            } else {
+                let override_anchor = if config.lib_replacement { project_path(config.directory, "tsconfig.json") } else { "" }
+                let (status, _) = load_program_dts(mut program, roots, config.library_dir, config.libs, !config.no_lib, config.no_lib, override_anchor, Map.new(), true, Map.new(), true)?
+                if status != 0 {
+                    CacheableLoadResult.Early(status)
+                } else {
+                    check_source_root(program, mut config)
+                    check_output_paths(program, mut config)
+                    CacheableLoadResult.Loaded(move config, move program)
+                }
+            }
+        }
+        let out = std.sys.Stdio.Capture.stdout_text() ?? ""
+        let err = std.sys.Stdio.Capture.stderr_text() ?? ""
+        (move res, move out, move err)
+    }
+}
+
+priv fn check_cacheable_project_captured(config: ProjectConfig, mut program: Program, no_color: bool) -> (u8, Option<CachedCheckResult>, str, str)
+    needs { std.tasks.Tasks } fails { std.sys.IoError } {
+    provide { std.sys.Stdio.Capture } {
+        let (_, checked, _, cached_check) = run_project_checks(mut program, config, "", true, no_color, true)?
+        let out = std.sys.Stdio.Capture.stdout_text() ?? ""
+        let err = std.sys.Stdio.Capture.stderr_text() ?? ""
+        (checked, move cached_check, move out, move err)
+    }
+}
+
 priv fn run_project_captured(move config: ProjectConfig, env: ProjectRunEnv, move opts: ProjectRunOptions, mut watch: WatchState) -> (ProjectRunOutput, str, str)
     needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
     provide { std.sys.Stdio.Capture } {
@@ -58,6 +107,15 @@ priv fn run_project_captured(move config: ProjectConfig, env: ProjectRunEnv, mov
 priv fn flush_captured_stdio(out: str, err: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
     if !out.is_empty() { std.sys.Stdio.write_out(out)? }
     if !err.is_empty() { std.sys.Stdio.write_err_bytes(std.bytes.of_str(err))? }
+}
+
+priv fn is_cacheable_check_config(config: ProjectConfig) -> bool {
+    config.error.is_empty() && config.no_emit && !config.no_cache &&
+        !config.incremental && !config.composite && !config.list_files &&
+        !config.list_emitted_files && !config.explain_files &&
+        !config.trace_resolution && !config.show_config &&
+        !config.diagnostics && !config.extended_diagnostics &&
+        !config.trace_types && config.generate_trace.is_empty()
 }
 
 priv fn run_project(args: Vec<str>, mut watch: WatchState, force: bool = false, fast_exit: bool = false) -> u8
@@ -90,12 +148,20 @@ priv fn run_project_checks(
     key: str,
     inner_par: bool,
     no_color: bool = false,
-) -> (Vec<Checked>, u8, bool)
+    capture_cache: bool = false,
+) -> (Vec<Checked>, u8, bool, Option<CachedCheckResult>)
     needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
     let (options, check_missing_globals, want_summaries) = project_check_options(config, program, key)
     let syntax_errors = has_syntax_errors(program)
     let missing = if check_missing_globals && !syntax_errors { missing_global_types(program, config.strict) } else { Vec.new() }
-    let global = if syntax_errors { Vec.new() } else { project_errors(config, missing) }
+    let (unplaced_global, placed_global) = if syntax_errors {
+        (Vec.new<Diagnostic>(), Vec.new<Diagnostic>())
+    } else {
+        project_error_lists(config, missing)
+    }
+    let ug = unplaced_global.clone()
+    let pg = placed_global.clone()
+    let global = format_project_errors(move ug, move pg, config.file, config.text, config.diagnostics_format)
     let need_facts = !config.no_emit || want_summaries
     let results = if inner_par {
         check_program_parallel(mut program, options, config.trace_types, need_facts)
@@ -107,7 +173,12 @@ priv fn run_project_checks(
         for result in mut results { result.diagnostics = [] }
     }
     let checked = report_checks(program, results, config.trace_types, config.pretty, config.diagnostics_format, no_color, global)?
-    (move results, checked, want_summaries)
+    let cached: Option<CachedCheckResult> = if capture_cache && (checked == 0 || checked == 2 || checked == 3) {
+        .Some(capture_cached_check_result(config, program, results, move unplaced_global, move placed_global, checked))
+    } else {
+        .None
+    }
+    (move results, checked, want_summaries, move cached)
 }
 
 priv fn finish_project_run(config: ProjectConfig,
@@ -296,7 +367,7 @@ priv fn run_project_parsed(move config: ProjectConfig, env: ProjectRunEnv, move 
     if config.trace_resolution { trace_resolution(program)? }
     check_source_root(program, mut config)
     check_output_paths(program, mut config)
-    let (results, checked, want_summaries) = run_project_checks(mut program, config, key, opts.inner_par, env.no_color)?
+    let (results, checked, want_summaries, _) = run_project_checks(mut program, config, key, opts.inner_par, env.no_color, false)?
     let t_check_end = std.perf.now_ns()
     report_project_file_lists(program, config)?
     let timings = ProjectTimings {

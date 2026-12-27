@@ -1,0 +1,343 @@
+namespace tsb
+
+priv const CACHE_MAX_CANDIDATES: u64 = 8
+
+@derive(bind.Pack)
+priv struct ManifestCandidate {
+    observations: ObservationSet
+    result_hash: Hash32
+    last_used_ns: i64 = 0
+}
+
+@derive(bind.Pack)
+priv struct CheckManifest {
+    candidates: Vec<ManifestCandidate> = []
+}
+
+@derive(bind.Pack)
+priv struct CachedDiagFile {
+    path: str
+    source: str
+    diagnostics: Vec<Diagnostic>
+}
+
+@derive(Eq, bind.Pack)
+priv struct CachedUnsupported {
+    path: str
+    offset: u64
+}
+
+@derive(bind.Pack)
+priv struct CachedCheckResult {
+    status: u8 = 0
+    default_pretty: Option<bool> = .None
+    global_diags: Vec<CachedDiagFile> = []
+    file_diags: Vec<CachedDiagFile> = []
+    unsupported: Vec<CachedUnsupported> = []
+    config_file: str = ""
+    config_text: str = ""
+}
+
+priv struct CacheRunRequest {
+    key_args: Vec<str> = []
+    cli_pretty: Option<bool> = .None
+    cli_diagnostics_format: str = ""
+}
+
+priv fn is_cache_ineligible_flag(arg: str) -> bool {
+    match arg {
+        "-b" | "--build" | "-w" | "--watch" | "--showConfig" | "--listFiles" |
+        "--listEmittedFiles" | "--explainFiles" | "--traceResolution" | "--types" |
+        "--diagnostics" | "--extendedDiagnostics" | "--generateTrace" |
+        "--incremental" | "--composite" |
+        "--init" | "--version" | "-v" | "--help" | "-h" | "--noEmit=false" => true,
+        _ => false,
+    }
+}
+
+priv fn args_eligible_for_check_cache(args: Vec<str>) -> Option<CacheRunRequest> {
+    if !project_command(args) { return .None }
+    let req = CacheRunRequest {}
+    let no_cache = false
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        if is_cache_ineligible_flag(arg) { return .None }
+        if arg == "--noCache" {
+            no_cache = true
+            i += 1
+            continue
+        }
+        if arg == "--noCache=false" {
+            no_cache = false
+            i += 1
+            continue
+        }
+        if arg == "--pretty" || arg == "--pretty=false" {
+            req.cli_pretty = .Some(arg == "--pretty")
+            i += 1
+            continue
+        }
+        if arg == "--diagnosticsFormat" || arg == "--format" {
+            if i + 1 >= args.len() { return .None }
+            let fmt = case_text(.Lowercase, args[i + 1])
+            if !valid_diagnostics_format(fmt) { return .None }
+            req.cli_diagnostics_format = move fmt
+            i += 2
+            continue
+        }
+        req.key_args.push(arg.clone())
+        if arg == "-p" || arg == "--project" || is_project_value_flag(arg) {
+            if i + 1 >= args.len() { return .None }
+            req.key_args.push(args[i + 1].clone())
+            i += 2
+            continue
+        }
+        i += 1
+    }
+    if no_cache { return .None }
+    .Some(move req)
+}
+
+priv fn compute_manifest_key(
+    build_id: [u8; 32],
+    exe_path: str,
+    cwd: str,
+    normalized_args: Vec<str>,
+    lib_dir_env: str,
+) -> str {
+    let h = std.hash.Blake3.new()
+    h.update("tsb-check-manifest-v1\0")
+    h.update(build_id)
+    h.update("\0")
+    h.update(exe_path)
+    h.update("\0")
+    h.update(cwd)
+    h.update("\0")
+    h.update(lib_dir_env)
+    h.update("\0")
+    h.update("${normalized_args.len()}\0")
+    for arg in normalized_args {
+        h.update(arg)
+        h.update("\0")
+    }
+    std.enc.hex_32(h.finish())
+}
+
+priv fn capture_cached_check_result(
+    config: ProjectConfig,
+    program: Program,
+    results: Vec<Checked>,
+    move unplaced_global: Vec<Diagnostic>,
+    move placed_global: Vec<Diagnostic>,
+    status: u8,
+) -> CachedCheckResult {
+    let global_diags: Vec<CachedDiagFile> = []
+    if !unplaced_global.is_empty() {
+        global_diags.push(CachedDiagFile { path: "", source: "", diagnostics: move unplaced_global })
+    }
+    if !placed_global.is_empty() {
+        global_diags.push(CachedDiagFile { path: config.file.clone(), source: config.text.clone(), diagnostics: move placed_global })
+    }
+    let collected = collect_diagnostic_files(program, results, [])
+    let file_diags: Vec<CachedDiagFile> = Vec.with_capacity(collected.len())
+    for item in move collected {
+        file_diags.push(CachedDiagFile { path: item.path, source: item.source, diagnostics: item.diagnostics })
+    }
+    let unsupported: Vec<CachedUnsupported> = []
+    for i in 0..results.len() {
+        if results[i].unsupported is .Some(at) {
+            unsupported.push(CachedUnsupported { path: program.files[i].path.clone(), offset: at })
+        }
+    }
+    let need_config = !global_diags.is_empty()
+    CachedCheckResult {
+        status,
+        default_pretty: config.config_pretty,
+        global_diags: move global_diags,
+        file_diags: move file_diags,
+        unsupported: move unsupported,
+        config_file: if need_config { config.file.clone() } else { "" },
+        config_text: if need_config { config.text.clone() } else { "" },
+    }
+}
+
+priv fn report_cached_check(
+    move cached: CachedCheckResult,
+    cli_pretty: Option<bool>,
+    cli_format: str,
+    no_color: bool,
+) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let effective_pretty = if cli_pretty.is_some() { cli_pretty } else { cached.default_pretty }
+    let unplaced: Vec<Diagnostic> = []
+    let placed: Vec<Diagnostic> = []
+    for item in move cached.global_diags {
+        if item.path.is_empty() {
+            for d in move item.diagnostics { unplaced.push(move d) }
+        } else {
+            for d in move item.diagnostics { placed.push(move d) }
+        }
+    }
+    let files = format_project_errors(move unplaced, move placed, cached.config_file, cached.config_text, cli_format)
+    for item in move cached.file_diags {
+        files.push(DiagnosticFile { path: item.path, source: item.source, diagnostics: item.diagnostics })
+    }
+    let error_count: u64 = 0
+    let error_files: u64 = 0
+    for item in files {
+        if !item.diagnostics.is_empty() {
+            error_count += item.diagnostics.len()
+            if !item.path.is_empty() { error_files += 1 }
+        }
+    }
+    report_diagnostic_files(
+        files,
+        error_count,
+        error_files,
+        cached.unsupported,
+        cached.status,
+        effective_pretty,
+        cli_format,
+        no_color,
+    )?
+}
+
+priv fn manifest_file_path(cache_root: str, key: str) -> str {
+    std.path.join(std.path.join(cache_root, "m"), "$key.bin")
+}
+
+priv fn result_file_path(cache_root: str, hash: Hash32) -> str {
+    std.path.join(std.path.join(cache_root, "r"), "${hash32_hex(hash)}.bin")
+}
+
+priv fn try_check_cache_hit(
+    cache_root: str,
+    manifest_key: str,
+    req: CacheRunRequest,
+    no_color: bool,
+) -> Option<u8> needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let mpath = manifest_file_path(cache_root, manifest_key)
+    let .Some(manifest) = read_cache_envelope<CheckManifest>(mpath, CACHE_MAGIC_MANIFEST, CACHE_SCHEMA_V1) else {
+        return .None
+    }
+    for cand in manifest.candidates {
+        if !validate_observations(cand.observations) { continue }
+        let rpath = result_file_path(cache_root, cand.result_hash)
+        let .Some(result) = read_cache_envelope<CachedCheckResult>(rpath, CACHE_MAGIC_RESULT, CACHE_SCHEMA_V1) else {
+            continue
+        }
+        let _ = touch_cache_entry(rpath)
+        let _ = touch_cache_entry(mpath)
+        let status = report_cached_check(move result, req.cli_pretty, req.cli_diagnostics_format, no_color)?
+        return .Some(status)
+    }
+    .None
+}
+
+priv fn store_check_cache(
+    cache_root: str,
+    manifest_key: str,
+    move obs: ObservationSet,
+    move result: CachedCheckResult,
+    budget_bytes: u64,
+    force_evict_check: bool,
+) needs { std.sys.Fs, std.sys.Clock } {
+    let payload = pack_value(result)
+    let result_hash = hash32_from_bytes(std.hash.blake3(payload.view_of()))
+    let rpath = result_file_path(cache_root, result_hash)
+    if !write_cache_envelope_raw(rpath, CACHE_MAGIC_RESULT, CACHE_SCHEMA_V1, payload.view_of()) {
+        return
+    }
+    let mpath = manifest_file_path(cache_root, manifest_key)
+    let existing = read_cache_envelope<CheckManifest>(mpath, CACHE_MAGIC_MANIFEST, CACHE_SCHEMA_V1) ?? CheckManifest {}
+    let now_ns = std.sys.Clock.wall().ns
+    let fresh = ManifestCandidate { observations: move obs, result_hash, last_used_ns: now_ns }
+    let next: Vec<ManifestCandidate> = [fresh.clone()]
+    for cand in move existing.candidates {
+        if next.len() >= CACHE_MAX_CANDIDATES { break }
+        if cand.result_hash == fresh.result_hash && cand.observations == fresh.observations { continue }
+        next.push(move cand)
+    }
+    let _ = write_cache_envelope(mpath, CACHE_MAGIC_MANIFEST, CACHE_SCHEMA_V1, CheckManifest { candidates: move next })
+    maybe_evict_lru(cache_root, budget_bytes, force_evict_check)
+}
+
+priv fn run_project_with_check_cache(args: Vec<str>) -> Option<u8>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError } {
+    let .Some(req) = args_eligible_for_check_cache(args) else { return .None }
+    if cache_disabled_by_env() { return .None }
+    let .Some(budget_bytes) = parse_cache_size_bytes() else { return .None }
+    let .Some(cache_root) = resolve_cache_root() else { return .None }
+    if !ensure_cache_root(cache_root) { return .None }
+    let .Some((build_id, exe_path)) = memoized_build_id(cache_root) else { return .None }
+    let .Ok(cwd) = try std.sys.Fs.resolve(".") else { return .None }
+    if cwd.is_empty() { return .None }
+    let lib_dir_env = std.os.env("TSB_LIB_DIR") ?? ""
+    let manifest_key = compute_manifest_key(build_id, exe_path, cwd, req.key_args, lib_dir_env)
+    let no_color = !(std.os.env("NO_COLOR") ?? "").is_empty()
+    if try_check_cache_hit(cache_root, manifest_key, req, no_color)? is .Some(status) {
+        return .Some(status)
+    }
+    let t0 = std.perf.now_ns()
+    let shared_log = std.sync.Shared.new_mutex(new_fs_observation_log(cwd))
+    let parsed_res = try {
+        provide { FsObserver(std.sync.Shared.share(shared_log)) } {
+            let default_lib_dir = library_directory()?
+            let config = parse_project_args(args)?
+            (move default_lib_dir, move config)
+        }
+    }
+    let (default_lib_dir, config) = match move parsed_res {
+        .Ok(pair) => move pair,
+        .Err(e) => {
+            std.sync.Shared.release_mutex(move shared_log)
+            fail move e
+        },
+    }
+    let watch = WatchState {}
+    if !is_cacheable_check_config(config) {
+        std.sync.Shared.release_mutex(move shared_log)
+        let exe_key = resolve_exe_key()
+        let env = ProjectRunEnv { default_lib_dir: move default_lib_dir, exe_key: move exe_key, no_color }
+        let opts = ProjectRunOptions { t0, force: false, fast_exit: true }
+        let (run, out, err) = run_project_captured(move config, env, move opts, mut watch)?
+        flush_captured_stdio(out, err)?
+        if run.keep_alive.is_some() { std.sys.Process.exit(run.status) }
+        return .Some(run.status)
+    }
+    let load_res = try {
+        provide { FsObserver(std.sync.Shared.share(shared_log)) } {
+            load_cacheable_project_captured(move config, default_lib_dir)?
+        }
+    }
+    let (loaded, load_out, load_err) = match move load_res {
+        .Ok(r) => move r,
+        .Err(e) => {
+            std.sync.Shared.release_mutex(move shared_log)
+            fail move e
+        },
+    }
+    match move loaded {
+        .Early(code) => {
+            std.sync.Shared.release_mutex(move shared_log)
+            flush_captured_stdio(load_out, load_err)?
+            .Some(code)
+        },
+        .Loaded(loaded_config, loaded_program) => {
+            let unwrapped_log: Option<FsObservationLog> = match std.sync.Shared.try_unwrap_mutex(move shared_log) {
+                .Ok(log) => .Some(move log),
+                .Err(s) => { std.sync.Shared.release_mutex(move s); .None },
+            }
+            let (status, cached_check, out, err) = check_cacheable_project_captured(loaded_config, mut loaded_program, no_color)?
+            if cached_check is .Some(cached) && unwrapped_log is .Some(log) {
+                if finalize_observations(move log) is .Some(obs) {
+                    store_check_cache(cache_root, manifest_key, move obs, move cached, budget_bytes, cache_size_env_is_set())
+                }
+            }
+            flush_captured_stdio(load_out, load_err)?
+            flush_captured_stdio(out, err)?
+            std.sys.Process.exit(status)
+            .Some(status)
+        },
+    }
+}
