@@ -1,0 +1,1 @@
+Reduce memory usage and speed up type checking on large TypeScript codebases by reclaiming unused checker pool slices, avoiding orphaned placeholder allocations during generic instantiation, packing record completion and merged-origin flags onto type entries, and eliminating unnecessary field copies during member lookups.

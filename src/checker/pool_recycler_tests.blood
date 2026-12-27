@@ -1,0 +1,440 @@
+namespace tsb
+
+test "PoolRecycler interleaved growth stays O(N) and preserves exact slices" {
+    let c = new_checker("", 16, CheckOptions {})
+    let rec_a = add_type(mut c, Type { form: .Record, name: "RecA" })
+    let rec_b = add_type(mut c, Type { form: .Record, name: "RecB" })
+    let union_a = add_type(mut c, Type { form: .Union })
+    let union_b = add_type(mut c, Type { form: .Union })
+
+    let base_fields = c.store.field_pool.len()
+    let base_ids = c.store.id_pool.len()
+
+    let n: u64 = 250
+    for i in 0..n {
+        push_type_field(mut c, rec_a, Field { name: "a_$i", ty: NUMBER })
+        push_type_field(mut c, rec_b, Field { name: "b_$i", ty: STRING })
+        push_type_part(mut c, union_a, NUMBER)
+        push_type_part(mut c, union_b, STRING)
+    }
+
+    let grown_fields = c.store.field_pool.len() - base_fields
+    let grown_ids = c.store.id_pool.len() - base_ids
+    // Without recycling, 250 interleaved appends per owner allocates ~62,500 entries.
+    // With power-of-2 bucketed recycling, growth is bounded to < 4x total live entries.
+    assert grown_fields < n * 8
+    assert grown_ids < n * 8
+
+    let fa = type_fields(c, rec_a)
+    let fb = type_fields(c, rec_b)
+    assert fa.len() == n
+    assert fb.len() == n
+    assert fa[0].name == "a_0" && fa[n - 1].name == "a_249"
+    assert fb[0].name == "b_0" && fb[n - 1].name == "b_249"
+    assert type_parts(c, union_a).len() == n
+    assert type_parts(c, union_b).len() == n
+}
+
+test "PoolRecycler zero-length guard, in-place replace, reuse, and tail truncation" {
+    let c = new_checker("", 16, CheckOptions {})
+    // Allocate a real non-empty slice at offset 0 of a fresh pool.
+    let id_pool: Vec<u32> = []
+    let id_rec = PoolRecycler {}
+    let s0 = pool_alloc_ids(mut id_pool, mut id_rec, [10u32, 20u32, 30u32, 40u32])
+    assert s0.offset == 0u32 && s0.len == 4u32
+
+    // Releasing a zero-length slice (which always has offset 0) must NOT corrupt s0!
+    pool_release_ids(mut id_pool, mut id_rec, TypeSlice { offset: 0u32, len: 0u32 })
+    assert id_pool.len() == 4
+    assert id_pool[0] == 10u32 && id_pool[3] == 40u32
+    assert id_rec.caps.is_empty()
+    assert id_rec.free.is_empty()
+
+    // Allocate a second slice so s0 is no longer at the pool tail.
+    let s1 = pool_alloc_ids(mut id_pool, mut id_rec, [1u32, 2u32, 3u32, 4u32])
+    assert s1.offset == 4u32 && id_pool.len() == 8
+
+    // In-place replace of s0 with same/smaller length causes zero pool growth.
+    let s0_small = pool_replace_ids(mut id_pool, mut id_rec, s0, [99u32, 88u32])
+    assert s0_small.offset == 0u32 && s0_small.len == 2u32
+    assert id_pool.len() == 8
+    assert id_pool[0] == 99u32 && id_pool[1] == 88u32
+
+    // Replacing s0_small with a larger slice recycles bucket-4 block at offset 0.
+    let s0_big = pool_replace_ids(mut id_pool, mut id_rec, s0_small, [1u32, 2u32, 3u32, 4u32, 5u32])
+    assert s0_big.offset == 8u32 && s0_big.len == 5u32
+    assert id_pool.len() == 13
+
+    // Next bucket-4 allocation pops the recycled offset 0 block with zero pool growth.
+    let s2 = pool_alloc_ids(mut id_pool, mut id_rec, [7u32, 8u32, 9u32])
+    assert s2.offset == 0u32 && s2.len == 3u32
+    assert id_pool.len() == 13
+    assert id_pool[0] == 7u32 && id_pool[2] == 9u32
+
+    // Tail truncation: releasing the tail slice s0_big shrinks the pool back.
+    pool_release_ids(mut id_pool, mut id_rec, s0_big)
+    assert id_pool.len() == 8
+
+    // Field pool zero-length guard & in-place replace via checker API.
+    let empty_rec = add_type(mut c, Type { form: .Record, name: "Empty" })
+    let mid_rec = add_type(mut c, Type {
+        form: .Record,
+        name: "Mid",
+        fields: [Field { name: "x", ty: NUMBER }, Field { name: "y", ty: STRING }, Field { name: "z", ty: BOOLEAN }],
+    })
+    let tail_rec = add_type(mut c, Type {
+        form: .Record,
+        name: "Tail",
+        fields: [Field { name: "t", ty: NUMBER }],
+    })
+    let pool_before = c.store.field_pool.len()
+    set_type_fields(mut c, empty_rec, [])
+    set_type_fields(mut c, mid_rec, [Field { name: "x2", ty: STRING }, Field { name: "y2", ty: NUMBER }])
+    assert c.store.field_pool.len() == pool_before
+    assert type_fields(c, mid_rec).len() == 2 && type_fields(c, mid_rec)[0].name == "x2"
+    set_type_fields(mut c, tail_rec, [])
+    assert c.store.field_pool.len() < pool_before
+}
+
+test "BodyArena reset clears PoolRecycler cleanly without stale reuse across files" {
+    let c = new_checker("", 12, CheckOptions {})
+    let shared = freeze_shared_arena(mut c)
+    {
+        let w = new_worker_checker(shared)
+        let r1 = add_type(mut w, Type { form: .Record, name: "R1" })
+        let r2 = add_type(mut w, Type { form: .Record, name: "R2" })
+        for i in 0..20 {
+            push_type_field(mut w, r1, Field { name: "p_$i", ty: NUMBER })
+            push_type_field(mut w, r2, Field { name: "q_$i", ty: STRING })
+            push_type_part(mut w, r1, NUMBER)
+            push_type_part(mut w, r2, STRING)
+        }
+        assert !w.body_arena.field_recycler.free.is_empty()
+        assert !w.body_arena.id_recycler.free.is_empty()
+
+        reset_body_for_file(mut w, shared, 0)
+        assert w.body_arena.field_pool.is_empty()
+        assert w.body_arena.id_pool.is_empty()
+        assert w.body_arena.field_recycler.caps.is_empty()
+        assert w.body_arena.id_recycler.caps.is_empty()
+        for bucket in w.body_arena.field_recycler.free { assert bucket.is_empty() }
+        for bucket in w.body_arena.id_recycler.free { assert bucket.is_empty() }
+
+        // Fresh file allocations start cleanly at offset 0 and never pop stale offsets.
+        let fresh = add_type(mut w, Type { form: .Record, name: "Fresh", fields: [Field { name: "ok", ty: BOOLEAN }] })
+        assert type_fields(w, fresh).len() == 1
+        assert type_fields(w, fresh)[0].name == "ok"
+    }
+    unfreeze_shared_arena(mut c, move shared)
+}
+
+test "INST_PENDING avoids orphaned TypeData slots on non-cyclic alias and tuple unwraps" {
+    let c = new_checker("", 32, CheckOptions { strict_nulls: true })
+    let tp = add_type(mut c, Type { form: .Parameter, name: "T" })
+    // Anonymous alias `base: T` and named alias `Identity<T> = T` (unwraps on primitives/literals).
+    let anon_alias = add_type_extra(mut c, Type { form: .Alias, name: "", base: tp }, TypeExtra { generics: [tp] })
+    let named_alias = add_type_extra(mut c, Type { form: .Alias, name: "Identity", base: tp }, TypeExtra { generics: [tp] })
+    // Variadic tuple `[...T]` goes through the INST_PENDING main body and unwraps when T is a tuple.
+    let spread_tuple = add_type_extra(
+        mut c,
+        Type { form: .Tuple, rest: true, parts: [tp] },
+        TypeExtra { tuple_slots: [TupleSlot { label: "", optional: false, rest: true }] },
+    )
+
+    let arg_types: Vec<u32> = []
+    let tuple_args: Vec<u32> = []
+    for i in 0..100 {
+        let rec = add_type(mut c, Type { form: .Record, name: "Arg_$i", fields: [Field { name: "v", ty: NUMBER }] })
+        arg_types.push(rec)
+        tuple_args.push(add_type_extra(
+            mut c,
+            Type { form: .Tuple, parts: [rec, STRING] },
+            TypeExtra {
+                tuple_slots: [
+                    TupleSlot { label: "", optional: false, rest: false },
+                    TupleSlot { label: "", optional: false, rest: false },
+                ],
+            },
+        ))
+    }
+
+    // 1. Anonymous alias unwrap allocates ZERO TypeData slots across 100 instantiations.
+    let before_anon = c.store.arena.len()
+    for arg in arg_types {
+        let env: Map<u32,u32> = Map.new()
+        env.insert(tp, arg)
+        let out = substitute_map(mut c, anon_alias, env, 0)
+        assert out == arg
+    }
+    assert c.store.arena.len() == before_anon
+
+    // 2. Named alias instantiated with primitive unwraps with ZERO TypeData slots.
+    let before_prim = c.store.arena.len()
+    for prim in [NUMBER, STRING, BOOLEAN, BIGINT, SYMBOL, VOID] {
+        let env: Map<u32,u32> = Map.new()
+        env.insert(tp, prim)
+        let out = substitute_map(mut c, named_alias, env, 0)
+        assert out == prim
+    }
+    assert c.store.arena.len() == before_prim
+
+    // 3. Variadic tuple unwrap `[...Tuple]` allocates exactly 1 TypeData slot per call (0 orphaned dummies).
+    let before_tuple = c.store.arena.len()
+    for targ in tuple_args {
+        let env: Map<u32,u32> = Map.new()
+        env.insert(tp, targ)
+        let out = substitute_map(mut c, spread_tuple, env, 0)
+        assert type_at(c, out).form == .Tuple
+        assert type_parts(c, out).len() == 2
+        assert type_parts(c, out)[0] == type_parts(c, targ)[0]
+        assert type_parts(c, out)[1] == STRING
+    }
+    assert c.store.arena.len() == before_tuple + 100
+}
+
+test "INST_PENDING handles cyclic generic aliases and bounded generic method memo_snapshot soundly" {
+    let valid_src = """
+        type Json = string | number | boolean | null | Json[] | { [k: string]: Json };
+        interface Box<T> {
+            value: T;
+            next?: Box<T>;
+            map<U extends Box<T>>(f: (x: T) => U): U;
+        }
+        interface Tree<T> {
+            head: T;
+            children: Tree<T>[];
+        }
+        const j: Json = { a: [1, "two", true, null, { b: "ok" }] };
+        declare const numBox: Box<number>;
+        const mapped: Box<number> = numBox.map((x: number) => ({ value: x + 1, map: numBox.map }));
+        const tree: Tree<string> = { head: "root", children: [{ head: "leaf", children: [] }] };
+    """
+    let (c_ok, _) = build_checker_for_src(valid_src)?
+    assert c_ok.body.out.errors.is_empty()
+
+    let invalid_src = """
+        interface Box<T> {
+            value: T;
+            next?: Box<T>;
+            map<U extends Box<T>>(f: (x: T) => U): U;
+        }
+        declare const numBox: Box<number>;
+        const bad: Box<string> = numBox;
+        const badMap = numBox.map((x: number) => ({ value: "wrong" }));
+    """
+    let (c_bad, _) = build_checker_for_src(invalid_src)?
+    assert c_bad.body.out.errors.len() >= 2
+}
+
+test "FieldMeta has exact parity with field_of including deferred shapes, globals, enums, tuples, and mapped types" {
+    let c = new_checker("", 32, CheckOptions { strict_nulls: true })
+    // 1. TF_DEFERRED_SHAPE parity on .Record fast path.
+    let deferred_rec = add_type(mut c, Type { form: .Record, name: "DeferredRec", flags: TF_DEFERRED_SHAPE })
+    assert !demand_missed(c)
+    assert field_meta_of(c, deferred_rec, "missing").is_none()
+    assert demand_missed(c)
+    assert demand_miss_id(c) == deferred_rec
+    set_demand_miss(c, false)
+
+    // 2. Record fields with optional, readonly, private_owner, protected_owner + inheritance.
+    let base_rec = add_type(mut c, Type {
+        form: .Record,
+        name: "Base",
+        fields: [
+            Field { name: "prot", ty: STRING, optional: true, readonly: true, protected_owner: 77u32 },
+        ],
+    })
+    let sub_rec = add_type_extra(
+        mut c,
+        Type {
+            form: .Record,
+            name: "Sub",
+            fields: [
+                Field { name: "priv", ty: NUMBER, readonly: true, private_owner: 42u32 },
+                Field { name: "opt", ty: BOOLEAN, optional: true },
+            ],
+        },
+        TypeExtra { bases: [base_rec] },
+    )
+    for key in ["priv", "opt", "prot", "absent"] {
+        let fo = field_of(c, sub_rec, key)
+        let fm = field_meta_of(c, sub_rec, key)
+        match (fo, fm) {
+            (.Some(f), .Some(m)) => {
+                assert f.ty == m.ty
+                assert f.optional == m.optional
+                assert f.readonly == m.readonly
+                assert f.private_owner == m.private_owner
+                assert f.protected_owner == m.protected_owner
+            },
+            (.None, .None) => (),
+            _ => assert false,
+        }
+    }
+
+    // 3. Global object "undefined" readonly parity & "globalThis".
+    let glob = add_type(mut c, Type { form: .Record, name: "Global" })
+    c.store.known.global_object = glob
+    for key in ["globalThis", "undefined"] {
+        let .Some(f) = field_of(c, glob, key) else { assert false; return }
+        let .Some(m) = field_meta_of(c, glob, key) else { assert false; return }
+        assert f.ty == m.ty && f.readonly == m.readonly && f.optional == m.optional
+    }
+    let .Some(undef_m) = field_meta_of(c, glob, "undefined") else { assert false; return }
+    assert undef_m.readonly && undef_m.ty == UNDEFINED
+
+    // 4. Numeric enum ClassValue "[number]" readonly parity.
+    let enum_ty = add_type(mut c, Type { form: .Enum, name: "Dir" })
+    let lit0 = add_type(mut c, Type { form: .Literal, name: "0", base: NUMBER })
+    let enum_val = add_type(mut c, Type { form: .ClassValue, base: enum_ty, fields: [Field { name: "Up", ty: lit0 }] })
+    let .Some(ef) = field_of(c, enum_val, "[number]") else { assert false; return }
+    let .Some(em) = field_meta_of(c, enum_val, "[number]") else { assert false; return }
+    assert ef.ty == em.ty && ef.readonly == em.readonly && em.readonly
+
+    // 5. Mapped type readonly_mode, optional_mode, and protected_owner parity.
+    let mapped = add_type_extra(
+        mut c,
+        Type { form: .Mapped, base: STRING, optional_mode: 1u8, readonly_mode: 1u8 },
+        TypeExtra { mapped_source: sub_rec },
+    )
+    for key in ["priv", "opt", "prot"] {
+        let .Some(mf) = field_of(c, mapped, key) else { assert false; return }
+        let .Some(mm) = field_meta_of(c, mapped, key) else { assert false; return }
+        assert mf.ty == mm.ty && mf.optional == mm.optional && mf.readonly == mm.readonly
+        assert mf.private_owner == mm.private_owner && mf.protected_owner == mm.protected_owner
+        assert mm.optional && mm.readonly
+    }
+}
+
+test "TF_COMPLETED_RECORD and TF_MERGED_ORIGIN flag semantics, CoW-free no-ops, and clone clearing" {
+    let c = new_checker("", 16, CheckOptions {})
+    let rec_done = add_type(mut c, Type { form: .Record, name: "Done", fields: [Field { name: "a", ty: NUMBER }] })
+    let rec_fresh = add_type(mut c, Type { form: .Record, name: "Fresh" })
+    let rec_merged = add_type(mut c, Type { form: .Record, name: "Merged" })
+
+    assert !completed_record(c, rec_done)
+    assert !has_merged_origins(c)
+    assert !has_merged_origin(c, rec_merged)
+
+    mark_completed_record(mut c, rec_done)
+    mark_merged_origin(mut c, rec_merged)
+    assert completed_record(c, rec_done)
+    assert !completed_record(c, rec_fresh)
+    assert has_merged_origins(c)
+    assert has_merged_origin(c, rec_merged)
+
+    // clone_type must clear TF_COMPLETED_RECORD and TF_MERGED_ORIGIN.
+    let cloned_done_builder = clone_type(mut c, rec_done)
+    let cloned_merged_builder = clone_type(mut c, rec_merged)
+    assert (cloned_done_builder.flags & TF_COMPLETED_RECORD) == 0u32
+    assert (cloned_merged_builder.flags & TF_MERGED_ORIGIN) == 0u32
+    let cloned_done = add_type(mut c, move cloned_done_builder)
+    let cloned_merged = add_type(mut c, move cloned_merged_builder)
+    assert !completed_record(c, cloned_done)
+    assert !has_merged_origin(c, cloned_merged)
+
+    // CoW-free no-op guards in Tier 2 BodyArena over frozen SharedTypeArena.
+    let shared = freeze_shared_arena(mut c)
+    {
+        let w = new_worker_checker(shared)
+        assert completed_record(w, rec_done)
+        assert has_merged_origins(w)
+        assert has_merged_origin(w, rec_merged)
+
+        // Setting already-set flags or clearing already-clear flags must NOT shadow!
+        mark_completed_record(mut w, rec_done)
+        clear_completed_record(mut w, rec_fresh)
+        mark_merged_origin(mut w, rec_merged)
+        assert w.body_arena.shadow_types.is_empty()
+
+        // Mutating a flag that actually changes creates a CoW shadow without mutating Tier 1.
+        clear_completed_record(mut w, rec_done)
+        assert !completed_record(w, rec_done)
+        assert w.body_arena.shadow_types.len() == 1
+    }
+    unfreeze_shared_arena(mut c, move shared)
+    assert completed_record(c, rec_done)
+    assert has_merged_origin(c, rec_merged)
+}
+
+test "union_sort_parts deterministic 2-bucket partition is invariant to TypeId magnitude" {
+    let c1 = new_checker("", 16, CheckOptions {})
+    let r1a = add_type(mut c1, Type { form: .Record, name: "", fields: [Field { name: "x", ty: NUMBER }] })
+    let r1b = add_type(mut c1, Type { form: .Record, name: "Named", fields: [Field { name: "y", ty: STRING }] })
+    let u1 = union_of(mut c1, [r1a, r1b, NUMBER])
+
+    let c2 = new_checker("", 64, CheckOptions {})
+    // Shift TypeIds by adding 30 dummy types before creating the same records.
+    for i in 0..30 {
+        let _ = add_type(mut c2, Type { form: .Record, name: "Dummy_$i" })
+    }
+    let r2a = add_type(mut c2, Type { form: .Record, name: "", fields: [Field { name: "x", ty: NUMBER }] })
+    let r2b = add_type(mut c2, Type { form: .Record, name: "Named", fields: [Field { name: "y", ty: STRING }] })
+    let u2 = union_of(mut c2, [r2a, r2b, NUMBER])
+
+    assert type_name(c1, u1) == type_name(c2, u2)
+}
+
+test "parallel PoolTasks parity with merged declarations, enums, heritage, and cyclic generics" {
+    let shared_src = """
+        export enum Mode { A = 1, B = 2, C = "c" }
+        export interface Service {
+            run(x: number): string;
+            run(x: string): number;
+        }
+        export interface Service {
+            extra: boolean;
+        }
+        export interface BaseItem { id: number; readonly tag: string; }
+        export interface DerivedItem extends BaseItem { count?: number; }
+        export interface Chain<T> {
+            val: T;
+            next?: Chain<T>;
+            bind<U extends Chain<T>>(fn: (v: T) => U): U;
+        }
+    """
+    let p_seq = new_program()
+    let p_par = new_program()
+    add_source(mut p_seq, "shared.ts", shared_src.clone())?
+    add_source(mut p_par, "shared.ts", shared_src)?
+
+    for i in 0..16 {
+        let padding = "// padding to ensure parallel worker execution across arena reclamation paths\n"
+        let body = """
+            import { Mode, Service, DerivedItem, Chain } from "./shared";
+            export function check_$i(s: Service, d: DerivedItem, ch: Chain<number>): string {
+                const m: Mode = Mode.A;
+                const p: Partial<DerivedItem> = { id: d.id };
+                const r1: string = s.run(1);
+                const r2: number = s.run("hi");
+                const c2: Chain<number> = ch.bind((v: number) => ({ val: v, bind: ch.bind }));
+                const bad1: number = r1;
+                const bad2: string = r2 + m + (p.id ?? 0) + c2.val;
+                return bad1 + bad2;
+            }
+        """
+        let src = body.clone()
+        for _ in 0..10 { src.push(padding) }
+        add_source(mut p_seq, "worker_$i.ts", src.clone())?
+        add_source(mut p_par, "worker_$i.ts", src)?
+    }
+
+    let opts = CheckOptions { strict_nulls: true }
+    let res_seq = check_program_with_facts(mut p_seq, opts, false, false)
+    let res_par = provide { std.tasks.PoolTasks } {
+        check_program_parallel(mut p_par, opts, false, false)
+    }
+
+    assert res_seq.len() == res_par.len()
+    let total_diags: u64 = 0
+    for i in 0..res_seq.len() {
+        assert res_seq[i].diagnostics.len() == res_par[i].diagnostics.len()
+        total_diags += res_par[i].diagnostics.len()
+        for j in 0..res_seq[i].diagnostics.len() {
+            assert res_seq[i].diagnostics[j].code == res_par[i].diagnostics[j].code
+            assert res_seq[i].diagnostics[j].span.start == res_par[i].diagnostics[j].span.start
+            assert res_seq[i].diagnostics[j].message == res_par[i].diagnostics[j].message
+        }
+    }
+    assert total_diags >= 32
+}
