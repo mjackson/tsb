@@ -287,7 +287,6 @@ priv struct LeafCheckResult {
     result: Checked
     fallback: bool = false
     fallback_output: FileCheckOutput = FileCheckOutput {}
-    miss_id: u32 = 0
 }
 
 priv fn rollback_leaf_output(
@@ -320,7 +319,7 @@ priv fn rollback_leaf_output(
 }
 
 priv fn run_leaf_worker(
-    frozen: view FrozenChecker,
+    shared: view SharedTypeArena,
     files: [SourceFile],
     queue: view std.sync.Shared<std.sync.Mutex<LeafWorkQueue>>,
     options: CheckOptions,
@@ -328,6 +327,7 @@ priv fn run_leaf_worker(
     collect_facts: bool,
 ) -> Vec<LeafCheckResult> {
     let out: Vec<LeafCheckResult> = []
+    let local = new_worker_checker(shared)
     loop {
         let next_item: Option<LeafTaskItem> = std.sync.Shared.with_mutex(queue) { mut q =>
             if q.items.is_empty() { .None }
@@ -337,9 +337,7 @@ priv fn run_leaf_worker(
         let .Some(item) = move next_item else { break }
         let idx = item.index
         let st = move item.output
-        // What a check learns depends on what was checked before it, so a checker
-        // that served several files would make the errors depend on scheduling.
-        let local = new_leaf_checker(frozen)
+        reset_body_for_file(mut local, shared, idx)
         st.file_index = idx
         let prev_errs = st.errors.len()
         let prev_obs = st.observations.len()
@@ -362,7 +360,6 @@ priv fn run_leaf_worker(
             Checked { diagnostics: [], trace: "", unsupported: .None }
         }
         if missed {
-            let mid = local.overlay.demand_miss_id.load(.Relaxed)
             rollback_leaf_output(
                 mut st, prev_errs, prev_obs, move prev_constraints, move prev_unassigned, prev_unsup,
                 move prev_sigs, move prev_def_mems, move prev_def_params,
@@ -373,7 +370,6 @@ priv fn run_leaf_worker(
                 result: move res,
                 fallback: true,
                 fallback_output: move st,
-                miss_id: mid.to_u32(),
             })
         } else {
             out.push(LeafCheckResult { index: idx, result: move res, fallback: false })
@@ -402,44 +398,6 @@ priv fn check_program_parallel(
     finish_program_results(program, options, trace_types, move results)
 }
 
-priv fn preload_common_parallel_interfaces(mut c: Checker) {
-    let pass1: Vec<str> = [
-        "ObjectConstructor", "ArrayConstructor", "DateConstructor", "RegExpConstructor",
-        "PromiseConstructor", "NumberConstructor", "StringConstructor", "FunctionConstructor",
-        "BigIntConstructor", "SymbolConstructor", "BooleanConstructor", "WeakRefConstructor",
-        "Uint8ArrayConstructor", "ArrayBufferConstructor",
-        "DataViewConstructor", "MapConstructor", "SetConstructor", "WeakMapConstructor",
-        "WeakSetConstructor", "ErrorConstructor", "TypeErrorConstructor", "RangeErrorConstructor",
-        "SyntaxErrorConstructor", "ReferenceErrorConstructor", "URIErrorConstructor",
-        "EvalErrorConstructor", "AggregateErrorConstructor", "ProxyConstructor",
-        "Math", "JSON", "Reflect", "Intl", "ErrorOptions", "TemplateStringsArray",
-        "PromiseRejectedResult", "PropertyDescriptor", "PropertyDescriptorMap",
-        "RegExpExecArray", "RegExpIndicesArray", "BigIntToLocaleStringOptions",
-        "BlobPropertyBag", "FilePropertyBag", "TextDecodeOptions", "AesKeyAlgorithm",
-        "FrameRequestCallback",
-    ]
-    let pass2: Vec<str> = [
-        "Error", "TypeError", "RangeError", "SyntaxError", "ReferenceError",
-        "URIError", "EvalError", "AggregateError", "Date", "URL", "URLSearchParams",
-        "TextEncoder", "TextDecoder", "Blob", "File", "Console", "Performance",
-        "Crypto", "SubtleCrypto", "Request", "Response", "Headers", "FormData",
-        "AbortSignal", "ReadableStream", "CacheStorage", "MessagePort", "DocumentFragment",
-    ]
-    for names in [pass1, pass2] {
-        let ids: Vec<u32> = []
-        for id in c.prog.interface_bodies.keys_view() {
-            let name = type_at(c, id).name
-            if names.contains(name) { ids.push(id) }
-        }
-        ids.sort()
-        for id in ids {
-            if c.prog.interface_bodies.contains(id) {
-                load_interface(mut c, id)
-            }
-        }
-    }
-}
-
 priv fn dispatch_leaf_batch(
     mut c: Checker,
     program: Program,
@@ -451,11 +409,11 @@ priv fn dispatch_leaf_batch(
 ) -> Vec<Vec<LeafCheckResult>> needs { std.tasks.Tasks } {
     let queue = std.sync.Shared.new_mutex(LeafWorkQueue { items: move work_items })
     let files = program.files.view_of()
-    let frozen = freeze_checker(mut c)
+    let shared = freeze_shared_arena(mut c)
     let worker_outs = std.tasks.run_workers(workers) { _ =>
-        run_leaf_worker(frozen, files, queue, options, trace_types, collect_facts)
+        run_leaf_worker(shared, files, queue, options, trace_types, collect_facts)
     }
-    unfreeze_checker(mut c, move frozen)
+    unfreeze_shared_arena(mut c, move shared)
     match std.sync.Shared.try_unwrap_mutex(move queue) {
         .Ok(_) => (),
         .Err(s) => std.sync.Shared.release_mutex(move s),
@@ -463,38 +421,27 @@ priv fn dispatch_leaf_batch(
     move worker_outs
 }
 
-// A file that needs a library type no worker could load.
-@derive(Copy)
-priv struct LeafFallback {
-    index: u64
-    miss_id: u32
-}
-
 priv fn collect_worker_batch(
     mut worker_outs: Vec<Vec<LeafCheckResult>>,
     mut outputs: Vec<FileCheckOutput>,
     mut is_done: Vec<bool>,
     mut slots: Vec<(u64, u64)>,
-) -> Vec<LeafFallback> {
-    let fallbacks: Vec<LeafFallback> = []
+) -> Vec<u64> {
+    let fallbacks: Vec<u64> = []
     for w in 0..worker_outs.len() {
         for k in 0..worker_outs[w].len() {
             let idx = worker_outs[w][k].index
             if worker_outs[w][k].fallback {
                 outputs[idx] = std.mem.replace(mut worker_outs[w][k].fallback_output, FileCheckOutput { file_index: idx })
                 is_done[idx] = false
-                fallbacks.push(LeafFallback {
-                    index: idx,
-                    miss_id: worker_outs[w][k].miss_id,
-                })
+                fallbacks.push(idx)
             } else {
                 is_done[idx] = true
                 slots[idx] = (w, k)
             }
         }
     }
-    // Which worker took a file must not decide the order of the retries.
-    fallbacks.sort_by_key { fb => fb.index }
+    fallbacks.sort()
     move fallbacks
 }
 
@@ -549,9 +496,7 @@ priv fn check_pass_parallel(
     c.file_outputs = move outs
     // Sort ascending so pop() hands out largest files first (dynamic LPT work-stealing).
     leaf_order.sort_by_key { idx => c.prog.files[idx].text.len() }
-    if lazy && c.prog.libraries_ready && !c.prog.interface_bodies.is_empty() {
-        preload_common_parallel_interfaces(mut c)
-    }
+    if options.declaration { populate_unnamed_types(mut c) }
     let max_w = std.num.min(std.tasks.Tasks.width(), 8)
     let by_bytes = std.num.max(leaf_bytes / 16384, 2)
     let workers = std.num.max(std.num.min(std.num.min(max_w, by_bytes), leaf_order.len() / 2), 1)
@@ -565,36 +510,8 @@ priv fn check_pass_parallel(
     let worker_outs = dispatch_leaf_batch(mut c, program, move work_items, workers, options, trace_types, collect_facts)
     let leaf_slot: Vec<(u64, u64)> = Vec.filled(program.files.len(), (0, 0))
     let fallbacks = collect_worker_batch(mut worker_outs, mut c.file_outputs, mut is_leaf, mut leaf_slot)
-    let loaded_any = false
-    if lazy && fallbacks.len() >= 2 {
-        for fb in fallbacks {
-            let mid = fb.miss_id
-            if c.prog.interface_bodies.contains(mid) {
-                load_interface(mut c, mid)
-                loaded_any = true
-            }
-        }
-    }
-    let retry_outs: Vec<Vec<LeafCheckResult>> = []
-    let retry_slot: Vec<(u64, u64)> = []
-    let is_retry_leaf: Vec<bool> = []
-    if loaded_any && fallbacks.len() >= 2 {
-        let retry_items: Vec<LeafTaskItem> = Vec.with_capacity(fallbacks.len())
-        let old_fbs = std.mem.take(mut fallbacks)
-        for fb in move old_fbs {
-            retry_items.push(LeafTaskItem {
-                index: fb.index,
-                output: std.mem.replace(mut c.file_outputs[fb.index], FileCheckOutput { file_index: fb.index }),
-            })
-        }
-        let rworkers = std.num.min(workers, retry_items.len())
-        retry_outs = dispatch_leaf_batch(mut c, program, move retry_items, rworkers, options, trace_types, collect_facts)
-        retry_slot = Vec.filled(program.files.len(), (0, 0))
-        is_retry_leaf = Vec.filled(program.files.len(), false)
-        fallbacks = collect_worker_batch(mut retry_outs, mut c.file_outputs, mut is_retry_leaf, mut retry_slot)
-    }
-    for fb in fallbacks {
-        check_file_single_pass(mut c, program.files[fb.index], fb.index)
+    for idx in fallbacks {
+        check_file_single_pass(mut c, program.files[idx], idx)
     }
     let results: Vec<Checked> = Vec.with_capacity(program.files.len())
     for _ in 0..program.files.len() {
@@ -607,10 +524,6 @@ priv fn check_pass_parallel(
             let slot = leaf_slot[i]
             let placeholder = Checked { diagnostics: [], trace: "", unsupported: .None }
             results[i] = std.mem.replace(mut worker_outs[slot.0][slot.1].result, move placeholder)
-        } else if !is_retry_leaf.is_empty() && is_retry_leaf[i] {
-            let slot = retry_slot[i]
-            let placeholder = Checked { diagnostics: [], trace: "", unsupported: .None }
-            results[i] = std.mem.replace(mut retry_outs[slot.0][slot.1].result, move placeholder)
         } else {
             results[i] = finalize_indexed_file(mut c, program.files[i], i, options, trace_types, collect_facts)
         }

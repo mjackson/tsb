@@ -1,0 +1,323 @@
+namespace tsb
+
+test "BodyArena flat two-tier bump allocation and CoW shadow isolation" {
+    let c = new_checker("", 12, CheckOptions {})
+    let shared_rec = add_type_extra(
+        mut c,
+        Type {
+            form: .Record,
+            name: "SharedRec",
+            fields: [Field { name: "x", ty: NUMBER }],
+        },
+        TypeExtra { bases: [OBJECT] },
+    )
+    let shared_ex = type_at(c, shared_rec).extra
+    let base_types = c.store.arena.len().to_u32()
+    let base_extras = c.store.extras.len().to_u32()
+
+    let shared = freeze_shared_arena(mut c)
+    assert shared.base_type_id == base_types
+    assert shared.base_extra_id == base_extras
+
+    {
+        let w = new_worker_checker(shared)
+        // Fast bump allocation into Tier 2 BodyArena (>= base_type_id / >= base_extra_id).
+        let local_a = add_type(mut w, Type { form: .Record, name: "LocalA", fields: [Field { name: "a", ty: STRING }] })
+        let local_b = add_type_extra(
+            mut w,
+            Type { form: .Record, name: "LocalB", fields: [Field { name: "b", ty: BOOLEAN }] },
+            TypeExtra { bases: [shared_rec], generics: [NUMBER] },
+        )
+        assert local_a == base_types
+        assert local_b == base_types + 1u32
+        assert type_at(w, local_b).extra == base_extras
+        assert w.body_arena.types.len() == 2
+        assert w.body_arena.extras.len() == 1
+        assert w.body_arena.shadow_types.is_empty()
+        assert w.body_arena.shadow_extras.is_empty()
+
+        // Mutating a local Tier 2 type does NOT allocate a shadow entry.
+        push_type_field(mut w, local_a, Field { name: "a2", ty: NUMBER })
+        assert w.body_arena.shadow_types.is_empty()
+        assert type_fields(w, local_a).len() == 2
+
+        // Mutating a shared Tier 1 type/extra creates a single CoW shadow entry.
+        push_type_field(mut w, shared_rec, Field { name: "y", ty: STRING })
+        push_extra_base(mut w, shared_ex, local_a)
+        assert w.body_arena.shadow_types.len() == 1
+        assert w.body_arena.shadow_extras.len() == 1
+        assert type_fields(w, shared_rec).len() == 2
+        assert extra_bases(w, shared_rec).len() == 2
+        assert extra_bases(w, shared_rec)[1] == local_a
+    }
+
+    unfreeze_shared_arena(mut c, move shared)
+    // Tier 1 SharedTypeArena remained 100% immutable.
+    assert c.store.arena.len().to_u32() == base_types
+    assert c.store.extras.len().to_u32() == base_extras
+    assert type_fields(c, shared_rec).len() == 1
+    assert extra_bases(c, shared_rec).len() == 1
+}
+
+test "BodyArena 3-region dense symbol storage and resolution states" {
+    let c = new_checker("", 16, CheckOptions {})
+    while c.store.values.len() < 16 {
+        let _ = push_symbol_slot(mut c, UNSET_VALUE, DeclarationInfo {})
+    }
+    // Simulate two linked files with contiguous symbol ranges: [1..6) and [6..11).
+    c.prog.files = [
+        LinkedFile { sym_start: 1, sym_end: 6 },
+        LinkedFile { sym_start: 6, sym_end: 11 },
+    ]
+    c.store.decl_type_state = Vec.filled(16, RES_UNRESOLVED)
+    c.store.value_type_state = Vec.filled(16, RES_UNRESOLVED)
+    c.store.ns_state = Vec.filled(16, RES_UNRESOLVED)
+    set_value_slot(mut c, 2, .Some(NUMBER))
+    set_value_slot(mut c, 8, .Some(STRING))
+    set_decl_type_state(mut c, 2, RES_RESOLVED)
+
+    let base_sym = c.store.values.len()
+    let shared = freeze_shared_arena(mut c)
+    {
+        let w = new_worker_checker(shared)
+        // Activate file 1: Region 1 is [6..11).
+        reset_body_for_file(mut w, shared, 1)
+        assert w.body_arena.file_sym_start == 6
+        assert w.body_arena.file_sym_end == 11
+        assert value_at(w, 8) == .Some(STRING)
+        assert value_at(w, 2) == .Some(NUMBER)
+
+        // Region 1 write hits file_values Vec (zero external map entries).
+        set_value_slot(mut w, 8, .Some(BOOLEAN))
+        set_decl_constant(mut w, 8, true)
+        set_decl_type_state(mut w, 8, RES_IN_PROGRESS)
+        set_value_type_state(mut w, 8, RES_RESOLVED)
+        set_ns_state(mut w, 8, RES_RESOLVED)
+        assert w.body_arena.external_values.is_empty()
+        assert w.body_arena.external_decls.is_empty()
+        assert value_at(w, 8) == .Some(BOOLEAN)
+        assert decl_at(w, 8).constant
+        assert decl_type_state_of(w, 8) == RES_IN_PROGRESS
+        assert value_type_state_of(w, 8) == RES_RESOLVED
+        assert ns_state_of(w, 8) == RES_RESOLVED
+
+        // Region 2 allocation (>= base_sym_id) hits extra_* Vecs.
+        let slot = push_symbol_slot(mut w, UNSET_VALUE, DeclarationInfo { property_slot: true })
+        assert slot == base_sym
+        set_value_slot(mut w, slot, .Some(BIGINT))
+        set_value_type_state(mut w, slot, RES_RESOLVED)
+        assert value_at(w, slot) == .Some(BIGINT)
+        assert decl_at(w, slot).property_slot
+        assert value_type_state_of(w, slot) == RES_RESOLVED
+        assert w.body_arena.external_values.is_empty()
+
+        // Region 3 write (< base_sym_id outside [6..11)) falls back to external_* Maps.
+        set_value_slot(mut w, 2, .Some(VOID))
+        set_decl_assigned(mut w, 2, true)
+        set_decl_type_state(mut w, 2, RES_PROVISIONAL)
+        assert value_at(w, 2) == .Some(VOID)
+        assert decl_at(w, 2).assigned
+        assert decl_type_state_of(w, 2) == RES_PROVISIONAL
+        assert !w.body_arena.external_values.is_empty()
+
+        // Resetting for file 0 wipes all file 1 mutations and re-seeds Region 1 = [1..6).
+        reset_body_for_file(mut w, shared, 0)
+        assert w.body_arena.file_sym_start == 1
+        assert w.body_arena.file_sym_end == 6
+        assert w.body_arena.extra_values.is_empty()
+        assert w.body_arena.external_values.is_empty()
+        assert value_at(w, 2) == .Some(NUMBER)
+        assert !decl_at(w, 2).assigned
+        assert decl_type_state_of(w, 2) == RES_RESOLVED
+        assert value_at(w, 8) == .Some(STRING)
+        assert !decl_at(w, 8).constant
+    }
+    unfreeze_shared_arena(mut c, move shared)
+    assert value_at(c, 2) == .Some(NUMBER)
+    assert value_at(c, 8) == .Some(STRING)
+    assert decl_type_state_of(c, 2) == RES_RESOLVED
+    assert decl_type_state_of(c, 8) == RES_UNRESOLVED
+}
+
+test "reset_body_for_file preserves warm capacities and shrinks giant outliers" {
+    let c = new_checker("", 8, CheckOptions {})
+    c.prog.files = [
+        LinkedFile { sym_start: 1, sym_end: 4 },
+        LinkedFile { sym_start: 4, sym_end: 7 },
+    ]
+    let shared = freeze_shared_arena(mut c)
+    {
+        let w = new_worker_checker(shared)
+        reset_body_for_file(mut w, shared, 0)
+        for _ in 0..512 {
+            let _ = add_type(mut w, Type { form: .Record, parts: [NUMBER, STRING] })
+        }
+        let warm_cap = w.body_arena.types.cap()
+        assert warm_cap >= 512
+
+        // Normal file reset preserves warm backing capacity while clearing lengths.
+        reset_body_for_file(mut w, shared, 1)
+        assert w.body_arena.types.is_empty()
+        assert w.body_arena.id_pool.is_empty()
+        assert w.body_arena.types.cap() == warm_cap
+
+        // Outlier inflation past RSS cap (> 65536) re-allocates compact buffer.
+        w.body_arena.types.reserve(70000)
+        assert w.body_arena.types.cap() > 65536
+        reset_body_for_file(mut w, shared, 0)
+        assert w.body_arena.types.is_empty()
+        assert w.body_arena.types.cap() <= 1024
+    }
+    unfreeze_shared_arena(mut c, move shared)
+}
+
+test "parallel workers materialize cold lazy library interfaces with exact diagnostic parity" {
+    let lib_src = "interface ColdBase {
+            baseId: number;
+            baseTag: string;
+        }
+        interface ColdWidget extends ColdBase {
+            title: string;
+            count: number;
+            compute(x: number): string;
+        }
+        interface ColdContainer {
+            widget: ColdWidget;
+            extra: ColdExtra;
+        }
+        interface ColdExtra {
+            flag: boolean;
+            label: string;
+        }
+        interface UnusedColdOne { a: number; b: string; }
+        interface UnusedColdTwo { c: boolean; d: number; }
+        interface UnusedColdThree { e: string; f: boolean; }
+        declare var globalWidget: ColdWidget;
+        declare var globalContainer: ColdContainer;"
+
+    let p_seq = new_program()
+    let p_par = new_program()
+    let lib_seq = add_source(mut p_seq, "lib.cold.d.ts", lib_src.clone())?
+    let lib_par = add_source(mut p_par, "lib.cold.d.ts", lib_src)?
+    p_seq.files[lib_seq].library = true
+    p_par.files[lib_par].library = true
+
+    for i in 0..18 {
+        let padding = "// padding to ensure parallel leaf threshold is exceeded across cold lazy library checks\n"
+        let body = "export function useCold_$i(w: ColdWidget, c: ColdContainer): string {
+                const n: number = w.baseId + w.count + globalWidget.count;
+                const s: string = w.compute(n);
+                const badNum: number = c.extra.label;
+                const badFlag: boolean = globalContainer.widget.title;
+                return s + w.baseTag + badNum + badFlag;
+            }\n"
+        let src = body.clone()
+        for _ in 0..10 { src.push(padding) }
+        add_source(mut p_seq, "leaf_$i.ts", src.clone())?
+        add_source(mut p_par, "leaf_$i.ts", src)?
+    }
+
+    let opts = CheckOptions { strict_nulls: true }
+    let res_seq = check_program_with_facts(mut p_seq, opts, false, false)
+    let res_par = provide { std.tasks.PoolTasks } {
+        check_program_parallel(mut p_par, opts, false, false)
+    }
+
+    assert res_seq.len() == res_par.len()
+    let total_diags: u64 = 0
+    for i in 0..res_seq.len() {
+        assert res_seq[i].diagnostics.len() == res_par[i].diagnostics.len()
+        total_diags += res_par[i].diagnostics.len()
+        for j in 0..res_seq[i].diagnostics.len() {
+            assert res_seq[i].diagnostics[j].code == res_par[i].diagnostics[j].code
+            assert res_seq[i].diagnostics[j].span.start == res_par[i].diagnostics[j].span.start
+            assert res_seq[i].diagnostics[j].message == res_par[i].diagnostics[j].message
+        }
+    }
+    // Every leaf file should report the 2 type mismatch diagnostics after materializing ColdWidget/ColdContainer/ColdExtra.
+    assert total_diags >= 36
+}
+
+test "worker read-through of shared defaults, completed_records, interface file_index, and accessor miss" {
+    let c = new_checker("", 12, CheckOptions {})
+    // 1. Generic parameter defaults in Tier 1 SharedTypeArena.
+    let tp_a = add_type(mut c, Type { form: .Parameter, name: "T" })
+    let tp_b = add_type(mut c, Type { form: .Parameter, name: "U" })
+    let tp_c = add_type(mut c, Type { form: .Parameter, name: "V" })
+    c.store.defaults.insert(tp_a, NUMBER)
+    c.store.defaults.insert(tp_b, NUMBER)
+    c.store.defaults.insert(tp_c, STRING)
+
+    let fn_a = add_type_extra(
+        mut c,
+        Type { form: .Function, base: tp_a, parameters: [Field { name: "x", ty: tp_a }] },
+        TypeExtra { generics: [tp_a] },
+    )
+    let fn_b = add_type_extra(
+        mut c,
+        Type { form: .Function, base: tp_b, parameters: [Field { name: "x", ty: tp_b }] },
+        TypeExtra { generics: [tp_b] },
+    )
+    let fn_c = add_type_extra(
+        mut c,
+        Type { form: .Function, base: tp_c, parameters: [Field { name: "x", ty: tp_c }] },
+        TypeExtra { generics: [tp_c] },
+    )
+
+    // 2. Completed record in Tier 1 SharedTypeArena + shared record for accessor miss check.
+    let origin = add_type(
+        mut c,
+        Type { form: .Record, name: "Box", fields: [Field { name: "value", ty: NUMBER }] },
+    )
+    c.store.completed_records.insert(origin)
+
+    // 3. Two interface sources mapping to distinct file indices (3 and 7).
+    c.prog.interface_sources = [
+        InterfaceSource { index: 3, root: NODE_NONE, bindings: Bindings {} },
+        InterfaceSource { index: 7, root: NODE_NONE, bindings: Bindings {} },
+    ]
+    c.prog.prune_ambient_files.insert(7)
+    c.prog.has_const_params = true
+
+    let shared = freeze_shared_arena(mut c)
+    {
+        let w = new_worker_checker(shared)
+        w.body.out.file_index = 11
+
+        // Worker reads shared defaults through lookup_default and identical_types.
+        assert lookup_default(w, tp_a) == .Some(NUMBER)
+        assert lookup_default(w, tp_c) == .Some(STRING)
+        let path_same: Vec<(u32,u32)> = []
+        assert identical_types(w, mut path_same, fn_a, fn_b, 0)
+        let path_diff: Vec<(u32,u32)> = []
+        assert !identical_types(w, mut path_diff, fn_a, fn_c, 0)
+
+        // Worker reads shared completed_records through completed_record.
+        assert completed_record(w, origin)
+
+        // Accessor pairing miss on a shared Tier 1 type does not allocate a CoW shadow.
+        assert !pair_type_field_accessor(mut w, origin, "missing", STRING, true)
+        assert w.body_arena.shadow_types.is_empty()
+
+        // enter_interface_source / leave_interface_source preserve file_index across nested switches.
+        assert w.body.out.file_index == 11
+        let prev0 = enter_interface_source(mut w, 0)
+        assert w.body.out.file_index == 3
+        assert current_file_index(w) == 3
+        let prev1 = enter_interface_source(mut w, 1)
+        assert w.body.out.file_index == 7
+        assert current_file_index(w) == 7
+        leave_interface_source(mut w, 1, prev1)
+        assert w.body.out.file_index == 3
+        assert current_file_index(w) == 3
+        leave_interface_source(mut w, 0, prev0)
+        assert w.body.out.file_index == 11
+        assert current_file_index(w) == 11
+
+        // reset_body_for_file restores has_const_params from shared.prog.
+        w.prog.has_const_params = false
+        reset_body_for_file(mut w, shared, 0)
+        assert w.prog.has_const_params
+    }
+    unfreeze_shared_arena(mut c, move shared)
+}

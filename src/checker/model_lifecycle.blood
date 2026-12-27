@@ -43,6 +43,7 @@ priv fn start_checker(text: str, b: Bindings, options: CheckOptions) -> Checker 
     c.prog.files[0].module_file = b.module_file
     c.prog.files[0].symbols = position_index(b.symbols.len() + b.references.len())
     c.prog.files[0].constructor_conflicts = b.constructor_conflicts.clone()
+    c.prog.files[0].sym_start = 1
     for i in 1..b.symbols.len() {
         let sym = b.symbols[i]
         let target = if sym.exported != 0 { sym.exported.to_u64() } else { i }
@@ -54,6 +55,7 @@ priv fn start_checker(text: str, b: Bindings, options: CheckOptions) -> Checker 
             }
         }
     }
+    c.prog.files[0].sym_end = c.store.declarations.len()
     let indexed_globals = b.module_file
     for r in b.references {
         let start = r.span.start.to_u64()
@@ -79,7 +81,14 @@ priv fn start_checker(text: str, b: Bindings, options: CheckOptions) -> Checker 
     c
 }
 
-priv fn symbol_at(c: Checker, n: NodeId) -> u64 { lookup_position(checker_symbols(c), c_start(c, n)) ?? 0 }
+@inline(always)
+priv fn symbol_at(c: Checker, n: NodeId) -> u64 {
+    let pos = c_start(c, n)
+    if c.body.out.active_interface_source.is_some() && !c.body_arena.interface_pos_symbols.is_empty() {
+        if c.body_arena.interface_pos_symbols.lookup((current_file_index(c), pos)) is .Some(sym) { return sym }
+    }
+    lookup_position(checker_symbols(c), pos) ?? 0
+}
 
 priv fn unsupported(mut c: Checker, n: NodeId) {
     if is_skip_decl_checks(c) { return }
@@ -122,65 +131,315 @@ priv fn annotation_node(k: Syntax) -> bool {
 }
 
 @inline(always)
-priv fn demand_missed(c: Checker) -> bool { c.overlay.demand_miss.load(.Relaxed) }
+priv fn demand_missed(c: Checker) -> bool { c.body_arena.demand_miss.load(.Relaxed) }
+
+@inline(always)
+priv fn demand_miss_id(c: Checker) -> u32 { c.body_arena.demand_miss_id.load(.Relaxed).to_u32() }
 
 @inline(always)
 priv fn set_demand_miss(c: Checker, value: bool, id: u32 = BAD) {
     if value {
-        if id != BAD && c.overlay.demand_miss_id.load(.Relaxed) == 0 {
-            c.overlay.demand_miss_id.store(id.to_u64(), .Relaxed)
+        if id != BAD && c.body_arena.demand_miss_id.load(.Relaxed) == 0 {
+            c.body_arena.demand_miss_id.store(id.to_u64(), .Relaxed)
         }
     } else {
-        c.overlay.demand_miss_id.store(0, .Relaxed)
+        c.body_arena.demand_miss_id.store(0, .Relaxed)
     }
-    c.overlay.demand_miss.store(value, .Relaxed)
+    c.body_arena.demand_miss.store(value, .Relaxed)
 }
 
-priv fn freeze_checker(mut c: Checker) -> FrozenChecker {
-    FrozenChecker {
+// O(1) zero-copy freeze into immutable Tier 1 SharedTypeArena.
+priv fn freeze_shared_arena(mut c: Checker) -> SharedTypeArena {
+    let base_type_id = c.store.arena.len().to_u32()
+    let base_extra_id = c.store.extras.len().to_u32()
+    let base_sym_id = c.store.values.len()
+    SharedTypeArena {
         prog: std.mem.replace(mut c.prog, LinkedProgram {}),
         arena: std.mem.replace(mut c.store, TypeArena {}),
+        base_type_id,
+        base_extra_id,
+        base_sym_id,
     }
 }
 
-priv fn unfreeze_checker(mut c: Checker, move frozen: FrozenChecker) {
-    c.prog = move frozen.prog
-    c.store = move frozen.arena
+// O(1) zero-copy unfreeze back into the owned Checker (preserving file_outputs / active_file_out).
+priv fn unfreeze_shared_arena(mut c: Checker, move shared: SharedTypeArena) {
+    c.prog = move shared.prog
+    c.store = move shared.arena
 }
 
-priv fn new_leaf_checker(frozen: view FrozenChecker) -> Checker from { frozen } {
+// Allocate ONE warm-reusable worker Checker per worker thread. Zero Map/Set clones.
+priv fn new_worker_checker(shared: view SharedTypeArena) -> Checker from { shared } {
     let prog = LinkedProgram {
-        options: frozen.prog.options,
-        linked: frozen.prog.linked,
-        real_lib: frozen.prog.real_lib,
-        record_observations: frozen.prog.record_observations,
-        record_expression_types: frozen.prog.record_expression_types,
-        has_const_enums: frozen.prog.has_const_enums,
-        has_enum_references: frozen.prog.has_enum_references,
-        has_internal_aliases: frozen.prog.has_internal_aliases,
-        implicit_enum_starts: frozen.prog.implicit_enum_starts.clone(),
-        computed_members: frozen.prog.computed_members.clone(),
-        has_const_params: frozen.prog.has_const_params,
-        libraries_ready: frozen.prog.libraries_ready,
+        options: shared.prog.options,
+        linked: shared.prog.linked,
+        real_lib: shared.prog.real_lib,
+        record_observations: shared.prog.record_observations,
+        record_expression_types: shared.prog.record_expression_types,
+        has_const_enums: shared.prog.has_const_enums,
+        has_enum_references: shared.prog.has_enum_references,
+        has_internal_aliases: shared.prog.has_internal_aliases,
+        has_const_params: shared.prog.has_const_params,
+        libraries_ready: shared.prog.libraries_ready,
     }
     let store = TypeArena {
-        known: frozen.arena.known.clone(),
-        intrinsic: frozen.arena.intrinsic.clone(),
-        cache_epoch: frozen.arena.cache_epoch,
-        has_shells: frozen.arena.has_shells,
-        guards: frozen.arena.guards.clone(),
-        property_slots: frozen.arena.property_slots.clone(),
-        merged_origins: frozen.arena.merged_origins.clone(),
-        key_sets: frozen.arena.key_sets.clone(),
-        truthy: frozen.arena.truthy.clone(),
+        known: shared.arena.known,
+        cache_epoch: shared.arena.cache_epoch,
+        has_shells: shared.arena.has_shells,
     }
-    let overlay = ArenaOverlay {
-        base: .Some(frozen),
-        arena_base: frozen.arena.arena.len().to_u32(),
-        extras_base: frozen.arena.extras.len().to_u32(),
-        values_base: frozen.arena.values.len(),
-        decls_base: frozen.arena.declarations.len(),
-        leaf_worker: true,
+    let body_arena = BodyArena {
+        base_type_id: shared.base_type_id,
+        base_extra_id: shared.base_extra_id,
+        base_sym_id: shared.base_sym_id,
+        types: Vec.with_capacity(256),
+        extras: Vec.with_capacity(64),
+        id_pool: Vec.with_capacity(512),
+        field_pool: Vec.with_capacity(512),
+        tuple_slot_pool: Vec.with_capacity(64),
     }
-    Checker { prog: move prog, store: move store, overlay: move overlay }
+    Checker {
+        prog: move prog,
+        store: move store,
+        shared: .Some(shared),
+        body_arena: move body_arena,
+    }
+}
+
+priv fn reset_body_ctx(mut body: BodyCheckCtx) {
+    body.flow.changes.clear()
+    body.flow.flow_depth = 0
+    body.flow.loops.clear()
+    body.flow.discriminant_aliases.clear()
+    body.flow.unassigned.clear()
+    body.flow.initialized.clear()
+    body.flow.labels.clear()
+    body.flow.label_used.clear()
+    body.flow.break_targets.clear()
+    body.flow.this_writes.clear()
+    body.flow.constructor_flow.clear()
+    body.flow.property_slots.clear()
+    body.flow.truthy.clear()
+    body.flow.evaluating_writes = 0
+    body.flow.pending_reads = 0
+
+    body.eval.in_library_context = false
+    body.eval.ambient_override = false
+    body.eval.suppress_observations = false
+    body.eval.local_decls.clear()
+    body.eval.strict_arity = false
+    body.eval.instantiating_origins.clear()
+    body.eval.inferred_calls.clear()
+    body.eval.type_suggestions.clear()
+    body.eval.global_suggestions.clear()
+    body.eval.function_depth = 0
+    body.eval.static_block_depth = 0
+    body.eval.loop_depth = 0
+    body.eval.const_context = false
+    body.eval.in_with = false
+    body.eval.last_access_getter = false
+    body.eval.last_access_optional_chain = false
+    body.eval.last_access_owner = BAD
+    body.eval.assigned_this = BAD
+    body.eval.param_init_name = ""
+    body.eval.in_computed_property_name = false
+    body.eval.type_only_allowed = false
+    body.eval.switch_depth = 0
+    body.eval.outer_loop_depth = 0
+    body.eval.current_anchor = Span { start: 0, end: 0 }
+    body.eval.instantiation_depth = 0
+    body.eval.instantiation_steps = 0
+    body.eval.instantiation_overflow = false
+    body.eval.typeof_result = BAD
+    body.eval.static_owner = BAD
+    body.eval.enclosing_classes.clear()
+    body.eval.super_context = SuperContext {}
+    body.eval.initializing_field = Initialization {}
+    body.eval.static_names.clear()
+    body.eval.this_type = ANY
+    body.eval.this_type_marker = BAD
+    body.eval.inline_iife = false
+    body.eval.invoked_functions.clear()
+    body.eval.deferred_run = DeferredRun {}
+    body.eval.arguments_available = false
+    body.eval.implicit_receiver = false
+    body.eval.open_call_hints = false
+    body.eval.returns.clear()
+    body.eval.bare_return = false
+    body.eval.async_site = Span { start: 0, end: 0 }
+    body.eval.generators.clear()
+    body.eval.async_body = false
+    body.eval.await_context = .TopLevel
+    body.eval.active_signature = BAD
+    body.eval.open_signatures.clear()
+    body.eval.expected_return = BAD
+    body.eval.return_context = BAD
+    body.eval.in_return_expr = false
+    body.eval.reading_param_bound = BAD
+    body.eval.in_structural_annotation = false
+    body.eval.in_attempt_initializer = false
+    body.eval.inferred_params.clear()
+    body.eval.open_calls.clear()
+    body.eval.refined_indexes.clear()
+    body.eval.refined_params.clear()
+    body.eval.current_alias = BAD
+    body.eval.saw_in_progress_dep = false
+    body.eval.saw_in_progress_alias = false
+    body.eval.in_read_defaults = false
+    body.eval.call_receiver = BAD
+    body.eval.last_computed_key_type = BAD
+    body.eval.last_computed_key_symbol = false
+    body.eval.depth = 0
+    body.eval.printing_declarations = false
+    body.eval.declared_functions.clear()
+    body.eval.type_labels.clear()
+    body.eval.assigned_types.clear()
+    body.eval.printed_guards.clear()
+    body.eval.omitted_members.clear()
+}
+
+priv fn reset_worker_store(mut store: TypeArena, shared: view SharedTypeArena) {
+    store.known = shared.arena.known
+    store.cache_epoch = shared.arena.cache_epoch
+    store.has_shells = shared.arena.has_shells
+
+    store.types.clear()
+    store.intrinsic.clear()
+    store.literals.clear()
+    store.instances.clear()
+    store.instances2.clear()
+    store.instances3.clear()
+    store.multi_instances.clear()
+    store.instance_args.clear()
+    store.instance2_args.clear()
+    store.instance3_args.clear()
+    store.multi_instance_keys.clear()
+    store.arrays.clear()
+    store.readonly_arrays.clear()
+    store.union_pairs.clear()
+    store.recent_unions.clear()
+    store.recent_intersections.clear()
+    store.materialized_pairs.clear()
+    store.generic_subtypes.clear()
+    store.variances.clear()
+
+    store.interface_properties.clear()
+    store.interface_own_members.clear()
+    store.checked_merged_bases.clear()
+    store.checked_index_members.clear()
+    store.index_signature_decls.clear()
+    store.index_param_types.clear()
+    store.applied_names.clear()
+    store.template_sites.clear()
+    store.guards.clear()
+    store.pending_abstract.clear()
+    store.field_displays.clear()
+    store.field_display_names.clear()
+    store.unique.keys.clear()
+    store.unique.aliases.clear()
+    store.unique.deferred.clear()
+    store.unique.names.clear()
+    store.unique.types.clear()
+    store.constructor_owners.clear()
+    store.private_names.clear()
+    store.field_order.clear()
+    store.defaults.clear()
+    store.completed_records.clear()
+    store.merged_origins.clear()
+    store.key_sets.clear()
+    store.field_key_types.clear()
+    store.completed_nodes.clear()
+    store.published_overloads.clear()
+    store.destructured_groups.clear()
+    store.destructured_member.clear()
+
+    store.resolution_stack.clear()
+    store.cycle_attempted.clear()
+    store.cycle_bases.clear()
+    store.reading_default_params.clear()
+    store.checked_decls.clear()
+}
+
+// Reset all per-file mutable worker state in O(1) while preserving warm container capacities.
+// Re-allocates fresh Vecs if an outlier giant file inflated backing buffers past RSS caps.
+priv fn reset_body_for_file(mut c: Checker, shared: view SharedTypeArena, file_index: u64) {
+    if c.body_arena.types.cap() > 65536 { c.body_arena.types = Vec.with_capacity(256) }
+    else { c.body_arena.types.clear() }
+    if c.body_arena.extras.cap() > 16384 { c.body_arena.extras = Vec.with_capacity(64) }
+    else { c.body_arena.extras.clear() }
+    if c.body_arena.id_pool.cap() > 131072 { c.body_arena.id_pool = Vec.with_capacity(512) }
+    else { c.body_arena.id_pool.clear() }
+    if c.body_arena.field_pool.cap() > 131072 { c.body_arena.field_pool = Vec.with_capacity(512) }
+    else { c.body_arena.field_pool.clear() }
+    if c.body_arena.tuple_slot_pool.cap() > 16384 { c.body_arena.tuple_slot_pool = Vec.with_capacity(64) }
+    else { c.body_arena.tuple_slot_pool.clear() }
+
+    c.body_arena.shadow_types.clear()
+    c.body_arena.shadow_extras.clear()
+    if !c.prog.runtime_owners.is_empty() { c.prog.runtime_owners.clear() }
+    c.prog.has_const_params = shared.prog.has_const_params
+
+    // Seed Region 1 dense symbol arrays for [sym_start .. sym_end)
+    let start: u64 = if file_index < shared.prog.files.len() { shared.prog.files[file_index].sym_start } else { 0 }
+    let end: u64 = if file_index < shared.prog.files.len() { shared.prog.files[file_index].sym_end } else { 0 }
+    c.body_arena.file_sym_start = start
+    c.body_arena.file_sym_end = end
+    c.body_arena.file_values.clear()
+    c.body_arena.file_decls.clear()
+    c.body_arena.file_decl_type_state.clear()
+    c.body_arena.file_value_type_state.clear()
+    c.body_arena.file_ns_state.clear()
+    if end > start {
+        let count = end - start
+        c.body_arena.file_values.reserve(count)
+        c.body_arena.file_decls.reserve(count)
+        c.body_arena.file_decl_type_state.reserve(count)
+        c.body_arena.file_value_type_state.reserve(count)
+        c.body_arena.file_ns_state.reserve(count)
+        let vals_len = shared.arena.values.len()
+        let decls_len = shared.arena.declarations.len()
+        let dt_len = shared.arena.decl_type_state.len()
+        let vt_len = shared.arena.value_type_state.len()
+        let ns_len = shared.arena.ns_state.len()
+        for s in start..end {
+            c.body_arena.file_values.push(if s < vals_len { shared.arena.values[s] } else { UNSET_VALUE })
+            c.body_arena.file_decls.push(if s < decls_len { shared.arena.declarations[s] } else { DeclarationInfo {} })
+            c.body_arena.file_decl_type_state.push(if s < dt_len { shared.arena.decl_type_state[s] } else { RES_UNRESOLVED })
+            c.body_arena.file_value_type_state.push(if s < vt_len { shared.arena.value_type_state[s] } else { RES_UNRESOLVED })
+            c.body_arena.file_ns_state.push(if s < ns_len { shared.arena.ns_state[s] } else { RES_UNRESOLVED })
+        }
+    }
+
+    c.body_arena.extra_values.clear()
+    c.body_arena.extra_decls.clear()
+    c.body_arena.external_values.clear()
+    c.body_arena.external_decls.clear()
+
+    c.body_arena.extra_decl_type_state.clear()
+    c.body_arena.extra_value_type_state.clear()
+    c.body_arena.extra_ns_state.clear()
+    c.body_arena.external_decl_type_state.clear()
+    c.body_arena.external_value_type_state.clear()
+    c.body_arena.external_ns_state.clear()
+
+    c.body_arena.member_spans.clear()
+    c.body_arena.param_spans.clear()
+    c.body_arena.namespace_types.clear()
+    c.body_arena.merged_namespaces.clear()
+    c.body_arena.implicit_enum_starts.clear()
+    c.body_arena.computed_members.clear()
+
+    c.body_arena.indexed_ranges.clear()
+    c.body_arena.interface_pos_symbols.clear()
+    c.body_arena.interface_sym_ids.clear()
+    c.body_arena.loaded_interfaces.clear()
+    c.body_arena.loaded_omitted_types.clear()
+    c.body_arena.local_interface_bodies.clear()
+    c.body_arena.missing_members.clear()
+    c.body_arena.interface_scratch_out = FileCheckOutput {}
+
+    c.body_arena.demand_miss.store(false, .Relaxed)
+    c.body_arena.demand_miss_id.store(0, .Relaxed)
+
+    reset_worker_store(mut c.store, shared)
+    reset_body_ctx(mut c.body)
 }

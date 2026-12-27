@@ -79,10 +79,10 @@ priv fn pool_append_field(mut pool: Vec<Field>, s: TypeSlice, move field: Field)
     TypeSlice { offset: new_off, len: s.len + 1u32 }
 }
 
-priv fn pack_type(mut store: TypeArena, move t: Type) -> TypeData {
-    let parts = pool_push_ids(mut store.id_pool, t.parts.view_of())
-    let fields = pool_push_vec(mut store.field_pool, move t.fields)
-    let parameters = pool_push_vec(mut store.field_pool, move t.parameters)
+priv fn pack_type_into(mut id_pool: Vec<u32>, mut field_pool: Vec<Field>, move t: Type) -> TypeData {
+    let parts = pool_push_ids(mut id_pool, t.parts.view_of())
+    let fields = pool_push_vec(mut field_pool, move t.fields)
+    let parameters = pool_push_vec(mut field_pool, move t.parameters)
     TypeData {
         form: t.form,
         constant_enum: t.constant_enum,
@@ -100,11 +100,11 @@ priv fn pack_type(mut store: TypeArena, move t: Type) -> TypeData {
     }
 }
 
-priv fn pack_extra(mut store: TypeArena, move e: TypeExtra) -> TypeExtraData {
-    let tuple_slots = pool_push_vec(mut store.tuple_slot_pool, move e.tuple_slots)
-    let bases = pool_push_ids(mut store.id_pool, e.bases.view_of())
-    let generics = pool_push_ids(mut store.id_pool, e.generics.view_of())
-    let arguments = pool_push_ids(mut store.id_pool, e.arguments.view_of())
+priv fn pack_extra_into(mut id_pool: Vec<u32>, mut tuple_slot_pool: Vec<TupleSlot>, move e: TypeExtra) -> TypeExtraData {
+    let tuple_slots = pool_push_vec(mut tuple_slot_pool, move e.tuple_slots)
+    let bases = pool_push_ids(mut id_pool, e.bases.view_of())
+    let generics = pool_push_ids(mut id_pool, e.generics.view_of())
+    let arguments = pool_push_ids(mut id_pool, e.arguments.view_of())
     TypeExtraData {
         enum_owner: e.enum_owner,
         enum_value: e.enum_value,
@@ -127,52 +127,107 @@ priv fn pack_extra(mut store: TypeArena, move e: TypeExtra) -> TypeExtraData {
     }
 }
 
-@inline(always)
-priv fn arena_len(c: Checker) -> u32 { c.overlay.arena_base + c.store.arena.len().to_u32() }
+// --- Two-tier flat arena dispatch (SharedTypeArena + BodyArena) ---
 
 @inline(always)
-priv fn is_type_overlaid(c: Checker, id: u32) -> bool {
-    let i = id.to_u64()
-    !c.overlay.arena_overlay_bits.is_empty() && (c.overlay.arena_overlay_bits[i >> 6] & (1u64 << (i & 63))) != 0
-}
-
-@inline(always)
-priv fn is_extra_overlaid(c: Checker, idx: u32) -> bool {
-    let i = idx.to_u64()
-    !c.overlay.extras_overlay_bits.is_empty() && (c.overlay.extras_overlay_bits[i >> 6] & (1u64 << (i & 63))) != 0
+priv fn arena_len(c: Checker) -> u32 {
+    if c.shared.is_some() { return c.body_arena.base_type_id + c.body_arena.types.len().to_u32() }
+    c.store.arena.len().to_u32()
 }
 
 @inline(always)
 priv fn type_at(c: Checker, id: u32) -> view TypeData from { c } {
-    if id >= c.overlay.arena_base { return c.store.arena[(id - c.overlay.arena_base).to_u64()] }
-    if is_type_overlaid(c, id) {
-        if c.overlay.arena_overlay.get_view(id) is .Some(t) { return t }
+    if c.shared is .Some(s) {
+        let base = c.body_arena.base_type_id
+        if id >= base { return c.body_arena.types[(id - base).to_u64()] }
+        if !c.body_arena.shadow_types.is_empty() {
+            if c.body_arena.shadow_types.lookup(id) is .Some(slot) {
+                return c.body_arena.types[slot.to_u64()]
+            }
+        }
+        return s.arena.arena[id.to_u64()]
     }
-    if c.overlay.base is .Some(b) { return b.arena.arena[id.to_u64()] }
-    c.store.arena[0]
+    c.store.arena[id.to_u64()]
 }
 
 @inline(always)
 priv fn extra_at(c: Checker, idx: u32) -> view TypeExtraData from { c } {
-    if idx >= c.overlay.extras_base { return c.store.extras[(idx - c.overlay.extras_base).to_u64()] }
-    if is_extra_overlaid(c, idx) {
-        if c.overlay.extras_overlay.get_view(idx) is .Some(e) { return e }
+    if c.shared is .Some(s) {
+        let base = c.body_arena.base_extra_id
+        if idx >= base { return c.body_arena.extras[(idx - base).to_u64()] }
+        if !c.body_arena.shadow_extras.is_empty() {
+            if c.body_arena.shadow_extras.lookup(idx) is .Some(slot) {
+                return c.body_arena.extras[slot.to_u64()]
+            }
+        }
+        return s.arena.extras[idx.to_u64()]
     }
-    if c.overlay.base is .Some(b) { return b.arena.extras[idx.to_u64()] }
-    c.store.extras[0]
+    c.store.extras[idx.to_u64()]
+}
+
+// Copy-on-write shadow materialization: ONLY invoked when a worker mutates a shared ID < base.
+priv fn ensure_local_type(mut c: Checker, id: u32) -> u32 {
+    if !c.body_arena.shadow_types.is_empty() {
+        if c.body_arena.shadow_types.lookup(id) is .Some(slot) { return slot }
+    }
+    let builder = type_to_builder(c, id)
+    let packed = pack_type_into(mut c.body_arena.id_pool, mut c.body_arena.field_pool, move builder)
+    let slot = c.body_arena.types.len().to_u32()
+    c.body_arena.types.push(move packed)
+    c.body_arena.shadow_types.insert(id, slot)
+    slot
+}
+
+priv fn ensure_local_extra(mut c: Checker, idx: u32) -> u32 {
+    if !c.body_arena.shadow_extras.is_empty() {
+        if c.body_arena.shadow_extras.lookup(idx) is .Some(slot) { return slot }
+    }
+    let builder = extra_to_builder(c, idx)
+    let packed = pack_extra_into(mut c.body_arena.id_pool, mut c.body_arena.tuple_slot_pool, move builder)
+    let slot = c.body_arena.extras.len().to_u32()
+    c.body_arena.extras.push(move packed)
+    c.body_arena.shadow_extras.insert(idx, slot)
+    slot
 }
 
 @inline(always)
-priv fn values_len(c: Checker) -> u64 { c.overlay.values_base + c.store.values.len() }
+priv fn local_type_slot(mut c: Checker, id: u32) -> u64 {
+    let base = c.body_arena.base_type_id
+    if id >= base { (id - base).to_u64() } else { ensure_local_type(mut c, id).to_u64() }
+}
+
+@inline(always)
+priv fn local_extra_slot(mut c: Checker, idx: u32) -> u64 {
+    let base = c.body_arena.base_extra_id
+    if idx >= base { (idx - base).to_u64() } else { ensure_local_extra(mut c, idx).to_u64() }
+}
+
+// --- Dense 3-region symbol storage ---
+
+@inline(always)
+priv fn values_len(c: Checker) -> u64 {
+    if c.shared.is_some() { return c.body_arena.base_sym_id + c.body_arena.extra_values.len() }
+    c.store.values.len()
+}
 
 @inline(always)
 priv fn value_at_raw(c: Checker, sym: u64) -> u32 {
-    if sym >= c.overlay.values_base { return c.store.values[sym - c.overlay.values_base] }
-    if !c.overlay.values_overlay_bits.is_empty() && (c.overlay.values_overlay_bits[sym >> 6] & (1u64 << (sym & 63))) != 0 {
-        if c.overlay.values_overlay.lookup(sym) is .Some(v) { return v }
+    if c.shared is .Some(s) {
+        let start = c.body_arena.file_sym_start
+        if sym >= start && sym < c.body_arena.file_sym_end {
+            return c.body_arena.file_values[sym - start]
+        }
+        let base = c.body_arena.base_sym_id
+        if sym >= base {
+            let off = sym - base
+            return if off < c.body_arena.extra_values.len() { c.body_arena.extra_values[off] } else { UNSET_VALUE }
+        }
+        if !c.body_arena.external_values.is_empty() {
+            if c.body_arena.external_values.lookup(sym) is .Some(v) { return v }
+        }
+        return if sym < s.arena.values.len() { s.arena.values[sym] } else { UNSET_VALUE }
     }
-    if c.overlay.base is .Some(b) { return b.arena.values[sym] }
-    UNSET_VALUE
+    if sym < c.store.values.len() { c.store.values[sym] } else { UNSET_VALUE }
 }
 
 @inline(always)
@@ -181,19 +236,23 @@ priv fn value_at(c: Checker, sym: u64) -> Option<u32> {
     if raw == UNSET_VALUE { .None } else { .Some(raw) }
 }
 
-priv fn put_values_overlay(mut c: Checker, sym: u64, raw: u32) {
-    if c.overlay.values_overlay_bits.is_empty() {
-        c.overlay.values_overlay_bits = Vec.filled((c.overlay.values_base + 63) >> 6, 0)
-    }
-    let word = sym >> 6
-    c.overlay.values_overlay_bits[word] = c.overlay.values_overlay_bits[word] | (1u64 << (sym & 63))
-    c.overlay.values_overlay.insert(sym, raw)
-}
-
 @inline(always)
 priv fn set_value_raw(mut c: Checker, sym: u64, raw: u32) {
-    if sym >= c.overlay.values_base { c.store.values[sym - c.overlay.values_base] = raw }
-    else { put_values_overlay(mut c, sym, raw) }
+    if c.shared.is_some() {
+        let start = c.body_arena.file_sym_start
+        if sym >= start && sym < c.body_arena.file_sym_end {
+            c.body_arena.file_values[sym - start] = raw
+            return
+        }
+        let base = c.body_arena.base_sym_id
+        if sym >= base {
+            c.body_arena.extra_values[sym - base] = raw
+            return
+        }
+        c.body_arena.external_values.insert(sym, raw)
+        return
+    }
+    c.store.values[sym] = raw
 }
 
 @inline(always)
@@ -202,187 +261,188 @@ priv fn set_value_slot(mut c: Checker, sym: u64, val: Option<u32>) {
 }
 
 @inline(always)
-priv fn decl_len(c: Checker) -> u64 { c.overlay.decls_base + c.store.declarations.len() }
+priv fn decl_len(c: Checker) -> u64 {
+    if c.shared.is_some() { return c.body_arena.base_sym_id + c.body_arena.extra_decls.len() }
+    c.store.declarations.len()
+}
 
 @inline(always)
 priv fn decl_at(c: Checker, sym: u64) -> DeclarationInfo {
-    if sym >= c.overlay.decls_base { return c.store.declarations[sym - c.overlay.decls_base] }
-    if !c.overlay.decls_overlay_bits.is_empty() && (c.overlay.decls_overlay_bits[sym >> 6] & (1u64 << (sym & 63))) != 0 {
-        if c.overlay.decls_overlay.lookup(sym) is .Some(d) { return d }
+    if c.shared is .Some(s) {
+        let start = c.body_arena.file_sym_start
+        if sym >= start && sym < c.body_arena.file_sym_end {
+            return c.body_arena.file_decls[sym - start]
+        }
+        let base = c.body_arena.base_sym_id
+        if sym >= base {
+            let off = sym - base
+            return if off < c.body_arena.extra_decls.len() { c.body_arena.extra_decls[off] } else { DeclarationInfo {} }
+        }
+        if !c.body_arena.external_decls.is_empty() {
+            if c.body_arena.external_decls.lookup(sym) is .Some(d) { return d }
+        }
+        return if sym < s.arena.declarations.len() { s.arena.declarations[sym] } else { DeclarationInfo {} }
     }
-    if c.overlay.base is .Some(b) { return b.arena.declarations[sym] }
-    DeclarationInfo {}
+    if sym < c.store.declarations.len() { c.store.declarations[sym] } else { DeclarationInfo {} }
 }
 
 @inline(always)
 priv fn decl_flags(c: Checker, sym: u64) -> u64 { decl_at(c, sym).flags.to_u64() }
 
-priv fn put_decls_overlay(mut c: Checker, sym: u64, d: DeclarationInfo) {
-    if c.overlay.decls_overlay_bits.is_empty() {
-        c.overlay.decls_overlay_bits = Vec.filled((c.overlay.decls_base + 63) >> 6, 0)
+priv fn push_symbol_slot(mut c: Checker, val: u32, decl: DeclarationInfo) -> u64 {
+    if c.shared.is_some() {
+        let sym = c.body_arena.base_sym_id + c.body_arena.extra_values.len()
+        c.body_arena.extra_values.push(val)
+        c.body_arena.extra_decls.push(decl)
+        c.body_arena.extra_decl_type_state.push(RES_UNRESOLVED)
+        c.body_arena.extra_value_type_state.push(RES_UNRESOLVED)
+        c.body_arena.extra_ns_state.push(RES_UNRESOLVED)
+        return sym
     }
-    let word = sym >> 6
-    c.overlay.decls_overlay_bits[word] = c.overlay.decls_overlay_bits[word] | (1u64 << (sym & 63))
-    c.overlay.decls_overlay.insert(sym, d)
+    let sym = c.store.values.len()
+    c.store.values.push(val)
+    c.store.declarations.push(decl)
+    sym
+}
+
+priv fn with_decl_mut<R>(mut c: Checker, sym: u64, f: |mut DeclarationInfo| -> R from { f }) -> R {
+    if c.shared is .Some(s) {
+        let start = c.body_arena.file_sym_start
+        if sym >= start && sym < c.body_arena.file_sym_end {
+            return f(mut c.body_arena.file_decls[sym - start])
+        }
+        let base = c.body_arena.base_sym_id
+        if sym >= base {
+            return f(mut c.body_arena.extra_decls[sym - base])
+        }
+        let d = if !c.body_arena.external_decls.is_empty() {
+            c.body_arena.external_decls.lookup(sym) ?? if sym < s.arena.declarations.len() { s.arena.declarations[sym] } else { DeclarationInfo {} }
+        } else if sym < s.arena.declarations.len() {
+            s.arena.declarations[sym]
+        } else {
+            DeclarationInfo {}
+        }
+        let res = f(mut d)
+        c.body_arena.external_decls.insert(sym, d)
+        return move res
+    }
+    f(mut c.store.declarations[sym])
 }
 
 @inline(always)
 priv fn set_decl_declared_type(mut c: Checker, sym: u64, ty: u32) {
-    if sym >= c.overlay.decls_base { c.store.declarations[sym - c.overlay.decls_base].declared_type = ty; return }
-    let d = decl_at(c, sym)
-    d.declared_type = ty
-    put_decls_overlay(mut c, sym, d)
+    with_decl_mut(mut c, sym) { mut d => d.declared_type = ty }
 }
 
 @inline(always)
 priv fn set_decl_constant(mut c: Checker, sym: u64, v: bool) {
-    if sym >= c.overlay.decls_base { c.store.declarations[sym - c.overlay.decls_base].constant = v; return }
-    let d = decl_at(c, sym)
-    d.constant = v
-    put_decls_overlay(mut c, sym, d)
+    with_decl_mut(mut c, sym) { mut d => d.constant = v }
 }
 
 @inline(always)
 priv fn set_decl_initializing(mut c: Checker, sym: u64, v: bool) {
-    if sym >= c.overlay.decls_base { c.store.declarations[sym - c.overlay.decls_base].initializing = v; return }
-    let d = decl_at(c, sym)
-    d.initializing = v
-    put_decls_overlay(mut c, sym, d)
+    with_decl_mut(mut c, sym) { mut d => d.initializing = v }
 }
 
 @inline(always)
 priv fn set_decl_circular(mut c: Checker, sym: u64, v: bool) {
-    if sym >= c.overlay.decls_base { c.store.declarations[sym - c.overlay.decls_base].circular = v; return }
-    let d = decl_at(c, sym)
-    d.circular = v
-    put_decls_overlay(mut c, sym, d)
+    with_decl_mut(mut c, sym) { mut d => d.circular = v }
 }
 
 @inline(always)
 priv fn set_decl_assigned(mut c: Checker, sym: u64, v: bool) {
-    if sym >= c.overlay.decls_base { c.store.declarations[sym - c.overlay.decls_base].assigned = v; return }
-    let d = decl_at(c, sym)
-    d.assigned = v
-    put_decls_overlay(mut c, sym, d)
+    with_decl_mut(mut c, sym) { mut d => d.assigned = v }
 }
 
 @inline(always)
 priv fn set_decl_inferred(mut c: Checker, sym: u64, v: bool) {
-    if sym >= c.overlay.decls_base { c.store.declarations[sym - c.overlay.decls_base].inferred = v; return }
-    let d = decl_at(c, sym)
-    d.inferred = v
-    put_decls_overlay(mut c, sym, d)
+    with_decl_mut(mut c, sym) { mut d => d.inferred = v }
 }
 
 @inline(always)
 priv fn set_decl_evolving(mut c: Checker, sym: u64, v: bool) {
-    if sym >= c.overlay.decls_base { c.store.declarations[sym - c.overlay.decls_base].evolving = v; return }
-    let d = decl_at(c, sym)
-    d.evolving = v
-    put_decls_overlay(mut c, sym, d)
+    with_decl_mut(mut c, sym) { mut d => d.evolving = v }
 }
 
 @inline(always)
 priv fn set_decl_signature(mut c: Checker, sym: u64, sig: u32) {
-    if sym >= c.overlay.decls_base { c.store.declarations[sym - c.overlay.decls_base].signature = sig; return }
-    let d = decl_at(c, sym)
-    d.signature = sig
-    put_decls_overlay(mut c, sym, d)
+    with_decl_mut(mut c, sym) { mut d => d.signature = sig }
 }
 
 @inline(always)
 priv fn set_decl_namespace_only(mut c: Checker, sym: u64, v: bool) {
-    if sym >= c.overlay.decls_base { c.store.declarations[sym - c.overlay.decls_base].namespace_only = v; return }
-    let d = decl_at(c, sym)
-    d.namespace_only = v
-    put_decls_overlay(mut c, sym, d)
+    with_decl_mut(mut c, sym) { mut d => d.namespace_only = v }
 }
 
 @inline(always)
 priv fn set_decl_depth_at(mut c: Checker, sym: u64, depth: u64) {
-    if sym >= c.overlay.decls_base { set_decl_depth(mut c.store.declarations[sym - c.overlay.decls_base], depth); return }
-    let d = decl_at(c, sym)
-    set_decl_depth(mut d, depth)
-    put_decls_overlay(mut c, sym, d)
+    with_decl_mut(mut c, sym) { mut d => set_decl_depth(mut d, depth) }
 }
 
-priv fn put_arena_overlay(mut c: Checker, id: u32, move t: TypeData) {
-    if c.overlay.arena_overlay_bits.is_empty() {
-        c.overlay.arena_overlay_bits = Vec.filled((c.overlay.arena_base.to_u64() + 63) >> 6, 0)
-    }
-    let i = id.to_u64()
-    let word = i >> 6
-    c.overlay.arena_overlay_bits[word] = c.overlay.arena_overlay_bits[word] | (1u64 << (i & 63))
-    c.overlay.arena_overlay.insert(id, move t)
-}
-
-priv fn put_extras_overlay(mut c: Checker, idx: u32, move e: TypeExtraData) {
-    if c.overlay.extras_overlay_bits.is_empty() {
-        c.overlay.extras_overlay_bits = Vec.filled((c.overlay.extras_base.to_u64() + 63) >> 6, 0)
-    }
-    let i = idx.to_u64()
-    let word = i >> 6
-    c.overlay.extras_overlay_bits[word] = c.overlay.extras_overlay_bits[word] | (1u64 << (i & 63))
-    c.overlay.extras_overlay.insert(idx, move e)
-}
-
-priv fn take_arena_overlay(mut c: Checker, id: u32) -> TypeData {
-    if is_type_overlaid(c, id) {
-        if c.overlay.arena_overlay.remove(id) is .Some(t) { return move t }
-    }
-    if c.overlay.base.is_some() {
-        let builder = type_to_builder(c, id)
-        return pack_type(mut c.store, move builder)
-    }
-    TypeData { form: .Intrinsic }
-}
-
-priv fn take_extras_overlay(mut c: Checker, idx: u32) -> TypeExtraData {
-    if is_extra_overlaid(c, idx) {
-        if c.overlay.extras_overlay.remove(idx) is .Some(e) { return move e }
-    }
-    if c.overlay.base.is_some() {
-        let builder = extra_to_builder(c, idx)
-        return pack_extra(mut c.store, move builder)
-    }
-    TypeExtraData {}
-}
-
-@inline(always)
-priv fn ensure_type_overlaid(mut c: Checker, id: u32) {
-    if id >= c.overlay.arena_base || is_type_overlaid(c, id) { return }
-    let copied = take_arena_overlay(mut c, id)
-    put_arena_overlay(mut c, id, move copied)
-}
+// --- In-place type & extra mutators ---
 
 priv fn with_type_mut<R>(mut c: Checker, id: u32, f: |mut TypeData| -> R from { f }) -> R {
-    if id >= c.overlay.arena_base { return f(mut c.store.arena[(id - c.overlay.arena_base).to_u64()]) }
-    let cur = take_arena_overlay(mut c, id)
-    let res = f(mut cur)
-    put_arena_overlay(mut c, id, move cur)
-    move res
+    if c.shared.is_some() {
+        let slot = local_type_slot(mut c, id)
+        return f(mut c.body_arena.types[slot])
+    }
+    f(mut c.store.arena[id.to_u64()])
 }
 
 priv fn with_extra_mut<R>(mut c: Checker, idx: u32, f: |mut TypeExtraData| -> R from { f }) -> R {
-    if idx >= c.overlay.extras_base { return f(mut c.store.extras[(idx - c.overlay.extras_base).to_u64()]) }
-    let cur = take_extras_overlay(mut c, idx)
-    let res = f(mut cur)
-    put_extras_overlay(mut c, idx, move cur)
-    move res
+    if c.shared.is_some() {
+        let slot = local_extra_slot(mut c, idx)
+        return f(mut c.body_arena.extras[slot])
+    }
+    f(mut c.store.extras[idx.to_u64()])
 }
 
 @inline(always)
 priv fn set_type_at(mut c: Checker, id: u32, move t: Type) {
-    let packed = pack_type(mut c.store, move t)
-    if id >= c.overlay.arena_base { c.store.arena[(id - c.overlay.arena_base).to_u64()] = move packed }
-    else { put_arena_overlay(mut c, id, move packed) }
+    if c.shared.is_some() {
+        let packed = pack_type_into(mut c.body_arena.id_pool, mut c.body_arena.field_pool, move t)
+        let base = c.body_arena.base_type_id
+        if id >= base {
+            c.body_arena.types[(id - base).to_u64()] = move packed
+            return
+        }
+        if !c.body_arena.shadow_types.is_empty() {
+            if c.body_arena.shadow_types.lookup(id) is .Some(slot) {
+                c.body_arena.types[slot.to_u64()] = move packed
+                return
+            }
+        }
+        let slot = c.body_arena.types.len().to_u32()
+        c.body_arena.types.push(move packed)
+        c.body_arena.shadow_types.insert(id, slot)
+        return
+    }
+    let packed = pack_type_into(mut c.store.id_pool, mut c.store.field_pool, move t)
+    c.store.arena[id.to_u64()] = move packed
 }
 
 @inline(always)
 priv fn set_extra_at(mut c: Checker, idx: u32, move e: TypeExtra) {
-    let packed = pack_extra(mut c.store, move e)
-    if idx >= c.overlay.extras_base { c.store.extras[(idx - c.overlay.extras_base).to_u64()] = move packed }
-    else { put_extras_overlay(mut c, idx, move packed) }
+    if c.shared.is_some() {
+        let packed = pack_extra_into(mut c.body_arena.id_pool, mut c.body_arena.tuple_slot_pool, move e)
+        let base = c.body_arena.base_extra_id
+        if idx >= base {
+            c.body_arena.extras[(idx - base).to_u64()] = move packed
+            return
+        }
+        if !c.body_arena.shadow_extras.is_empty() {
+            if c.body_arena.shadow_extras.lookup(idx) is .Some(slot) {
+                c.body_arena.extras[slot.to_u64()] = move packed
+                return
+            }
+        }
+        let slot = c.body_arena.extras.len().to_u32()
+        c.body_arena.extras.push(move packed)
+        c.body_arena.shadow_extras.insert(idx, slot)
+        return
+    }
+    let packed = pack_extra_into(mut c.store.id_pool, mut c.store.tuple_slot_pool, move e)
+    c.store.extras[idx.to_u64()] = move packed
 }
 
 @inline(always)
@@ -399,121 +459,128 @@ priv fn slice_eq_id(a: [u32], b: [u32]) -> bool {
 }
 
 // Same-arena borrowed slice accessors: resolve both TypeData/TypeExtraData and
-// the backing pool from the same arena (c.store vs frozen.arena).
+// the backing pool from the same arena (c.body_arena vs s.arena vs c.store).
 @inline(always)
 priv fn type_parts(c: Checker, id: u32) -> [u32] from { c } {
-    if id >= c.overlay.arena_base {
-        return slice_ids(c.store.id_pool.view_of(), c.store.arena[(id - c.overlay.arena_base).to_u64()].parts)
-    }
-    if is_type_overlaid(c, id) {
-        if c.overlay.arena_overlay.get_view(id) is .Some(t) {
-            return slice_ids(c.store.id_pool.view_of(), t.parts)
+    if c.shared is .Some(s) {
+        let base = c.body_arena.base_type_id
+        if id >= base {
+            return slice_ids(c.body_arena.id_pool.view_of(), c.body_arena.types[(id - base).to_u64()].parts)
         }
+        if !c.body_arena.shadow_types.is_empty() {
+            if c.body_arena.shadow_types.lookup(id) is .Some(slot) {
+                return slice_ids(c.body_arena.id_pool.view_of(), c.body_arena.types[slot.to_u64()].parts)
+            }
+        }
+        return slice_ids(s.arena.id_pool.view_of(), s.arena.arena[id.to_u64()].parts)
     }
-    if c.overlay.base is .Some(b) {
-        return slice_ids(b.arena.id_pool.view_of(), b.arena.arena[id.to_u64()].parts)
-    }
-    c.store.id_pool[0..0]
+    slice_ids(c.store.id_pool.view_of(), c.store.arena[id.to_u64()].parts)
 }
 
 @inline(always)
 priv fn type_fields(c: Checker, id: u32) -> [Field] from { c } {
-    if id >= c.overlay.arena_base {
-        return slice_fields(c.store.field_pool.view_of(), c.store.arena[(id - c.overlay.arena_base).to_u64()].fields)
-    }
-    if is_type_overlaid(c, id) {
-        if c.overlay.arena_overlay.get_view(id) is .Some(t) {
-            return slice_fields(c.store.field_pool.view_of(), t.fields)
+    if c.shared is .Some(s) {
+        let base = c.body_arena.base_type_id
+        if id >= base {
+            return slice_fields(c.body_arena.field_pool.view_of(), c.body_arena.types[(id - base).to_u64()].fields)
         }
+        if !c.body_arena.shadow_types.is_empty() {
+            if c.body_arena.shadow_types.lookup(id) is .Some(slot) {
+                return slice_fields(c.body_arena.field_pool.view_of(), c.body_arena.types[slot.to_u64()].fields)
+            }
+        }
+        return slice_fields(s.arena.field_pool.view_of(), s.arena.arena[id.to_u64()].fields)
     }
-    if c.overlay.base is .Some(b) {
-        return slice_fields(b.arena.field_pool.view_of(), b.arena.arena[id.to_u64()].fields)
-    }
-    c.store.field_pool[0..0]
+    slice_fields(c.store.field_pool.view_of(), c.store.arena[id.to_u64()].fields)
 }
 
 @inline(always)
 priv fn type_params(c: Checker, id: u32) -> [Field] from { c } {
-    if id >= c.overlay.arena_base {
-        return slice_fields(c.store.field_pool.view_of(), c.store.arena[(id - c.overlay.arena_base).to_u64()].parameters)
-    }
-    if is_type_overlaid(c, id) {
-        if c.overlay.arena_overlay.get_view(id) is .Some(t) {
-            return slice_fields(c.store.field_pool.view_of(), t.parameters)
+    if c.shared is .Some(s) {
+        let base = c.body_arena.base_type_id
+        if id >= base {
+            return slice_fields(c.body_arena.field_pool.view_of(), c.body_arena.types[(id - base).to_u64()].parameters)
         }
+        if !c.body_arena.shadow_types.is_empty() {
+            if c.body_arena.shadow_types.lookup(id) is .Some(slot) {
+                return slice_fields(c.body_arena.field_pool.view_of(), c.body_arena.types[slot.to_u64()].parameters)
+            }
+        }
+        return slice_fields(s.arena.field_pool.view_of(), s.arena.arena[id.to_u64()].parameters)
     }
-    if c.overlay.base is .Some(b) {
-        return slice_fields(b.arena.field_pool.view_of(), b.arena.arena[id.to_u64()].parameters)
-    }
-    c.store.field_pool[0..0]
+    slice_fields(c.store.field_pool.view_of(), c.store.arena[id.to_u64()].parameters)
 }
 
 @inline(always)
 priv fn extra_generics_at(c: Checker, ex: u32) -> [u32] from { c } {
     if ex == 0u32 { return c.store.id_pool[0..0] }
-    if ex >= c.overlay.extras_base {
-        return slice_ids(c.store.id_pool.view_of(), c.store.extras[(ex - c.overlay.extras_base).to_u64()].generics)
-    }
-    if is_extra_overlaid(c, ex) {
-        if c.overlay.extras_overlay.get_view(ex) is .Some(e) {
-            return slice_ids(c.store.id_pool.view_of(), e.generics)
+    if c.shared is .Some(s) {
+        let base = c.body_arena.base_extra_id
+        if ex >= base {
+            return slice_ids(c.body_arena.id_pool.view_of(), c.body_arena.extras[(ex - base).to_u64()].generics)
         }
+        if !c.body_arena.shadow_extras.is_empty() {
+            if c.body_arena.shadow_extras.lookup(ex) is .Some(slot) {
+                return slice_ids(c.body_arena.id_pool.view_of(), c.body_arena.extras[slot.to_u64()].generics)
+            }
+        }
+        return slice_ids(s.arena.id_pool.view_of(), s.arena.extras[ex.to_u64()].generics)
     }
-    if c.overlay.base is .Some(b) {
-        return slice_ids(b.arena.id_pool.view_of(), b.arena.extras[ex.to_u64()].generics)
-    }
-    c.store.id_pool[0..0]
+    slice_ids(c.store.id_pool.view_of(), c.store.extras[ex.to_u64()].generics)
 }
 
 @inline(always)
 priv fn extra_arguments_at(c: Checker, ex: u32) -> [u32] from { c } {
     if ex == 0u32 { return c.store.id_pool[0..0] }
-    if ex >= c.overlay.extras_base {
-        return slice_ids(c.store.id_pool.view_of(), c.store.extras[(ex - c.overlay.extras_base).to_u64()].arguments)
-    }
-    if is_extra_overlaid(c, ex) {
-        if c.overlay.extras_overlay.get_view(ex) is .Some(e) {
-            return slice_ids(c.store.id_pool.view_of(), e.arguments)
+    if c.shared is .Some(s) {
+        let base = c.body_arena.base_extra_id
+        if ex >= base {
+            return slice_ids(c.body_arena.id_pool.view_of(), c.body_arena.extras[(ex - base).to_u64()].arguments)
         }
+        if !c.body_arena.shadow_extras.is_empty() {
+            if c.body_arena.shadow_extras.lookup(ex) is .Some(slot) {
+                return slice_ids(c.body_arena.id_pool.view_of(), c.body_arena.extras[slot.to_u64()].arguments)
+            }
+        }
+        return slice_ids(s.arena.id_pool.view_of(), s.arena.extras[ex.to_u64()].arguments)
     }
-    if c.overlay.base is .Some(b) {
-        return slice_ids(b.arena.id_pool.view_of(), b.arena.extras[ex.to_u64()].arguments)
-    }
-    c.store.id_pool[0..0]
+    slice_ids(c.store.id_pool.view_of(), c.store.extras[ex.to_u64()].arguments)
 }
 
 @inline(always)
 priv fn extra_bases_at(c: Checker, ex: u32) -> [u32] from { c } {
     if ex == 0u32 { return c.store.id_pool[0..0] }
-    if ex >= c.overlay.extras_base {
-        return slice_ids(c.store.id_pool.view_of(), c.store.extras[(ex - c.overlay.extras_base).to_u64()].bases)
-    }
-    if is_extra_overlaid(c, ex) {
-        if c.overlay.extras_overlay.get_view(ex) is .Some(e) {
-            return slice_ids(c.store.id_pool.view_of(), e.bases)
+    if c.shared is .Some(s) {
+        let base = c.body_arena.base_extra_id
+        if ex >= base {
+            return slice_ids(c.body_arena.id_pool.view_of(), c.body_arena.extras[(ex - base).to_u64()].bases)
         }
+        if !c.body_arena.shadow_extras.is_empty() {
+            if c.body_arena.shadow_extras.lookup(ex) is .Some(slot) {
+                return slice_ids(c.body_arena.id_pool.view_of(), c.body_arena.extras[slot.to_u64()].bases)
+            }
+        }
+        return slice_ids(s.arena.id_pool.view_of(), s.arena.extras[ex.to_u64()].bases)
     }
-    if c.overlay.base is .Some(b) {
-        return slice_ids(b.arena.id_pool.view_of(), b.arena.extras[ex.to_u64()].bases)
-    }
-    c.store.id_pool[0..0]
+    slice_ids(c.store.id_pool.view_of(), c.store.extras[ex.to_u64()].bases)
 }
 
 @inline(always)
 priv fn extra_tuple_slots_at(c: Checker, ex: u32) -> [TupleSlot] from { c } {
     if ex == 0u32 { return c.store.tuple_slot_pool[0..0] }
-    if ex >= c.overlay.extras_base {
-        return slice_tuple_slots(c.store.tuple_slot_pool.view_of(), c.store.extras[(ex - c.overlay.extras_base).to_u64()].tuple_slots)
-    }
-    if is_extra_overlaid(c, ex) {
-        if c.overlay.extras_overlay.get_view(ex) is .Some(e) {
-            return slice_tuple_slots(c.store.tuple_slot_pool.view_of(), e.tuple_slots)
+    if c.shared is .Some(s) {
+        let base = c.body_arena.base_extra_id
+        if ex >= base {
+            return slice_tuple_slots(c.body_arena.tuple_slot_pool.view_of(), c.body_arena.extras[(ex - base).to_u64()].tuple_slots)
         }
+        if !c.body_arena.shadow_extras.is_empty() {
+            if c.body_arena.shadow_extras.lookup(ex) is .Some(slot) {
+                return slice_tuple_slots(c.body_arena.tuple_slot_pool.view_of(), c.body_arena.extras[slot.to_u64()].tuple_slots)
+            }
+        }
+        return slice_tuple_slots(s.arena.tuple_slot_pool.view_of(), s.arena.extras[ex.to_u64()].tuple_slots)
     }
-    if c.overlay.base is .Some(b) {
-        return slice_tuple_slots(b.arena.tuple_slot_pool.view_of(), b.arena.extras[ex.to_u64()].tuple_slots)
-    }
-    c.store.tuple_slot_pool[0..0]
+    slice_tuple_slots(c.store.tuple_slot_pool.view_of(), c.store.extras[ex.to_u64()].tuple_slots)
 }
 
 @inline(always)
@@ -615,48 +682,58 @@ priv fn extra_to_builder(c: Checker, idx: u32) -> TypeExtra {
 }
 
 priv fn set_type_name(mut c: Checker, id: u32, move name: str) {
-    if id >= c.overlay.arena_base { c.store.arena[(id - c.overlay.arena_base).to_u64()].name = move name; return }
-    let cur = take_arena_overlay(mut c, id)
-    cur.name = move name
-    put_arena_overlay(mut c, id, move cur)
+    if c.shared.is_some() {
+        let slot = local_type_slot(mut c, id)
+        c.body_arena.types[slot].name = move name
+        return
+    }
+    c.store.arena[id.to_u64()].name = move name
 }
 
 priv fn push_type_part(mut c: Checker, id: u32, part: u32) {
-    if id >= c.overlay.arena_base {
-        let slot = (id - c.overlay.arena_base).to_u64()
-        let next = pool_append_id(mut c.store.id_pool, c.store.arena[slot].parts, part)
-        c.store.arena[slot].parts = next
+    if c.shared.is_some() {
+        let slot = local_type_slot(mut c, id)
+        let next = pool_append_id(mut c.body_arena.id_pool, c.body_arena.types[slot].parts, part)
+        c.body_arena.types[slot].parts = next
         return
     }
-    let cur = take_arena_overlay(mut c, id)
-    cur.parts = pool_append_id(mut c.store.id_pool, cur.parts, part)
-    put_arena_overlay(mut c, id, move cur)
+    let slot = id.to_u64()
+    let next = pool_append_id(mut c.store.id_pool, c.store.arena[slot].parts, part)
+    c.store.arena[slot].parts = next
 }
 
 priv fn push_type_field(mut c: Checker, id: u32, move field: Field) {
-    if id >= c.overlay.arena_base {
-        let slot = (id - c.overlay.arena_base).to_u64()
-        let next = pool_append_field(mut c.store.field_pool, c.store.arena[slot].fields, move field)
-        c.store.arena[slot].fields = next
+    if c.shared.is_some() {
+        let slot = local_type_slot(mut c, id)
+        let next = pool_append_field(mut c.body_arena.field_pool, c.body_arena.types[slot].fields, move field)
+        c.body_arena.types[slot].fields = next
         return
     }
-    let cur = take_arena_overlay(mut c, id)
-    cur.fields = pool_append_field(mut c.store.field_pool, cur.fields, move field)
-    put_arena_overlay(mut c, id, move cur)
+    let slot = id.to_u64()
+    let next = pool_append_field(mut c.store.field_pool, c.store.arena[slot].fields, move field)
+    c.store.arena[slot].fields = next
 }
 
 priv fn set_type_field(mut c: Checker, id: u32, index: u64, move field: Field) {
-    ensure_type_overlaid(mut c, id)
-    let s = type_at(c, id).fields
+    if c.shared.is_some() {
+        let slot = local_type_slot(mut c, id)
+        let s = c.body_arena.types[slot].fields
+        c.body_arena.field_pool[s.offset.to_u64() + index] = move field
+        return
+    }
+    let s = c.store.arena[id.to_u64()].fields
     c.store.field_pool[s.offset.to_u64() + index] = move field
 }
 
 priv fn set_type_fields(mut c: Checker, id: u32, move fields: Vec<Field>) {
+    if c.shared.is_some() {
+        let slot = local_type_slot(mut c, id)
+        let slice = pool_push_vec(mut c.body_arena.field_pool, move fields)
+        c.body_arena.types[slot].fields = slice
+        return
+    }
     let slice = pool_push_vec(mut c.store.field_pool, move fields)
-    if id >= c.overlay.arena_base { c.store.arena[(id - c.overlay.arena_base).to_u64()].fields = slice; return }
-    let cur = take_arena_overlay(mut c, id)
-    cur.fields = slice
-    put_arena_overlay(mut c, id, move cur)
+    c.store.arena[id.to_u64()].fields = slice
 }
 
 priv fn order_fields_in_pool(mut pool: Vec<Field>, off: u64, len: u64) {
@@ -690,46 +767,69 @@ priv fn order_fields_in_pool(mut pool: Vec<Field>, off: u64, len: u64) {
 priv fn order_type_fields(mut c: Checker, id: u32) {
     let cur = type_fields(c, id)
     if cur.len() < 2 || !fields_unordered(cur) { return }
-    ensure_type_overlaid(mut c, id)
-    let s = type_at(c, id).fields
+    if c.shared.is_some() {
+        let slot = local_type_slot(mut c, id)
+        let s = c.body_arena.types[slot].fields
+        order_fields_in_pool(mut c.body_arena.field_pool, s.offset.to_u64(), s.len.to_u64())
+        return
+    }
+    let s = c.store.arena[id.to_u64()].fields
     order_fields_in_pool(mut c.store.field_pool, s.offset.to_u64(), s.len.to_u64())
 }
 
 priv fn reserve_type_fields(mut c: Checker, _id: u32, additional: u64) {
-    c.store.field_pool.reserve(additional)
+    if c.shared.is_some() { c.body_arena.field_pool.reserve(additional) }
+    else { c.store.field_pool.reserve(additional) }
 }
 
 priv fn take_type_fields(mut c: Checker, id: u32) -> Vec<Field> {
-    let s = if id >= c.overlay.arena_base {
-        let slot = (id - c.overlay.arena_base).to_u64()
-        let prev = c.store.arena[slot].fields
-        c.store.arena[slot].fields = TypeSlice {}
-        prev
-    } else {
-        let cur = take_arena_overlay(mut c, id)
-        let prev = cur.fields
-        cur.fields = TypeSlice {}
-        put_arena_overlay(mut c, id, move cur)
-        prev
+    if c.shared.is_some() {
+        let slot = local_type_slot(mut c, id)
+        let s = c.body_arena.types[slot].fields
+        c.body_arena.types[slot].fields = TypeSlice {}
+        let off = s.offset.to_u64()
+        let len = s.len.to_u64()
+        let out: Vec<Field> = Vec.with_capacity(len)
+        for i in 0..len {
+            out.push(std.mem.replace(mut c.body_arena.field_pool[off + i], Field { name: "", ty: BAD }))
+        }
+        return move out
     }
+    let slot = id.to_u64()
+    let s = c.store.arena[slot].fields
+    c.store.arena[slot].fields = TypeSlice {}
     let off = s.offset.to_u64()
     let len = s.len.to_u64()
     let out: Vec<Field> = Vec.with_capacity(len)
     for i in 0..len {
         out.push(std.mem.replace(mut c.store.field_pool[off + i], Field { name: "", ty: BAD }))
     }
-    out
+    move out
 }
 
 priv fn set_type_field_ty(mut c: Checker, id: u32, index: u64, ty: u32) {
-    ensure_type_overlaid(mut c, id)
-    let s = type_at(c, id).fields
+    if c.shared.is_some() {
+        let slot = local_type_slot(mut c, id)
+        let s = c.body_arena.types[slot].fields
+        c.body_arena.field_pool[s.offset.to_u64() + index].ty = ty
+        return
+    }
+    let s = c.store.arena[id.to_u64()].fields
     c.store.field_pool[s.offset.to_u64() + index].ty = ty
 }
 
 priv fn set_type_field_ty_by_name(mut c: Checker, id: u32, name: str, ty: u32) {
-    ensure_type_overlaid(mut c, id)
-    let s = type_at(c, id).fields
+    if c.shared.is_some() {
+        let slot = local_type_slot(mut c, id)
+        let s = c.body_arena.types[slot].fields
+        let off = s.offset.to_u64()
+        let end = off + s.len.to_u64()
+        for i in off..end {
+            if c.body_arena.field_pool[i].name == name { c.body_arena.field_pool[i].ty = ty; break }
+        }
+        return
+    }
+    let s = c.store.arena[id.to_u64()].fields
     let off = s.offset.to_u64()
     let end = off + s.len.to_u64()
     for i in off..end {
@@ -738,8 +838,17 @@ priv fn set_type_field_ty_by_name(mut c: Checker, id: u32, name: str, ty: u32) {
 }
 
 priv fn set_type_field_optional_by_name(mut c: Checker, id: u32, name: str, optional: bool) {
-    ensure_type_overlaid(mut c, id)
-    let s = type_at(c, id).fields
+    if c.shared.is_some() {
+        let slot = local_type_slot(mut c, id)
+        let s = c.body_arena.types[slot].fields
+        let off = s.offset.to_u64()
+        let end = off + s.len.to_u64()
+        for i in off..end {
+            if c.body_arena.field_pool[i].name == name { c.body_arena.field_pool[i].optional = optional }
+        }
+        return
+    }
+    let s = c.store.arena[id.to_u64()].fields
     let off = s.offset.to_u64()
     let end = off + s.len.to_u64()
     for i in off..end {
@@ -748,100 +857,145 @@ priv fn set_type_field_optional_by_name(mut c: Checker, id: u32, name: str, opti
 }
 
 priv fn set_type_field_restated(mut c: Checker, id: u32, index: u64, restated: bool) {
-    ensure_type_overlaid(mut c, id)
-    let s = type_at(c, id).fields
+    if c.shared.is_some() {
+        let slot = local_type_slot(mut c, id)
+        let s = c.body_arena.types[slot].fields
+        c.body_arena.field_pool[s.offset.to_u64() + index].restated = restated
+        return
+    }
+    let s = c.store.arena[id.to_u64()].fields
     c.store.field_pool[s.offset.to_u64() + index].restated = restated
 }
 
-priv fn pair_type_field_accessor(mut c: Checker, id: u32, name: str, ty: u32, is_setter: bool) -> bool {
-    ensure_type_overlaid(mut c, id)
-    let s = type_at(c, id).fields
+priv fn pair_pool_accessor(mut pool: Vec<Field>, s: TypeSlice, name: str, ty: u32, is_setter: bool) -> bool {
     let off = s.offset.to_u64()
     let end = off + s.len.to_u64()
     for i in off..end {
-        if c.store.field_pool[i].name != name { continue }
-        if is_setter { c.store.field_pool[i].write_type = ty }
+        if pool[i].name != name { continue }
+        if is_setter { pool[i].write_type = ty }
         else {
-            c.store.field_pool[i].write_type = c.store.field_pool[i].ty
-            c.store.field_pool[i].ty = ty
+            pool[i].write_type = pool[i].ty
+            pool[i].ty = ty
         }
-        c.store.field_pool[i].readonly = false
-        c.store.field_pool[i].setter_only = false
+        pool[i].readonly = false
+        pool[i].setter_only = false
         return true
     }
     false
 }
 
+priv fn pair_type_field_accessor(mut c: Checker, id: u32, name: str, ty: u32, is_setter: bool) -> bool {
+    if c.shared.is_some() {
+        let has_field = for f in type_fields(c, id) { if f.name == name { break true } } else { false }
+        if !has_field { return false }
+        let slot = local_type_slot(mut c, id)
+        let s = c.body_arena.types[slot].fields
+        return pair_pool_accessor(mut c.body_arena.field_pool, s, name, ty, is_setter)
+    }
+    let s = c.store.arena[id.to_u64()].fields
+    pair_pool_accessor(mut c.store.field_pool, s, name, ty, is_setter)
+}
+
 priv fn set_type_param_ty(mut c: Checker, id: u32, index: u64, ty: u32) {
-    ensure_type_overlaid(mut c, id)
-    let s = type_at(c, id).parameters
+    if c.shared.is_some() {
+        let slot = local_type_slot(mut c, id)
+        let s = c.body_arena.types[slot].parameters
+        c.body_arena.field_pool[s.offset.to_u64() + index].ty = ty
+        return
+    }
+    let s = c.store.arena[id.to_u64()].parameters
     c.store.field_pool[s.offset.to_u64() + index].ty = ty
 }
 
 priv fn set_type_param_optional(mut c: Checker, id: u32, index: u64, optional: bool) {
-    ensure_type_overlaid(mut c, id)
-    let s = type_at(c, id).parameters
+    if c.shared.is_some() {
+        let slot = local_type_slot(mut c, id)
+        let s = c.body_arena.types[slot].parameters
+        c.body_arena.field_pool[s.offset.to_u64() + index].optional = optional
+        return
+    }
+    let s = c.store.arena[id.to_u64()].parameters
     c.store.field_pool[s.offset.to_u64() + index].optional = optional
 }
 
 priv fn set_extra_bases(mut c: Checker, idx: u32, move bases: Vec<u32>) {
+    if c.shared.is_some() {
+        let slot = local_extra_slot(mut c, idx)
+        let slice = pool_push_ids(mut c.body_arena.id_pool, bases.view_of())
+        c.body_arena.extras[slot].bases = slice
+        return
+    }
     let slice = pool_push_ids(mut c.store.id_pool, bases.view_of())
-    if idx >= c.overlay.extras_base { c.store.extras[(idx - c.overlay.extras_base).to_u64()].bases = slice; return }
-    let cur = take_extras_overlay(mut c, idx)
-    cur.bases = slice
-    put_extras_overlay(mut c, idx, move cur)
+    c.store.extras[idx.to_u64()].bases = slice
 }
 
 priv fn push_extra_base(mut c: Checker, idx: u32, base: u32) {
-    if idx >= c.overlay.extras_base {
-        let slot = (idx - c.overlay.extras_base).to_u64()
-        let next = pool_append_id(mut c.store.id_pool, c.store.extras[slot].bases, base)
-        c.store.extras[slot].bases = next
+    if c.shared.is_some() {
+        let slot = local_extra_slot(mut c, idx)
+        let next = pool_append_id(mut c.body_arena.id_pool, c.body_arena.extras[slot].bases, base)
+        c.body_arena.extras[slot].bases = next
         return
     }
-    let cur = take_extras_overlay(mut c, idx)
-    cur.bases = pool_append_id(mut c.store.id_pool, cur.bases, base)
-    put_extras_overlay(mut c, idx, move cur)
+    let slot = idx.to_u64()
+    let next = pool_append_id(mut c.store.id_pool, c.store.extras[slot].bases, base)
+    c.store.extras[slot].bases = next
 }
 
 priv fn set_extra_generics(mut c: Checker, idx: u32, move generics: Vec<u32>) {
+    if c.shared.is_some() {
+        let slot = local_extra_slot(mut c, idx)
+        let slice = pool_push_ids(mut c.body_arena.id_pool, generics.view_of())
+        c.body_arena.extras[slot].generics = slice
+        return
+    }
     let slice = pool_push_ids(mut c.store.id_pool, generics.view_of())
-    if idx >= c.overlay.extras_base { c.store.extras[(idx - c.overlay.extras_base).to_u64()].generics = slice; return }
-    let cur = take_extras_overlay(mut c, idx)
-    cur.generics = slice
-    put_extras_overlay(mut c, idx, move cur)
+    c.store.extras[idx.to_u64()].generics = slice
 }
 
 priv fn push_extra_generic(mut c: Checker, idx: u32, generic: u32) {
-    if idx >= c.overlay.extras_base {
-        let slot = (idx - c.overlay.extras_base).to_u64()
-        let next = pool_append_id(mut c.store.id_pool, c.store.extras[slot].generics, generic)
-        c.store.extras[slot].generics = next
+    if c.shared.is_some() {
+        let slot = local_extra_slot(mut c, idx)
+        let next = pool_append_id(mut c.body_arena.id_pool, c.body_arena.extras[slot].generics, generic)
+        c.body_arena.extras[slot].generics = next
         return
     }
-    let cur = take_extras_overlay(mut c, idx)
-    cur.generics = pool_append_id(mut c.store.id_pool, cur.generics, generic)
-    put_extras_overlay(mut c, idx, move cur)
+    let slot = idx.to_u64()
+    let next = pool_append_id(mut c.store.id_pool, c.store.extras[slot].generics, generic)
+    c.store.extras[slot].generics = next
 }
 
 priv fn set_extra_self_fn_name(mut c: Checker, idx: u32, move name: str) {
-    if idx >= c.overlay.extras_base { c.store.extras[(idx - c.overlay.extras_base).to_u64()].self_fn_name = move name; return }
-    let cur = take_extras_overlay(mut c, idx)
-    cur.self_fn_name = move name
-    put_extras_overlay(mut c, idx, move cur)
+    if c.shared.is_some() {
+        let slot = local_extra_slot(mut c, idx)
+        c.body_arena.extras[slot].self_fn_name = move name
+        return
+    }
+    c.store.extras[idx.to_u64()].self_fn_name = move name
 }
 
 @inline(always)
 priv fn add_extra(mut c: Checker, move e: TypeExtra) -> u32 {
-    let idx = c.overlay.extras_base + c.store.extras.len().to_u32()
-    let packed = pack_extra(mut c.store, move e)
+    if c.shared.is_some() {
+        let idx = c.body_arena.base_extra_id + c.body_arena.extras.len().to_u32()
+        let packed = pack_extra_into(mut c.body_arena.id_pool, mut c.body_arena.tuple_slot_pool, move e)
+        c.body_arena.extras.push(move packed)
+        return idx
+    }
+    let idx = c.store.extras.len().to_u32()
+    let packed = pack_extra_into(mut c.store.id_pool, mut c.store.tuple_slot_pool, move e)
     c.store.extras.push(move packed)
     idx
 }
 
 priv fn add_type(mut c: Checker, move t: Type) -> u32 {
-    let id = c.overlay.arena_base + c.store.arena.len().to_u32()
-    let packed = pack_type(mut c.store, move t)
+    if c.shared.is_some() {
+        let id = c.body_arena.base_type_id + c.body_arena.types.len().to_u32()
+        let packed = pack_type_into(mut c.body_arena.id_pool, mut c.body_arena.field_pool, move t)
+        c.body_arena.types.push(move packed)
+        return id
+    }
+    let id = c.store.arena.len().to_u32()
+    let packed = pack_type_into(mut c.store.id_pool, mut c.store.field_pool, move t)
     c.store.arena.push(move packed)
     id
 }
@@ -881,6 +1035,6 @@ priv fn clone_type(mut c: Checker, id: u32) -> Type {
 }
 
 priv fn record_observation(mut c: Checker, span: Span, inferred: bool, ty: u32) {
-    if !c.prog.record_observations { return }
+    if c.body.eval.suppress_observations || !linked_prog(c).record_observations { return }
     c.body.out.observations.push(Observation { start: span.start.to_u32(), end: span.end.to_u32(), ty, inferred })
 }

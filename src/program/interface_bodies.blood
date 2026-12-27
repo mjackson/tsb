@@ -117,13 +117,27 @@ priv fn restore_interfaces(mut c: Checker, mut program: Program) {
     }
 }
 
+priv fn has_interface_body(c: Checker, id: u32) -> bool {
+    if c.shared is .Some(s) {
+        if c.body_arena.loaded_interfaces.contains(id) { return false }
+        return (!c.body_arena.local_interface_bodies.is_empty() && c.body_arena.local_interface_bodies.contains(id)) ||
+            s.prog.interface_bodies.contains(id)
+    }
+    c.prog.interface_bodies.contains(id)
+}
+
 priv fn collect_interface_sites(c: Checker, id: u32) -> Vec<InterfaceBody> {
     let sites: Vec<InterfaceBody> = []
-    let .Some(head) = c.prog.interface_bodies.lookup(id) else { return sites }
+    let head_opt: Option<InterfaceBody> = if !c.body_arena.local_interface_bodies.is_empty() {
+        c.body_arena.local_interface_bodies.lookup(id)
+    } else { Option.None }
+    let head = if head_opt is .Some(h) { h }
+        else if linked_prog(c).interface_bodies.lookup(id) is .Some(h) { h }
+        else { return sites }
     loop {
         sites.push(head)
         if head.previous == 0 { break }
-        head = c.prog.earlier_interfaces[head.previous.to_u64() - 1]
+        head = earlier_interface_at(c, head.previous.to_u64() - 1)
     }
     sites.reverse()
     sites
@@ -131,6 +145,17 @@ priv fn collect_interface_sites(c: Checker, id: u32) -> Vec<InterfaceBody> {
 
 priv fn enter_interface_source(mut c: Checker, src: u64) -> (Option<u64>, Option<u64>) {
     if c.body.out.active_interface_source == .Some(src) { return (.None, .Some(src)) }
+    if c.shared.is_some() {
+        let fidx = interface_source_file_index(c, src)
+        if c.body.out.active_interface_source is .Some(prev_src) {
+            c.body.out.file_index = fidx
+            c.body.out.active_interface_source = .Some(src)
+            return (.None, .Some(prev_src))
+        }
+        c.body_arena.interface_scratch_out = FileCheckOutput { file_index: fidx, active_interface_source: .Some(src) }
+        std.mem.swap(mut c.body.out, mut c.body_arena.interface_scratch_out)
+        return (.None, .None)
+    }
     let prev = park_current_out(mut c)
     load_file_out(mut c, .None, .Some(src))
     prev
@@ -138,11 +163,173 @@ priv fn enter_interface_source(mut c: Checker, src: u64) -> (Option<u64>, Option
 
 priv fn leave_interface_source(mut c: Checker, src: u64, prev: (Option<u64>, Option<u64>)) {
     if prev.1 == .Some(src) { return }
+    if c.shared.is_some() {
+        if prev.1 is .Some(prev_src) {
+            c.body.out.file_index = interface_source_file_index(c, prev_src)
+            c.body.out.active_interface_source = .Some(prev_src)
+            return
+        }
+        c.body.out.active_interface_source = .None
+        std.mem.swap(mut c.body.out, mut c.body_arena.interface_scratch_out)
+        return
+    }
     let _ = park_current_out(mut c)
     load_file_out(mut c, prev.0, prev.1)
 }
 
+priv fn shared_file_sym_id(c: Checker, file_idx: u64, local: u64) -> u64 {
+    if c.shared is .Some(s) { return s.prog.files[file_idx].ids[local].to_u64() }
+    0
+}
+
+priv fn shared_interface_sym_info(c: Checker, src: u64, local: u64) -> (u64, u32, bool) {
+    if c.shared is .Some(s) {
+        let sym = s.prog.interface_sources[src].bindings.symbols[local]
+        return (sym.exported.to_u64(), sym.flags, is_merged(sym))
+    }
+    (0, 0u32, false)
+}
+
+priv fn ensure_worker_lib_symbol(mut c: Checker, src: u64, file_idx: u64, local: u64) -> u64 {
+    let existing = shared_file_sym_id(c, file_idx, local)
+    if existing != 0 { return existing }
+    let lkey = (file_idx, local.to_u32())
+    if !c.body_arena.interface_sym_ids.is_empty() {
+        if c.body_arena.interface_sym_ids.lookup(lkey) is .Some(id) { return id }
+    }
+    let (exported, flags, merged) = shared_interface_sym_info(c, src, local)
+    if exported != 0 {
+        let target = ensure_worker_lib_symbol(mut c, src, file_idx, exported)
+        c.body_arena.interface_sym_ids.insert(lkey, target)
+        return target
+    }
+    let id = c.body_arena.base_sym_id + c.body_arena.extra_values.len()
+    c.body_arena.extra_values.push(UNSET_VALUE)
+    c.body_arena.extra_decls.push(DeclarationInfo { standard: true, flags, merged })
+    c.body_arena.extra_decl_type_state.push(RES_UNRESOLVED)
+    c.body_arena.extra_value_type_state.push(RES_UNRESOLVED)
+    c.body_arena.extra_ns_state.push(RES_UNRESOLVED)
+    c.body_arena.interface_sym_ids.insert(lkey, id)
+    id
+}
+
+priv fn collect_worker_sym_decl_starts(c: Checker, src: u64, sym_index: u64) -> Vec<u64> {
+    let starts: Vec<u64> = []
+    if c.shared is .Some(s) {
+        let b = s.prog.interface_sources[src].bindings
+        let sym = b.symbols[sym_index]
+        for d in declarations(b, sym) {
+            if d.name.end > d.name.start && !(d.kind == .Parameter && (sym.flags.to_u64() & PROPERTY) != 0) {
+                starts.push(d.name.start.to_u64())
+            }
+        }
+    }
+    move starts
+}
+
+priv fn resolve_worker_global_ref(c: Checker, src: u64, file_idx: u64, r: Reference) -> (u64, u64) {
+    if c.shared is .Some(s) {
+        let start = r.span.start.to_u64()
+        let meaning = r.meaning.to_u64()
+        let text = s.prog.files[file_idx].text
+        if !s.prog.globals.is_empty() {
+            let raw = text[start..r.span.end.to_u64()]
+            let resolved = if raw.contains("\\") { s.prog.globals.lookup(identifier(text, start).0) } else { s.prog.globals.lookup(raw) }
+            if resolved is .Some(binding) {
+                let flags = s.arena.declarations[binding.id].flags.to_u64()
+                if (flags & meaning) != 0 || (meaning == VALUES && (flags & NAMESPACE) != 0) {
+                    return (binding.id, 0)
+                }
+            }
+        }
+        if meaning == VALUES {
+            let b = s.prog.interface_sources[src].bindings
+            let other = resolve_reference(b, text, r, TYPES | NAMESPACE)
+            if other != 0 && (b.symbols[other].flags.to_u64() & NAMESPACE) != 0 {
+                return (0, other)
+            }
+        }
+    }
+    (0, 0)
+}
+
+priv fn collect_worker_range_items(
+    c: Checker,
+    src: u64,
+    range_index: u64,
+    full: bool,
+    span_start: u64,
+    span_end: u64,
+) -> (u64, Vec<u64>, Vec<Reference>) {
+    let sym_indices: Vec<u64> = []
+    let ref_items: Vec<Reference> = []
+    let file_idx: u64 = 0
+    if c.shared is .Some(s) {
+        let b = s.prog.interface_sources[src].bindings
+        let range = b.ranges[range_index - 1]
+        if range.end <= range.first && range.sym_end <= range.sym_first { return (0, move sym_indices, move ref_items) }
+        file_idx = s.prog.interface_sources[src].index
+        let syms = b.symbols.view_of()
+        let sym_first = range.sym_first.to_u64()
+        let sym_end = std.num.min(range.sym_end.to_u64(), syms.len())
+        if full {
+            for i in sym_first..sym_end {
+                if i != 0 { sym_indices.push(i) }
+            }
+        } else if sym_first < sym_end {
+            let i = lower_bound_symbol(b, syms, sym_first, sym_end, span_start)
+            while i < sym_end {
+                if i != 0 {
+                    let ds = declarations(b, syms[i])
+                    if !ds.is_empty() && ds[0].name.start.to_u64() >= span_end { break }
+                    sym_indices.push(i)
+                }
+                i += 1
+            }
+        }
+        let refs = b.references.view_of()
+        let ref_first = range.first.to_u64()
+        let ref_end = std.num.min(range.end.to_u64(), refs.len())
+        if full {
+            for ri in ref_first..ref_end { ref_items.push(refs[ri]) }
+        } else if ref_first < ref_end {
+            let ri = lower_bound_ref(refs, ref_first, ref_end, span_start)
+            while ri < ref_end {
+                let r = refs[ri]
+                if r.span.start.to_u64() >= span_end { break }
+                ref_items.push(r)
+                ri += 1
+            }
+        }
+    }
+    (file_idx, move sym_indices, move ref_items)
+}
+
+priv fn index_site_range_worker(mut c: Checker, src: u64, range_index: u64, full: bool, span_start: u64, span_end: u64) {
+    let (file_idx, sym_indices, ref_items) = collect_worker_range_items(c, src, range_index, full, span_start, span_end)
+    for sym_index in sym_indices {
+        let id = ensure_worker_lib_symbol(mut c, src, file_idx, sym_index)
+        for dstart in collect_worker_sym_decl_starts(c, src, sym_index) {
+            c.body_arena.interface_pos_symbols.insert((file_idx, dstart), id)
+        }
+    }
+    for r in ref_items {
+        let rsym = r.symbol.to_u64()
+        let id = if rsym != 0 { ensure_worker_lib_symbol(mut c, src, file_idx, rsym) } else { 0 }
+        if id == 0 {
+            let (gid, other) = resolve_worker_global_ref(c, src, file_idx, r)
+            if gid != 0 { id = gid }
+            else if other != 0 { id = ensure_worker_lib_symbol(mut c, src, file_idx, other) }
+        }
+        c.body_arena.interface_pos_symbols.insert((file_idx, r.span.start.to_u64()), id)
+    }
+}
+
 priv fn index_site_range(mut c: Checker, src: u64, range_index: u64, full: bool, span_start: u64 = 0, span_end: u64 = 0) {
+    if c.shared.is_some() {
+        index_site_range_worker(mut c, src, range_index, full, span_start, span_end)
+        return
+    }
     let range = c.prog.interface_sources[src].bindings.ranges[range_index - 1]
     if range.end <= range.first && range.sym_end <= range.sym_first { return }
     let file_idx = c.prog.interface_sources[src].index
@@ -159,12 +346,19 @@ priv fn index_site_range(mut c: Checker, src: u64, range_index: u64, full: bool,
 }
 
 priv fn index_site_span(mut c: Checker, src: u64, range_index: u64, span_start: u64, span_end: u64) {
-    if range_index == 0 || c.prog.indexed_ranges.contains((src, range_index)) { return }
+    if range_index == 0 || linked_prog(c).indexed_ranges.contains((src, range_index)) { return }
+    if c.shared.is_some() && c.body_arena.indexed_ranges.contains((src, range_index)) { return }
     index_site_range(mut c, src, range_index, false, span_start, span_end)
 }
 
 priv fn index_site_full(mut c: Checker, src: u64, range_index: u64) {
-    if range_index == 0 || !c.prog.indexed_ranges.insert((src, range_index)) { return }
+    if range_index == 0 { return }
+    if c.shared.is_some() {
+        if linked_prog(c).indexed_ranges.contains((src, range_index)) || !c.body_arena.indexed_ranges.insert((src, range_index)) { return }
+        index_site_range_worker(mut c, src, range_index, true, 0, 0)
+        return
+    }
+    if !c.prog.indexed_ranges.insert((src, range_index)) { return }
     index_site_range(mut c, src, range_index, true)
 }
 
@@ -201,10 +395,16 @@ priv fn leave_library_context(mut c: Checker, saved: SavedLibraryContext) {
     c.body.eval.in_library_context = saved.in_library_context
 }
 
+@inline(always)
 priv fn interface_site_stmt(c: Checker, site: InterfaceBody) -> NodeId {
-    let sidx = site.source.to_u64()
-    let fidx = c.prog.interface_sources[sidx].index
-    let root = c.prog.interface_sources[sidx].root
+    let s = site.source.to_u64()
+    if c.shared is .Some(sh) {
+        let fidx = sh.prog.interface_sources[s].index
+        let root = sh.prog.interface_sources[s].root
+        return node_child(sh.prog.files[fidx].tree, root, site.statement.to_u64())
+    }
+    let fidx = c.prog.interface_sources[s].index
+    let root = c.prog.interface_sources[s].root
     node_child(c.prog.files[fidx].tree, root, site.statement.to_u64())
 }
 
@@ -213,38 +413,45 @@ priv fn interface_site_stmt(c: Checker, site: InterfaceBody) -> NodeId {
 // Non-generic interfaces become deferred shells without indexing their bodies.
 priv fn materialize_library_type(mut c: Checker, symbol: u64) {
     if !linked_prog(c).libraries_ready || lookup_type(c, symbol).is_some() { return }
-    if c.overlay.leaf_worker {
-        if has_omitted_type(c, symbol) { set_demand_miss(c, true) }
-        return
+    let head: InterfaceBody = if c.shared is .Some(s) {
+        if c.body_arena.loaded_omitted_types.contains(symbol) { return }
+        let .Some(h) = s.prog.omitted_types.lookup(symbol) else { return }
+        c.body_arena.loaded_omitted_types.insert(symbol)
+        h
+    } else {
+        let .Some(h) = c.prog.omitted_types.remove(symbol) else { return }
+        h
     }
-    let .Some(head) = c.prog.omitted_types.remove(symbol) else { return }
     let sites: Vec<InterfaceBody> = []
     let cur = head
     let all_plain_interface = true
     loop {
         sites.push(cur)
-        let fidx = c.prog.interface_sources[cur.source.to_u64()].index
+        let fidx = interface_source_file_index(c, cur.source.to_u64())
         let stmt = interface_site_stmt(c, cur)
-        if node_kind(c.prog.files[fidx].tree, stmt) != .InterfaceDeclaration || has_child(c.prog.files[fidx].tree, stmt, .TypeParameter) {
+        let tree = linked_file_tree(c, fidx)
+        if node_kind(tree, stmt) != .InterfaceDeclaration || has_child(tree, stmt, .TypeParameter) {
             all_plain_interface = false
         }
         if cur.previous == 0 { break }
-        cur = c.prog.earlier_interfaces[cur.previous.to_u64() - 1]
+        cur = earlier_interface_at(c, cur.previous.to_u64() - 1)
     }
     sites.reverse()
     if all_plain_interface {
         let first = sites[0]
         let fsrc = first.source.to_u64()
-        let fidx = c.prog.interface_sources[fsrc].index
+        let fidx = interface_source_file_index(c, fsrc)
         let stmt = interface_site_stmt(c, first)
-        let k = name_index(c.prog.files[fidx].tree, stmt)
-        let name = if k < node_child_count(c.prog.files[fidx].tree, stmt) {
-            spelling(c.prog.files[fidx].text, c.prog.files[fidx].tree, node_child(c.prog.files[fidx].tree, stmt, k))
+        let tree = linked_file_tree(c, fidx)
+        let k = name_index(tree, stmt)
+        let name = if k < node_child_count(tree, stmt) {
+            spelling(linked_file_text(c, fidx), tree, node_child(tree, stmt, k))
         } else { "" }
         let id = add_type(mut c, Type { form: .Record, name: move name, flags: TF_DEFERRED_SHAPE | TF_STANDARD })
         let _ = ensure_self_type(mut c, id)
         c.store.types.insert(symbol, id)
-        c.prog.interface_bodies.insert(id, head)
+        if c.shared.is_some() { c.body_arena.local_interface_bodies.insert(id, head) }
+        else { c.prog.interface_bodies.insert(id, head) }
         return
     }
     let saved = enter_library_context(mut c, c.body.eval.this_type)
@@ -262,7 +469,7 @@ priv fn materialize_library_type(mut c: Checker, symbol: u64) {
         let prev = enter_interface_source(mut c, ssrc)
         read_defaults(mut c, stmt)
         complete_type(mut c, stmt)
-        mark_decl_checked(mut c, c.prog.interface_sources[ssrc].index.to_u32(), stmt)
+        mark_decl_checked(mut c, interface_source_file_index(c, ssrc).to_u32(), stmt)
         leave_interface_source(mut c, ssrc, prev)
     }
     leave_library_context(mut c, saved)
@@ -272,10 +479,6 @@ priv fn materialize_library_type(mut c: Checker, symbol: u64) {
 // only its HeritageClause bases without materializing any named members.
 priv fn ensure_bases(mut c: Checker, id: u32) {
     if !type_flag(type_at(c, id), TF_DEFERRED_SHAPE) { return }
-    if c.overlay.leaf_worker {
-        set_demand_miss(c, true, id)
-        return
-    }
     let sites = collect_interface_sites(c, id)
     if sites.is_empty() { return }
     with_type_mut(mut c, id) { mut _t => set_type_flag(mut _t, TF_DEFERRED_SHAPE, false) }
@@ -285,10 +488,11 @@ priv fn ensure_bases(mut c: Checker, id: u32) {
     for site in sites {
         let heritage: Vec<NodeId> = []
         let ssrc = site.source.to_u64()
-        let fidx = c.prog.interface_sources[ssrc].index
+        let fidx = interface_source_file_index(c, ssrc)
         let stmt = interface_site_stmt(c, site)
-        for child in node_children(c.prog.files[fidx].tree, stmt) {
-            let cd = node_data(c.prog.files[fidx].tree, child)
+        let tree = linked_file_tree(c, fidx)
+        for child in node_children(tree, stmt) {
+            let cd = node_data(tree, child)
             if cd.kind == .HeritageClause && cd.operator == .Extends {
                 heritage.push(child)
             }
@@ -391,10 +595,7 @@ priv fn request_member_self(mut c: Checker, id: u32, name: str) -> bool {
     if !type_flag(type_at(c, id), TF_LAZY_MEMBERS) { return false }
     if own_field_raw(c, id, name) { return true }
     if !linked_prog(c).missing_members.is_empty() && linked_prog(c).missing_members.contains((id, name.clone())) { return false }
-    if c.overlay.leaf_worker {
-        set_demand_miss(c, true, id)
-        return true
-    }
+    if c.shared.is_some() && !c.body_arena.missing_members.is_empty() && c.body_arena.missing_members.contains((id, name.clone())) { return false }
     // Finding the member of a unique symbol means resolving every computed key.
     if name.starts_with("[") && !name.starts_with("[Symbol.") && !is_index_name(name) {
         load_all_members(mut c, id)
@@ -406,15 +607,16 @@ priv fn request_member_self(mut c: Checker, id: u32, name: str) -> bool {
     for site in sites {
         let matched: Vec<NodeId> = []
         let ssrc = site.source.to_u64()
-        let fidx = c.prog.interface_sources[ssrc].index
+        let fidx = interface_source_file_index(c, ssrc)
+        let tree = linked_file_tree(c, fidx)
         let stmt = interface_site_stmt(c, site)
-        for part in node_children(c.prog.files[fidx].tree, stmt) {
-            let pk = node_kind(c.prog.files[fidx].tree, part)
+        for part in node_children(tree, stmt) {
+            let pk = node_kind(tree, part)
             if !(pk is .PropertyDeclaration | .PropertySignature | .MethodDeclaration |
                 .MethodSignature | .GetAccessor | .SetAccessor) { continue }
-            let idx = name_index(c.prog.files[fidx].tree, part)
-            if idx < node_child_count(c.prog.files[fidx].tree, part) &&
-                key_matches(c.prog.files[fidx].text, c.prog.files[fidx].tree, node_child(c.prog.files[fidx].tree, part, idx), name) {
+            let idx = name_index(tree, part)
+            if idx < node_child_count(tree, part) &&
+                key_matches(linked_file_text(c, fidx), tree, node_child(tree, part, idx), name) {
                 matched.push(part)
             }
         }
@@ -435,7 +637,8 @@ priv fn request_member_self(mut c: Checker, id: u32, name: str) -> bool {
         invalidate_origin(mut c, id)
         return true
     }
-    c.prog.missing_members.insert((id, name.clone()))
+    if c.shared.is_some() { c.body_arena.missing_members.insert((id, name.clone())) }
+    else { c.prog.missing_members.insert((id, name.clone())) }
     false
 }
 
@@ -458,7 +661,7 @@ priv fn request_member_walk(mut c: Checker, value: u32, name: str, depth: u64, m
 // Materialize only the named member (including all overloads and reopened
 // declarations) on a lazy library interface and its base chain.
 priv fn request_member(mut c: Checker, value: u32, name: str, depth: u64 = 0) {
-    if value <= OBJECT || !linked_prog(c).libraries_ready || (!c.overlay.leaf_worker && c.prog.interface_sources.is_empty()) || depth >= 24 { return }
+    if value <= OBJECT || !linked_prog(c).libraries_ready || linked_prog(c).interface_sources.is_empty() || depth >= 24 { return }
     let id = resolve_member_owner(c, value)
     if id <= OBJECT { return }
     if type_at(c, id).form is .Union | .Intersection {
@@ -616,7 +819,7 @@ priv fn request_record_relation(mut c: Checker, to: u32, from: u32, depth: u64, 
 // When target is a concrete user record, only target's required/optional
 // member names are materialized on a lazy library source.
 priv fn request_for_relation(mut c: Checker, target: u32, source: u32, depth: u64 = 0) {
-    if !c.overlay.leaf_worker && linked_prog(c).libraries_ready && target > OBJECT {
+    if c.shared.is_none() && linked_prog(c).libraries_ready && target > OBJECT {
         let su = identity_type(c, source)
         let prim_name = match if type_at(c, su).form == .Literal { type_at(c, su).base } else { su } {
             NUMBER => "Number", STRING => "String", BOOLEAN => "Boolean",
@@ -629,7 +832,7 @@ priv fn request_for_relation(mut c: Checker, target: u32, source: u32, depth: u6
         }
     }
     if target == source || target <= OBJECT || source <= OBJECT || depth > 8 ||
-        !linked_prog(c).libraries_ready || c.overlay.leaf_worker || c.prog.interface_sources.is_empty() { return }
+        !linked_prog(c).libraries_ready || linked_prog(c).interface_sources.is_empty() { return }
     let seen: Vec<(u32, u32)> = []
     request_for_relation_walk(mut c, target, source, depth, mut seen)
 }
@@ -704,7 +907,7 @@ priv fn request_members(mut c: Checker, value: u32) {
 }
 
 priv fn load_all_members(mut c: Checker, value: u32, depth: u64 = 0) {
-    if value <= OBJECT || depth >= 12 || !linked_prog(c).libraries_ready || (!c.overlay.leaf_worker && c.prog.interface_sources.is_empty()) { return }
+    if value <= OBJECT || depth >= 12 || !linked_prog(c).libraries_ready || linked_prog(c).interface_sources.is_empty() { return }
     let id = identity_type(c, value)
     if is_lazy_type(type_at(c, id)) { load_interface(mut c, id) }
     else if type_at(c, id).form == .Record && !extra_bases(c, id).is_empty() {
@@ -735,11 +938,16 @@ priv fn load_all_members(mut c: Checker, value: u32, depth: u64 = 0) {
 // original merge order. Safe to call after partial per-member loads.
 priv fn load_interface(mut c: Checker, id: u32, depth: u64 = 0) {
     if !is_lazy_type(type_at(c, id)) || depth >= 48 { return }
-    if c.overlay.leaf_worker {
-        set_demand_miss(c, true, id)
-        return
+    let head_opt: Option<InterfaceBody> = if c.shared.is_some() {
+        if !c.body_arena.loaded_interfaces.insert(id) { return }
+        let local_h: Option<InterfaceBody> = if !c.body_arena.local_interface_bodies.is_empty() {
+            c.body_arena.local_interface_bodies.remove(id)
+        } else { Option.None }
+        if local_h is .Some(h) { Option.Some(h) } else { linked_prog(c).interface_bodies.lookup(id) }
+    } else {
+        c.prog.interface_bodies.remove(id)
     }
-    let head = c.prog.interface_bodies.remove(id) ?? {
+    let head = head_opt ?? {
         with_type_mut(mut c, id) { mut _t =>
             set_type_flag(mut _t, TF_DEFERRED_SHAPE, false)
             set_type_flag(mut _t, TF_LAZY_MEMBERS, false)
@@ -751,11 +959,11 @@ priv fn load_interface(mut c: Checker, id: u32, depth: u64 = 0) {
     loop {
         sites.push(head)
         let hsrc = head.source.to_u64()
-        let fidx = c.prog.interface_sources[hsrc].index
+        let fidx = interface_source_file_index(c, hsrc)
         let stmt = interface_site_stmt(c, head)
-        shape_dependencies(c, c.prog.files[fidx].text, c.prog.files[fidx].tree, c.prog.files[fidx], stmt, mut dependencies)
+        shape_dependencies(c, linked_file_text(c, fidx), linked_file_tree(c, fidx), linked_file_symbols(c, fidx), stmt, mut dependencies)
         if head.previous == 0 { break }
-        head = c.prog.earlier_interfaces[head.previous.to_u64() - 1]
+        head = earlier_interface_at(c, head.previous.to_u64() - 1)
     }
     sites.reverse()
     for sym in dependencies {
@@ -781,7 +989,7 @@ priv fn load_interface(mut c: Checker, id: u32, depth: u64 = 0) {
         invalidate_origin(mut c, id)
     }
     leave_library_context(mut c, saved)
-    if demand_missed(c) && c.overlay.demand_miss_id.load(.Relaxed).to_u32() == id {
+    if demand_missed(c) && demand_miss_id(c) == id {
         set_demand_miss(c, false)
     }
 }
