@@ -940,7 +940,7 @@ test('26. importHelpers with npm tslib package.json preserves tslib resolution i
   writeFiles(proj, {
     'tsconfig.json': {
       compilerOptions: {
-        target: 'es5',
+        target: 'es2015',
         module: 'esnext',
         moduleResolution: 'bundler',
         lib: ['es2015'],
