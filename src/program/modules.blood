@@ -59,6 +59,7 @@ priv struct ModuleTableOptions {
     no_unchecked_side_effect_imports: bool
     no_implicit_any: bool
     esm_module: bool
+    commonjs_module: bool = false
 }
 
 priv fn resolve_module_request(
@@ -89,7 +90,22 @@ priv fn resolve_module_request(
         errors.push(Diagnostic { code, span: request.span, message: move message })
         return
     }
-    let packages = if request.candidates.is_empty() { package_paths(request, file, program) } else { Vec.new() }
+    let eff_require_mode: Option<bool> = if request.require_mode.is_some() {
+        request.require_mode
+    } else if opts.esm_module {
+        .Some(false)
+    } else if opts.commonjs_module && !file.path.ends_with(".mts") && !file.path.ends_with(".mjs") {
+        .Some(true)
+    } else {
+        .None
+    }
+    let packages = if request.candidates.is_empty() {
+        if request.in_ambient && (relative_specifier(request.name) || request.name.starts_with(".\\") || request.name.starts_with("..\\")) {
+            Vec.new()
+        } else {
+            bare_candidates_known(file.path, request.name, eff_require_mode, program.manifests, program.resolution, Map.new(), [], false)
+        }
+    } else { Vec.new() }
     let paths = if request.candidates.is_empty() { packages.view_of() } else { request.candidates.view_of() }
     let target: Option<u64> = for path in paths {
         if program.paths.lookup(path) is .Some(id) { break .Some(id) }
@@ -107,12 +123,22 @@ priv fn resolve_module_request(
         }
         return
     }
-    let eff_require_mode: Option<bool> = if request.require_mode.is_some() {
-        request.require_mode
-    } else if opts.esm_module {
-        .Some(false)
-    } else {
-        .None
+    if request.in_ambient {
+        if named_module(ambient_modules, patterns, request.name) is .Some(ns) {
+            if ambient_module_files.lookup(ns.to_u64()) is .Some(dep_files) {
+                for dep in dep_files {
+                    if dep != index { lf.depends.push(dep) }
+                }
+            }
+        } else if target is .Some(id) {
+            lf.depends.push(id)
+        } else if !file.library && (!request.side_effect || opts.no_unchecked_side_effect_imports) {
+            let code: u64 = if request.side_effect { 2882 } else { 2307 }
+            let part = if request.side_effect { " for side-effect import of" } else { "" }
+            errors.push(Diagnostic { code, span: request.span,
+                message: "Cannot find module or type declarations$part '${request.name}'." })
+        }
+        return
     }
     let esm_dot_dir = is_esm_dot_dir(file.path, request.name, program, eff_require_mode)
     if esm_dot_dir {
@@ -320,17 +346,10 @@ priv fn module_table_parts(ambient_modules: Map<str,u32>, patterns: [str], ambie
         table.exports.insert(name.clone(), id)
     }
     let tree = file.tree.tree
-    // `export = ns` exposes members of a merged namespace as named imports.
+    // `export = ns` (including `export = A.B`) exposes members of a merged namespace as named imports.
     if table.exports.contains("export=") {
-        for n in node_children(tree, file.tree.root) {
-            let nd = node_data(tree, n)
-            if nd.kind != .ExportAssignment || nd.operator != .ExportEquals || !node_has_children(tree, n) { continue }
-            let target = node_last_child(tree, n)
-            if node_kind(tree, target) != .Identifier { continue }
-            let eq_name = spelling(file.text, tree, target)
-            let raw_local = find_name(b, b.scopes[0].locals, eq_name)
-            if raw_local == 0 { continue }
-            let eq_sym = if b.symbols[raw_local].exported != 0 { b.symbols[raw_local].exported.to_u64() } else { raw_local }
+        let eq_sym = export_equals_target_local(file)
+        if eq_sym != 0 {
             for si in 0..b.scopes.len() {
                 let scope = b.scopes[si]
                 if scope.owner.kind != .ModuleDeclaration || scope.owner_symbol.to_u64() != eq_sym { continue }
@@ -395,11 +414,59 @@ priv fn module_table_parts(ambient_modules: Map<str,u32>, patterns: [str], ambie
     move table
 }
 
+priv fn export_equals_target_local(file: SourceFile) -> u64 {
+    let b = file.bindings
+    let tree = file.tree.tree
+    for n in node_children(tree, file.tree.root) {
+        let nd = node_data(tree, n)
+        if nd.kind != .ExportAssignment || nd.operator != .ExportEquals || !node_has_children(tree, n) { continue }
+        let target = node_last_child(tree, n)
+        if node_kind(tree, target) == .Identifier {
+            let eq_name = spelling(file.text, tree, target)
+            let raw_local = find_name(b, b.scopes[0].locals, eq_name)
+            if raw_local == 0 { continue }
+            return if b.symbols[raw_local].exported != 0 { b.symbols[raw_local].exported.to_u64() } else { raw_local }
+        } else if node_kind(tree, target) == .PropertyAccessExpression {
+            let chain: Vec<str> = []
+            let cur = target
+            while node_kind(tree, cur) == .PropertyAccessExpression && node_child_count(tree, cur) >= 2 {
+                chain.push(spelling(file.text, tree, node_last_child(tree, cur)))
+                cur = node_first_child(tree, cur)
+            }
+            if node_kind(tree, cur) == .Identifier {
+                chain.push(spelling(file.text, tree, cur))
+                chain.reverse()
+                let sym_cur = find_name(b, b.scopes[0].locals, chain[0])
+                if sym_cur != 0 && b.symbols[sym_cur].exported != 0 { sym_cur = b.symbols[sym_cur].exported.to_u64() }
+                for ci in 1..chain.len() {
+                    if sym_cur == 0 { break }
+                    let next_sym: u64 = 0
+                    for si in 0..b.scopes.len() {
+                        let sc = b.scopes[si]
+                        if sc.owner.kind != .ModuleDeclaration || sc.owner_symbol.to_u64() != sym_cur { continue }
+                        let found = find_name(b, scope_exports(b, b.scopes[sc.tables.to_u64()]), chain[ci])
+                        if found != 0 { next_sym = found; break }
+                    }
+                    sym_cur = next_sym
+                }
+                if sym_cur != 0 { return sym_cur }
+            }
+        }
+    }
+    0
+}
+
+priv fn export_equals_target_in(file: SourceFile, lf: LinkedFile) -> u64 {
+    let local = export_equals_target_local(file)
+    if local != 0 && local < lf.ids.len() { lf.ids[local].to_u64() } else { 0 }
+}
+
 priv fn module_table(c: Checker, file: SourceFile, program: Program, index: u64, mut lf: LinkedFile, mut errors: Vec<Diagnostic>) -> ModuleTable {
     let opts = ModuleTableOptions {
         no_unchecked_side_effect_imports: c.prog.options.no_unchecked_side_effect_imports,
         no_implicit_any: c.prog.options.implicit_any,
         esm_module: c.prog.options.esm_module,
+        commonjs_module: c.prog.options.module_kind == .CommonJS,
     }
     module_table_parts(c.prog.ambient_modules, c.prog.module_patterns, c.prog.ambient_module_files, opts, file, program, index, mut lf, mut errors)
 }
@@ -529,22 +596,152 @@ priv fn is_node_esm_json(program: Program, from: str, to: str) -> bool {
         (to.ends_with(".json") || to.ends_with(".d.json.ts"))
 }
 
-priv fn connect_import(file: SourceFile, clause: NodeId, exports: Map<str,u64>, type_stars: Set<str>, target: Option<u64>,
+priv fn can_have_synthetic_default(
+    program: Program,
+    options: CheckOptions,
+    from_file: SourceFile,
+    target: Option<u64>,
+    ambient_ns: Option<u32>,
+    exports: Map<str,u64>,
+    node_cjs: bool,
+) -> bool {
+    if node_cjs { return true }
+    let mode = program.resolution.mode
+    let usage_is_esm = if is_node_module_kind(mode) {
+        !file_is_commonjs(from_file.path, mode, program.manifests)
+    } else {
+        options.esm_module || options.module_kind == .Preserve
+    }
+    if target is .Some(dest) {
+        let tfile = program.files[dest]
+        let tpath = tfile.path
+        let target_is_esm = tpath.ends_with(".mts") || tpath.ends_with(".mjs") || tpath.ends_with(".d.mts") ||
+            (!tpath.ends_with(".cts") && !tpath.ends_with(".cjs") && !tpath.ends_with(".d.cts") && package_is_esm(tpath, program.manifests))
+        if usage_is_esm && target_is_esm { return false }
+        if declaration_file(tpath) { return !exports.contains("__esModule") }
+        if !tfile.bindings.javascript { return exports.contains("export=") }
+        return !tfile.bindings.module_file && !exports.contains("__esModule")
+    }
+    if ambient_ns.is_some() {
+        return !exports.contains("__esModule")
+    }
+    false
+}
+
+priv fn export_equals_local_name(file: SourceFile) -> Option<str> {
+    let tree = file.tree.tree
+    for n in node_children(tree, file.tree.root) {
+        let nd = node_data(tree, n)
+        if nd.kind == .ExportAssignment && nd.operator == .ExportEquals && node_has_children(tree, n) {
+            let rhs = node_last_child(tree, n)
+            if node_kind(tree, rhs) == .Identifier {
+                return .Some(spelling(file.text, tree, rhs))
+            }
+        }
+    }
+    .None
+}
+
+priv fn local_exported_as(file: SourceFile, name: str) -> Option<str> {
+    let tree = file.tree.tree
+    for n in node_children(tree, file.tree.root) {
+        let nd = node_data(tree, n)
+        if nd.kind != .ExportDeclaration || !node_has_children(tree, n) { continue }
+        let last = node_child(tree, n, module_specifier(tree, n))
+        if node_kind(tree, last) == .StringLiteral { continue }
+        let list = node_first_child(tree, n)
+        if node_kind(tree, list) != .NamedExports { continue }
+        for spec in node_children(tree, list) {
+            if !node_has_children(tree, spec) { continue }
+            if spelling(file.text, tree, node_first_child(tree, spec)) == name {
+                let pub_name = spelling(file.text, tree, node_last_child(tree, spec))
+                if pub_name != name { return .Some(move pub_name) }
+            }
+        }
+    }
+    .None
+}
+
+priv fn report_missing_named_member(
+    program: Program,
+    options: CheckOptions,
+    from_file: SourceFile,
+    dest: u64,
+    exports: Map<str,u64>,
+    key: NodeId,
+    name: str,
+    mut errors: Vec<Diagnostic>,
+) {
+    let span = name_span(from_file.tree.tree, key)
+    let dest_file = program.files[dest]
+    let dest_b = dest_file.bindings
+    let local = find_name(dest_b, dest_b.scopes[0].locals, name)
+    if local != 0 {
+        if exports.contains("export=") {
+            if export_equals_local_name(dest_file) == .Some(name.clone()) {
+                let esm_target = options.esm_module || match options.module_kind {
+                    .ES2015 | .ES2020 | .ES2022 | .ESNext | .Node16 | .Node18 | .Node20 | .NodeNext | .Preserve => true,
+                    _ => false,
+                }
+                if esm_target {
+                    errors.push(Diagnostic { code: 2595, span,
+                        message: "'$name' can only be imported by using a default import." })
+                } else if from_file.bindings.javascript {
+                    errors.push(Diagnostic { code: 2597, span,
+                        message: "'$name' can only be imported by using a 'require' call or by using a default import." })
+                } else {
+                    errors.push(Diagnostic { code: 2616, span,
+                        message: "'$name' can only be imported by using 'import $name = require(...)' or a default import." })
+                }
+                return
+            }
+            errors.push(Diagnostic { code: 2305, span, message: "Module has no exported member '$name'." })
+            return
+        }
+        if local_exported_as(dest_file, name) is .Some(exported_as) {
+            errors.push(Diagnostic { code: 2460, span,
+                message: "Module declares '$name' locally, but it is exported as '$exported_as'." })
+        } else {
+            errors.push(Diagnostic { code: 2459, span,
+                message: "Module declares '$name' locally, but it is not exported." })
+        }
+        return
+    }
+    errors.push(Diagnostic { code: 2305, span, message: "Module has no exported member '$name'." })
+}
+
+priv fn connect_import(program: Program, options: CheckOptions, file: SourceFile, clause: NodeId, exports: Map<str,u64>, type_stars: Set<str>, target: Option<u64>,
     lf: LinkedFile, mut errors: Vec<Diagnostic>, mut links: ModuleLinks, synthetic_default: bool = false, ambient_ns: Option<u32> = .None, shorthand: u64 = 0, node_cjs: bool = false, json_esm: bool = false, json_cjs: bool = false, node_label: str = "node16") {
     let tree = file.tree.tree
-    let type_only = import_clause_phase(file.text, tree, clause) == .Type
+    let phase = import_clause_phase(file.text, tree, clause)
+    let type_only = phase == .Type
     let clause_type: TypeOnly = if type_only { .Import } else { .No }
     let missing = target.is_none() && ambient_ns.is_none()
+    let synth_default = can_have_synthetic_default(program, options, file, target, ambient_ns, exports, node_cjs)
+    let _ = synthetic_default
     for child in node_children(tree, clause) {
         let ckind = node_kind(tree, child)
         if ckind == .Identifier {
             let alias = alias_name(file, lf, child)
+            if phase == .Defer {
+                if alias != 0 { links.aliases.insert(alias, AliasTarget { symbol: 0 }) }
+                continue
+            }
             let def_val = lookup_default_export(exports, node_cjs)
             let value = if def_val != 0 { def_val } else { shorthand }
-            if value == 0 && synthetic_default {
+            if value == 0 && synth_default {
                 links.module_edges.insert(alias, AliasTarget { symbol: 0, type_only: clause_type })
                 if target is .Some(dest) { links.namespaces.insert(alias, dest); continue }
                 if ambient_ns is .Some(ns) { links.ambient_namespaces.insert(alias, ns); continue }
+            }
+            if value == 0 && !missing {
+                let imported_name = spelling(file.text, tree, child)
+                if exports.contains(imported_name) {
+                    errors.push(Diagnostic { code: 2613, span: name_span(tree, child),
+                        message: "Module has no default export. Did you mean to use 'import { $imported_name } from ...' instead?" })
+                    if alias != 0 { links.aliases.insert(alias, AliasTarget { symbol: 0, type_only: clause_type }) }
+                    continue
+                }
             }
             connect_alias(mut errors, mut links, alias, value, clause_type, tree, child, "default", missing)
         } else if ckind == .NamespaceImport && node_has_children(tree, child) {
@@ -572,12 +769,17 @@ priv fn connect_import(file: SourceFile, clause: NodeId, exports: Map<str,u64>, 
                 let value = if shorthand != 0 { shorthand }
                     else if name == "default" { lookup_default_export(exports, node_cjs) }
                     else { exports.lookup(name) ?? 0 }
+                let spec_type = specifier_type_only(type_only || node_op(tree, spec) == .Type, .Import, type_stars, name)
                 if json_esm && name != "default" {
                     errors.push(Diagnostic { code: 1544, span: name_span(tree, key),
                         message: "Named imports from a JSON file into an ECMAScript module are not allowed when 'module' is set to '$node_label'." })
-                    links.aliases.insert(alias, AliasTarget { symbol: value,
-                        type_only: specifier_type_only(type_only || node_op(tree, spec) == .Type, .Import, type_stars, name) })
+                    links.aliases.insert(alias, AliasTarget { symbol: value, type_only: spec_type })
                     continue
+                }
+                if name == "default" && value == 0 && synth_default {
+                    links.module_edges.insert(alias, AliasTarget { symbol: 0, type_only: spec_type })
+                    if target is .Some(dest) { links.namespaces.insert(alias, dest); continue }
+                    if ambient_ns is .Some(ns) { links.ambient_namespaces.insert(alias, ns); continue }
                 }
                 if value == 0 && exports.contains("default") && !exports.contains("export=") {
                     errors.push(Diagnostic { code: 2614, span: name_span(tree, key),
@@ -585,8 +787,12 @@ priv fn connect_import(file: SourceFile, clause: NodeId, exports: Map<str,u64>, 
                     links.aliases.insert(alias, AliasTarget { symbol: 0 })
                     continue
                 }
-                connect_alias(mut errors, mut links, alias, value,
-                    specifier_type_only(type_only || node_op(tree, spec) == .Type, .Import, type_stars, name), tree, key, name, missing)
+                if value == 0 && !missing && name != "default" && target is .Some(dest) {
+                    report_missing_named_member(program, options, file, dest, exports, key, name, mut errors)
+                    if alias != 0 { links.aliases.insert(alias, AliasTarget { symbol: 0, type_only: spec_type }) }
+                    continue
+                }
+                connect_alias(mut errors, mut links, alias, value, spec_type, tree, key, name, missing)
             }
         }
     }
@@ -594,6 +800,7 @@ priv fn connect_import(file: SourceFile, clause: NodeId, exports: Map<str,u64>, 
 
 priv fn connect_named_exports(
     c: Checker,
+    program: Program,
     file: SourceFile,
     table: ModuleTable,
     tables: Vec<ModuleTable>,
@@ -613,6 +820,8 @@ priv fn connect_named_exports(
     let amb_exports = if ambient_ns is .Some(ns) { ambient_exports(c, tables, links, ns) } else { Map.new() }
     let shorthand = if ambient_ns is .Some(ns) { lookup_shorthand_module(c, ns) ?? 0 } else { 0 }
     let type_stars = if target is .Some(dest) { tables[dest].type_stars.clone() } else { Set.new() }
+    let target_exports = if target is .Some(dest) { tables[dest].exports } else { amb_exports }
+    let synth_default = external && can_have_synthetic_default(program, c.prog.options, file, target, ambient_ns, target_exports, node_cjs)
     for spec in node_children(tree, list) {
         if !node_has_children(tree, spec) { continue }
         let key = node_first_child(tree, spec)
@@ -629,12 +838,20 @@ priv fn connect_named_exports(
                 else { amb_exports.lookup(name) ?? 0 }
             }
             else if !external { alias_name(file, lf, key) } else { 0 }
+        let spec_type = specifier_type_only(decl_type_only || node_op(tree, spec) == .Type, .Export, type_stars, name)
         if json_esm && name != "default" {
             errors.push(Diagnostic { code: 1544, span: name_span(tree, key),
                 message: "Named imports from a JSON file into an ECMAScript module are not allowed when 'module' is set to '$node_label'." })
             if alias != 0 && value != alias {
-                links.aliases.insert(alias, AliasTarget { symbol: value,
-                    type_only: specifier_type_only(decl_type_only || node_op(tree, spec) == .Type, .Export, type_stars, name) })
+                links.aliases.insert(alias, AliasTarget { symbol: value, type_only: spec_type })
+            }
+            continue
+        }
+        if external && name == "default" && value == 0 && synth_default {
+            if alias != 0 {
+                links.module_edges.insert(alias, AliasTarget { symbol: 0, type_only: spec_type })
+                if target is .Some(dest) { links.namespaces.insert(alias, dest); continue }
+                if ambient_ns is .Some(ns) { links.ambient_namespaces.insert(alias, ns); continue }
             }
             continue
         }
@@ -645,6 +862,11 @@ priv fn connect_named_exports(
         }
         if !external && value == 0 {
             errors.push(Diagnostic { code: 2304, span: name_span(tree, key), message: "Cannot find name '$name'." })
+            continue
+        }
+        if external && value == 0 && name != "default" && target is .Some(dest) {
+            report_missing_named_member(program, c.prog.options, file, dest, tables[dest].exports, key, name, mut errors)
+            if alias != 0 && alias != value { links.aliases.insert(alias, AliasTarget { symbol: 0, type_only: spec_type }) }
             continue
         }
         if alias == value && alias != 0 {
@@ -659,7 +881,7 @@ priv fn connect_named_exports(
             }
         }
         connect_alias(mut errors, mut links, alias, value,
-            specifier_type_only(decl_type_only || node_op(tree, spec) == .Type, .Export, type_stars, name), tree, key, name, external && target.is_none() && ambient_ns.is_none())
+            spec_type, tree, key, name, external && target.is_none() && ambient_ns.is_none())
     }
 }
 
@@ -787,14 +1009,14 @@ priv fn connect_file(c: Checker, program: Program, tables: Vec<ModuleTable>, ind
         if nd.kind == .ImportDeclaration {
             if node_kind(tree, node_first_child(tree, n)) == .ImportClause {
                 if target is .Some(dest) {
-                    connect_import(file, node_first_child(tree, n), tables[dest].exports, tables[dest].type_stars, target, lf, mut errors, mut links, synthetic_default, .None, 0, node_cjs, json_esm, json_cjs, node_label)
+                    connect_import(program, c.prog.options, file, node_first_child(tree, n), tables[dest].exports, tables[dest].type_stars, target, lf, mut errors, mut links, synthetic_default, .None, 0, node_cjs, json_esm, json_cjs, node_label)
                 } else if ambient_ns is .Some(ns) {
                     let amb_exports = ambient_exports(c, tables, links, ns)
                     let shorthand = lookup_shorthand_module(c, ns) ?? 0
-                    connect_import(file, node_first_child(tree, n), amb_exports, Set.new(), .None, lf, mut errors, mut links, synthetic_default, .Some(ns), shorthand)
+                    connect_import(program, c.prog.options, file, node_first_child(tree, n), amb_exports, Set.new(), .None, lf, mut errors, mut links, synthetic_default, .Some(ns), shorthand)
                 } else {
                     let empty: Map<str,u64> = Map.new()
-                    connect_import(file, node_first_child(tree, n), empty, Set.new(), .None, lf, mut errors, mut links, synthetic_default)
+                    connect_import(program, c.prog.options, file, node_first_child(tree, n), empty, Set.new(), .None, lf, mut errors, mut links, synthetic_default)
                 }
             }
             continue
@@ -815,7 +1037,7 @@ priv fn connect_file(c: Checker, program: Program, tables: Vec<ModuleTable>, ind
                 }
             }
         } else if lkind == .NamedExports {
-            connect_named_exports(c, file, table, tables, list, target, ambient_ns, external, nd.operator == .Type, lf, mut errors, mut links, node_cjs, json_esm, node_label)
+            connect_named_exports(c, program, file, table, tables, list, target, ambient_ns, external, nd.operator == .Type, lf, mut errors, mut links, node_cjs, json_esm, node_label)
         }
     }
 }

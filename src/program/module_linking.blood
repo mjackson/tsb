@@ -368,11 +368,18 @@ priv fn merge_augmentation_scope(mut c: Checker, b: Bindings, scope: Scope, mut 
                         index_position(mut lf.symbols, r.span.start.to_u64(), target_sym)
                     }
                 }
-            } else if ti == 0 && !merge_existing {
+            } else if ti == 0 && (!merge_existing || owner_ns != 0) {
                 dest_exports.insert(sym.name.clone(), lf.ids[local].to_u64())
             }
         }
     }
+}
+
+priv fn resolve_export_equals_target(file: SourceFile, lf: LinkedFile, eq_sym: u64, aliases: Map<u64,AliasTarget>) -> u64 {
+    if aliases.lookup(eq_sym) is .Some(r) && r.symbol != 0 { return r.symbol }
+    let direct = export_equals_target_in(file, lf)
+    if direct != 0 { return direct }
+    eq_sym
 }
 
 priv fn link_module_augmentations(mut c: Checker, program: Program, mut tables: Vec<ModuleTable>, mut files: Vec<LinkedFile>,
@@ -387,7 +394,28 @@ priv fn link_module_augmentations(mut c: Checker, program: Program, mut tables: 
             if raw_name.len() < 2 || (!raw_name.starts_with("\"") && !raw_name.starts_with("'")) { continue }
             let spec = unquoted(raw_name).to_owned()
             if loaded_module(program, file, spec, to_span(scope.owner.span)) is .Some(dest) {
-                merge_augmentation_scope(mut c, b, scope, mut tables[dest].exports, mut files[i], merge_existing, aliases)
+                if tables[dest].exports.lookup("export=") is .Some(eq_sym) {
+                    let resolved = resolve_export_equals_target(program.files[dest], files[dest], eq_sym, aliases)
+                    let is_ns_entity = resolved != 0 && resolved < c.store.declarations.len() &&
+                        (c.store.declarations[resolved].flags.to_u64() & (NAMESPACE | MODULE | ENUM | CONST_ENUM)) != 0
+                    if is_ns_entity && lookup_namespace_type(c, resolved) is .Some(eq_ns) {
+                        if c.prog.module_members.remove(eq_ns) is .Some(dest_exports) {
+                            merge_augmentation_scope(mut c, b, scope, mut dest_exports, mut files[i], merge_existing, aliases, eq_ns)
+                            for mname in dest_exports.keys_view() {
+                                if !tables[dest].exports.contains(mname) {
+                                    if dest_exports.lookup(mname) is .Some(mv) {
+                                        tables[dest].exports.insert(mname.clone(), mv)
+                                    }
+                                }
+                            }
+                            c.prog.module_members.insert(eq_ns, move dest_exports)
+                        }
+                    } else if is_ns_entity {
+                        merge_augmentation_scope(mut c, b, scope, mut tables[dest].exports, mut files[i], merge_existing, aliases)
+                    }
+                } else {
+                    merge_augmentation_scope(mut c, b, scope, mut tables[dest].exports, mut files[i], merge_existing, aliases)
+                }
             } else if lookup_ambient_module(c, spec) is .Some(amb_ns) {
                 let target_ns = amb_ns
                 if module_members_view(c, amb_ns) is .Some(amb_members) && amb_members.lookup("export=") is .Some(eq_sym) {
@@ -730,6 +758,20 @@ priv fn collect_dynamic_import_call_spans(tree: SyntaxTree, n: NodeId, mut out: 
     for ch in node_children(tree, n) { collect_dynamic_import_call_spans(tree, ch, mut out) }
 }
 
+priv fn file_module_format(
+    file_path: str,
+    resolution: ResolutionOptions,
+    manifests: Map<str,str>,
+    options: CheckOptions,
+) -> (bool, bool, bool) {
+    let mode = resolution.mode
+    let is_node = is_node_module_kind(mode)
+    let is_preserve = options.module_kind == .Preserve ||
+        (options.module_kind == .Unspecified && !is_node && !options.esm_module && options.import_attributes)
+    let file_cjs = if is_node { file_is_commonjs(file_path, mode, manifests) } else { !options.esm_module && !is_preserve }
+    (is_node, is_preserve, file_cjs)
+}
+
 priv fn check_node_esm_cjs_rules(
     file: SourceFile,
     files: [SourceFile],
@@ -743,10 +785,7 @@ priv fn check_node_esm_cjs_rules(
 ) {
     if file.library || file.path.ends_with(".json") { return }
     let mode = resolution.mode
-    let is_node = is_node_module_kind(mode)
-    let is_preserve = options.module_kind == .Preserve ||
-        (options.module_kind == .Unspecified && !is_node && !options.esm_module && options.import_attributes)
-    let file_cjs = if is_node { file_is_commonjs(file.path, mode, manifests) } else { !options.esm_module && !is_preserve }
+    let (is_node, is_preserve, file_cjs) = file_module_format(file.path, resolution, manifests, options)
     let file_esm = if is_node { !file_cjs } else { options.esm_module }
     let is_decl = declaration_file(file.path)
     let is_js = file.bindings.javascript
@@ -1062,6 +1101,694 @@ priv fn index_alias_references(file: SourceFile, tables: Vec<ModuleTable>, decls
     }
 }
 
+priv fn trimmed_decl_start(text: str, start: u64, end: u64) -> u64 {
+    let i = start
+    while i < end {
+        let b = text.byte(i)
+        if b is ' ' | '\t' | '\r' | '\n' { i += 1; continue }
+        if i + 1 < end && b == '/' && text.byte(i + 1) == '/' {
+            i += 2
+            while i < end && text.byte(i) != '\n' { i += 1 }
+            continue
+        }
+        if i + 1 < end && b == '/' && text.byte(i + 1) == '*' {
+            i += 2
+            while i + 1 < end && !(text.byte(i) == '*' && text.byte(i + 1) == '/') { i += 1 }
+            if i + 1 < end { i += 2 }
+            continue
+        }
+        break
+    }
+    i
+}
+
+priv fn check_cjs_reserved_esmodule(file: SourceFile, tree: SyntaxTree, n: NodeId, mut errors: Vec<Diagnostic>) {
+    let nd = node_data(tree, n)
+    if nd.kind == .ExportDeclaration && nd.operator != .Type && node_has_children(tree, n) {
+        let list = node_first_child(tree, n)
+        if node_kind(tree, list) == .NamedExports {
+            for spec in node_children(tree, list) {
+                if node_op(tree, spec) == .Type || !node_has_children(tree, spec) { continue }
+                let pub_node = node_last_child(tree, spec)
+                if node_kind(tree, pub_node) == .Identifier && spelling(file.text, tree, pub_node) == "__esModule" {
+                    errors.push(Diagnostic {
+                        code: 1216,
+                        span: name_span(tree, pub_node),
+                        message: "Identifier expected. '__esModule' is reserved as an exported marker when transforming ECMAScript modules.",
+                    })
+                }
+            }
+        }
+        return
+    }
+    if !has_child(tree, n, .ExportKeyword) || has_child(tree, n, .DeclareKeyword) { return }
+    if nd.kind == .VariableStatement {
+        for ch in node_children(tree, n) {
+            if node_kind(tree, ch) != .VariableDeclarationList { continue }
+            for vd in node_children(tree, ch) {
+                if node_kind(tree, vd) == .VariableDeclaration && node_has_children(tree, vd) {
+                    check_binding_esmodule(file, tree, node_first_child(tree, vd), mut errors)
+                }
+            }
+        }
+    } else if nd.kind is .ClassDeclaration | .FunctionDeclaration | .EnumDeclaration | .ModuleDeclaration {
+        if nd.kind == .FunctionDeclaration && !has_child(tree, n, .Block) { return }
+        if nd.kind == .EnumDeclaration && has_child(tree, n, .ConstKeyword) { return }
+        let idx = name_index(tree, n)
+        if idx < node_child_count(tree, n) {
+            let name_node = node_child(tree, n, idx)
+            if node_kind(tree, name_node) == .Identifier && spelling(file.text, tree, name_node) == "__esModule" {
+                errors.push(Diagnostic {
+                    code: 1216,
+                    span: name_span(tree, name_node),
+                    message: "Identifier expected. '__esModule' is reserved as an exported marker when transforming ECMAScript modules.",
+                })
+            }
+        }
+    }
+}
+
+priv fn check_binding_esmodule(file: SourceFile, tree: SyntaxTree, n: NodeId, mut errors: Vec<Diagnostic>) {
+    let nk = node_kind(tree, n)
+    if nk == .Identifier {
+        if spelling(file.text, tree, n) == "__esModule" {
+            errors.push(Diagnostic {
+                code: 1216,
+                span: name_span(tree, n),
+                message: "Identifier expected. '__esModule' is reserved as an exported marker when transforming ECMAScript modules.",
+            })
+        }
+    } else if nk is .ObjectBindingPattern | .ArrayBindingPattern {
+        for ch in node_children(tree, n) {
+            if node_kind(tree, ch) == .BindingElement && node_has_children(tree, ch) {
+                let idx = name_index(tree, ch)
+                if idx < node_child_count(tree, ch) {
+                    check_binding_esmodule(file, tree, node_child(tree, ch, idx), mut errors)
+                }
+            }
+        }
+    }
+}
+
+priv fn check_cjs_reserved_name(file: SourceFile, tree: SyntaxTree, name_node: NodeId, allow_object: bool, check_object: bool, mut errors: Vec<Diagnostic>) {
+    if node_kind(tree, name_node) != .Identifier { return }
+    let name = spelling(file.text, tree, name_node)
+    if name == "require" || name == "exports" || (check_object && !allow_object && name == "Object") {
+        errors.push(Diagnostic {
+            code: 2441,
+            span: name_span(tree, name_node),
+            message: "Duplicate identifier '$name'. Compiler reserves name '$name' in top level scope of a module.",
+        })
+    }
+}
+
+priv fn check_binding_cjs_reserved(file: SourceFile, tree: SyntaxTree, n: NodeId, check_object: bool, mut errors: Vec<Diagnostic>) {
+    let nk = node_kind(tree, n)
+    if nk == .Identifier {
+        check_cjs_reserved_name(file, tree, n, false, check_object, mut errors)
+    } else if nk is .ObjectBindingPattern | .ArrayBindingPattern {
+        for ch in node_children(tree, n) {
+            if node_kind(tree, ch) == .BindingElement && node_has_children(tree, ch) {
+                let idx = name_index(tree, ch)
+                if idx < node_child_count(tree, ch) {
+                    check_binding_cjs_reserved(file, tree, node_child(tree, ch, idx), check_object, mut errors)
+                }
+            }
+        }
+    }
+}
+
+priv fn check_nested_global_augmentations(file: SourceFile, tree: SyntaxTree, n: NodeId, in_ambient_module: bool, mut errors: Vec<Diagnostic>) {
+    for ch in node_children(tree, n) {
+        if node_kind(tree, ch) != .ModuleDeclaration || !node_has_children(tree, ch) { continue }
+        let idx = name_index(tree, ch)
+        if idx < node_child_count(tree, ch) {
+            let name_node = node_child(tree, ch, idx)
+            if node_op(tree, ch) == .Global {
+                if !in_ambient_module {
+                    errors.push(Diagnostic {
+                        code: 2669,
+                        span: name_span(tree, name_node),
+                        message: "Augmentations for the global scope can only be directly nested in external modules or ambient module declarations.",
+                    })
+                }
+            }
+        }
+        let body = node_last_child(tree, ch)
+        if node_kind(tree, body) == .ModuleBlock {
+            check_nested_global_augmentations(file, tree, body, false, mut errors)
+        }
+    }
+}
+
+priv fn check_cjs_top_level_await(text: str, tree: SyntaxTree, n: NodeId, mut errors: Vec<Diagnostic>) {
+    let k = node_kind(tree, n)
+    if k is .FunctionDeclaration | .FunctionExpression | .ArrowFunction | .MethodDeclaration |
+        .Constructor | .GetAccessor | .SetAccessor | .ClassStaticBlockDeclaration | .ModuleDeclaration {
+        return
+    }
+    if k == .AwaitExpression {
+        let s = node_start(tree, n)
+        // Match tsgo's top-level await reparse behavior: `await (...)` is reparsed
+        // in `NodeFlagsAwaitContext`, which suppresses TS1309 in grammar checks.
+        let op_start = trimmed_decl_start(text, s + 5, text.len())
+        if !(op_start < text.len() && text[op_start..op_start + 1] == "(") {
+            errors.push(Diagnostic {
+                code: 1309,
+                span: Span { start: s, end: s + 5 },
+                message: "The current file is a CommonJS module and cannot use 'await' at the top level.",
+            })
+        }
+    } else if k == .ForOfStatement {
+        for ch in node_children(tree, n) {
+            if node_kind(tree, ch) == .AwaitKeyword {
+                errors.push(Diagnostic {
+                    code: 1309,
+                    span: name_span(tree, ch),
+                    message: "The current file is a CommonJS module and cannot use 'await' at the top level.",
+                })
+                break
+            }
+        }
+    }
+    for ch in node_children(tree, n) {
+        check_cjs_top_level_await(text, tree, ch, mut errors)
+    }
+}
+
+priv fn check_cjs_import_meta(file: SourceFile, tree: SyntaxTree, n: NodeId, mut errors: Vec<Diagnostic>) {
+    let k = node_kind(tree, n)
+    if k == .MetaProperty && node_has_children(tree, n) {
+        let st = node_start(tree, n)
+        if st + 6 <= file.text.len() && file.text[st..st + 6] == "import" &&
+            spelling(file.text, tree, node_first_child(tree, n)) == "meta" {
+            errors.push(Diagnostic {
+                code: 1470,
+                span: name_span(tree, n),
+                message: "The 'import.meta' meta-property is not allowed in files which will build into CommonJS output.",
+            })
+        }
+    }
+    for ch in node_children(tree, n) {
+        check_cjs_import_meta(file, tree, ch, mut errors)
+    }
+}
+
+priv fn check_mts_cts_forbidden_syntax(file: SourceFile, tree: SyntaxTree, n: NodeId, mut errors: Vec<Diagnostic>) {
+    let k = node_kind(tree, n)
+    if k == .TypeAssertionExpression {
+        errors.push(Diagnostic {
+            code: 7059,
+            span: name_span(tree, n),
+            message: "This syntax is reserved in files with the .mts or .cts extension. Use an `as` expression instead.",
+        })
+    } else if k == .ArrowFunction {
+        let tp_count: u64 = 0
+        let first_tp: Option<NodeId> = .None
+        for ch in node_children(tree, n) {
+            if node_kind(tree, ch) == .TypeParameter {
+                if tp_count == 0 { first_tp = .Some(ch) }
+                tp_count += 1
+            }
+        }
+        if tp_count == 1 && first_tp is .Some(tp) {
+            // Check whether the single type parameter has an `extends` constraint or trailing comma.
+            let tpd = node_data(tree, tp)
+            let ni = name_index(tree, tp)
+            let after = node_child_count(tree, tp) - (ni + 1)
+            let has_constraint = after >= 2 || (after == 1 && tpd.operator != .Equals)
+            if !has_constraint {
+                let pos = trimmed_decl_start(file.text, tpd.span_end.to_u64(), file.text.len())
+                let has_comma = pos < file.text.len() && file.text[pos..pos + 1] == ","
+                if !has_comma {
+                    errors.push(Diagnostic {
+                        code: 7060,
+                        span: name_span(tree, tp),
+                        message: "This syntax is reserved in files with the .mts or .cts extension. Add a trailing comma or explicit constraint.",
+                    })
+                }
+            }
+        }
+    }
+    for ch in node_children(tree, n) {
+        check_mts_cts_forbidden_syntax(file, tree, ch, mut errors)
+    }
+}
+
+priv fn check_ambient_and_cjs_collisions(
+    file: SourceFile,
+    files: [SourceFile],
+    tables: Vec<ModuleTable>,
+    i: u64,
+    decls: [DeclarationInfo],
+    lfs: [LinkedFile],
+    aliases: Map<u64,AliasTarget>,
+    resolution: ResolutionOptions,
+    manifests: Map<str,str>,
+    options: CheckOptions,
+    mut errors: Vec<Diagnostic>,
+) {
+    if file.library || file.path.ends_with(".json") { return }
+    let lf = lfs[i]
+    let table = tables[i]
+    let tree = file.tree.tree
+    let is_decl = declaration_file(file.path)
+    let is_module = file.bindings.module_file
+    let (is_node, _, file_cjs) = file_module_format(file.path, resolution, manifests, options)
+    for n in node_children(tree, file.tree.root) {
+        let nd = node_data(tree, n)
+        if nd.kind == .ModuleDeclaration && node_has_children(tree, n) {
+            let idx = name_index(tree, n)
+            if idx < node_child_count(tree, n) {
+                let name_node = node_child(tree, n, idx)
+                let nk = node_kind(tree, name_node)
+                if nd.operator == .Global {
+                    if !is_module {
+                        errors.push(Diagnostic {
+                            code: 2669,
+                            span: name_span(tree, name_node),
+                            message: "Augmentations for the global scope can only be directly nested in external modules or ambient module declarations.",
+                        })
+                    }
+                    let body = node_last_child(tree, n)
+                    if node_kind(tree, body) == .ModuleBlock {
+                        check_nested_global_augmentations(file, tree, body, false, mut errors)
+                    }
+                } else if nk == .StringLiteral {
+                    let spec = spelling(file.text, tree, name_node)
+                    let is_rel = relative_specifier(spec) || spec.starts_with(".\\") || spec.starts_with("..\\")
+                    let body = node_last_child(tree, n)
+                    if !is_module {
+                        if is_rel {
+                            errors.push(Diagnostic {
+                                code: 2436,
+                                span: name_span(tree, name_node),
+                                message: "Ambient module declaration cannot specify relative module name.",
+                            })
+                        }
+                        if node_kind(tree, body) == .ModuleBlock {
+                            for st in node_children(tree, body) {
+                                let sd = node_data(tree, st)
+                                if sd.kind == .ImportEqualsDeclaration && node_has_children(tree, st) {
+                                    let ref = node_last_child(tree, st)
+                                    if node_kind(tree, ref) == .ExternalModuleReference && node_has_children(tree, ref) && node_kind(tree, node_first_child(tree, ref)) == .StringLiteral {
+                                        let sp = spelling(file.text, tree, node_first_child(tree, ref))
+                                        if relative_specifier(sp) || sp.starts_with(".\\") || sp.starts_with("..\\") {
+                                            errors.push(Diagnostic {
+                                                code: 2439,
+                                                span: name_span(tree, st),
+                                                message: "Import or export declaration in an ambient module declaration cannot reference module through relative module name.",
+                                            })
+                                        }
+                                    }
+                                } else if (sd.kind is .ImportDeclaration | .ExportDeclaration) && node_has_children(tree, st) {
+                                    let spec_n = node_child(tree, st, module_specifier(tree, st))
+                                    if node_kind(tree, spec_n) == .StringLiteral {
+                                        let sp = spelling(file.text, tree, spec_n)
+                                        if relative_specifier(sp) || sp.starts_with(".\\") || sp.starts_with("..\\") {
+                                            errors.push(Diagnostic {
+                                                code: 2439,
+                                                span: name_span(tree, st),
+                                                message: "Import or export declaration in an ambient module declaration cannot reference module through relative module name.",
+                                            })
+                                        }
+                                    }
+                                }
+                            }
+                            check_nested_global_augmentations(file, tree, body, true, mut errors)
+                        }
+                    } else {
+                        let aug_span = name_span(tree, name_node)
+                        let has_target = table.targets.lookup(aug_span.start)
+                        let has_amb = table.ambient_targets.contains(aug_span.start)
+                        if has_target is .Some(dest) {
+                            if tables[dest].exports.lookup("export=") is .Some(eq_sym) {
+                                let resolved = resolve_export_equals_target(files[dest], lfs[dest], eq_sym, aliases)
+                                if resolved != 0 && resolved < decls.len() && (decls[resolved].flags.to_u64() & (NAMESPACE | MODULE | ENUM | CONST_ENUM | ALIAS)) == 0 {
+                                    errors.push(Diagnostic {
+                                        code: 2671,
+                                        span: aug_span,
+                                        message: "Cannot augment module '$spec' because it resolves to a non-module entity.",
+                                    })
+                                }
+                            }
+                        } else if !has_amb && !is_decl {
+                            let is_untyped = for req in file.requests {
+                                if !req.path_reference && req.name == spec && !req.untyped_js.is_empty() { break true }
+                            } else { false }
+                            if !is_untyped {
+                                errors.push(Diagnostic {
+                                    code: 2664,
+                                    span: aug_span,
+                                    message: "Invalid module name in augmentation, module '$spec' cannot be found.",
+                                })
+                            }
+                        }
+                        if node_kind(tree, body) == .ModuleBlock {
+                            for st in node_children(tree, body) {
+                                let sd = node_data(tree, st)
+                                if sd.kind == .ImportDeclaration {
+                                    errors.push(Diagnostic {
+                                        code: 2667,
+                                        span: name_span(tree, st),
+                                        message: "Imports are not permitted in module augmentations. Consider moving them to the enclosing external module.",
+                                    })
+                                } else if sd.kind == .ImportEqualsDeclaration && node_has_children(tree, st) &&
+                                    node_kind(tree, node_last_child(tree, st)) == .ExternalModuleReference {
+                                    errors.push(Diagnostic {
+                                        code: 2667,
+                                        span: name_span(tree, st),
+                                        message: "Imports are not permitted in module augmentations. Consider moving them to the enclosing external module.",
+                                    })
+                                } else if sd.kind is .ExportDeclaration | .ExportAssignment {
+                                    errors.push(Diagnostic {
+                                        code: 2666,
+                                        span: name_span(tree, st),
+                                        message: "Exports and export assignments are not permitted in module augmentations.",
+                                    })
+                                }
+                            }
+                            check_nested_global_augmentations(file, tree, body, false, mut errors)
+                        }
+                    }
+                } else {
+                    let body = node_last_child(tree, n)
+                    if node_kind(tree, body) == .ModuleBlock {
+                        check_nested_global_augmentations(file, tree, body, false, mut errors)
+                    }
+                }
+            }
+        }
+        if is_module && !is_decl && !options.no_emit && (is_node || options.module_kind == .CommonJS) && file_cjs {
+            check_cjs_reserved_esmodule(file, tree, n, mut errors)
+        }
+        if !is_module || is_decl || (file.bindings.javascript && !is_node) || !file_cjs || has_child(tree, n, .DeclareKeyword) { continue }
+        let check_object = options.module_kind == .CommonJS || (is_node && file_cjs)
+        let emit_2441 = !options.no_emit && options.module_kind != .CommonJS
+        if nd.kind == .ClassDeclaration {
+            let idx = name_index(tree, n)
+            if idx < node_child_count(tree, n) {
+                let name_node = node_child(tree, n, idx)
+                if node_kind(tree, name_node) == .Identifier {
+                    let cname = spelling(file.text, tree, name_node)
+                    if cname == "Object" {
+                        errors.push(Diagnostic {
+                            code: 2725,
+                            span: name_span(tree, name_node),
+                            message: "Class name cannot be 'Object' when targeting ES5 and above with module 'CommonJS'.",
+                        })
+                    } else if emit_2441 {
+                        check_cjs_reserved_name(file, tree, name_node, true, check_object, mut errors)
+                    }
+                }
+            }
+        } else if !emit_2441 {
+            continue
+        } else if nd.kind == .FunctionDeclaration && has_child(tree, n, .Block) {
+            let idx = name_index(tree, n)
+            if idx < node_child_count(tree, n) {
+                check_cjs_reserved_name(file, tree, node_child(tree, n, idx), false, check_object, mut errors)
+            }
+        } else if nd.kind == .EnumDeclaration && !has_child(tree, n, .ConstKeyword) {
+            let idx = name_index(tree, n)
+            if idx < node_child_count(tree, n) {
+                check_cjs_reserved_name(file, tree, node_child(tree, n, idx), false, check_object, mut errors)
+            }
+        } else if nd.kind == .ModuleDeclaration {
+            let idx = name_index(tree, n)
+            if idx < node_child_count(tree, n) {
+                let name_node = node_child(tree, n, idx)
+                if node_kind(tree, name_node) == .Identifier {
+                    let sym = lookup_position(lf.symbols, node_start(tree, name_node)) ?? 0
+                    if sym != 0 && sym < decls.len() && (decls[sym].flags.to_u64() & VALUES) != 0 {
+                        check_cjs_reserved_name(file, tree, name_node, false, check_object, mut errors)
+                    }
+                }
+            }
+        } else if nd.kind == .VariableStatement {
+            for ch in node_children(tree, n) {
+                if node_kind(tree, ch) != .VariableDeclarationList { continue }
+                for vd in node_children(tree, ch) {
+                    if node_kind(tree, vd) == .VariableDeclaration && node_has_children(tree, vd) {
+                        check_binding_cjs_reserved(file, tree, node_first_child(tree, vd), check_object, mut errors)
+                    }
+                }
+            }
+        } else if nd.kind == .ImportEqualsDeclaration && nd.operator != .Type {
+            let idx = name_index(tree, n)
+            if idx < node_child_count(tree, n) {
+                check_cjs_reserved_name(file, tree, node_child(tree, n, idx), false, check_object, mut errors)
+            }
+        } else if nd.kind == .ImportDeclaration && nd.operator != .Type && node_has_children(tree, n) {
+            let clause = node_first_child(tree, n)
+            if node_kind(tree, clause) == .ImportClause && import_clause_phase(file.text, tree, clause) != .Type {
+                for ch in node_children(tree, clause) {
+                    let ck = node_kind(tree, ch)
+                    if ck == .Identifier {
+                        check_cjs_reserved_name(file, tree, ch, false, check_object, mut errors)
+                    } else if ck == .NamespaceImport && node_has_children(tree, ch) {
+                        check_cjs_reserved_name(file, tree, node_first_child(tree, ch), false, check_object, mut errors)
+                    } else if ck == .NamedImports {
+                        for spec in node_children(tree, ch) {
+                            if node_op(tree, spec) != .Type && node_has_children(tree, spec) {
+                                check_cjs_reserved_name(file, tree, node_last_child(tree, spec), false, check_object, mut errors)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let b = file.bindings
+    if b.commonjs_file && !file.library && !is_decl {
+        let exports = scope_exports(b, b.scopes[0])
+        let eq_local = find_name(b, exports, "export=")
+        if eq_local != 0 {
+            let has_other_value = for id in symbol_ids(b, exports) {
+                let sym = id.to_u64()
+                if sym == eq_local { continue }
+                let s = b.symbols[sym]
+                if s.name == "@export" { continue }
+                if (s.flags.to_u64() & VALUES) != 0 { break true }
+            } else { false }
+            if has_other_value {
+                let d0 = b.symbols[eq_local].first[0].span
+                let sp = Span { start: trimmed_decl_start(file.text, d0.start.to_u64(), d0.end.to_u64()), end: d0.end.to_u64() }
+                errors.push(Diagnostic {
+                    code: 2309,
+                    span: sp,
+                    message: "An export assignment cannot be used in a module with other exported elements.",
+                })
+            }
+        }
+    }
+    if !is_decl && is_node && file_cjs {
+        if is_module {
+            for ch in node_children(tree, file.tree.root) {
+                check_cjs_top_level_await(file.text, tree, ch, mut errors)
+            }
+        }
+        if file.text.contains("import") && file.text.contains("meta") {
+            check_cjs_import_meta(file, tree, file.tree.root, mut errors)
+        }
+    }
+    if !is_decl && (file.path.ends_with(".mts") || file.path.ends_with(".cts")) {
+        check_mts_cts_forbidden_syntax(file, tree, file.tree.root, mut errors)
+    }
+    let _ = files
+}
+
+priv fn node_uses_arguments(text: str, tree: SyntaxTree, n: NodeId, root: bool = true) -> bool {
+    let k = node_kind(tree, n)
+    if k == .Identifier && spelling(text, tree, n) == "arguments" { return true }
+    if !root && function_like(k) && k != .ArrowFunction { return false }
+    for ch in node_children(tree, n) {
+        if node_uses_arguments(text, tree, ch, false) { return true }
+    }
+    false
+}
+
+priv fn last_leading_jsdoc_comment(text: str, comments: [Span], from: u64, to: u64) -> Option<Span> {
+    let found: Option<Span> = .None
+    for sp in comments {
+        if sp.start < from { continue }
+        if sp.end > to { break }
+        if is_jsdoc(text, sp) { found = .Some(sp) }
+    }
+    found
+}
+
+priv fn check_jsdoc_params_on_fn(
+    text: str,
+    tree: SyntaxTree,
+    comments: [Span],
+    host: NodeId,
+    fn_node: NodeId,
+    mut checked_comments: Set<u64>,
+    mut errors: Vec<Diagnostic>,
+) {
+    let hd = node_data(tree, host)
+    let .Some(comment) = last_leading_jsdoc_comment(text, comments, hd.span_start.to_u64(), hd.start.to_u64()) else { return }
+    if !checked_comments.insert(comment.start) { return }
+    let raw = strip_jsdoc_stars(text[comment.start..comment.end].clone())
+    if raw.len() < 5 { return }
+    let body = raw[0..raw.len() - 2].clone()
+    if !body.contains("@param") && !body.contains("@arg") { return }
+    let tags = jsdoc_tag_positions(body)
+    // Skip param tags owned by @typedef / @callback / @overload.
+    let consumed: Vec<Span> = []
+    let ti: u64 = 0
+    while ti < tags.len() {
+        let t_at = tags[ti]
+        let t_name = tag_name_at(body, t_at)
+        if t_name is "typedef" | "callback" | "overload" {
+            let j = ti + 1
+            while j < tags.len() {
+                let cn = tag_name_at(body, tags[j])
+                if cn is "param" | "arg" | "argument" | "prop" | "property" | "this" | "template" | "type" { j += 1 }
+                else { break }
+            }
+            if j < tags.len() && tag_name_at(body, tags[j]) is "return" | "returns" { j += 1 }
+            let end_p = if j < tags.len() { tags[j] } else { body.len() }
+            consumed.push(Span { start: t_at, end: end_p })
+            ti = j
+        } else {
+            ti += 1
+        }
+    }
+    let param_names: Set<str> = Set.new()
+    let param_count: u64 = 0
+    let non_ident_indices: Set<u64> = Set.new()
+    for ch in node_children(tree, fn_node) {
+        if node_kind(tree, ch) != .Parameter { continue }
+        let ni = name_index(tree, ch)
+        if ni < node_child_count(tree, ch) && node_kind(tree, node_child(tree, ch, ni)) == .Identifier {
+            let pname = spelling(text, tree, node_child(tree, ch, ni))
+            if pname == "this" { continue }
+            param_names.insert(move pname)
+        } else {
+            non_ident_indices.insert(param_count)
+        }
+        param_count += 1
+    }
+    // Parse top-level @param tags using a scratch tree (only needed when JSDoc has @param).
+    let scratch = SyntaxTree {}
+    let top_tags: Vec<(ParamTag, bool)> = []
+    let idx: u64 = 0
+    while idx < tags.len() {
+        let t_at = tags[idx]
+        if in_spans(t_at, consumed) { idx += 1; continue }
+        let t_name = tag_name_at(body, t_at)
+        if !(t_name is "param" | "arg" | "argument") { idx += 1; continue }
+        let tag_len = param_tag_len(t_name)
+        let first_ty = parse_param_brace_type(mut scratch, text, body, t_at + tag_len, comment.start)
+        let is_name_first = first_ty.3 == t_at + tag_len
+        let pt = parse_param_tag_at(mut scratch, text, body, comment.start, tags, idx)
+        idx += 1
+        nest_param_tag(mut scratch, text, body, comment.start, tags, mut idx, false, mut pt)
+        top_tags.push((move pt, is_name_first))
+    }
+    if top_tags.is_empty() { return }
+    if param_count == 0 && top_tags.len() == 1 && !top_tags[0].0.qualified && top_tags[0].0.has_name &&
+        !top_tags[0].1 && node_uses_arguments(text, tree, fn_node) {
+        let pt = top_tags[0].0
+        let is_array_or_rest = pt.variadic || (pt.ty is .Some(t) && (node_kind(scratch, t) == .ArrayType ||
+            (node_kind(scratch, t) == .TypeReference && node_has_children(scratch, t) &&
+                spelling(text, scratch, node_first_child(scratch, t)) == "Array")))
+        if !is_array_or_rest {
+            errors.push(Diagnostic {
+                code: 8029,
+                span: Span { start: comment.start + pt.name_start, end: comment.start + pt.name_end },
+                message: "JSDoc '@param' tag has name '${pt.name}', but there is no parameter with that name. It would match 'arguments' if it had an array type.",
+            })
+        }
+        return
+    }
+    for i in 0..top_tags.len() {
+        let pt = top_tags[i].0
+        let is_name_first = top_tags[i].1
+        if !pt.has_name { continue }
+        if !pt.qualified && (param_names.contains(pt.name) || non_ident_indices.contains(i)) { continue }
+        if pt.qualified {
+            let full = std.text.join(pt.segments, ".")
+            let left_parts: Vec<str> = []
+            for k in 0..pt.segments.len() - 1 { left_parts.push(pt.segments[k].clone()) }
+            let left = std.text.join(left_parts, ".")
+            let span_end = if pt.leaf_end > pt.name_start { pt.leaf_end } else { pt.name_end }
+            errors.push(Diagnostic {
+                code: 8032,
+                span: Span { start: comment.start + pt.name_start, end: comment.start + span_end },
+                message: "Qualified name '$full' is not allowed without a leading '@param {object} $left'.",
+            })
+        } else if !is_name_first {
+            errors.push(Diagnostic {
+                code: 8024,
+                span: Span { start: comment.start + pt.name_start, end: comment.start + pt.name_end },
+                message: "JSDoc '@param' tag has name '${pt.name}', but there is no parameter with that name.",
+            })
+        }
+    }
+}
+
+priv fn walk_jsdoc_param_diagnostics(
+    text: str,
+    tree: SyntaxTree,
+    comments: [Span],
+    n: NodeId,
+    mut checked_comments: Set<u64>,
+    mut errors: Vec<Diagnostic>,
+) {
+    let nk = node_kind(tree, n)
+    if nk is .FunctionDeclaration | .MethodDeclaration | .Constructor | .GetAccessor | .SetAccessor | .FunctionExpression | .ArrowFunction {
+        check_jsdoc_params_on_fn(text, tree, comments, n, n, mut checked_comments, mut errors)
+    } else if nk == .VariableStatement {
+        for ch in node_children(tree, n) {
+            if node_kind(tree, ch) != .VariableDeclarationList || !node_has_children(tree, ch) { continue }
+            let first = node_first_child(tree, ch)
+            if node_op(tree, first) == .Equals && node_has_children(tree, first) {
+                let rhs = node_last_child(tree, first)
+                if node_kind(tree, rhs) is .FunctionExpression | .ArrowFunction {
+                    check_jsdoc_params_on_fn(text, tree, comments, n, rhs, mut checked_comments, mut errors)
+                }
+            }
+        }
+    } else if nk == .PropertyDeclaration && node_op(tree, n) == .Equals && node_has_children(tree, n) {
+        let rhs = node_last_child(tree, n)
+        if node_kind(tree, rhs) is .FunctionExpression | .ArrowFunction {
+            check_jsdoc_params_on_fn(text, tree, comments, n, rhs, mut checked_comments, mut errors)
+        }
+    } else if nk == .PropertyAssignment && node_child_count(tree, n) >= 2 {
+        let rhs = node_last_child(tree, n)
+        if node_kind(tree, rhs) is .FunctionExpression | .ArrowFunction {
+            check_jsdoc_params_on_fn(text, tree, comments, n, rhs, mut checked_comments, mut errors)
+        }
+    } else if nk == .ExpressionStatement && node_has_children(tree, n) {
+        let cur = node_first_child(tree, n)
+        while node_kind(tree, cur) == .BinaryExpression && node_child_count(tree, cur) >= 3 &&
+            is_assignment(node_kind(tree, node_child(tree, cur, node_child_count(tree, cur) - 2))) {
+            cur = node_last_child(tree, cur)
+        }
+        if node_kind(tree, cur) is .FunctionExpression | .ArrowFunction {
+            check_jsdoc_params_on_fn(text, tree, comments, n, cur, mut checked_comments, mut errors)
+        }
+    } else if nk == .ExportAssignment && node_has_children(tree, n) {
+        let rhs = node_last_child(tree, n)
+        if node_kind(tree, rhs) is .FunctionExpression | .ArrowFunction {
+            check_jsdoc_params_on_fn(text, tree, comments, n, rhs, mut checked_comments, mut errors)
+        }
+    }
+    for ch in node_children(tree, n) {
+        walk_jsdoc_param_diagnostics(text, tree, comments, ch, mut checked_comments, mut errors)
+    }
+}
+
+priv fn check_jsdoc_param_diagnostics(file: SourceFile, mut errors: Vec<Diagnostic>) {
+    if !file.bindings.javascript || file.library || declaration_file(file.path) || file.tree.comments.is_empty() { return }
+    if !file.text.contains("@param") && !file.text.contains("@arg") { return }
+    let checked_comments: Set<u64> = Set.new()
+    walk_jsdoc_param_diagnostics(file.text, file.tree.tree, file.tree.comments.view_of(), file.tree.root, mut checked_comments, mut errors)
+}
+
 priv fn check_file_module_errors(
     file: SourceFile,
     files: [SourceFile],
@@ -1074,13 +1801,16 @@ priv fn check_file_module_errors(
     aliases: Map<u64,AliasTarget>,
     links: ModuleLinks,
     cycles: Set<u64>,
-    lf: LinkedFile,
+    lfs: [LinkedFile],
     mut errors: Vec<Diagnostic>,
 ) {
+    let lf = lfs[i]
     let b = file.bindings
     check_star_conflicts(file, tables, i, aliases, mut errors)
     check_type_only_module_syntax(file, tables[i], decls, resolution, manifests, options, aliases, links, lf, mut errors)
     check_node_esm_cjs_rules(file, files, tables[i], decls, lf, resolution, manifests, options, mut errors)
+    check_ambient_and_cjs_collisions(file, files, tables, i, decls, lfs, aliases, resolution, manifests, options, mut errors)
+    check_jsdoc_param_diagnostics(file, mut errors)
     if !cycles.is_empty() {
         for j in 1..b.symbols.len() {
             if cycles.contains(lf.ids[j].to_u64()) {
@@ -1104,6 +1834,60 @@ priv fn index_file_module_aliases(
 ) {
     index_alias_references(file, tables, decls, globals, aliases, links, mut lf)
     collect_erased_exports(file, tables[i], decls, links, mut lf)
+    if file.bindings.commonjs_file && !file.library {
+        let b = file.bindings
+        let eq_local = find_name(b, scope_exports(b, b.scopes[0]), "export=")
+        if eq_local != 0 {
+            let d0 = b.symbols[eq_local].first[0]
+            if d0.kind == .BinaryExpression {
+                let eq_sym = lf.ids[eq_local].to_u64()
+                if eq_sym != 0 {
+                    index_position(mut lf.symbols, d0.span.start.to_u64(), eq_sym)
+                }
+            }
+        }
+    }
+}
+
+priv fn index_expando_namespaces(mut c: Checker, program: Program, files: [LinkedFile]) {
+    let n = program.files.len()
+    for i in 0..n {
+        if program.files[i].library || program.files[i].bindings.javascript { continue }
+        let b = program.files[i].bindings
+        let ids = files[i].ids
+        for si in 1..b.symbols.len() {
+            let sym = b.symbols[si]
+            let sflags = sym.flags.to_u64()
+            if (sflags & (FUNCTION | CLASS | ASSIGNMENT)) == 0 { continue }
+            let exp_scope = expando_target_scope(b, si)
+            if exp_scope == 0 || exp_scope >= b.scopes.len() { continue }
+            let table = scope_exports(b, b.scopes[exp_scope])
+            let props: Vec<(str,u64)> = []
+            for pid in symbol_ids(b, table) {
+                let psym = b.symbols[pid.to_u64()]
+                if psym.name == "@assignment" || psym.name == "prototype" || (psym.flags.to_u64() & ASSIGNMENT) == 0 { continue }
+                props.push((psym.name.clone(), namespace_id(b, ids, pid.to_u64())))
+            }
+            if props.is_empty() { continue }
+            let owner = namespace_id(b, ids, si)
+            if owner == 0 { continue }
+            if lookup_namespace_type(c, owner) is .Some(existing_ns) {
+                let members = c.prog.module_members.remove(existing_ns) ?? Map.new()
+                for (pname, pid) in move props {
+                    if !members.contains(pname) { members.insert(move pname, pid) }
+                }
+                c.prog.module_members.insert(existing_ns, move members)
+                record_namespace_owner(mut c, existing_ns, owner)
+            } else {
+                let members: Map<str,u64> = Map.new()
+                for (pname, pid) in move props { members.insert(move pname, pid) }
+                let ns = new_namespace(mut c, sym.name.clone(), move members)
+                with_type_mut(mut c, ns) { mut _t => set_type_flag(mut _t, TF_INTERNAL_NAMESPACE, true) }
+                insert_namespace_type(mut c, owner, ns)
+                record_namespace_owner(mut c, ns, owner)
+            }
+        }
+    }
 }
 
 priv fn index_module_namespaces(mut c: Checker, program: Program, mut files: Vec<LinkedFile>) {
@@ -1113,6 +1897,7 @@ priv fn index_module_namespaces(mut c: Checker, program: Program, mut files: Vec
     c.prog.react_namespace = program.resolution.react_namespace.clone()
     let n = program.files.len()
     for i in 0..n { index_namespaces(mut c, program.files[i].text, program.files[i].bindings, files[i].ids, i) }
+    index_expando_namespaces(mut c, program, files.view_of())
     if !c.prog.ambient_modules.is_empty() {
         for i in 0..n {
             let b = program.files[i].bindings
@@ -1225,6 +2010,42 @@ priv fn json_cjs_namespace(
     ns_ty
 }
 
+priv fn source_namespace_checked(
+    mut c: Checker,
+    program: Program,
+    tables: Vec<ModuleTable>,
+    links: ModuleLinks,
+    aliases: Map<u64,AliasTarget>,
+    mut namespaces: Map<u64,u32>,
+    dest: u64,
+) -> u32 {
+    if namespaces.lookup(dest) is .Some(existing) { return existing }
+    let id = source_namespace(mut c, program, tables, aliases, mut namespaces, dest)
+    let exports = tables[dest].exports
+    let type_only_names: Vec<(str,u64)> = []
+    let dest_b = program.files[dest].bindings
+    for name in exports.keys_view() {
+        let orig = exports.lookup(name) ?? 0
+        let to = type_only_declaration(c.store.declarations, links, orig)
+        let is_external_type_only = tables[dest].type_stars.contains(name) || to == .Import ||
+            (to == .Export && find_name(dest_b, dest_b.scopes[0].locals, name) == 0)
+        if is_external_type_only {
+            let (_, ty_sym) = member_symbols(c, aliases, orig)
+            type_only_names.push((name.clone(), ty_sym))
+        }
+    }
+    if !type_only_names.is_empty() {
+        if c.prog.module_members.remove(id) is .Some(members) {
+            for (name, ty_sym) in move type_only_names {
+                members.insert(name.clone(), 0)
+                if ty_sym != 0 { c.prog.member_types.insert((id, name), ty_sym) }
+            }
+            c.prog.module_members.insert(id, move members)
+        }
+    }
+    id
+}
+
 priv fn collect_namespace_roots(mut c: Checker, program: Program, tables: Vec<ModuleTable>, files: Vec<LinkedFile>, aliases: Map<u64,AliasTarget>) {
     let rooted_ns: Set<u32> = Set.new()
     for i in 0..tables.len() {
@@ -1302,7 +2123,7 @@ priv fn resolve_module_links(
     for alias in links.namespaces.keys_view() {
         if links.entities.contains(alias) { continue }
         let dest = links.namespaces.lookup(alias) ?? 0
-        let ty = source_namespace(mut c, program, tables, aliases, mut namespaces, dest)
+        let ty = source_namespace_checked(mut c, program, tables, links, aliases, mut namespaces, dest)
         set_value(mut c, alias, ty)
         c.prog.ns_aliases.insert(alias)
     }
@@ -1334,6 +2155,7 @@ priv fn resolve_module_links(
     }
     if !links.source_phase_aliases.is_empty() {
         let ams_ty: u32 = if lookup_global(c, "AbstractModuleSource") is .Some(g) {
+            ensure_library_type(mut c, g.id)
             get_declared_type_of_symbol(mut c, g.id)
         } else {
             BAD
@@ -1354,7 +2176,7 @@ priv fn resolve_module_links(
                 let ty = if is_node_json_esm {
                     json_default_namespace(mut c, program, tables, aliases, mut json_namespaces, dest)
                 } else {
-                    source_namespace(mut c, program, tables, aliases, mut namespaces, dest)
+                    source_namespace_checked(mut c, program, tables, links, aliases, mut namespaces, dest)
                 }
                 files[i].import_types.insert(request.span.start, ty)
             } else if request.dynamic_import && !files[i].import_types.contains(request.span.start) {
@@ -1403,6 +2225,7 @@ priv fn link_modules_parallel(mut c: Checker, program: Program, mut linked_files
         no_unchecked_side_effect_imports: c.prog.options.no_unchecked_side_effect_imports,
         no_implicit_any: c.prog.options.implicit_any,
         esm_module: c.prog.options.esm_module,
+        commonjs_module: c.prog.options.module_kind == .CommonJS,
     }
     let files_view = linked_files.view_of()
     let built_chunks = std.tasks.par_map(chunk_ids.view_of()) { k =>
@@ -1436,7 +2259,7 @@ priv fn link_modules_parallel(mut c: Checker, program: Program, mut linked_files
         let base = chunk_idx * chunk
         for k in 0..slice.len() {
             let i = base + k
-            check_file_module_errors(src_files[i], src_files, tables, i, decls, resolution, manifests, opts, aliases, links, cycles, lf_view[i], mut slice[k].errors)
+            check_file_module_errors(src_files[i], src_files, tables, i, decls, resolution, manifests, opts, aliases, links, cycles, lf_view, mut slice[k].errors)
         }
     }
     std.tasks.par_for_chunks_mut(mut linked_files, chunk) { chunk_idx, mut slice =>
@@ -1457,8 +2280,11 @@ priv fn link_modules(mut c: Checker, program: Program, mut linked_files: Vec<Lin
     let (order, links, aliases, cycles) = resolve_module_links(mut c, program, mut tables, mut linked_files, mut outputs)
     let decls = c.store.declarations.view_of()
     let src_files = program.files.view_of()
+    let lf_view = linked_files.view_of()
     for i in 0..n {
-        check_file_module_errors(program.files[i], src_files, tables, i, decls, program.resolution, program.manifests, c.prog.options, aliases, links, cycles, linked_files[i], mut outputs[i].errors)
+        check_file_module_errors(program.files[i], src_files, tables, i, decls, program.resolution, program.manifests, c.prog.options, aliases, links, cycles, lf_view, mut outputs[i].errors)
+    }
+    for i in 0..n {
         index_file_module_aliases(program.files[i], tables, i, decls, c.prog.globals, aliases, links, mut linked_files[i])
     }
     move order
