@@ -7,6 +7,7 @@ priv struct ModuleTable {
     exports: Map<str,u64> = Map.new()
     targets: Map<u64,u64> = Map.new()
     ambient_targets: Map<u64,u32> = Map.new()
+    untyped_targets: Set<u64> = Set.new()
     stars: Vec<ModuleStar> = []
     // Names that are only visible through an `export type *`.
     type_stars: Set<str> = Set.new()
@@ -38,6 +39,14 @@ priv struct ModuleLinks {
     // Aliases of the default export of a CommonJS file, imported by an ES
     // module under Node's rules. They stand for `module.exports`.
     node_defaults: Set<u64> = Set.new()
+    // Aliases imported from untyped JavaScript modules (resolved with TS7016/any).
+    untyped_aliases: Set<u64> = Set.new()
+    // Aliases bound by `import source X from "..."` (typed as global AbstractModuleSource).
+    source_phase_aliases: Vec<u64> = []
+    // Namespace aliases of JSON modules imported into Node ES modules (only expose `default`).
+    json_default_namespaces: Map<u64,u64> = Map.new()
+    // Namespace aliases of JSON modules imported into CJS modules (expose root object keys, not synthetic `default`).
+    json_cjs_namespaces: Map<u64,u64> = Map.new()
 }
 
 priv fn jsx_module_error(program: Program, request: ModuleRequest, path: str) -> Diagnostic {
@@ -45,11 +54,18 @@ priv fn jsx_module_error(program: Program, request: ModuleRequest, path: str) ->
     Diagnostic { code: 6142, span: request.span, message: "Module '${request.name}' was resolved to '$shown', but '--jsx' is not set." }
 }
 
+@derive(Copy)
+priv struct ModuleTableOptions {
+    no_unchecked_side_effect_imports: bool
+    no_implicit_any: bool
+    esm_module: bool
+}
+
 priv fn resolve_module_request(
     ambient_modules: Map<str,u32>,
     patterns: [str],
     ambient_module_files: Map<u64,Vec<u64>>,
-    no_unchecked_side_effect_imports: bool,
+    opts: ModuleTableOptions,
     file: SourceFile,
     program: Program,
     index: u64,
@@ -82,21 +98,100 @@ priv fn resolve_module_request(
             return
         }
     } else { .None }
+    if request.augmentation {
+        if target is .Some(id) {
+            table.targets.insert(request.span.start, id)
+            lf.depends.push(id)
+        } else if named_module(ambient_modules, patterns, request.name) is .Some(ns) {
+            table.ambient_targets.insert(request.span.start, ns)
+        }
+        return
+    }
+    let eff_require_mode: Option<bool> = if request.require_mode.is_some() {
+        request.require_mode
+    } else if opts.esm_module {
+        .Some(false)
+    } else {
+        .None
+    }
+    let esm_dot_dir = is_esm_dot_dir(file.path, request.name, program, eff_require_mode)
+    if esm_dot_dir {
+        if !request.side_effect || opts.no_unchecked_side_effect_imports {
+            let code: u64 = if request.side_effect { 2882 } else { 2307 }
+            let part = if request.side_effect { " for side-effect import of" } else { "" }
+            errors.push(Diagnostic { code, span: request.span,
+                message: "Cannot find module or type declarations$part '${request.name}'." })
+        }
+        return
+    }
+    let check_ext = esm_needs_extension(file.path, request.name, program, eff_require_mode)
     if target is .Some(id) {
-        if !request.import_type && esm_needs_extension(file.path, request.name, program) {
-            let suggested = suggest_js_specifier(request.name, program.files[id].path)
-            errors.push(Diagnostic { code: 2835, span: request.span,
-                message: "Relative import paths need explicit file extensions in ECMAScript imports when '--moduleResolution' is 'node16' or 'nodenext'. Did you mean '$suggested'?" })
+        if !program.files[id].bindings.module_file && !program.files[id].bindings.commonjs_file && !request.import_type {
+            if named_module(ambient_modules, patterns, request.name) is .Some(ns) {
+                if !ambient_modules.contains(request.name) { lf.import_types.insert(request.span.start, ns) }
+                table.ambient_targets.insert(request.span.start, ns)
+                if ambient_module_files.lookup(ns.to_u64()) is .Some(dep_files) {
+                    for dep in dep_files {
+                        if dep != index { lf.depends.push(dep) }
+                    }
+                }
+                return
+            }
+        }
+        if check_ext {
+            if is_dir_index_resolution(request.name, program.files[id].path) {
+                if suggest_direct_file_path(file.path, request.name, program) is .Some(direct_path) {
+                    let suggested = suggest_js_specifier(request.name, direct_path)
+                    errors.push(Diagnostic { code: 2835, span: request.span,
+                        message: "Relative import paths need explicit file extensions in ECMAScript imports when '--moduleResolution' is 'node16' or 'nodenext'. Did you mean '$suggested'?" })
+                } else {
+                    errors.push(Diagnostic { code: 2834, span: request.span,
+                        message: "Relative import paths need explicit file extensions in ECMAScript imports when '--moduleResolution' is 'node16' or 'nodenext'. Consider adding an extension to the import path." })
+                }
+            } else {
+                let suggested = suggest_js_specifier(request.name, program.files[id].path)
+                errors.push(Diagnostic { code: 2835, span: request.span,
+                    message: "Relative import paths need explicit file extensions in ECMAScript imports when '--moduleResolution' is 'node16' or 'nodenext'. Did you mean '$suggested'?" })
+            }
+            return
         }
         let found = program.files[id].path.clone()
         if needs_jsx(program, found) { errors.push(jsx_module_error(program, request, found)) }
         table.targets.insert(request.span.start, id)
         lf.depends.push(id)
-        if !program.resolution.allow_importing_ts_extensions && !program.resolution.rewrite_relative_import_extensions &&
+        if !request.type_only && !request.side_effect && declaration_file(request.name) {
+            let impl_ext = if request.name.ends_with(".d.mts") { "${request.name[0..request.name.len()-6]}.mjs" }
+                else if request.name.ends_with(".d.cts") { "${request.name[0..request.name.len()-6]}.cjs" }
+                else if request.name.ends_with(".d.ts") { "${request.name[0..request.name.len()-5]}.js" }
+                else { request.name.clone() }
+            errors.push(Diagnostic { code: 2846, span: request.span,
+                message: "A declaration file cannot be imported without 'import type'. Did you mean to import an implementation file '$impl_ext' instead?" })
+        } else if !program.resolution.allow_importing_ts_extensions && !program.resolution.rewrite_relative_import_extensions &&
             !request.type_only && !request.side_effect &&
             (ts_source(request.name) || request.name.ends_with(".tsx")) {
             errors.push(Diagnostic { code: 5097, span: request.span,
                 message: "An import path can only end with a TypeScript extension when 'allowImportingTsExtensions' is enabled." })
+        } else if program.resolution.rewrite_relative_import_extensions && !request.type_only && !request.side_effect &&
+            (ts_source(request.name) || request.name.ends_with(".tsx")) {
+            if relative_specifier(request.name) && is_dir_index_resolution(request.name, found) {
+                errors.push(Diagnostic { code: 2876, span: request.span,
+                    message: "This relative import path is unsafe to rewrite because it looks like a file name, but actually resolves to '$found'." })
+            } else if !relative_specifier(request.name) {
+                let ts_ext = if request.name.ends_with(".mts") { ".mts" }
+                    else if request.name.ends_with(".cts") { ".cts" }
+                    else if request.name.ends_with(".tsx") { ".tsx" }
+                    else { ".ts" }
+                let report_2877 = if request.name.starts_with("#") {
+                    let req_mode = resolve_require_mode(file.path, request.require_mode, program.resolution, program.manifests)
+                    imports_matched_wildcard(file.path, request.name, program.manifests, req_mode, program.resolution)
+                } else {
+                    !program.resolution.paths.is_empty() && mapped_paths(program.resolution.paths, request.name).contains(found)
+                }
+                if report_2877 {
+                    errors.push(Diagnostic { code: 2877, span: request.span,
+                        message: "This import uses a '$ts_ext' extension to resolve to an input TypeScript file, but will not be rewritten during emit because it is not a relative path." })
+                }
+            }
         }
     } else if named_module(ambient_modules, patterns, request.name) is .Some(ns) {
         // `import x = require()` finds its module here if it only matches a pattern.
@@ -107,14 +202,42 @@ priv fn resolve_module_request(
                 if dep != index { lf.depends.push(dep) }
             }
         }
+    } else if !request.untyped_js.is_empty() {
+        if check_ext {
+            if is_dir_index_resolution(request.name, request.untyped_js) {
+                errors.push(Diagnostic { code: 2834, span: request.span,
+                    message: "Relative import paths need explicit file extensions in ECMAScript imports when '--moduleResolution' is 'node16' or 'nodenext'. Consider adding an extension to the import path." })
+            } else {
+                let suggested = suggest_js_specifier(request.name, request.untyped_js)
+                errors.push(Diagnostic { code: 2835, span: request.span,
+                    message: "Relative import paths need explicit file extensions in ECMAScript imports when '--moduleResolution' is 'node16' or 'nodenext'. Did you mean '$suggested'?" })
+            }
+        } else {
+            table.untyped_targets.insert(request.span.start)
+            if opts.no_implicit_any && !request.side_effect && !file.library {
+                errors.push(Diagnostic { code: 7016, span: request.span,
+                    message: "Could not find a declaration file for module '${request.name}'. '${request.untyped_js}' implicitly has an 'any' type." })
+            }
+        }
     } else if !program.resolution.resolve_json && request.name.ends_with(".json") && !request.side_effect {
         errors.push(Diagnostic { code: 2732, span: request.span,
             message: "Cannot find module '${request.name}'. Consider using '--resolveJsonModule' to import module with '.json' extension." })
-    } else if !request.side_effect || no_unchecked_side_effect_imports {
-        let code: u64 = if request.side_effect { 2882 } else { 2307 }
-        let part = if request.side_effect { " for side-effect import of" } else { "" }
-        errors.push(Diagnostic { code, span: request.span,
-            message: "Cannot find module or type declarations$part '${request.name}'." })
+    } else if !request.side_effect || opts.no_unchecked_side_effect_imports {
+        if check_ext {
+            if suggest_direct_file_path(file.path, request.name, program) is .Some(found_path) {
+                let suggested = suggest_js_specifier(request.name, found_path)
+                errors.push(Diagnostic { code: 2835, span: request.span,
+                    message: "Relative import paths need explicit file extensions in ECMAScript imports when '--moduleResolution' is 'node16' or 'nodenext'. Did you mean '$suggested'?" })
+            } else {
+                errors.push(Diagnostic { code: 2834, span: request.span,
+                    message: "Relative import paths need explicit file extensions in ECMAScript imports when '--moduleResolution' is 'node16' or 'nodenext'. Consider adding an extension to the import path." })
+            }
+        } else {
+            let code: u64 = if request.side_effect { 2882 } else { 2307 }
+            let part = if request.side_effect { " for side-effect import of" } else { "" }
+            errors.push(Diagnostic { code, span: request.span,
+                message: "Cannot find module or type declarations$part '${request.name}'." })
+        }
     }
 }
 
@@ -185,7 +308,7 @@ priv fn lookup_default_export(exports: Map<str,u64>, node_cjs: bool) -> u64 {
     }
 }
 
-priv fn module_table_parts(ambient_modules: Map<str,u32>, patterns: [str], ambient_module_files: Map<u64,Vec<u64>>, no_unchecked_side_effect_imports: bool, file: SourceFile, program: Program, index: u64, mut lf: LinkedFile, mut errors: Vec<Diagnostic>) -> ModuleTable {
+priv fn module_table_parts(ambient_modules: Map<str,u32>, patterns: [str], ambient_module_files: Map<u64,Vec<u64>>, opts: ModuleTableOptions, file: SourceFile, program: Program, index: u64, mut lf: LinkedFile, mut errors: Vec<Diagnostic>) -> ModuleTable {
     let table = ModuleTable {}
     let b = file.bindings
     for local_id in symbol_ids(b, scope_exports(b, b.scopes[0])) {
@@ -239,6 +362,10 @@ priv fn module_table_parts(ambient_modules: Map<str,u32>, patterns: [str], ambie
     }
     for d in file.directive_errors { errors.push(d.clone()) }
     if !file.library {
+        for bad_span in invalid_directive_resolution_modes(file) {
+            errors.push(Diagnostic { code: 1453, span: bad_span,
+                message: "`resolution-mode` should be either `require` or `import`." })
+        }
         for d in file.directives {
             if d.kind != .Types || d.resolved || type_reference_loaded(program, file.path, d.name) { continue }
             errors.push(Diagnostic { code: 2688, span: d.span,
@@ -255,7 +382,7 @@ priv fn module_table_parts(ambient_modules: Map<str,u32>, patterns: [str], ambie
         }
     }
     for request in file.requests {
-        resolve_module_request(ambient_modules, patterns, ambient_module_files, no_unchecked_side_effect_imports,
+        resolve_module_request(ambient_modules, patterns, ambient_module_files, opts,
             file, program, index, request, mut table, mut lf, mut errors)
     }
     for n in node_children(tree, file.tree.root) {
@@ -270,7 +397,18 @@ priv fn module_table_parts(ambient_modules: Map<str,u32>, patterns: [str], ambie
 }
 
 priv fn module_table(c: Checker, file: SourceFile, program: Program, index: u64, mut lf: LinkedFile, mut errors: Vec<Diagnostic>) -> ModuleTable {
-    module_table_parts(c.prog.ambient_modules, c.prog.module_patterns, c.prog.ambient_module_files, c.prog.options.no_unchecked_side_effect_imports, file, program, index, mut lf, mut errors)
+    let opts = ModuleTableOptions {
+        no_unchecked_side_effect_imports: c.prog.options.no_unchecked_side_effect_imports,
+        no_implicit_any: c.prog.options.implicit_any,
+        esm_module: c.prog.options.esm_module,
+    }
+    module_table_parts(c.prog.ambient_modules, c.prog.module_patterns, c.prog.ambient_module_files, opts, file, program, index, mut lf, mut errors)
+}
+
+priv fn insert_namespace_link(mut links: ModuleLinks, alias: u64, dest: u64, json_esm: bool, json_cjs: bool) {
+    if json_esm { links.json_default_namespaces.insert(alias, dest) }
+    else if json_cjs { links.json_cjs_namespaces.insert(alias, dest) }
+    else { links.namespaces.insert(alias, dest) }
 }
 
 // Visit star exports depth first, entering each module once. Names stay
@@ -371,10 +509,31 @@ priv fn specifier_type_only(own: bool, declared: TypeOnly, type_stars: Set<str>,
     if own { declared } else if type_stars.contains(name) { .Export } else { .No }
 }
 
+priv fn node_module_mode_label(resolution: ResolutionOptions, options: CheckOptions) -> str {
+    match options.module_kind {
+        .Node16 => "node16",
+        .Node18 => "node18",
+        .Node20 => "node20",
+        .NodeNext => "nodenext",
+        _ => {
+            if resolution.mode == "nodenext" { "nodenext" }
+            else if !options.import_attributes { "node16" }
+            else if !resolution.resolve_json { "node18" }
+            else { "node20" }
+        }
+    }
+}
+
+priv fn is_node_esm_json(program: Program, from: str, to: str) -> bool {
+    let kind = program.resolution.mode
+    is_node_module_kind(kind) && !file_is_commonjs(from, kind, program.manifests) &&
+        (to.ends_with(".json") || to.ends_with(".d.json.ts"))
+}
+
 priv fn connect_import(file: SourceFile, clause: NodeId, exports: Map<str,u64>, type_stars: Set<str>, target: Option<u64>,
-    lf: LinkedFile, mut errors: Vec<Diagnostic>, mut links: ModuleLinks, synthetic_default: bool = false, ambient_ns: Option<u32> = .None, shorthand: u64 = 0, node_cjs: bool = false) {
+    lf: LinkedFile, mut errors: Vec<Diagnostic>, mut links: ModuleLinks, synthetic_default: bool = false, ambient_ns: Option<u32> = .None, shorthand: u64 = 0, node_cjs: bool = false, json_esm: bool = false, json_cjs: bool = false, node_label: str = "node16") {
     let tree = file.tree.tree
-    let type_only = node_op(tree, clause) == .Type
+    let type_only = import_clause_phase(file.text, tree, clause) == .Type
     let clause_type: TypeOnly = if type_only { .Import } else { .No }
     let missing = target.is_none() && ambient_ns.is_none()
     for child in node_children(tree, clause) {
@@ -392,7 +551,9 @@ priv fn connect_import(file: SourceFile, clause: NodeId, exports: Map<str,u64>, 
         } else if ckind == .NamespaceImport && node_has_children(tree, child) {
             let alias = alias_name(file, lf, node_first_child(tree, child))
             links.module_edges.insert(alias, AliasTarget { symbol: exports.lookup("export=") ?? 0, type_only: clause_type })
-            if target is .Some(dest) { links.namespaces.insert(alias, dest) }
+            if target is .Some(dest) {
+                insert_namespace_link(mut links, alias, dest, json_esm, json_cjs)
+            }
             else if ambient_ns is .Some(ns) {
                 if shorthand != 0 {
                     links.aliases.insert(alias, AliasTarget { symbol: shorthand, type_only: clause_type })
@@ -412,6 +573,13 @@ priv fn connect_import(file: SourceFile, clause: NodeId, exports: Map<str,u64>, 
                 let value = if shorthand != 0 { shorthand }
                     else if name == "default" { lookup_default_export(exports, node_cjs) }
                     else { exports.lookup(name) ?? 0 }
+                if json_esm && name != "default" {
+                    errors.push(Diagnostic { code: 1544, span: name_span(tree, key),
+                        message: "Named imports from a JSON file into an ECMAScript module are not allowed when 'module' is set to '$node_label'." })
+                    links.aliases.insert(alias, AliasTarget { symbol: value,
+                        type_only: specifier_type_only(type_only || node_op(tree, spec) == .Type, .Import, type_stars, name) })
+                    continue
+                }
                 if value == 0 && exports.contains("default") && !exports.contains("export=") {
                     errors.push(Diagnostic { code: 2614, span: name_span(tree, key),
                         message: "Module has no exported member '$name'. Did you mean to use a default import instead?" })
@@ -439,6 +607,8 @@ priv fn connect_named_exports(
     mut errors: Vec<Diagnostic>,
     mut links: ModuleLinks,
     node_cjs: bool = false,
+    json_esm: bool = false,
+    node_label: str = "node16",
 ) {
     let tree = file.tree.tree
     let amb_exports = if ambient_ns is .Some(ns) { ambient_exports(c, tables, links, ns) } else { Map.new() }
@@ -460,6 +630,15 @@ priv fn connect_named_exports(
                 else { amb_exports.lookup(name) ?? 0 }
             }
             else if !external { alias_name(file, lf, key) } else { 0 }
+        if json_esm && name != "default" {
+            errors.push(Diagnostic { code: 1544, span: name_span(tree, key),
+                message: "Named imports from a JSON file into an ECMAScript module are not allowed when 'module' is set to '$node_label'." })
+            if alias != 0 && value != alias {
+                links.aliases.insert(alias, AliasTarget { symbol: value,
+                    type_only: specifier_type_only(decl_type_only || node_op(tree, spec) == .Type, .Export, type_stars, name) })
+            }
+            continue
+        }
         if value == 0 && target is .Some(dest) && tables[dest].exports.contains("default") && !tables[dest].exports.contains("export=") {
             errors.push(Diagnostic { code: 2614, span: name_span(tree, key),
                 message: "Module has no exported member '$name'. Did you mean to use a default import instead?" })
@@ -507,10 +686,31 @@ priv fn default_specifiers(source: str, tree: SyntaxTree, n: NodeId) -> Vec<Node
     move found
 }
 
+priv fn connect_untyped_import(file: SourceFile, clause: NodeId, lf: LinkedFile, mut links: ModuleLinks) {
+    let tree = file.tree.tree
+    for child in node_children(tree, clause) {
+        let ckind = node_kind(tree, child)
+        if ckind == .Identifier {
+            let alias = alias_name(file, lf, child)
+            if alias != 0 { links.untyped_aliases.insert(alias) }
+        } else if ckind == .NamespaceImport && node_has_children(tree, child) {
+            let alias = alias_name(file, lf, node_first_child(tree, child))
+            if alias != 0 { links.untyped_aliases.insert(alias) }
+        } else if ckind == .NamedImports {
+            for spec in node_children(tree, child) {
+                if !node_has_children(tree, spec) { continue }
+                let alias = alias_name(file, lf, node_last_child(tree, spec))
+                if alias != 0 { links.untyped_aliases.insert(alias) }
+            }
+        }
+    }
+}
+
 priv fn connect_file(c: Checker, program: Program, tables: Vec<ModuleTable>, index: u64, lf: LinkedFile, mut errors: Vec<Diagnostic>, mut links: ModuleLinks, synthetic_default: bool = false) {
     let file = program.files[index]
     let tree = file.tree.tree
     let table = tables[index]
+    let node_label = node_module_mode_label(program.resolution, c.prog.options)
     for n in node_children(tree, file.tree.root) {
         if !node_has_children(tree, n) { continue }
         let nd = node_data(tree, n)
@@ -521,7 +721,13 @@ priv fn connect_file(c: Checker, program: Program, tables: Vec<ModuleTable>, ind
         if nd.kind == .ImportEqualsDeclaration {
             let i = name_index(tree, n)
             if i + 1 >= node_child_count(tree, n) || node_kind(tree, node_child(tree, n, i + 1)) != .ExternalModuleReference || !node_has_children(tree, node_child(tree, n, i + 1)) { continue }
-            let assigned = if table.targets.lookup(node_start(tree, node_first_child(tree, node_child(tree, n, i + 1)))) is .Some(dest) {
+            let spec_start = node_start(tree, node_first_child(tree, node_child(tree, n, i + 1)))
+            if table.untyped_targets.contains(spec_start) {
+                let alias = alias_name(file, lf, node_child(tree, n, i))
+                if alias != 0 { links.untyped_aliases.insert(alias) }
+                continue
+            }
+            let assigned = if table.targets.lookup(spec_start) is .Some(dest) {
                 tables[dest].exports.lookup("export=") ?? 0
             } else { 0 }
             links.module_edges.insert(alias_name(file, lf, node_child(tree, n, i)),
@@ -529,17 +735,50 @@ priv fn connect_file(c: Checker, program: Program, tables: Vec<ModuleTable>, ind
             continue
         }
         if !(nd.kind is .ImportDeclaration | .ExportDeclaration) { continue }
+        if nd.kind == .ImportDeclaration && node_kind(tree, node_first_child(tree, n)) == .ImportClause &&
+            import_clause_phase(file.text, tree, node_first_child(tree, n)) == .Source {
+            for ch in node_children(tree, node_first_child(tree, n)) {
+                if node_kind(tree, ch) == .Identifier {
+                    let alias = alias_name(file, lf, ch)
+                    if alias != 0 { links.source_phase_aliases.push(alias) }
+                }
+            }
+            continue
+        }
         let last = node_child(tree, n, module_specifier(tree, n))
         let ld = node_data(tree, last)
         let external = ld.kind == .StringLiteral
+        if external && table.untyped_targets.contains(ld.start.to_u64()) {
+            if nd.kind == .ImportDeclaration && node_kind(tree, node_first_child(tree, n)) == .ImportClause {
+                connect_untyped_import(file, node_first_child(tree, n), lf, mut links)
+            } else if nd.kind == .ExportDeclaration {
+                let list = node_first_child(tree, n)
+                let lkind = node_kind(tree, list)
+                if lkind == .NamespaceExport && node_has_children(tree, list) {
+                    let key = spelling(file.text, tree, node_first_child(tree, list))
+                    if table.exports.lookup(key) is .Some(alias) { links.untyped_aliases.insert(alias) }
+                } else if lkind == .NamedExports {
+                    for spec in node_children(tree, list) {
+                        if !node_has_children(tree, spec) { continue }
+                        let pub_name = spelling(file.text, tree, node_last_child(tree, spec))
+                        if table.exports.lookup(pub_name) is .Some(alias) { links.untyped_aliases.insert(alias) }
+                    }
+                }
+            }
+            continue
+        }
         let target = table.targets.lookup(ld.start.to_u64())
         let ambient_ns: Option<u32> = if target.is_none() { table.ambient_targets.lookup(ld.start.to_u64()) } else { .None }
-        if target is .Some(dest) && node_kind(tree, node_first_child(tree, n)) != .StringLiteral && !program.files[dest].bindings.module_file {
+        if target is .Some(dest) && node_kind(tree, node_first_child(tree, n)) != .StringLiteral &&
+            !program.files[dest].bindings.module_file && !program.files[dest].bindings.commonjs_file {
             target = .None
             errors.push(Diagnostic { code: 2306, span: name_span(tree, last),
                 message: "File '${program.files[dest].path}' is not a module." })
         }
         let node_cjs = target is .Some(dest) && imports_node_commonjs(program, file.path, program.files[dest].path)
+        let json_esm = target is .Some(dest) && is_node_esm_json(program, file.path, program.files[dest].path)
+        let json_cjs = target is .Some(dest) && !json_esm && program.files[dest].path.ends_with(".json") &&
+            is_node_module_kind(program.resolution.mode) && file_is_commonjs(file.path, program.resolution.mode, program.manifests)
         if node_cjs {
             for spec in default_specifiers(file.text, tree, n) {
                 let name = spelling(file.text, tree, spec)
@@ -549,7 +788,7 @@ priv fn connect_file(c: Checker, program: Program, tables: Vec<ModuleTable>, ind
         if nd.kind == .ImportDeclaration {
             if node_kind(tree, node_first_child(tree, n)) == .ImportClause {
                 if target is .Some(dest) {
-                    connect_import(file, node_first_child(tree, n), tables[dest].exports, tables[dest].type_stars, target, lf, mut errors, mut links, synthetic_default, .None, 0, node_cjs)
+                    connect_import(file, node_first_child(tree, n), tables[dest].exports, tables[dest].type_stars, target, lf, mut errors, mut links, synthetic_default, .None, 0, node_cjs, json_esm, json_cjs, node_label)
                 } else if ambient_ns is .Some(ns) {
                     let amb_exports = ambient_exports(c, tables, links, ns)
                     let shorthand = lookup_shorthand_module(c, ns) ?? 0
@@ -567,7 +806,9 @@ priv fn connect_file(c: Checker, program: Program, tables: Vec<ModuleTable>, ind
             let key = spelling(file.text, tree, node_first_child(tree, list))
             if table.exports.lookup(key) is .Some(alias) {
                 links.module_edges.insert(alias, AliasTarget { symbol: 0, type_only: if nd.operator == .Type { .Export } else { .No } })
-                if target is .Some(dest) { links.namespaces.insert(alias, dest) }
+                if target is .Some(dest) {
+                    insert_namespace_link(mut links, alias, dest, json_esm, json_cjs)
+                }
                 else if ambient_ns is .Some(ns) {
                     if lookup_shorthand_module(c, ns) is .Some(shorthand) {
                         links.aliases.insert(alias, AliasTarget { symbol: shorthand, type_only: if nd.operator == .Type { .Export } else { .No } })
@@ -575,7 +816,7 @@ priv fn connect_file(c: Checker, program: Program, tables: Vec<ModuleTable>, ind
                 }
             }
         } else if lkind == .NamedExports {
-            connect_named_exports(c, file, table, tables, list, target, ambient_ns, external, nd.operator == .Type, lf, mut errors, mut links, node_cjs)
+            connect_named_exports(c, file, table, tables, list, target, ambient_ns, external, nd.operator == .Type, lf, mut errors, mut links, node_cjs, json_esm, node_label)
         }
     }
 }
