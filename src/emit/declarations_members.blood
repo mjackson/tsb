@@ -571,7 +571,7 @@ priv fn resolve_function_ref_name(w: DeclarationWriter, c: Checker, rhs: NodeId,
                 while drop + 2 < expr_segs.len() && drop < scope_segs.len() && expr_segs[drop] == scope_segs[drop] {
                     drop += 1
                 }
-                if drop > 0 {
+                if drop > 0 && !in_current_scope_names(w, expr_segs[drop]) {
                     let rest = expr_segs.slice(drop, expr_segs.len())
                     expr_text = std.text.join(rest, ".")
                 }
@@ -591,15 +591,49 @@ priv fn fn_expr_has_explicit_types(tree: SyntaxTree, fn_node: NodeId) -> bool {
     false
 }
 
+priv fn type_param_default_accessible(c: Checker, n: NodeId, fn_tparams: Set<str>) -> bool {
+    let tree = checker_tree(c)
+    let kind = node_kind(tree, n)
+    if kind is .ThisType | .TypeQuery { return false }
+    if kind == .TypeReference && node_has_children(tree, n) {
+        let first = node_first_child(tree, n)
+        let cur = first
+        for _ in 0..16 {
+            if node_kind(tree, cur) == .QualifiedName && node_has_children(tree, cur) {
+                cur = node_first_child(tree, cur)
+            } else { break }
+        }
+        if node_kind(tree, cur) != .Identifier { return false }
+        let rname = spelling(checker_text(c), tree, cur)
+        let ok = fn_tparams.contains(rname) || lookup_global(c, rname).is_some() || builtin_type_name(rname)
+        if !ok { return false }
+        for i in 1..node_child_count(tree, n) {
+            if !type_param_default_accessible(c, node_child(tree, n, i), fn_tparams) { return false }
+        }
+        return true
+    }
+    for ch in node_children(tree, n) {
+        if !type_param_default_accessible(c, ch, fn_tparams) { return false }
+    }
+    true
+}
+
 priv fn format_function_expr_type(mut w: DeclarationWriter, c: Checker, fn_node: NodeId, sig: u32) -> Option<str> {
     let tree = checker_tree(c)
     if sig == BAD || type_at(c, sig).form != .Function || !fn_expr_has_explicit_types(tree, fn_node) { return .None }
+    let fn_tparams: Set<str> = Set.new()
     for ch in node_children(tree, fn_node) {
         if node_kind(tree, ch) != .TypeParameter || !node_has_children(tree, ch) { continue }
-        if node_op(tree, ch) == .Equals { return .None }
         let idx = name_index(tree, ch)
         if idx < node_child_count(tree, ch) && node_kind(tree, node_child(tree, ch, idx)) == .Identifier {
-            if w.type_params.contains(spelling(checker_text(c), tree, node_child(tree, ch, idx))) { return .None }
+            let tname = spelling(checker_text(c), tree, node_child(tree, ch, idx))
+            if w.type_params.contains(tname) { return .None }
+            fn_tparams.insert(move tname)
+        }
+    }
+    for ch in node_children(tree, fn_node) {
+        if node_kind(tree, ch) == .TypeParameter && node_op(tree, ch) == .Equals && node_has_children(tree, ch) {
+            if !type_param_default_accessible(c, node_last_child(tree, ch), fn_tparams) { return .None }
         }
     }
     let prev_tp = w.type_params.len()
@@ -657,39 +691,155 @@ priv fn format_function_expr_type(mut w: DeclarationWriter, c: Checker, fn_node:
     .Some(move out)
 }
 
-priv fn collect_obj_literal_fn_overrides(w: DeclarationWriter, c: Checker, expr: NodeId, rec_ty: u32) -> Map<str, str> {
-    let overrides: Map<str, str> = Map.new()
+priv fn resolve_const_obj_literal_expr(c: Checker, expr: NodeId) -> Option<NodeId> {
     let tree = checker_tree(c)
-    let unwrapped = unwrap_isolated_parens(tree, expr)
-    if node_kind(tree, unwrapped) != .ObjectLiteralExpression || rec_ty == BAD || type_at(c, rec_ty).form != .Record {
-        return move overrides
+    let cur = unwrap_isolated_parens(tree, expr)
+    if is_const_assertion(checker_text(c), tree, cur) {
+        cur = unwrap_isolated_parens(tree, node_first_child(tree, cur))
     }
-    for prop in node_children(tree, unwrapped) {
+    if node_kind(tree, cur) == .ObjectLiteralExpression { return .Some(cur) }
+    if node_kind(tree, cur) == .Identifier {
+        let name = spelling(checker_text(c), tree, cur)
+        let root = linked_prog(c).files[current_file_index(c)].root
+        if root != NODE_NONE && !name.is_empty() {
+            for stmt in node_children(tree, root) {
+                if node_kind(tree, stmt) != .VariableStatement { continue }
+                for list in node_children(tree, stmt) {
+                    if node_kind(tree, list) != .VariableDeclarationList || node_op(tree, list) != .Const { continue }
+                    for decl in node_children(tree, list) {
+                        if !node_has_children(tree, decl) || node_op(tree, decl) != .Equals || annotated_member(tree, decl) { continue }
+                        let key = node_first_child(tree, decl)
+                        if node_kind(tree, key) == .Identifier && spelling(checker_text(c), tree, key) == name {
+                            let init = unwrap_isolated_parens(tree, node_last_child(tree, decl))
+                            if node_kind(tree, init) == .ObjectLiteralExpression { return .Some(init) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv struct ObjLiteralOverrides {
+    props: Map<str, str> = Map.new()
+    keys: Map<str, str> = Map.new()
+    setters: Map<str, (str, str)> = Map.new()
+}
+
+priv fn collect_obj_literal_overrides(mut w: DeclarationWriter, c: Checker, expr: NodeId, rec_ty: u32) -> ObjLiteralOverrides {
+    let out = ObjLiteralOverrides {}
+    if rec_ty == BAD || type_at(c, rec_ty).form != .Record { return move out }
+    let .Some(obj_node) = resolve_const_obj_literal_expr(c, expr) else { return move out }
+    let tree = checker_tree(c)
+    let text = checker_text(c)
+    let annotated_getters: Set<str> = Set.new()
+    for prop in node_children(tree, obj_node) {
+        if node_kind(tree, prop) == .GetAccessor && annotated_member(tree, prop) {
+            let idx = name_index(tree, prop)
+            if idx < node_child_count(tree, prop) {
+                annotated_getters.insert(spelling(text, tree, node_child(tree, prop, idx)))
+            }
+        }
+    }
+    for prop in node_children(tree, obj_node) {
         let pk = node_kind(tree, prop)
         if pk == .ShorthandPropertyAssignment && node_has_children(tree, prop) {
             let id_node = node_first_child(tree, prop)
             if node_kind(tree, id_node) != .Identifier { continue }
-            let pname = spelling(checker_text(c), tree, id_node)
+            let pname = spelling(text, tree, id_node)
             if field_of(c, rec_ty, pname) is .Some(f) && type_at(c, f.ty).form == .Function &&
                 !(type_flag(type_at(c, f.ty), TF_ANNOTATED_RETURN) && identity_type(c, type_at(c, f.ty).base) == f.ty) {
                 if resolve_function_ref_name(w, c, id_node, f.ty, "", true) is .Some(tref) {
-                    overrides.insert(move pname, move tref)
+                    out.props.insert(move pname, move tref)
                 }
             }
         } else if pk == .PropertyAssignment && node_child_count(tree, prop) >= 2 {
             let key_node = node_first_child(tree, prop)
             let val_node = node_last_child(tree, prop)
-            let pname = spelling(checker_text(c), tree, key_node)
+            if node_kind(tree, key_node) == .ComputedPropertyName && node_has_children(tree, key_node) {
+                let kexpr = unwrap_isolated_parens(tree, node_first_child(tree, key_node))
+                if node_kind(tree, kexpr) == .StringLiteral {
+                    let inner = spelling(text, tree, kexpr)
+                    if numeric_key(inner) && field_of(c, rec_ty, inner).is_some() {
+                        let raw = safe_slice(text, node_start(tree, kexpr), node_end(tree, kexpr))
+                        out.keys.insert(move inner, "[$raw]")
+                    }
+                } else if node_kind(tree, kexpr) == .Identifier {
+                    let ksym = symbol_at(c, kexpr)
+                    if ksym != 0 && value_at(c, ksym) is .Some(kty) {
+                        let ku = underlying(c, kty)
+                        let kt = type_at(c, ku)
+                        if kt.form == .Literal && kt.base == STRING {
+                            let inner = if kt.name.len() >= 2 && (kt.name.byte(0) == '"' || kt.name.byte(0) == '\'') &&
+                                kt.name.byte(kt.name.len() - 1) == kt.name.byte(0) {
+                                kt.name[1..kt.name.len() - 1].clone()
+                            } else { kt.name.clone() }
+                            if numeric_key(inner) && field_of(c, rec_ty, inner).is_some() {
+                                out.keys.insert(inner.clone(), std.json.encode(inner))
+                            }
+                        }
+                    }
+                }
+            }
+            let pname = spelling(text, tree, key_node)
             if pname.is_empty() { continue }
             if field_of(c, rec_ty, pname) is .Some(f) && type_at(c, f.ty).form == .Function &&
                 !(type_flag(type_at(c, f.ty), TF_ANNOTATED_RETURN) && identity_type(c, type_at(c, f.ty).base) == f.ty) {
                 if resolve_function_ref_name(w, c, val_node, f.ty, "", true) is .Some(tref) {
-                    overrides.insert(move pname, move tref)
+                    out.props.insert(move pname, move tref)
+                }
+            }
+        } else if pk == .SetAccessor {
+            let idx = name_index(tree, prop)
+            if idx >= node_child_count(tree, prop) { continue }
+            let pname = spelling(text, tree, node_child(tree, prop, idx))
+            if pname.is_empty() { continue }
+            if field_of(c, rec_ty, pname) is .Some(f) && f.getter && !f.readonly {
+                let param_name = "value"
+                let param_ty = ""
+                let param_ann = false
+                let sig = c.body.out.signatures.lookup(node_start(tree, prop)) ?? BAD
+                let sparams = if sig != BAD { type_params(c, sig) } else { [] }
+                let pidx: u64 = 0
+                for ch in node_children(tree, prop) {
+                    if node_kind(tree, ch) != .Parameter { continue }
+                    let pi = name_index(tree, ch)
+                    if pi >= node_child_count(tree, ch) { continue }
+                    let lbl = binding_label(text, tree, node_child(tree, ch, pi))
+                    if lbl == "this" { continue }
+                    if !lbl.is_empty() { param_name = move lbl }
+                    param_ann = annotated_member(tree, ch)
+                    let inf_ty = if pidx < sparams.len() { sparams[pidx].ty } else { f.ty }
+                    param_ty = declared_type(mut w, c, ch, inf_ty, w.strip_internal) ?? ""
+                    pidx += 1
+                    break
+                }
+                let getter_ty_str = inferred_declaration_type(mut w, c, f.ty) ?? ""
+                let divergent = !param_ty.is_empty() && !getter_ty_str.is_empty() && param_ty != getter_ty_str
+                if divergent || (param_ann && annotated_getters.contains(pname)) {
+                    out.setters.insert(move pname, (move param_name, move param_ty))
                 }
             }
         }
     }
-    move overrides
+    move out
+}
+
+priv fn print_dts_record_with_overrides(mut w: DeclarationWriter, c: Checker, rec_ty: u32, move ov: ObjLiteralOverrides) -> Option<str> {
+    if ov.props.is_empty() && ov.keys.is_empty() && ov.setters.is_empty() { return .None }
+    let prev_ov = std.mem.take(mut w.prop_overrides)
+    let prev_ko = std.mem.take(mut w.key_overrides)
+    let prev_so = std.mem.take(mut w.setter_overrides)
+    w.prop_overrides = move ov.props
+    w.key_overrides = move ov.keys
+    w.setter_overrides = move ov.setters
+    let active: Set<u32> = Set.new()
+    let res = print_dts_record(mut w, c, rec_ty, false, 0, mut active)
+    w.prop_overrides = move prev_ov
+    w.key_overrides = move prev_ko
+    w.setter_overrides = move prev_so
+    res
 }
 
 priv fn format_ident_declarator(mut w: DeclarationWriter, c: Checker, key: NodeId, decl: NodeId, constant: bool) -> Option<str> {
@@ -716,15 +866,8 @@ priv fn format_ident_declarator(mut w: DeclarationWriter, c: Checker, key: NodeI
     } else { .None }
     let obj_ty: Option<str> = if !ann && fn_typeof.is_none() && fn_expr_ty.is_none() &&
         node_kind(tree, decl) == .VariableDeclaration && node_op(tree, decl) == .Equals {
-        let ov = collect_obj_literal_fn_overrides(w, c, node_last_child(tree, decl), id)
-        if !ov.is_empty() {
-            let prev_ov = std.mem.take(mut w.prop_overrides)
-            w.prop_overrides = move ov
-            let active: Set<u32> = Set.new()
-            let res = print_dts_record(mut w, c, id, false, 0, mut active)
-            w.prop_overrides = move prev_ov
-            res
-        } else { .None }
+        let ov = collect_obj_literal_overrides(mut w, c, node_last_child(tree, decl), id)
+        print_dts_record_with_overrides(mut w, c, id, move ov)
     } else { .None }
     let ty = if constant && !ann && declares_unique { "unique symbol" }
         else if fn_typeof is .Some(tref) { move tref }
@@ -828,17 +971,9 @@ priv fn declaration_variables(mut w: DeclarationWriter, mut c: Checker, n: NodeI
                     } else if node_op(checker_tree(c), decl) == .Equals {
                         let rhs_node = node_last_child(checker_tree(c), decl)
                         let rhs_ty = infer_binding_rhs_type(mut c, key, rhs_node)
-                        let ov = collect_obj_literal_fn_overrides(w, c, rhs_node, rhs_ty)
-                        if !ov.is_empty() {
-                            let prev_ov = std.mem.take(mut w.prop_overrides)
-                            w.prop_overrides = move ov
-                            let active: Set<u32> = Set.new()
-                            let res = print_dts_record(mut w, c, rhs_ty, false, 0, mut active)
-                            w.prop_overrides = move prev_ov
-                            res
-                        } else {
-                            inferred_declaration_type(mut w, c, rhs_ty)
-                        }
+                        let ov = collect_obj_literal_overrides(mut w, c, rhs_node, rhs_ty)
+                        let ov_res = print_dts_record_with_overrides(mut w, c, rhs_ty, move ov)
+                        if ov_res.is_some() { move ov_res } else { inferred_declaration_type(mut w, c, rhs_ty) }
                     } else {
                         .Some(implicit_binding_type(checker_text(c), checker_tree(c), key))
                     }
@@ -1537,8 +1672,12 @@ priv fn type_needs_dts_printer_inner(w: DeclarationWriter, c: Checker, id: u32, 
                     if in_params { true }
                     else {
                         let seen_idx_kinds: Set<str> = Set.new()
+                        let is_obj_lit_rec = type_flag(t, TF_OBJECT_LITERAL)
                         for f in type_fields(c, id) {
-                            if (f.readonly && f.method) || (!is_javascript(c) && is_auto_accessor_field(f)) ||
+                            let needs_accessor_dts = !is_javascript(c) && (is_auto_accessor_field(f) ||
+                                (f.getter && !f.readonly && (!is_obj_lit_rec || (f.write_type != 0 && f.write_type != f.ty))))
+                            if (f.readonly && f.method) || (f.method && type_flag(type_at(c, f.ty), TF_IMPLEMENTATION)) ||
+                                needs_accessor_dts ||
                                 is_synthetic_index_key(f.name) || (f.index_signature && f.optional) { break true }
                             if f.index_signature && !seen_idx_kinds.insert(dts_index_sig_kind(f.name)) { break true }
                             if lookup_field_key_type(c, (id, f.name.clone())) is .Some(kt) && extra_of(c, kt).enum_owner != BAD { break true }
@@ -1675,11 +1814,8 @@ priv fn print_dts_function(mut w: DeclarationWriter, c: Checker, id: u32, method
     .Some("$prefix($args)$sep$ret")
 }
 
-priv fn dts_enum_computed_key(mut w: DeclarationWriter, c: Checker, owner: u32, name: str) -> Option<str> {
-    let kt = lookup_field_key_type(c, (owner, name.clone()))?
+priv fn render_enum_computed_key(mut w: DeclarationWriter, c: Checker, enum_owner: u32, kt: u32) -> Option<str> {
     let te = extra_of(c, kt)
-    if te.enum_owner == BAD { return .None }
-    let enum_owner = te.enum_owner
     let kt_name = type_at(c, kt).name
     let owner_name = type_at(c, enum_owner).name
     let owner_root = root_type_ident(owner_name)
@@ -1710,7 +1846,18 @@ priv fn dts_enum_computed_key(mut w: DeclarationWriter, c: Checker, owner: u32, 
     .None
 }
 
-priv fn dts_member_key(mut w: DeclarationWriter, c: Checker, owner: u32, f: Field, has_displays: bool) -> str {
+priv fn dts_enum_computed_key(mut w: DeclarationWriter, c: Checker, owner: u32, name: str) -> Option<str> {
+    if lookup_field_key_type(c, (owner, name.clone())) is .Some(kt) {
+        let te = extra_of(c, kt)
+        if te.enum_owner != BAD {
+            return render_enum_computed_key(mut w, c, te.enum_owner, kt)
+        }
+    }
+    .None
+}
+
+priv fn dts_member_key(mut w: DeclarationWriter, c: Checker, owner: u32, f: Field, has_displays: bool, depth: u64 = 1) -> str {
+    if depth == 0 && w.key_overrides.lookup(f.name) is .Some(ko) { return move ko }
     let custom: Option<str> = if has_displays { lookup_field_display(c, (owner, f.name.clone())) } else { .None }
     if custom is .Some(display) && !display.is_empty() && !is_synthetic_index_key(display) { return move display }
     if f.name == "[string]" { return "[x: string]" }
@@ -1727,10 +1874,11 @@ priv fn dts_member_key(mut w: DeclarationWriter, c: Checker, owner: u32, f: Fiel
 
 priv fn print_dts_field(mut w: DeclarationWriter, c: Checker, owner: u32, f: Field, has_displays: bool,
     depth: u64, mut active: Set<u32>) -> Option<str> {
-    let key = dts_member_key(mut w, c, owner, f, has_displays)
+    let key = dts_member_key(mut w, c, owner, f, has_displays, depth)
     let mark = if f.optional { "?" } else { "" }
     let assigned_text: Option<str> = if f.assigned != .No { c.body.eval.assigned_types.lookup((owner, f.name.clone())) } else { .None }
     let is_idx_key = f.index_signature || is_synthetic_index_key(f.name)
+    let is_obj_lit = type_flag(type_at(c, owner), TF_OBJECT_LITERAL)
     if is_idx_key {
         record_used_type(mut w, f.ty)
         let val = assigned_text ?? print_dts_type_inner(mut w, c, f.ty, depth + 1, mut active)?
@@ -1740,17 +1888,34 @@ priv fn print_dts_field(mut w: DeclarationWriter, c: Checker, owner: u32, f: Fie
     if !is_javascript(c) && f.setter_only {
         record_used_type(mut w, f.ty)
         let vty = assigned_text ?? print_dts_type_inner(mut w, c, f.ty, depth + 1, mut active)?
-        return .Some("set $key(value: $vty); ")
+        if is_obj_lit { return .Some("$key$mark: $vty; ") }
+        let sparam = w.class_setter_params.lookup((owner, f.name.clone())) ?? "value"
+        return .Some("set $key($sparam: $vty); ")
     }
     if !is_javascript(c) && f.getter {
         record_used_type(mut w, f.ty)
         let gty = assigned_text ?? print_dts_type_inner(mut w, c, f.ty, depth + 1, mut active)?
+        if is_obj_lit {
+            if f.readonly { return .Some("readonly $key$mark: $gty; ") }
+            let has_override = depth == 0 && w.setter_overrides.contains(f.name)
+            let divergent_write = f.write_type != 0 && f.write_type != f.ty
+            if !has_override && !divergent_write {
+                return .Some("$key$mark: $gty; ")
+            }
+        }
         let out = "get $key(): $gty; "
         if !f.readonly {
-            let sty_id = if f.write_type != 0 { f.write_type } else { f.ty }
-            record_used_type(mut w, sty_id)
-            let sty = print_dts_type_inner(mut w, c, sty_id, depth + 1, mut active)?
-            out.push("set $key(value: $sty); ")
+            let (sparam, sty_override) = if depth == 0 && w.setter_overrides.lookup(f.name) is .Some(so) {
+                so
+            } else {
+                (w.class_setter_params.lookup((owner, f.name.clone())) ?? "value", "")
+            }
+            let sty = if !sty_override.is_empty() { move sty_override } else {
+                let sty_id = if f.write_type != 0 { f.write_type } else { f.ty }
+                record_used_type(mut w, sty_id)
+                print_dts_type_inner(mut w, c, sty_id, depth + 1, mut active)?
+            }
+            out.push("set $key($sparam: $sty); ")
         }
         return .Some(move out)
     }
@@ -1845,6 +2010,7 @@ priv fn print_dts_members(mut w: DeclarationWriter, c: Checker, id: u32, skip_pr
             continue
         }
         if f.symbol_key && repeated_member_label(c, id, f) { continue }
+        if f.method && type_flag(type_at(c, f.ty), TF_IMPLEMENTATION) { continue }
         if !f.method && !f.index_signature && !f.name.is_empty() && !seen.insert(f.name.clone()) { continue }
         let piece = print_dts_field(mut w, c, id, f, has_displays, depth, mut active)?
         out.push(piece)
