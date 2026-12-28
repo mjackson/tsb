@@ -410,6 +410,8 @@ priv struct DecClassInfo {
     // Per-class static private lowering environment (for class-decorated classes with static #private / static accessor)
     static_priv_map: Map<str, StaticPrivEntry> = Map.new()
     static_priv_vars: Vec<str> = []
+    // Pre-allocated instance private names (in declaration order alongside static privates when downleveling private)
+    inst_priv_prealloc: Map<str, StaticPrivEntry> = Map.new()
     // Per-class backing field temp counter for unnamed/computed `accessor` properties (`#_a_accessor_storage`, `#_b_accessor_storage`)
     accessor_temp_idx: u64 = 0
 }
@@ -893,17 +895,57 @@ priv fn dec_prepare_static_priv_env(
     for cs_i in 0..cls_scan_count {
         let ch = node_child(tree, cls, cs_i)
         if type_only_statement(tree, ch, true) { continue }
-        if !has_child(tree, ch, .StaticKeyword) { continue }
         let ck = node_kind(tree, ch)
         let nidx = name_index(tree, ch)
         if nidx >= node_child_count(tree, ch) { continue }
         let name_node = node_child(tree, ch, nidx)
         let nk = node_kind(tree, name_node)
+        if !has_child(tree, ch, .StaticKeyword) {
+            // When downleveling private members, reserve instance private names in declaration order
+            // so `#b` declared before `static #b` gets `_C_b` and `static #b` gets `_C_b_1`.
+            if st.downlevel.downlevel_private && nk == .PrivateIdentifier && !(ck == .PropertyDeclaration && has_child(tree, ch, .AccessorKeyword)) {
+                let pname = node_spelling_or_text(source, tree, name_node)
+                let bare = if pname.len() > 1 && pname.byte(0) == '#' { pname[1..pname.len()].clone() } else { pname.clone() }
+                match ck {
+                    .PropertyDeclaration => {
+                        let fvar = dec_alloc_unique_in_iife(mut st, "_${pfx}${bare}")
+                        let _ = ci.inst_priv_prealloc.insert(pname, StaticPrivEntry { kind: .Field, field_var: move fvar })
+                    },
+                    .MethodDeclaration => {
+                        if has_child(tree, ch, .Decorator) {
+                            let gvar = dec_alloc_unique_in_iife(mut st, "_${pfx}${bare}_get")
+                            let _ = ci.inst_priv_prealloc.insert(pname, StaticPrivEntry { kind: .Accessor, getter_var: move gvar })
+                        } else {
+                            let mvar = dec_alloc_unique_in_iife(mut st, "_${pfx}${bare}")
+                            let _ = ci.inst_priv_prealloc.insert(pname, StaticPrivEntry { kind: .Method, method_var: move mvar })
+                        }
+                    },
+                    .GetAccessor => {
+                        let entry = ci.inst_priv_prealloc.lookup(pname) ?? StaticPrivEntry { kind: .Accessor }
+                        let gvar = dec_alloc_unique_in_iife(mut st, "_${pfx}${bare}_get")
+                        entry.getter_var = move gvar
+                        let _ = ci.inst_priv_prealloc.insert(pname, move entry)
+                    },
+                    .SetAccessor => {
+                        let entry = ci.inst_priv_prealloc.lookup(pname) ?? StaticPrivEntry { kind: .Accessor }
+                        let svar = dec_alloc_unique_in_iife(mut st, "_${pfx}${bare}_set")
+                        entry.setter_var = move svar
+                        let _ = ci.inst_priv_prealloc.insert(pname, move entry)
+                    },
+                    _ => {},
+                }
+            }
+            continue
+        }
         if ck == .PropertyDeclaration && has_child(tree, ch, .AccessorKeyword) {
-            // Static auto-accessor: reserve its backing field var before `_get`/`_set` so
-            // var ordering and instance `#z_1_accessor_storage` collision match tsgo.
+            // Reserve backing private name first so instance `#z_1_accessor_storage` collision
+            // matches tsgo. Decorated `static accessor #z` emits backing before `_get`/`_set`;
+            // undecorated `static accessor #z` emits `_get`/`_set` before backing.
             let backing_priv = dec_alloc_accessor_backing_name(source, tree, name_node, mut ci, mut st)
-            let _ = dec_register_static_priv_backing(backing_priv, cls_prefix, mut ci, mut st)
+            let is_dec = has_child(tree, ch, .Decorator)
+            if is_dec {
+                let _ = dec_register_static_priv_backing(backing_priv, cls_prefix, mut ci, mut st)
+            }
             if nk == .PrivateIdentifier {
                 let pname = node_spelling_or_text(source, tree, name_node)
                 let bare = if pname.len() > 1 && pname.byte(0) == '#' { pname[1..pname.len()].clone() } else { pname.clone() }
@@ -916,6 +958,9 @@ priv fn dec_prepare_static_priv_env(
                     getter_var: move get_var,
                     setter_var: move set_var,
                 })
+            }
+            if !is_dec {
+                let _ = dec_register_static_priv_backing(backing_priv, cls_prefix, mut ci, mut st)
             }
             continue
         }
@@ -1675,6 +1720,7 @@ priv fn dec_partial_transform_member(
                     st.active_class_super = move saved_super
 
                     let key_var = dec_alloc_temp(mut st)
+                    let _ = helpers.prop_key_temps.insert(key_var.clone())
                     let key_expr = dec_make_prop_key(mut tree, mut helpers, visited_inner)
                     let key_assign = make_binary(mut tree, make_ident(mut tree, key_var), .EqualsToken, key_expr)
                     let with_pending = dec_inject_pending_exprs(mut tree, mut st, key_assign)
@@ -2485,6 +2531,8 @@ priv fn dec_transform_class_like(
     // Lower instance private elements for ES2015 class-decorated classes so WeakMap/WeakSet
     // names use `class_ref_name` (`_C_x`) and stay as clean statements before `__setFunctionName`.
     let inst_priv_vars: Vec<str> = []
+    let inst_priv_map_for_order: Map<str, StaticPrivEntry> = Map.new()
+    let inst_instances_var_out = ""
     let inst_priv_init_exprs: Vec<NodeId> = []
     if !class_decs.is_empty() && st.downlevel.downlevel_private {
         let inst_map: Map<str, StaticPrivEntry> = Map.new()
@@ -2502,6 +2550,7 @@ priv fn dec_transform_class_like(
         } else { false }
         if has_inst_methods {
             inst_instances_var = dec_alloc_unique_in_iife(mut st, "_${pfx}instances")
+            inst_instances_var_out = inst_instances_var.clone()
             inst_priv_vars.push(inst_instances_var.clone())
         }
         for m in member_nodes {
@@ -2512,27 +2561,32 @@ priv fn dec_transform_class_like(
             if mn_idx >= node_child_count(tree, m) || node_kind(tree, node_child(tree, m, mn_idx)) != .PrivateIdentifier { continue }
             let pname = dec_node_name(source, tree, node_child(tree, m, mn_idx))
             let bare = if pname.len() > 1 && pname.byte(0) == '#' { pname[1..pname.len()].clone() } else { pname.clone() }
+            let pre = ci.inst_priv_prealloc.lookup(pname)
             match mk {
                 .PropertyDeclaration => {
-                    let fvar = dec_alloc_unique_in_iife(mut st, "_${pfx}${bare}")
+                    let fvar = if pre is .Some(pe) && !pe.field_var.is_empty() { pe.field_var.clone() }
+                        else { dec_alloc_unique_in_iife(mut st, "_${pfx}${bare}") }
                     inst_priv_vars.push(fvar.clone())
                     let _ = inst_map.insert(pname, StaticPrivEntry { kind: .Field, field_var: move fvar })
                 },
                 .MethodDeclaration => {
-                    let mvar = dec_alloc_unique_in_iife(mut st, "_${pfx}${bare}")
+                    let mvar = if pre is .Some(pe) && !pe.method_var.is_empty() { pe.method_var.clone() }
+                        else { dec_alloc_unique_in_iife(mut st, "_${pfx}${bare}") }
                     inst_priv_vars.push(mvar.clone())
                     let _ = inst_map.insert(pname, StaticPrivEntry { kind: .Method, method_var: move mvar })
                 },
                 .GetAccessor => {
                     let entry = inst_map.lookup(pname) ?? StaticPrivEntry { kind: .Accessor }
-                    let gvar = dec_alloc_unique_in_iife(mut st, "_${pfx}${bare}_get")
+                    let gvar = if pre is .Some(pe) && !pe.getter_var.is_empty() { pe.getter_var.clone() }
+                        else { dec_alloc_unique_in_iife(mut st, "_${pfx}${bare}_get") }
                     inst_priv_vars.push(gvar.clone())
                     entry.getter_var = move gvar
                     let _ = inst_map.insert(pname, move entry)
                 },
                 .SetAccessor => {
                     let entry = inst_map.lookup(pname) ?? StaticPrivEntry { kind: .Accessor }
-                    let svar = dec_alloc_unique_in_iife(mut st, "_${pfx}${bare}_set")
+                    let svar = if pre is .Some(pe) && !pe.setter_var.is_empty() { pe.setter_var.clone() }
+                        else { dec_alloc_unique_in_iife(mut st, "_${pfx}${bare}_set") }
                     inst_priv_vars.push(svar.clone())
                     entry.setter_var = move svar
                     let _ = inst_map.insert(pname, move entry)
@@ -2540,6 +2594,7 @@ priv fn dec_transform_class_like(
                 _ => {},
             }
         }
+        inst_priv_map_for_order = inst_map.clone()
         if !inst_map.is_empty() {
             let ctor_add_stmts: Vec<NodeId> = []
             if !inst_instances_var.is_empty() {
@@ -2654,10 +2709,49 @@ priv fn dec_transform_class_like(
     // Build final IIFE body statements
     let final_iife_stmts: Vec<NodeId> = []
     // Hoisted `var` declarations (computed-name temps + static/instance private vars) go FIRST!
+    // Match tsgo ordering: `_instances` first, then private member vars in class declaration order.
     let all_hoisted_vars: Vec<str> = []
-    for v in ci.static_priv_vars { all_hoisted_vars.push(v.clone()) }
-    for v in inst_priv_vars { all_hoisted_vars.push(v.clone()) }
-    for v in st.scope_vars { all_hoisted_vars.push(v.clone()) }
+    let seen_hoisted: Set<str> = Set.new()
+    if !inst_instances_var_out.is_empty() && seen_hoisted.insert(inst_instances_var_out.clone()) {
+        all_hoisted_vars.push(inst_instances_var_out.clone())
+    }
+    if !ci.static_priv_vars.is_empty() && !inst_priv_vars.is_empty() {
+        let scan_cnt = node_child_count(tree, cls)
+        for oi in 0..scan_cnt {
+            let ch = node_child(tree, cls, oi)
+            if type_only_statement(tree, ch, true) { continue }
+            let ck = node_kind(tree, ch)
+            if !(ck is .PropertyDeclaration | .MethodDeclaration | .GetAccessor | .SetAccessor) { continue }
+            let mn_idx = name_index(tree, ch)
+            if mn_idx >= node_child_count(tree, ch) { continue }
+            let mn = node_child(tree, ch, mn_idx)
+            if node_kind(tree, mn) != .PrivateIdentifier { continue }
+            let pname = dec_node_name(source, tree, mn)
+            let is_st = has_child(tree, ch, .StaticKeyword)
+            let entry_opt = if is_st { ci.static_priv_map.lookup(pname) } else { inst_priv_map_for_order.lookup(pname) }
+            if entry_opt is .Some(entry) {
+                let candidate = match ck {
+                    .PropertyDeclaration => entry.field_var.clone(),
+                    .MethodDeclaration => if !entry.method_var.is_empty() { entry.method_var.clone() } else { entry.getter_var.clone() },
+                    .GetAccessor => entry.getter_var.clone(),
+                    .SetAccessor => entry.setter_var.clone(),
+                    _ => "",
+                }
+                if !candidate.is_empty() && seen_hoisted.insert(candidate.clone()) {
+                    all_hoisted_vars.push(move candidate)
+                }
+            }
+        }
+    }
+    for v in ci.static_priv_vars {
+        if seen_hoisted.insert(v.clone()) { all_hoisted_vars.push(v.clone()) }
+    }
+    for v in inst_priv_vars {
+        if seen_hoisted.insert(v.clone()) { all_hoisted_vars.push(v.clone()) }
+    }
+    for v in st.scope_vars {
+        if seen_hoisted.insert(v.clone()) { all_hoisted_vars.push(v.clone()) }
+    }
     if !all_hoisted_vars.is_empty() {
         final_iife_stmts.push(dec_make_var_decls_stmt(mut tree, all_hoisted_vars.view_of()))
     }
@@ -3562,6 +3656,7 @@ priv fn dec_transform_named_prop_class_expr(
             return .Some((pname, new_val))
         }
         let key_var = dec_alloc_temp(mut st)
+        let _ = helpers.prop_key_temps.insert(key_var.clone())
         let visited_inner = dec_visit_node(source, mut tree, inner, mut st, mut helpers, false)
         let key_assign = make_binary(mut tree, make_ident(mut tree, key_var), .EqualsToken, dec_make_prop_key(mut tree, mut helpers, visited_inner))
         let new_pname = dec_make_computed_name(mut tree, key_assign)
@@ -3592,7 +3687,11 @@ priv fn lower_stage3_decorators(
     }
     dec_collect_used_names(source, tree, root, mut st)
     if options.commonjs && options.downlevel.import_helpers && !options.downlevel.no_emit_helpers {
-        helpers.tslib_var = dec_alloc_tslib_var(st.used_names)
+        if helpers.tslib_var.is_empty() {
+            helpers.tslib_var = dec_alloc_tslib_var(st.used_names)
+        } else {
+            let _ = st.used_names.insert(helpers.tslib_var.clone())
+        }
     }
     dec_visit_node(source, mut tree, root, mut st, mut helpers, false)
 }

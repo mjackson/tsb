@@ -279,7 +279,7 @@ for (const inline of [false, true]) {
 test('unsupported runtime transforms prevent publishing any planned file', t => {
   const p = project(t, {
     'tsconfig.json': { compilerOptions: {outDir: 'dist', module: 'esnext'}, files: ['a.ts', 'b.ts'] },
-    'a.ts': 'export const a = 1;', 'b.ts': 'const ok = 1; export = ok;'
+    'a.ts': 'export const a = 1;', 'b.ts': 'namespace N { export using x = { [Symbol.dispose]() {} }; }'
   })
   assert.match(p.run(tsb, ['-p', '.'], 3).stderr, /b\.ts/)
   assert.ok(!existsSync(join(p.cwd, 'dist/a.js')))
@@ -1877,7 +1877,7 @@ test('solution watch rechecks consumers on public changes and recovers from cycl
     utimesSync(info,1,1)
     p.write('base/src/lib.ts','export function read(n: number): number { return n+1; }')
     await read(0)
-    assert.match(p.read('base/dist/lib.js'),/n\+1/)
+    assert.match(p.read('base/dist/lib.js'),/n \+ 1/)
     assert.equal(statSync(info).mtimeMs,1000)
     p.write('base/src/lib.ts','export function read(n: string): string { return n; }')
     assert.match(await read(2),/app\/src\/app.ts.*TS2345/)

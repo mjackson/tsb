@@ -39,6 +39,8 @@ priv struct Transform {
     jsx_names: Set<str> = Set.new()
     jsx_children: Set<u64> = Set.new()
     helpers: HelperFlags = HelperFlags {}
+    tslib_var: str = ""
+    prop_key_temps: Set<str> = Set.new()
     temp_id: u64 = 0
     // Synthetic file-level variable names reserved by transforms (e.g. CJS module vars).
     generated_names: Set<str> = Set.new()
@@ -248,7 +250,8 @@ priv fn unwrap_paren_type_cast(tree: SyntaxTree, parent: NodeId, paren: NodeId, 
     if ik is .Identifier | .ThisKeyword | .SuperKeyword | .NullKeyword | .TrueKeyword | .FalseKeyword |
         .StringLiteral | .NoSubstitutionTemplateLiteral | .TemplateExpression |
         .ArrayLiteralExpression | .PropertyAccessExpression | .ElementAccessExpression |
-        .CallExpression | .ParenthesizedExpression {
+        .CallExpression | .ParenthesizedExpression |
+        .JsxElement | .JsxSelfClosingElement | .JsxFragment {
         return .Some(cur)
     }
     .None
@@ -292,15 +295,64 @@ priv fn normalize_generator_star_and_async_arrow(mut plan: Transform, source: st
         return
     }
     if nk is .FunctionDeclaration | .FunctionExpression {
-        for ch in node_children(tree, n) {
+        let count = node_child_count(tree, n)
+        for i in 0..count {
+            let ch = node_child(tree, n, i)
             if node_kind(tree, ch) == .AsteriskToken {
                 let star_start = node_start(tree, ch)
+                let star_end = node_end(tree, ch)
                 let back = star_start
                 while back > 0 && (source.byte(back - 1) == ' ' || source.byte(back - 1) == '\t') { back -= 1 }
                 if back < star_start && back >= 8 && source[back - 8..back] == "function" {
                     erase(mut plan, back, star_start)
                 }
+                if i + 1 < count {
+                    let next = node_child(tree, n, i + 1)
+                    if node_kind(tree, next) == .Identifier && node_start(tree, next) == star_end {
+                        insert_at(mut plan, star_end, " ", PLAIN)
+                    }
+                }
                 break
+            }
+        }
+        return
+    }
+    if nk == .YieldExpression {
+        let count = node_child_count(tree, n)
+        for i in 0..count {
+            let ch = node_child(tree, n, i)
+            if node_kind(tree, ch) == .AsteriskToken {
+                let star_start = node_start(tree, ch)
+                let star_end = node_end(tree, ch)
+                let back = star_start
+                while back > 0 && (source.byte(back - 1) == ' ' || source.byte(back - 1) == '\t') { back -= 1 }
+                if back < star_start && back >= 5 && source[back - 5..back] == "yield" {
+                    erase(mut plan, back, star_start)
+                }
+                if i + 1 < count && node_start(tree, node_child(tree, n, i + 1)) == star_end {
+                    insert_at(mut plan, star_end, " ", PLAIN)
+                }
+                break
+            }
+        }
+        return
+    }
+    if nk == .AwaitExpression && !downlevel_async {
+        let empty_op = !node_has_children(tree, n) ||
+            node_end(tree, node_first_child(tree, n)) <= node_start(tree, node_first_child(tree, n))
+        let kw_end = node_start(tree, n) + 5
+        if empty_op && kw_end < source.len() && source.byte(kw_end) == ']' {
+            insert_at(mut plan, kw_end, " ", PLAIN)
+        }
+        return
+    }
+    if nk == .TaggedTemplateExpression && node_child_count(tree, n) >= 2 {
+        let tpl = node_last_child(tree, n)
+        let tpl_start = node_start(tree, tpl)
+        if tpl_start > node_start(tree, n) && tpl_start < source.len() && source.byte(tpl_start) == '`' {
+            let prev = source.byte(tpl_start - 1)
+            if prev != ' ' && prev != '\t' && prev != '\n' && prev != '\r' {
+                insert_at(mut plan, tpl_start, " ", PLAIN)
             }
         }
         return
@@ -625,7 +677,7 @@ priv fn stage3_ctor_param_inits(mut plan: Transform, source: str, tree: SyntaxTr
             body_pos = node_span_of(tree, part).start
         }
         if pk != .Constructor || !has_child(tree, part, .Block) { continue }
-        let names = constructor_properties(source, tree, part)?
+        let names = constructor_properties(source, tree, part)
         if names.is_empty() { return }
         if body_pos == 0 || source.byte(body_pos - 1) != '{' { fail Unsupported { at: node_start(tree, part) } }
         let fields = ""
@@ -637,9 +689,27 @@ priv fn stage3_ctor_param_inits(mut plan: Transform, source: str, tree: SyntaxTr
     }
 }
 
+priv fn helper_prefix(plan: Transform) -> str {
+    if plan.tslib_var.is_empty() { "" } else { "${plan.tslib_var}." }
+}
+
+priv fn alloc_tslib_var(imports: CommonJS, mut plan: Transform, source: str, tree: SyntaxTree, root: NodeId) -> str {
+    let extra_ids = if imports.file_ids.is_empty() { collect_file_identifiers(source, tree, root).0 } else { Set.new() }
+    let i: u64 = 1
+    loop {
+        let name = "tslib_$i"
+        if !imports.file_ids.contains(name) && !extra_ids.contains(name) && !plan.generated_names.contains(name) {
+            plan.generated_names.insert(name.clone())
+            return move name
+        }
+        i += 1
+    }
+}
+
 priv fn transforms(source: str, tree: SyntaxTree, root: NodeId, bindings: Bindings, jsx: JsxEmit, commonjs: bool, facts: EmitFacts,
     downlevel: DownlevelOptions = DownlevelOptions {}, rewrite_extensions: bool = false, typed_javascript: bool = false,
-    has_parse_errors: bool = false, defer_stage3_decorators: bool = false) -> Transform fails { Unsupported } {
+    has_parse_errors: bool = false, defer_stage3_decorators: bool = false, tslib_var_override: str = "",
+    prop_key_temps: Set<str> = Set.new()) -> Transform fails { Unsupported } {
     let preserve_stage3_syntax = defer_stage3_decorators || (!downlevel.downlevel_using && !downlevel.experimental_decorators)
     let stage1_downlevel = if defer_stage3_decorators {
         let d = downlevel
@@ -656,8 +726,15 @@ priv fn transforms(source: str, tree: SyntaxTree, root: NodeId, bindings: Bindin
         downlevel_exponentiation: downlevel.downlevel_exponentiation,
         downlevel_async: downlevel.downlevel_async,
         downlevel_object_spread: downlevel.downlevel_object_spread,
-        enum_references: facts.enum_references.clone() }
+        enum_references: facts.enum_references.clone(),
+        prop_key_temps: prop_key_temps.clone() }
     let imports = if commonjs { commonjs_imports(mut plan, source, tree, root, bindings, facts, jsx, downlevel)? } else { CommonJS {} }
+    if !tslib_var_override.is_empty() {
+        plan.tslib_var = tslib_var_override.clone()
+        plan.generated_names.insert(tslib_var_override.clone())
+    } else if commonjs && downlevel.import_helpers && !downlevel.no_emit_helpers {
+        plan.tslib_var = alloc_tslib_var(imports, mut plan, source, tree, root)
+    }
     let ns = NamespaceEmit { receivers: namespace_receivers(mut plan, source, tree, root, bindings, facts.preserve_enums, imports.file_ids) }
     if !ns.receivers.is_empty() { namespace_replacements(mut plan, ns, bindings, downlevel.emit_decorator_metadata) }
     collect_classic_jsx_scopes(mut plan, tree, root, bindings, ns, jsx)
@@ -710,7 +787,7 @@ priv fn transforms(source: str, tree: SyntaxTree, root: NodeId, bindings: Bindin
             plan.edits.push(Edit { start: n_start, end: n_end, replacement: move literal })
             continue
         }
-        if type_only_statement(tree, n, facts.preserve_enums) || erased_assignment(plan, source, tree, n, facts) {
+        if type_only_statement(tree, n, facts.preserve_enums) || erased_assignment(plan, source, tree, n, facts, bindings) {
             erase(mut plan, n_start, n_end)
             continue
         }
@@ -766,6 +843,7 @@ priv fn transforms(source: str, tree: SyntaxTree, root: NodeId, bindings: Bindin
             // Import aliases wait until every other use is known.
             .ImportDeclaration | .ExportDeclaration | .ImportEqualsDeclaration => continue,
             .Decorator => {
+                if typed_javascript { fail Unsupported { at: n_start } }
                 if preserve_stage3_syntax {
                     // Preserve Stage 3 decorators for Stage 2 AST lowering (or native ESNext emit)
                     // while visiting children so TypeScript type annotations inside `@dec(...)` are erased.
@@ -777,14 +855,54 @@ priv fn transforms(source: str, tree: SyntaxTree, root: NodeId, bindings: Bindin
                 }
             },
             .AccessorKeyword => {
+                if typed_javascript { fail Unsupported { at: n_start } }
                 if preserve_stage3_syntax {
                     continue
                 }
-                if has_parse_errors {
-                    erase(mut plan, n_start, n_end)
-                    continue
+                erase(mut plan, n_start, n_end)
+                continue
+            },
+            .ObjectLiteralExpression => {
+                // Replace invalid `;` property separators with `,` (matching tsgo printer).
+                let oc = node_child_count(tree, n)
+                for oi in 0..oc {
+                    let ch = node_child(tree, n, oi)
+                    let after = node_end(tree, ch)
+                    let lim = if oi + 1 < oc { node_start(tree, node_child(tree, n, oi + 1)) } else { n_end }
+                    if after < lim && lim <= source.len() {
+                        let s = Scanner { pos: after }
+                        let tok = scan(mut s, source)
+                        if tok.value == ";" && tok.span.end <= lim {
+                            plan.edits.push(Edit { start: tok.span.start, end: tok.span.end, replacement: "," })
+                        }
+                    }
                 }
-                fail Unsupported { at: n_start }
+            },
+            .CallExpression if commonjs && !facts.module_node_esm && !facts.module_preserve &&
+                node_child_count(tree, n) >= 2 && node_kind(tree, node_first_child(tree, n)) == .ImportKeyword => {
+                let arg = node_child(tree, n, 1)
+                let arg_k = node_kind(tree, arg)
+                let arg_s = node_start(tree, arg)
+                let arg_e = node_end(tree, arg)
+                let is_simple = arg_k is .StringLiteral | .NoSubstitutionTemplateLiteral
+                let tp = helper_prefix(plan)
+                let open_wrap = if downlevel.es_module_interop {
+                    request_import_star(mut plan.helpers, n_start)
+                    if is_simple { "Promise.resolve().then(() => ${tp}__importStar(require(" }
+                    else { "Promise.resolve(`$${" }
+                } else {
+                    if is_simple { "Promise.resolve().then(() => require(" }
+                    else { "Promise.resolve(`$${" }
+                }
+                let close_wrap = if downlevel.es_module_interop {
+                    if is_simple { ")))" } else { "}`).then(s => ${tp}__importStar(require(s)))" }
+                } else {
+                    if is_simple { "))" } else { "}`).then(s => require(s))" }
+                }
+                plan.edits.push(Edit { start: n_start, end: arg_s, replacement: open_wrap.clone() })
+                plan.edits.push(Edit { start: arg_e, end: n_end, replacement: close_wrap.clone() })
+                pending.push(arg)
+                continue
             },
             .EnumDeclaration | .ModuleDeclaration => {
                 if has_parse_errors { continue }
@@ -796,11 +914,20 @@ priv fn transforms(source: str, tree: SyntaxTree, root: NodeId, bindings: Bindin
             },
             .ExportAssignment => {
                 if !commonjs && node_op(tree, n) == .ExportEquals {
-                    if has_parse_errors {
-                        erase(mut plan, n_start, n_end)
+                    if typed_javascript { fail Unsupported { at: n_start } }
+                    if facts.module_preserve {
+                        if export_assignment_expr(tree, n) is .Some(expr) {
+                            plan.edits.push(Edit { start: n_start, end: node_start(tree, expr), replacement: "module.exports = " })
+                            plan.has_module_syntax = true
+                            pending.push(expr)
+                        } else {
+                            erase(mut plan, n_start, n_end)
+                        }
                         continue
                     }
-                    fail Unsupported { at: n_start }
+                    if !facts.checked_emit && !has_parse_errors { fail Unsupported { at: n_start } }
+                    erase(mut plan, n_start, n_end)
+                    continue
                 }
                 plan.has_module_syntax = true
             },
@@ -827,6 +954,16 @@ priv fn transforms(source: str, tree: SyntaxTree, root: NodeId, bindings: Bindin
             if skipped_children.contains(i) { i += 1; continue }
             let child = node_child(tree, n, i)
             let ckind = node_kind(tree, child)
+            if ckind == .AccessorKeyword && n_kind == .PropertyDeclaration && !downlevel.downlevel_using {
+                i += 1
+                continue
+            }
+            if ckind == .Decorator && !(n_kind is .ClassDeclaration | .ClassExpression | .PropertyDeclaration |
+                .MethodDeclaration | .GetAccessor | .SetAccessor | .Parameter) {
+                erase(mut plan, node_start(tree, child), node_end(tree, child))
+                i += 1
+                continue
+            }
             if ckind == .Decorator && preserve_stage3_syntax &&
                 !(n_kind is .ClassDeclaration | .ClassExpression | .MethodDeclaration | .GetAccessor | .SetAccessor | .PropertyDeclaration) {
                 let cs = node_start(tree, child)
@@ -896,7 +1033,7 @@ priv fn transforms(source: str, tree: SyntaxTree, root: NodeId, bindings: Bindin
         if has_parse_errors { mark_malformed_exp_assigns(source, tree, root, mut plan.handled_exp_assigns) }
         exponentiation_edits(mut plan, source, tree, root, jsx, false)?
     }
-    if !bindings.javascript { import_equals_edits(mut plan, source, tree, root, bindings, facts, commonjs)? }
+    if !bindings.javascript { import_equals_edits(mut plan, source, tree, root, bindings, facts, commonjs, rewrite_extensions)? }
     apply_class_alias_references(mut plan, source)
     if !ns.receivers.is_empty() {
         namespace_references(mut plan, ns, bindings)
@@ -905,9 +1042,142 @@ priv fn transforms(source: str, tree: SyntaxTree, root: NodeId, bindings: Bindin
     if commonjs { commonjs_edits(mut plan, move imports, source, tree, root, bindings, facts, downlevel, rewrite_extensions)? }
     else if bindings.javascript && !typed_javascript { plan.has_module_syntax = bindings.module_file }
     else { module_edits(mut plan, source, tree, root, bindings, facts) }
+    normalize_js_whitespace(mut plan, source, tree, root)
     hoist_file_vars(mut plan, tree, root)
     plan.edits.sort_by_key { edit => edit_order(edit) }
     move plan
+}
+
+priv fn edit_touches_range(edits: Vec<Edit>, start: u64, end: u64) -> bool {
+    for e in edits {
+        if e.start == e.end {
+            if e.start >= start && e.start <= end { return true }
+        } else if e.start < end && e.end > start {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_ascii_whitespace_slice(source: str, start: u64, end: u64) -> bool {
+    for i in start..end {
+        let b = source.byte(i)
+        if b != ' ' && b != '\t' && b != '\n' && b != '\r' { return false }
+    }
+    true
+}
+
+priv fn trim_bracket_horizontal_ws(source: str, edits: Vec<Edit>, open_b: u64, n_end: u64, mut added: Vec<Edit>) {
+    let after_open = open_b + 1
+    while after_open < n_end - 1 && (source.byte(after_open) == ' ' || source.byte(after_open) == '\t') {
+        after_open += 1
+    }
+    if after_open > open_b + 1 && after_open < n_end &&
+        source.byte(after_open) != '\n' && source.byte(after_open) != '\r' &&
+        !(source.byte(after_open) == '/' && after_open + 1 < n_end &&
+            (source.byte(after_open + 1) == '/' || source.byte(after_open + 1) == '*')) &&
+        !edit_touches_range(edits, open_b + 1, after_open) {
+        added.push(Edit { start: open_b + 1, end: after_open, replacement: "" })
+    }
+    let before_close = n_end - 1
+    while before_close > after_open && (source.byte(before_close - 1) == ' ' || source.byte(before_close - 1) == '\t') {
+        before_close -= 1
+    }
+    if before_close < n_end - 1 && before_close > open_b &&
+        source.byte(before_close - 1) != '\n' && source.byte(before_close - 1) != '\r' &&
+        !(before_close >= 2 && source.byte(before_close - 2) == '*' && source.byte(before_close - 1) == '/') &&
+        !edit_touches_range(edits, before_close, n_end - 1) {
+        added.push(Edit { start: before_close, end: n_end - 1, replacement: "" })
+    }
+}
+
+priv fn normalize_js_whitespace(mut plan: Transform, source: str, tree: SyntaxTree, root: NodeId) {
+    let added: Vec<Edit> = []
+    let stack: Vec<NodeId> = [root]
+    while !stack.is_empty() {
+        let n = stack.pop() ?? { break }
+        let nk = node_kind(tree, n)
+        let n_start = node_start(tree, n)
+        let n_end = node_end(tree, n)
+        if n_start < n_end && n_end <= source.len() {
+            if nk == .ComputedPropertyName {
+                if source.byte(n_start) == '[' && source.byte(n_end - 1) == ']' && node_has_children(tree, n) {
+                    let expr = node_first_child(tree, n)
+                    let e_start = node_start(tree, expr)
+                    let e_end = node_end(tree, expr)
+                    if e_start >= n_start + 1 && e_end <= n_end - 1 && e_start <= e_end {
+                        if e_start > n_start + 1 && is_ascii_whitespace_slice(source, n_start + 1, e_start) &&
+                            !edit_touches_range(plan.edits, n_start + 1, e_start) {
+                            added.push(Edit { start: n_start + 1, end: e_start, replacement: "" })
+                        }
+                        if e_end < n_end - 1 && is_ascii_whitespace_slice(source, e_end, n_end - 1) &&
+                            !edit_touches_range(plan.edits, e_end, n_end - 1) {
+                            added.push(Edit { start: e_end, end: n_end - 1, replacement: "" })
+                        }
+                    }
+                }
+            } else if nk is .ArrayLiteralExpression | .ArrayBindingPattern {
+                if source.byte(n_start) == '[' && source.byte(n_end - 1) == ']' {
+                    trim_bracket_horizontal_ws(source, plan.edits, n_start, n_end, mut added)
+                }
+            } else if nk == .ElementAccessExpression && node_has_children(tree, n) && source.byte(n_end - 1) == ']' {
+                let base_end = node_end(tree, node_first_child(tree, n))
+                let open_b = base_end
+                while open_b < n_end && (source.byte(open_b) == ' ' || source.byte(open_b) == '\t') {
+                    open_b += 1
+                }
+                if open_b < n_end - 1 && source.byte(open_b) == '[' {
+                    if open_b > base_end && !edit_touches_range(plan.edits, base_end, open_b) {
+                        added.push(Edit { start: base_end, end: open_b, replacement: "" })
+                    }
+                    trim_bracket_horizontal_ws(source, plan.edits, open_b, n_end, mut added)
+                }
+            } else if nk == .BinaryExpression && node_child_count(tree, n) == 3 {
+                let op = node_child(tree, n, 1)
+                let ok = node_kind(tree, op)
+                if ok is .EqualsToken | .PlusToken {
+                    let lhs_end = node_end(tree, node_first_child(tree, n))
+                    let op_start = node_start(tree, op)
+                    let op_end = node_end(tree, op)
+                    let rhs_start = node_start(tree, node_child(tree, n, 2))
+                    if op_start == lhs_end && op_start > n_start && op_start < source.len() &&
+                        !edit_touches_range(plan.edits, op_start, op_start) {
+                        added.push(Edit { start: op_start, end: op_start, replacement: " ", rank: PLAIN })
+                    }
+                    if op_end == rhs_start && op_end > op_start && op_end < source.len() &&
+                        !edit_touches_range(plan.edits, op_end, op_end) {
+                        added.push(Edit { start: op_end, end: op_end, replacement: " ", rank: PLAIN })
+                    }
+                }
+            } else if ((nk is .VariableDeclaration | .Parameter && node_op(tree, n) == .Equals) || nk == .BindingElement) && node_child_count(tree, n) >= 2 {
+                let init = node_last_child(tree, n)
+                let init_start = node_start(tree, init)
+                if init_start > n_start && init_start <= n_end {
+                    let eq_end = init_start
+                    while eq_end > n_start && (source.byte(eq_end - 1) == ' ' || source.byte(eq_end - 1) == '\t') {
+                        eq_end -= 1
+                    }
+                    if eq_end > n_start && source.byte(eq_end - 1) == '=' {
+                        let eq_pos = eq_end - 1
+                        if eq_pos > n_start &&
+                            !(source.byte(eq_pos - 1) is ' ' | '\t' | '\n' | '\r' | '=' | '!' | '<' | '>') &&
+                            !edit_touches_range(plan.edits, eq_pos, eq_pos) {
+                            added.push(Edit { start: eq_pos, end: eq_pos, replacement: " ", rank: PLAIN })
+                        }
+                        if eq_end == init_start && !edit_touches_range(plan.edits, eq_end, eq_end) {
+                            added.push(Edit { start: eq_end, end: eq_end, replacement: " ", rank: PLAIN })
+                        }
+                    }
+                }
+            }
+        }
+        for i in 0..node_child_count(tree, n) {
+            stack.push(node_child(tree, n, i))
+        }
+    }
+    for e in move added {
+        plan.edits.push(move e)
+    }
 }
 
 priv fn has_valid_span_in(source: str, tree: SyntaxTree, n: NodeId) -> bool {
