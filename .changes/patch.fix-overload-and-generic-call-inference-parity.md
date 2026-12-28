@@ -1,0 +1,1 @@
+Fix generic call inference and overload selection for dependent parameter constraints, multi-hop and intersection base origins, variadic tuple spreads, object literal property checks, and nested call contextual typing.
