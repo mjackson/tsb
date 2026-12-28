@@ -136,15 +136,453 @@ priv fn has_cjs_export_write(text: str, tree: SyntaxTree, n: NodeId) -> bool {
     false
 }
 
+priv fn collect_assign_target_spans(tree: SyntaxTree, lhs: NodeId, mut out: Set<u64>) {
+    let ld = node_data(tree, lhs)
+    match ld.kind {
+        .Identifier => { let _ = out.insert(ld.start.to_u64()) },
+        .ParenthesizedExpression | .SpreadElement | .SpreadAssignment => {
+            if node_has_children(tree, lhs) {
+                collect_assign_target_spans(tree, node_first_child(tree, lhs), mut out)
+            }
+        },
+        .ArrayLiteralExpression => {
+            for ch in node_children(tree, lhs) {
+                collect_assign_target_spans(tree, ch, mut out)
+            }
+        },
+        .ObjectLiteralExpression => {
+            for ch in node_children(tree, lhs) {
+                let ck = node_kind(tree, ch)
+                if ck == .ShorthandPropertyAssignment && node_has_children(tree, ch) {
+                    let key = node_first_child(tree, ch)
+                    if node_kind(tree, key) == .Identifier { out.insert(node_start(tree, key)) }
+                } else if ck == .PropertyAssignment && node_child_count(tree, ch) >= 2 {
+                    collect_assign_target_spans(tree, node_last_child(tree, ch), mut out)
+                } else if ck == .SpreadAssignment && node_has_children(tree, ch) {
+                    collect_assign_target_spans(tree, node_first_child(tree, ch), mut out)
+                }
+            }
+        },
+        .BinaryExpression => {
+            if node_child_count(tree, lhs) >= 3 && node_kind(tree, node_child(tree, lhs, 1)) == .EqualsToken {
+                collect_assign_target_spans(tree, node_first_child(tree, lhs), mut out)
+            }
+        },
+        _ => {},
+    }
+}
+
 priv fn collect_write_only_spans(tree: SyntaxTree, n: NodeId, mut out: Set<u64>) {
-    if node_kind(tree, n) == .ExpressionStatement && node_has_children(tree, n) {
-        let expr = node_first_child(tree, n)
-        if node_kind(tree, expr) == .BinaryExpression && node_child_count(tree, expr) >= 3 &&
-            node_kind(tree, node_child(tree, expr, 1)) == .EqualsToken && node_kind(tree, node_first_child(tree, expr)) == .Identifier {
-            out.insert(node_start(tree, node_first_child(tree, expr)))
-        }
+    if node_kind(tree, n) == .BinaryExpression && node_child_count(tree, n) >= 3 &&
+        node_kind(tree, node_child(tree, n, 1)) == .EqualsToken {
+        collect_assign_target_spans(tree, node_first_child(tree, n), mut out)
     }
     for ch in node_children(tree, n) { collect_write_only_spans(tree, ch, mut out) }
+}
+
+priv fn collect_pattern_ident_starts(tree: SyntaxTree, n: NodeId, mut out: Set<u64>) {
+    let nk = node_kind(tree, n)
+    if nk == .Identifier {
+        out.insert(node_start(tree, n))
+        return
+    }
+    if nk == .BindingElement {
+        let name = binding_element_name_node(tree, n)
+        if name != NODE_NONE { collect_pattern_ident_starts(tree, name, mut out) }
+        return
+    }
+    if nk is .ObjectBindingPattern | .ArrayBindingPattern {
+        for ch in node_children(tree, n) { collect_pattern_ident_starts(tree, ch, mut out) }
+    }
+}
+
+priv fn binding_element_name_node(tree: SyntaxTree, elem: NodeId) -> NodeId {
+    let count = node_child_count(tree, elem)
+    let i: u64 = 0
+    if i < count && node_kind(tree, node_child(tree, elem, i)) == .DotDotDotToken { i += 1 }
+    if i >= count { return NODE_NONE }
+    if node_data(tree, elem).operator == .Colon && i + 1 < count {
+        return node_child(tree, elem, i + 1)
+    }
+    node_child(tree, elem, i)
+}
+
+priv fn collect_rest_siblings(tree: SyntaxTree, n: NodeId, mut out: Set<u64>) {
+    if node_kind(tree, n) == .ObjectBindingPattern {
+        let count = node_child_count(tree, n)
+        if count >= 2 && node_kind(tree, node_child(tree, n, count - 1)) == .BindingElement &&
+            has_child(tree, node_child(tree, n, count - 1), .DotDotDotToken) {
+            for i in 0..(count - 1) {
+                let elem = node_child(tree, n, i)
+                if node_kind(tree, elem) != .BindingElement { continue }
+                let target = binding_element_name_node(tree, elem)
+                if target != NODE_NONE && node_kind(tree, target) == .Identifier {
+                    out.insert(node_start(tree, target))
+                }
+            }
+        }
+    }
+    for ch in node_children(tree, n) { collect_rest_siblings(tree, ch, mut out) }
+}
+
+priv fn file_has_jsx_syntax(tree: SyntaxTree, n: NodeId) -> bool {
+    if node_kind(tree, n) is .JsxElement | .JsxSelfClosingElement | .JsxFragment { return true }
+    for ch in node_children(tree, n) {
+        if file_has_jsx_syntax(tree, ch) { return true }
+    }
+    false
+}
+
+priv fn skip_jsdoc_template_chunk(bytes: [u8], start: u64, mut template_braces: Vec<u64>) -> u64 {
+    let i = start
+    let len = bytes.len()
+    while i < len {
+        let ch = bytes[i]
+        if ch == '\\' {
+            i += if i + 1 < len { 2 } else { 1 }
+            continue
+        }
+        if ch == '`' { return i + 1 }
+        if ch == '$' && i + 1 < len && bytes[i + 1] == '{' {
+            template_braces.push(0)
+            return i + 2
+        }
+        i += 1
+    }
+    i
+}
+
+priv fn collect_jsdoc_link_uses(text: view str, b: Bindings, mut used: Set<u64>, mut used_values: Set<u64>, mut used_types: Set<u64>) {
+    if !text.contains("@link") { return }
+    let bytes: [u8] = text
+    let len = bytes.len()
+    let template_braces: Vec<u64> = []
+    let i: u64 = 0
+    while i < len {
+        let ch = bytes[i]
+        if ch == '\'' || ch == '"' {
+            let quote = ch
+            i += 1
+            while i < len && bytes[i] != '\n' && bytes[i] != '\r' {
+                if bytes[i] == '\\' {
+                    i += if i + 1 < len { 2 } else { 1 }
+                    continue
+                }
+                let done = bytes[i] == quote
+                i += 1
+                if done { break }
+            }
+            continue
+        }
+        if ch == '`' {
+            i = skip_jsdoc_template_chunk(bytes, i + 1, mut template_braces)
+            continue
+        }
+        if ch == '{' && !template_braces.is_empty() {
+            let top = template_braces.len() - 1
+            template_braces[top] += 1
+            i += 1
+            continue
+        }
+        if ch == '}' && !template_braces.is_empty() {
+            let top = template_braces.len() - 1
+            if template_braces[top] == 0 {
+                template_braces.truncate(top)
+                i = skip_jsdoc_template_chunk(bytes, i + 1, mut template_braces)
+            } else {
+                template_braces[top] -= 1
+                i += 1
+            }
+            continue
+        }
+        if ch == '/' && i + 1 < len && bytes[i + 1] == '/' {
+            i += 2
+            while i < len && bytes[i] != '\n' { i += 1 }
+            continue
+        }
+        if ch == '/' && i + 1 < len && bytes[i + 1] == '*' {
+            let is_jsdoc = i + 2 < len && bytes[i + 2] == '*' && !(i + 3 < len && bytes[i + 3] == '/')
+            i += if is_jsdoc { 3 } else { 2 }
+            while i + 1 < len && !(bytes[i] == '*' && bytes[i + 1] == '/') {
+                if is_jsdoc && bytes[i] == '{' && i + 6 < len && bytes[i + 1] == '@' &&
+                    bytes[i + 2] == 'l' && bytes[i + 3] == 'i' && bytes[i + 4] == 'n' && bytes[i + 5] == 'k' {
+                    let j = i + 6
+                    if j + 4 <= len && bytes[j] == 'c' && bytes[j + 1] == 'o' && bytes[j + 2] == 'd' && bytes[j + 3] == 'e' {
+                        j += 4
+                    } else if j + 5 <= len && bytes[j] == 'p' && bytes[j + 1] == 'l' && bytes[j + 2] == 'a' && bytes[j + 3] == 'i' && bytes[j + 4] == 'n' {
+                        j += 5
+                    }
+                    if j < len && (bytes[j] == ' ' || bytes[j] == '\t' || bytes[j] == '\n' || bytes[j] == '\r') {
+                        while j < len && (bytes[j] == ' ' || bytes[j] == '\t' || bytes[j] == '\n' || bytes[j] == '\r' || bytes[j] == '*') {
+                            j += 1
+                        }
+                        let start = j
+                        while j < len && (is_ascii_ident_byte(bytes[j]) || bytes[j] == '$') { j += 1 }
+                        if j > start {
+                            let target = text[start..j]
+                            for sid in 1..b.symbols.len() {
+                                if b.symbols[sid].name == target {
+                                    used.insert(sid)
+                                    used_values.insert(sid)
+                                    used_types.insert(sid)
+                                }
+                            }
+                        }
+                    }
+                    i = j
+                    continue
+                }
+                i += 1
+            }
+            if i + 1 < len { i += 2 } else { i = len }
+            continue
+        }
+        i += 1
+    }
+}
+
+priv fn jsx_pragma_roots_in_text(text: view str) -> Vec<str> {
+    let out: Vec<str> = []
+    if !text.contains("@jsx") { return out }
+    let bytes: [u8] = text
+    let len = bytes.len()
+    let i: u64 = 0
+    while i + 4 < len {
+        if bytes[i] == '@' && bytes[i + 1] == 'j' && bytes[i + 2] == 's' && bytes[i + 3] == 'x' {
+            let j = i + 4
+            if j + 4 < len && bytes[j] == 'F' && bytes[j + 1] == 'r' && bytes[j + 2] == 'a' && bytes[j + 3] == 'g' {
+                j += 4
+            }
+            if j < len && (bytes[j] == ' ' || bytes[j] == '\t') {
+                while j < len && (bytes[j] == ' ' || bytes[j] == '\t') { j += 1 }
+                let start = j
+                while j < len && is_ascii_ident_byte(bytes[j]) { j += 1 }
+                if j > start { out.push(text[start..j].clone()) }
+            }
+            i = j
+            continue
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn is_self_reference(b: Bindings, symbol: u64, ref_start: u64) -> bool {
+    if symbol == 0 || symbol >= b.symbols.len() { return false }
+    let sym = b.symbols[symbol]
+    let decls = declarations(b, sym)
+    if decls.is_empty() { return false }
+    for d in decls {
+        if !(d.kind is .FunctionDeclaration | .ClassDeclaration | .EnumDeclaration |
+            .InterfaceDeclaration | .TypeAliasDeclaration | .ModuleDeclaration) {
+            return false
+        }
+    }
+    for d in decls {
+        let ds = d.span.start.to_u64()
+        let de = d.span.end.to_u64()
+        if ref_start >= ds && ref_start < de { return true }
+    }
+    false
+}
+
+priv fn is_binding_ident_unused(text: view str, tree: SyntaxTree, ident: NodeId, decl_sym_by_name: Map<u64, u64>,
+    used: Set<u64>, exempt: Set<u64>, rest_siblings: Set<u64>, underscore_allowed: bool) -> bool {
+    let start = node_start(tree, ident)
+    if rest_siblings.contains(start) { return false }
+    let sym = decl_sym_by_name.lookup(start) ?? 0
+    if sym == 0 || used.contains(sym) || exempt.contains(sym) { return false }
+    if underscore_allowed && spelling(text, tree, ident).starts_with("_") { return false }
+    true
+}
+
+priv fn is_binding_node_unused(text: view str, tree: SyntaxTree, n: NodeId, decl_sym_by_name: Map<u64, u64>,
+    used: Set<u64>, exempt: Set<u64>, rest_siblings: Set<u64>, underscore_allowed: bool) -> bool {
+    let nk = node_kind(tree, n)
+    if nk == .Identifier {
+        return is_binding_ident_unused(text, tree, n, decl_sym_by_name, used, exempt, rest_siblings, underscore_allowed)
+    }
+    if nk is .ObjectBindingPattern | .ArrayBindingPattern {
+        let is_obj = nk == .ObjectBindingPattern
+        for ch in node_children(tree, n) {
+            if node_kind(tree, ch) != .BindingElement { continue }
+            let target = binding_element_name_node(tree, ch)
+            if target == NODE_NONE { continue }
+            let elem_underscore = !(is_obj && node_data(tree, ch).operator != .Colon)
+            if !is_binding_node_unused(text, tree, target, decl_sym_by_name, used, exempt, rest_siblings, elem_underscore) {
+                return false
+            }
+        }
+        return true
+    }
+    false
+}
+
+priv fn span_contains_syntax_error(syntax_spans: [Span], start: u64, end: u64) -> bool {
+    for sp in syntax_spans {
+        if sp.start >= start && sp.start <= end { return true }
+    }
+    false
+}
+
+priv fn report_unused_binding_pattern(text: view str, tree: SyntaxTree, pat: NodeId, decl_sym_by_name: Map<u64, u64>,
+    used: Set<u64>, exempt: Set<u64>, rest_siblings: Set<u64>, syntax_spans: [Span], mut handled_decls: Set<u64>, mut errors: Vec<Diagnostic>) {
+    let pd = node_data(tree, pat)
+    let psp = node_span(pd)
+    if span_contains_syntax_error(syntax_spans, psp.start, psp.end) {
+        collect_pattern_ident_starts(tree, pat, mut handled_decls)
+        return
+    }
+    let is_obj = pd.kind == .ObjectBindingPattern
+    let elems: Vec<NodeId> = []
+    for ch in node_children(tree, pat) {
+        if node_kind(tree, ch) == .BindingElement { elems.push(ch) }
+    }
+    if elems.len() > 1 {
+        let all_unused = for elem in elems {
+            let target = binding_element_name_node(tree, elem)
+            if target == NODE_NONE { continue }
+            let elem_underscore = !(is_obj && node_data(tree, elem).operator != .Colon)
+            if !is_binding_node_unused(text, tree, target, decl_sym_by_name, used, exempt, rest_siblings, elem_underscore) {
+                break false
+            }
+        } else { true }
+        if all_unused {
+            errors.push(Diagnostic {
+                code: 6198,
+                span: Span { start: pd.start.to_u64(), end: pd.span_end.to_u64() },
+                message: "All destructured elements are unused.",
+            })
+            collect_pattern_ident_starts(tree, pat, mut handled_decls)
+            return
+        }
+    }
+    for elem in elems {
+        let target = binding_element_name_node(tree, elem)
+        if target == NODE_NONE { continue }
+        let tk = node_kind(tree, target)
+        if tk is .ObjectBindingPattern | .ArrayBindingPattern {
+            report_unused_binding_pattern(text, tree, target, decl_sym_by_name, used, exempt, rest_siblings, syntax_spans, mut handled_decls, mut errors)
+        } else if tk == .Identifier {
+            let tstart = node_start(tree, target)
+            handled_decls.insert(tstart)
+            let elem_underscore = !(is_obj && node_data(tree, elem).operator != .Colon)
+            if is_binding_ident_unused(text, tree, target, decl_sym_by_name, used, exempt, rest_siblings, elem_underscore) {
+                let nm = spelling(text, tree, target)
+                let td = node_data(tree, target)
+                errors.push(Diagnostic {
+                    code: 6133,
+                    span: Span { start: td.start.to_u64(), end: td.span_end.to_u64() },
+                    message: "'$nm' is declared but its value is never read.",
+                })
+            }
+        }
+    }
+}
+
+priv fn check_unused_grouped_nodes(text: view str, tree: SyntaxTree, n: NodeId, options: CheckOptions,
+    decl_sym_by_name: Map<u64, u64>, used: Set<u64>, exempt: Set<u64>, rest_siblings: Set<u64>,
+    syntax_spans: [Span], in_for_in_of: bool, in_signature: bool, mut handled_decls: Set<u64>, mut errors: Vec<Diagnostic>) {
+    let nd = node_data(tree, n)
+    if has_child(tree, n, .DeclareKeyword) { return }
+    if nd.kind == .CatchClause {
+        for ch in node_children(tree, n) {
+            if node_kind(tree, ch) != .VariableDeclaration {
+                check_unused_grouped_nodes(text, tree, ch, options, decl_sym_by_name, used, exempt, rest_siblings, syntax_spans, false, false, mut handled_decls, mut errors)
+            }
+        }
+        return
+    }
+    if nd.kind == .ImportDeclaration && options.no_unused_locals {
+        if span_contains_syntax_error(syntax_spans, nd.start.to_u64(), nd.span_end.to_u64()) { return }
+        for ch in node_children(tree, n) {
+            if node_kind(tree, ch) != .ImportClause { continue }
+            let idents: Vec<NodeId> = []
+            for part in node_children(tree, ch) {
+                let pk = node_kind(tree, part)
+                if pk == .Identifier {
+                    idents.push(part)
+                } else if pk == .NamespaceImport && node_has_children(tree, part) {
+                    idents.push(node_last_child(tree, part))
+                } else if pk == .NamedImports {
+                    for spec in node_children(tree, part) {
+                        if node_kind(tree, spec) == .ImportSpecifier && node_has_children(tree, spec) {
+                            idents.push(node_last_child(tree, spec))
+                        }
+                    }
+                }
+            }
+            if idents.len() > 1 {
+                let all_unused = for idn in idents {
+                    if !is_binding_ident_unused(text, tree, idn, decl_sym_by_name, used, exempt, rest_siblings, false) {
+                        break false
+                    }
+                } else { true }
+                if all_unused {
+                    errors.push(Diagnostic {
+                        code: 6192,
+                        span: Span { start: nd.start.to_u64(), end: nd.span_end.to_u64() },
+                        message: "All imports in import declaration are unused.",
+                    })
+                    for idn in idents { handled_decls.insert(node_start(tree, idn)) }
+                }
+            }
+        }
+        return
+    }
+    if nd.kind == .VariableDeclarationList && options.no_unused_locals {
+        let list_has_err = span_contains_syntax_error(syntax_spans, nd.start.to_u64(), nd.span_end.to_u64())
+        let is_using = nd.operator is .Using | .AwaitUsing
+        let allow_u = in_for_in_of || is_using
+        let decls: Vec<NodeId> = []
+        for ch in node_children(tree, n) {
+            if node_kind(tree, ch) == .VariableDeclaration && node_has_children(tree, ch) {
+                decls.push(ch)
+            }
+        }
+        let all_unused = decls.len() > 1 && !list_has_err && for vd in decls {
+            if !is_binding_node_unused(text, tree, node_first_child(tree, vd), decl_sym_by_name, used, exempt, rest_siblings, allow_u) {
+                break false
+            }
+        } else { true }
+        if all_unused {
+            errors.push(Diagnostic {
+                code: 6199,
+                span: Span { start: nd.start.to_u64(), end: nd.span_end.to_u64() },
+                message: "All variables are unused.",
+            })
+            for vd in decls {
+                collect_pattern_ident_starts(tree, node_first_child(tree, vd), mut handled_decls)
+            }
+        } else {
+            for vd in decls {
+                let first = node_first_child(tree, vd)
+                if node_kind(tree, first) is .ObjectBindingPattern | .ArrayBindingPattern {
+                    report_unused_binding_pattern(text, tree, first, decl_sym_by_name, used, exempt, rest_siblings, syntax_spans, mut handled_decls, mut errors)
+                }
+            }
+        }
+    }
+    if nd.kind == .Parameter && options.no_unused_parameters && !in_signature && !has_param_property_modifier(tree, n) {
+        let idx = name_index(tree, n)
+        if idx < node_child_count(tree, n) {
+            let pnode = node_child(tree, n, idx)
+            if node_kind(tree, pnode) is .ObjectBindingPattern | .ArrayBindingPattern {
+                report_unused_binding_pattern(text, tree, pnode, decl_sym_by_name, used, exempt, rest_siblings, syntax_spans, mut handled_decls, mut errors)
+            }
+        }
+    }
+    let child_for_in_of = nd.kind is .ForInStatement | .ForOfStatement
+    let child_sig = in_signature ||
+        (nd.kind is .FunctionType | .ConstructorType | .CallSignature | .ConstructSignature | .MethodSignature | .IndexSignature) ||
+        has_child(tree, n, .AbstractKeyword) ||
+        ((nd.kind is .FunctionDeclaration | .MethodDeclaration | .Constructor) && !has_child(tree, n, .Block))
+    for ch in node_children(tree, n) {
+        let ck = node_kind(tree, ch)
+        let next_for = child_for_in_of && ck == .VariableDeclarationList
+        let next_sig = child_sig && ck == .Parameter
+        check_unused_grouped_nodes(text, tree, ch, options, decl_sym_by_name, used, exempt, rest_siblings, syntax_spans, next_for, next_sig, mut handled_decls, mut errors)
+    }
 }
 
 // Scopes of the namespaces in a file, by the start of their declaration.
@@ -159,17 +597,23 @@ priv fn namespace_scopes(b: Bindings) -> Map<u64, u64> {
 
 // An export specifier without a module specifier uses the local name it exports.
 // A string there is a syntax error rather than a reference.
-priv fn collect_exported_uses(text: str, tree: SyntaxTree, b: Bindings, namespaces: Map<u64, u64>, n: NodeId, scope: u64, mut used: Set<u64>) {
+priv fn collect_exported_uses(text: str, tree: SyntaxTree, b: Bindings, namespaces: Map<u64, u64>, n: NodeId, scope: u64,
+    mut used: Set<u64>, mut used_values: Set<u64>, mut used_types: Set<u64>) {
     for ch in node_children(tree, n) {
         let ck = node_kind(tree, ch)
         if ck == .ModuleDeclaration {
             let inner = namespaces.get(node_span_of(tree, ch).start) ?? 0
-            if inner != 0 { collect_exported_uses(text, tree, b, namespaces, ch, inner, mut used) }
+            if inner != 0 { collect_exported_uses(text, tree, b, namespaces, ch, inner, mut used, mut used_values, mut used_types) }
         } else if ck is .ModuleBlock | .NamedExports ||
             (ck == .ExportDeclaration && !has_child(tree, ch, .StringLiteral)) {
-            collect_exported_uses(text, tree, b, namespaces, ch, scope, mut used)
+            collect_exported_uses(text, tree, b, namespaces, ch, scope, mut used, mut used_values, mut used_types)
         } else if ck == .ExportSpecifier && node_has_children(tree, ch) && node_kind(tree, node_first_child(tree, ch)) == .Identifier {
-            used.insert(resolve(b, scope, spelling(text, tree, node_first_child(tree, ch)), VALUES | TYPES | NAMESPACE))
+            let sym = resolve(b, scope, spelling(text, tree, node_first_child(tree, ch)), VALUES | TYPES | NAMESPACE)
+            if sym != 0 {
+                used.insert(sym)
+                used_values.insert(sym)
+                used_types.insert(sym)
+            }
         }
     }
 }
@@ -205,20 +649,47 @@ priv fn collect_named_aliases(c: Checker, n: NodeId, passed_aliases: Map<u64,u64
     }
 }
 
-priv fn check_unused_bindings(text: str, tree: SyntaxTree, b: Bindings, root: NodeId, options: CheckOptions, mut errors: Vec<Diagnostic>,
+priv fn check_unused_bindings(text: view str, tree: SyntaxTree, b: Bindings, root: NodeId, options: CheckOptions, mut errors: Vec<Diagnostic>,
     passed_aliases: Map<u64,u64> = Map.new(), named_aliases: Set<u64> = Set.new()) {
     if !options.no_unused_locals && !options.no_unused_parameters { return }
     if b.scopes.is_empty() || b.scopes[0].ambient { return }
     let write_only: Set<u64> = Set.new()
     collect_write_only_spans(tree, root, mut write_only)
+    let rest_siblings: Set<u64> = Set.new()
+    collect_rest_siblings(tree, root, mut rest_siblings)
     let used: Set<u64> = Set.new()
+    let used_values: Set<u64> = Set.new()
+    let used_types: Set<u64> = Set.new()
     for r in b.references {
         let start = r.span.start.to_u64()
         let symbol = passed_aliases.lookup(start) ?? r.symbol.to_u64()
-        if symbol != 0 && !write_only.contains(start) { used.insert(symbol) }
-        if named_aliases.contains(start) { used.insert(r.symbol.to_u64()) }
+        if symbol != 0 && !write_only.contains(start) && !is_self_reference(b, symbol, start) {
+            used.insert(symbol)
+            let m = r.meaning.to_u64()
+            if (m & VAR) != 0 { used_values.insert(symbol) }
+            if (m & TYPE_PARAM) != 0 { used_types.insert(symbol) }
+        }
+        if named_aliases.contains(start) {
+            let rs = r.symbol.to_u64()
+            used.insert(rs)
+            used_types.insert(rs)
+        }
     }
-    collect_exported_uses(text, tree, b, namespace_scopes(b), root, 0, mut used)
+    collect_exported_uses(text, tree, b, namespace_scopes(b), root, 0, mut used, mut used_values, mut used_types)
+    collect_jsdoc_link_uses(text, b, mut used, mut used_values, mut used_types)
+    if options.jsx && file_has_jsx_syntax(tree, root) {
+        for pragma_root in jsx_pragma_roots_in_text(text) {
+            let fsym = find_name(b, b.scopes[0].locals, pragma_root)
+            if fsym != 0 {
+                used.insert(fsym)
+                used_values.insert(fsym)
+            }
+        }
+    }
+    let syntax_spans: Vec<Span> = []
+    for err in errors {
+        if err.code < 2000 { syntax_spans.push(err.span) }
+    }
     // Collect binder symbol IDs that are exported, ambient, or script globals so they are never flagged.
     let exempt: Set<u64> = Set.new()
     if !b.module_file && !(b.javascript && has_cjs_export_write(text, tree, root)) {
@@ -230,16 +701,62 @@ priv fn check_unused_bindings(text: str, tree: SyntaxTree, b: Bindings, root: No
         }
         for id in symbol_ids(b, scope_exports(b, scope)) { exempt.insert(id.to_u64()) }
     }
+    let decl_sym_by_name: Map<u64, u64> = Map.with_capacity(b.symbols.len())
+    for id in 1..b.symbols.len() {
+        let sym = b.symbols[id]
+        if sym.exported != 0 { exempt.insert(id) }
+        for d in declarations(b, sym) {
+            decl_sym_by_name.insert(d.name.start.to_u64(), id)
+        }
+    }
+    let handled_decls: Set<u64> = Set.new()
+    check_unused_grouped_nodes(text, tree, root, options, decl_sym_by_name, used, exempt, rest_siblings, syntax_spans.view_of(), false, false, mut handled_decls, mut errors)
     let param_props: Set<u64> = Set.new()
     let param_props_ready = false
     for id in 1..b.symbols.len() {
-        if used.contains(id) || exempt.contains(id) { continue }
+        if exempt.contains(id) { continue }
         let sym = b.symbols[id]
         if sym.exported != 0 { continue }
         if sym.name.is_empty() || sym.name.starts_with("@") { continue }
         let decls = declarations(b, sym)
         if decls.is_empty() { continue }
+        let has_param = false
+        let has_tparam = false
+        for d in decls {
+            if d.kind == .Parameter { has_param = true }
+            if d.kind == .TypeParameter { has_tparam = true }
+        }
+        if has_param && has_tparam {
+            if !options.no_unused_parameters || sym.name.starts_with("_") { continue }
+            for d in decls {
+                if handled_decls.contains(d.name.start.to_u64()) { continue }
+                if d.kind == .TypeParameter && !used_types.contains(id) &&
+                    !is_exempt_type_param(tree, root, d.span.start.to_u64()) {
+                    errors.push(Diagnostic {
+                        code: 6196,
+                        span: to_span(d.name),
+                        message: "'${sym.name}' is declared but never used.",
+                    })
+                } else if d.kind == .Parameter && !used_values.contains(id) && sym.name != "this" {
+                    if !param_props_ready {
+                        if text.contains("constructor") { collect_param_properties(tree, root, mut param_props) }
+                        param_props_ready = true
+                    }
+                    if !param_props.contains(d.name.start.to_u64()) &&
+                        !is_ambient_or_signature_param(tree, root, d.span.start.to_u64()) {
+                        errors.push(Diagnostic {
+                            code: 6133,
+                            span: to_span(d.name),
+                            message: "'${sym.name}' is declared but its value is never read.",
+                        })
+                    }
+                }
+            }
+            continue
+        }
+        if used.contains(id) { continue }
         let first = decls[0]
+        if handled_decls.contains(first.name.start.to_u64()) || rest_siblings.contains(first.name.start.to_u64()) { continue }
         if first.kind == .Parameter {
             if !options.no_unused_parameters { continue }
             if sym.name == "this" || sym.name.starts_with("_") { continue }
@@ -268,6 +785,7 @@ priv fn check_unused_bindings(text: str, tree: SyntaxTree, b: Bindings, root: No
                 .ImportClause | .ImportSpecifier | .NamespaceImport | .ImportEqualsDeclaration {
             let allow_underscore_var = sym.name.starts_with("_")
             let report_decl: Option<Site> = for d in decls {
+                if handled_decls.contains(d.name.start.to_u64()) || rest_siblings.contains(d.name.start.to_u64()) { continue }
                 if d.kind == .ModuleDeclaration && sym.name.starts_with("\"") { continue }
                 if allow_underscore_var && (d.kind is .ImportClause | .ImportSpecifier | .NamespaceImport) { continue }
                 if !is_exempt_local_decl(tree, root, d.span.start.to_u64(), d.span.end.to_u64(), allow_underscore_var) {
@@ -290,78 +808,297 @@ priv fn check_unused_bindings(text: str, tree: SyntaxTree, b: Bindings, root: No
             })
         }
     }
-    if options.no_unused_locals && text.contains("#") {
-        check_unused_private_members(text, tree, root, mut errors)
+    if options.no_unused_locals && (text.contains("#") || text.contains("private")) {
+        check_unused_private_members(text, tree, root, decl_sym_by_name, used_values, mut errors)
     }
 }
 
-priv fn collect_private_uses(text: str, tree: SyntaxTree, n: NodeId, mut used: Vec<str>, is_root_class: bool) {
+priv struct PrivateMemberAccess {
+    name: str
+    pos: u64
+    write_only: bool
+    scope: u8 = 2u8
+}
+
+priv fn private_access_scope(text: view str, tree: SyntaxTree, recv: NodeId, cls_name: view str, in_static: bool) -> u8 {
+    let cur = recv
+    while node_kind(tree, cur) == .ParenthesizedExpression && node_has_children(tree, cur) {
+        cur = node_first_child(tree, cur)
+    }
+    let ck = node_kind(tree, cur)
+    if ck == .ThisKeyword { return if in_static { 1u8 } else { 0u8 } }
+    if ck == .Identifier && !cls_name.is_empty() && spelling(text, tree, cur) == cls_name { return 1u8 }
+    2u8
+}
+
+priv fn collect_private_write_accesses(text: view str, tree: SyntaxTree, lhs: NodeId, cls_name: view str, in_static: bool, mut out: Vec<PrivateMemberAccess>, mut write_nodes: Set<u64>) {
+    let ld = node_data(tree, lhs)
+    match ld.kind {
+        .ParenthesizedExpression | .SpreadElement | .SpreadAssignment => {
+            if node_has_children(tree, lhs) {
+                collect_private_write_accesses(text, tree, node_first_child(tree, lhs), cls_name, in_static, mut out, mut write_nodes)
+            }
+        },
+        .PropertyAccessExpression => {
+            if node_child_count(tree, lhs) >= 2 {
+                let k = node_last_child(tree, lhs)
+                let kd = node_data(tree, k)
+                if kd.kind is .Identifier | .PrivateIdentifier {
+                    let scope = private_access_scope(text, tree, node_first_child(tree, lhs), cls_name, in_static)
+                    write_nodes.insert(kd.start.to_u64())
+                    out.push(PrivateMemberAccess { name: spelling(text, tree, k), pos: kd.start.to_u64(), write_only: true, scope })
+                }
+            }
+        },
+        .ElementAccessExpression => {
+            if node_child_count(tree, lhs) >= 2 {
+                let scope = private_access_scope(text, tree, node_first_child(tree, lhs), cls_name, in_static)
+                let idx = node_last_child(tree, lhs)
+                let idata = node_data(tree, idx)
+                if idata.kind is .StringLiteral | .NoSubstitutionTemplateLiteral {
+                    write_nodes.insert(idata.start.to_u64())
+                    out.push(PrivateMemberAccess { name: spelling(text, tree, idx), pos: idata.start.to_u64(), write_only: true, scope })
+                } else if idata.kind == .Identifier {
+                    write_nodes.insert(idata.start.to_u64())
+                    let key = "[${spelling(text, tree, idx)}]"
+                    out.push(PrivateMemberAccess { name: move key, pos: idata.start.to_u64(), write_only: true, scope })
+                }
+            }
+        },
+        .ArrayLiteralExpression => {
+            for ch in node_children(tree, lhs) {
+                collect_private_write_accesses(text, tree, ch, cls_name, in_static, mut out, mut write_nodes)
+            }
+        },
+        .ObjectLiteralExpression => {
+            for ch in node_children(tree, lhs) {
+                let ck = node_kind(tree, ch)
+                if ck == .ShorthandPropertyAssignment && node_has_children(tree, ch) {
+                    let key = node_first_child(tree, ch)
+                    if node_kind(tree, key) == .Identifier {
+                        // In `({ x } = this)`, property `x` on the RHS is READ.
+                        out.push(PrivateMemberAccess { name: spelling(text, tree, key), pos: node_start(tree, key), write_only: false })
+                    }
+                } else if ck == .PropertyAssignment && node_child_count(tree, ch) >= 2 {
+                    let key = node_first_child(tree, ch)
+                    if node_kind(tree, key) is .Identifier | .StringLiteral | .NoSubstitutionTemplateLiteral {
+                        out.push(PrivateMemberAccess { name: spelling(text, tree, key), pos: node_start(tree, key), write_only: false })
+                    }
+                    collect_private_write_accesses(text, tree, node_last_child(tree, ch), cls_name, in_static, mut out, mut write_nodes)
+                } else if ck == .SpreadAssignment && node_has_children(tree, ch) {
+                    collect_private_write_accesses(text, tree, node_first_child(tree, ch), cls_name, in_static, mut out, mut write_nodes)
+                }
+            }
+        },
+        .BinaryExpression => {
+            if node_child_count(tree, lhs) >= 3 && node_kind(tree, node_child(tree, lhs, 1)) == .EqualsToken {
+                collect_private_write_accesses(text, tree, node_first_child(tree, lhs), cls_name, in_static, mut out, mut write_nodes)
+            }
+        },
+        _ => {},
+    }
+}
+
+priv fn collect_private_member_accesses(text: view str, tree: SyntaxTree, n: NodeId, cls_name: view str, in_static: bool, mut out: Vec<PrivateMemberAccess>, mut write_nodes: Set<u64>, is_root_class: bool) {
     let nk = node_kind(tree, n)
     if !is_root_class && nk is .ClassDeclaration | .ClassExpression {
-        // Check nested class independently via outer traversal, but still
-        // allow inner class to reference outer private members that it does not shadow.
         let inner_decls: Set<str> = Set.new()
+        let inner_name = ""
+        let cidx = name_index(tree, n)
+        if cidx < node_child_count(tree, n) && node_kind(tree, node_child(tree, n, cidx)) == .Identifier {
+            inner_name = spelling(text, tree, node_child(tree, n, cidx))
+        }
         for ch in node_children(tree, n) {
             if node_kind(tree, ch) is .PropertyDeclaration | .MethodDeclaration | .GetAccessor | .SetAccessor {
                 let idx = name_index(tree, ch)
-                if idx < node_child_count(tree, ch) && node_kind(tree, node_child(tree, ch, idx)) == .PrivateIdentifier {
+                if idx < node_child_count(tree, ch) {
                     let k = node_child(tree, ch, idx)
-                    inner_decls.insert(node_text(text, tree, k).to_owned())
+                    if node_kind(tree, k) == .PrivateIdentifier || has_child(tree, ch, .PrivateKeyword) {
+                        if node_kind(tree, k) is .Identifier | .PrivateIdentifier | .StringLiteral {
+                            inner_decls.insert(spelling(text, tree, k))
+                        }
+                    }
                 }
             }
         }
-        let inner_uses: Vec<str> = []
-        collect_private_uses(text, tree, n, mut inner_uses, true)
+        let inner_uses: Vec<PrivateMemberAccess> = []
+        let inner_writes: Set<u64> = Set.new()
+        collect_private_member_accesses(text, tree, n, inner_name, false, mut inner_uses, mut inner_writes, true)
         for u in move inner_uses {
-            if !inner_decls.contains(u) { used.push(move u) }
+            if !inner_decls.contains(u.name) {
+                let outer_scope = if u.scope == 2u8 || (!cls_name.is_empty() && inner_name != cls_name) { 2u8 } else { u.scope }
+                out.push(PrivateMemberAccess { name: move u.name, pos: u.pos, write_only: u.write_only, scope: outer_scope })
+            }
         }
         return
     }
-    if nk == .PropertyAccessExpression && node_child_count(tree, n) >= 2 && node_kind(tree, node_child(tree, n, 1)) == .PrivateIdentifier {
-        let k = node_child(tree, n, 1)
-        used.push(node_text(text, tree, k).to_owned())
+    if nk == .BinaryExpression && node_child_count(tree, n) >= 3 && node_kind(tree, node_child(tree, n, 1)) == .EqualsToken {
+        collect_private_write_accesses(text, tree, node_first_child(tree, n), cls_name, in_static, mut out, mut write_nodes)
     }
-    if nk == .BinaryExpression && node_child_count(tree, n) >= 2 && node_kind(tree, node_first_child(tree, n)) == .PrivateIdentifier {
+    if nk == .PropertyAccessExpression && node_child_count(tree, n) >= 2 {
+        let k = node_last_child(tree, n)
+        let kd = node_data(tree, k)
+        if (kd.kind is .Identifier | .PrivateIdentifier) && !write_nodes.contains(kd.start.to_u64()) {
+            let scope = private_access_scope(text, tree, node_first_child(tree, n), cls_name, in_static)
+            out.push(PrivateMemberAccess { name: spelling(text, tree, k), pos: kd.start.to_u64(), write_only: false, scope })
+        }
+    }
+    if nk == .ElementAccessExpression && node_child_count(tree, n) >= 2 {
+        let idx = node_last_child(tree, n)
+        let idata = node_data(tree, idx)
+        if !write_nodes.contains(idata.start.to_u64()) {
+            let scope = private_access_scope(text, tree, node_first_child(tree, n), cls_name, in_static)
+            if idata.kind is .StringLiteral | .NoSubstitutionTemplateLiteral {
+                out.push(PrivateMemberAccess { name: spelling(text, tree, idx), pos: idata.start.to_u64(), write_only: false, scope })
+            } else if idata.kind == .Identifier {
+                let key = "[${spelling(text, tree, idx)}]"
+                out.push(PrivateMemberAccess { name: move key, pos: idata.start.to_u64(), write_only: false, scope })
+            }
+        }
+    }
+    if nk == .BinaryExpression && node_child_count(tree, n) >= 3 && node_kind(tree, node_child(tree, n, 1)) == .InKeyword &&
+        node_kind(tree, node_first_child(tree, n)) == .PrivateIdentifier {
         let k = node_first_child(tree, n)
-        used.push(node_text(text, tree, k).to_owned())
+        let scope = private_access_scope(text, tree, node_last_child(tree, n), cls_name, in_static)
+        out.push(PrivateMemberAccess { name: spelling(text, tree, k), pos: node_start(tree, k), write_only: false, scope })
     }
-    for ch in node_children(tree, n) { collect_private_uses(text, tree, ch, mut used, false) }
+    if nk == .ObjectBindingPattern {
+        for ch in node_children(tree, n) {
+            if node_kind(tree, ch) != .BindingElement || !node_has_children(tree, ch) { continue }
+            let first = node_first_child(tree, ch)
+            if node_kind(tree, first) is .Identifier | .StringLiteral | .NoSubstitutionTemplateLiteral {
+                out.push(PrivateMemberAccess { name: spelling(text, tree, first), pos: node_start(tree, first), write_only: false })
+            }
+        }
+    }
+    for ch in node_children(tree, n) {
+        let ch_static = if is_root_class {
+            has_child(tree, ch, .StaticKeyword) || node_kind(tree, ch) == .ClassStaticBlockDeclaration
+        } else { in_static }
+        collect_private_member_accesses(text, tree, ch, cls_name, ch_static, mut out, mut write_nodes, false)
+    }
 }
 
-priv fn check_unused_private_members(text: str, tree: SyntaxTree, n: NodeId, mut errors: Vec<Diagnostic>) {
+priv fn private_member_key(text: view str, tree: SyntaxTree, k: NodeId) -> str {
+    let kd = node_data(tree, k)
+    if kd.kind is .Identifier | .PrivateIdentifier | .StringLiteral | .NoSubstitutionTemplateLiteral {
+        return spelling(text, tree, k)
+    }
+    if kd.kind == .ComputedPropertyName && node_has_children(tree, k) {
+        let inner = node_first_child(tree, k)
+        let ik = node_kind(tree, inner)
+        if ik is .StringLiteral | .NoSubstitutionTemplateLiteral { return spelling(text, tree, inner) }
+        if ik == .Identifier { return "[${spelling(text, tree, inner)}]" }
+    }
+    ""
+}
+
+priv fn private_member_is_used(accesses: [PrivateMemberAccess], key: str, is_static: bool, decl_start: u64, decl_end: u64, allow_write: bool) -> bool {
+    for a in accesses {
+        if a.name != key { continue }
+        if is_static && a.scope == 0u8 { continue }
+        if !is_static && a.scope == 1u8 { continue }
+        if a.pos >= decl_start && a.pos < decl_end { continue }
+        if !a.write_only || allow_write { return true }
+    }
+    false
+}
+
+priv fn check_unused_private_members(text: view str, tree: SyntaxTree, n: NodeId, decl_sym_by_name: Map<u64, u64>,
+    used_values: Set<u64>, mut errors: Vec<Diagnostic>) {
     let nk = node_kind(tree, n)
     if nk is .InterfaceDeclaration | .TypeAliasDeclaration | .ImportDeclaration | .ExportDeclaration | .EnumDeclaration { return }
     if nk is .ClassDeclaration | .ClassExpression && !has_child(tree, n, .DeclareKeyword) {
-        let has_private = for part in node_children(tree, n) {
-            if !(node_kind(tree, part) is .PropertyDeclaration | .MethodDeclaration | .GetAccessor | .SetAccessor) { continue }
-            let idx = name_index(tree, part)
-            if idx < node_child_count(tree, part) && node_kind(tree, node_child(tree, part, idx)) == .PrivateIdentifier { break true }
-        } else { false }
+        let has_private = false
+        let has_setter: Set<str> = Set.new()
+        let cls_name = ""
+        let cidx = name_index(tree, n)
+        if cidx < node_child_count(tree, n) && node_kind(tree, node_child(tree, n, cidx)) == .Identifier {
+            cls_name = spelling(text, tree, node_child(tree, n, cidx))
+        }
+        for part in node_children(tree, n) {
+            let pk = node_kind(tree, part)
+            if pk is .PropertyDeclaration | .MethodDeclaration | .GetAccessor | .SetAccessor {
+                if has_child(tree, part, .DeclareKeyword) || has_child(tree, part, .AbstractKeyword) { continue }
+                let idx = name_index(tree, part)
+                if idx < node_child_count(tree, part) {
+                    let k = node_child(tree, part, idx)
+                    if node_kind(tree, k) == .PrivateIdentifier || has_child(tree, part, .PrivateKeyword) {
+                        has_private = true
+                        if pk == .SetAccessor {
+                            let mk = private_member_key(text, tree, k)
+                            if !mk.is_empty() {
+                                let sk = if has_child(tree, part, .StaticKeyword) { "S:$mk" } else { "I:$mk" }
+                                has_setter.insert(move sk)
+                            }
+                        }
+                    }
+                }
+            } else if pk == .Constructor && has_child(tree, part, .Block) {
+                for ch in node_children(tree, part) {
+                    if node_kind(tree, ch) == .Parameter && has_child(tree, ch, .PrivateKeyword) {
+                        has_private = true
+                    }
+                }
+            }
+        }
         if has_private {
-            let used_list: Vec<str> = []
-            collect_private_uses(text, tree, n, mut used_list, true)
-            let used: Set<str> = Set.new()
-            for u in move used_list { used.insert(move u) }
+            let accesses: Vec<PrivateMemberAccess> = []
+            let write_nodes: Set<u64> = Set.new()
+            collect_private_member_accesses(text, tree, n, cls_name, false, mut accesses, mut write_nodes, true)
             let reported: Set<str> = Set.new()
             for part in node_children(tree, n) {
-                if !(node_kind(tree, part) is .PropertyDeclaration | .MethodDeclaration | .GetAccessor | .SetAccessor) { continue }
-                let idx = name_index(tree, part)
-                if idx >= node_child_count(tree, part) { continue }
-                let k = node_child(tree, part, idx)
-                let kd = node_data(tree, k)
-                if kd.kind != .PrivateIdentifier { continue }
-                let raw = node_text(text, tree, k)
-                if !used.contains(raw) && reported.insert(raw.to_owned()) {
-                    errors.push(Diagnostic {
-                        code: 6133,
-                        span: Span { start: kd.start.to_u64(), end: kd.span_end.to_u64() },
-                        message: "'$raw' is declared but its value is never read.",
-                    })
+                let pd = node_data(tree, part)
+                if pd.kind is .PropertyDeclaration | .MethodDeclaration | .GetAccessor | .SetAccessor {
+                    if has_child(tree, part, .DeclareKeyword) || has_child(tree, part, .AbstractKeyword) { continue }
+                    if pd.kind == .MethodDeclaration && !has_child(tree, part, .Block) { continue }
+                    let idx = name_index(tree, part)
+                    if idx >= node_child_count(tree, part) { continue }
+                    let k = node_child(tree, part, idx)
+                    let kd = node_data(tree, k)
+                    if kd.kind != .PrivateIdentifier && !has_child(tree, part, .PrivateKeyword) { continue }
+                    let key = private_member_key(text, tree, k)
+                    if key.is_empty() { continue }
+                    let is_static = has_child(tree, part, .StaticKeyword)
+                    let skey = if is_static { "S:$key" } else { "I:$key" }
+                    let allow_write = has_setter.contains(skey)
+                    if !private_member_is_used(accesses.view_of(), key, is_static, pd.start.to_u64(), pd.span_end.to_u64(), allow_write) &&
+                        reported.insert(move skey) {
+                        let disp = if key.starts_with("@") { key[1..].clone() } else { key.clone() }
+                        errors.push(Diagnostic {
+                            code: 6133,
+                            span: Span { start: kd.start.to_u64(), end: kd.span_end.to_u64() },
+                            message: "'$disp' is declared but its value is never read.",
+                        })
+                    }
+                } else if pd.kind == .Constructor && has_child(tree, part, .Block) {
+                    for ch in node_children(tree, part) {
+                        if node_kind(tree, ch) != .Parameter || !has_child(tree, ch, .PrivateKeyword) { continue }
+                        let idx = name_index(tree, ch)
+                        if idx >= node_child_count(tree, ch) { continue }
+                        let k = node_child(tree, ch, idx)
+                        let kd = node_data(tree, k)
+                        if kd.kind != .Identifier { continue }
+                        let key = spelling(text, tree, k)
+                        let skey = "I:$key"
+                        let psym = decl_sym_by_name.lookup(kd.start.to_u64()) ?? 0
+                        let used_as_param = psym != 0 && used_values.contains(psym)
+                        let allow_write = has_setter.contains(skey)
+                        if !used_as_param &&
+                            !private_member_is_used(accesses.view_of(), key, false, kd.start.to_u64(), kd.span_end.to_u64(), allow_write) &&
+                            reported.insert(move skey) {
+                            errors.push(Diagnostic {
+                                code: 6138,
+                                span: Span { start: kd.start.to_u64(), end: kd.span_end.to_u64() },
+                                message: "Property '$key' is declared but its value is never read.",
+                            })
+                        }
+                    }
                 }
             }
         }
     }
-    for ch in node_children(tree, n) { check_unused_private_members(text, tree, ch, mut errors) }
+    for ch in node_children(tree, n) { check_unused_private_members(text, tree, ch, decl_sym_by_name, used_values, mut errors) }
 }
 
 priv fn has_param_property_modifier(tree: SyntaxTree, n: NodeId) -> bool {
@@ -701,7 +1438,7 @@ priv fn check_module_policy(file: SourceFile, c: Checker, options: CheckOptions,
             if nd.kind == .ExportAssignment && nd.operator == .ExportEquals {
                 errors.push(Diagnostic {
                     code: 1203,
-                    span: node_span(nd),
+                    span: Span { start: nd.start.to_u64(), end: nd.span_end.to_u64() },
                     message: "Export assignment cannot be used when targeting ECMAScript modules. Consider using 'export default' or another module format instead.",
                 })
             }
@@ -760,34 +1497,48 @@ priv fn check_casing_collisions(program: Program, mut outputs: Vec<FileCheckOutp
 }
 
 priv fn resolve_specifier_id(program: Program, from_path: str, spec: str) -> Option<u64> {
-    let req = ModuleRequest {
+    let candidates = module_candidates(from_path, spec, program.resolution)
+    let bare_req = ModuleRequest {
         name: spec.clone(),
         span: Span { start: 0, end: 0 },
-        candidates: module_candidates(from_path, spec, program.resolution),
+        candidates: [],
         side_effect: false,
         type_only: false,
         import_type: false,
         require_mode: .None,
     }
     let from_file = if program.paths.lookup(from_path) is .Some(fi) { fi } else { 0 }
-    let packages = if req.candidates.is_empty() && from_file < program.files.len() {
-        package_paths(req, program.files[from_file], program)
-    } else { Vec.new() }
-    let paths = if req.candidates.is_empty() { packages.view_of() } else { req.candidates.view_of() }
-    for p in paths {
+    if from_file < program.files.len() {
+        for p in package_paths(bare_req, program.files[from_file], program) {
+            if program.paths.lookup(p) is .Some(id) { return .Some(id) }
+        }
+    }
+    for p in candidates {
         if program.paths.lookup(p) is .Some(id) { return .Some(id) }
     }
     .None
 }
 
 priv fn collect_exports_from_nodes(program: Program, files: [LinkedFile], from_path: str, text: str, tree: SyntaxTree, nodes: [NodeId],
-    mut exports: Set<str>, mut visited: Set<u64>, depth: u64) {
+    mut exports: Set<str>, mut visited: Set<u64>, depth: u64, implicit_ambient: bool = false) {
+    let treat_all_exported = implicit_ambient
+    if treat_all_exported {
+        for stmt in nodes {
+            let sk = node_kind(tree, stmt)
+            if (sk is .ExportDeclaration | .ExportAssignment | .ImportDeclaration | .ImportEqualsDeclaration) ||
+                has_child(tree, stmt, .ExportKeyword) {
+                treat_all_exported = false
+                break
+            }
+        }
+    }
     for stmt in nodes {
         let sk = node_kind(tree, stmt)
-        if sk is .FunctionDeclaration | .ClassDeclaration && has_child(tree, stmt, .ExportKeyword) {
+        let is_exp = treat_all_exported || has_child(tree, stmt, .ExportKeyword)
+        if sk is .FunctionDeclaration | .ClassDeclaration && is_exp {
             let idx = name_index(tree, stmt)
             if idx < node_child_count(tree, stmt) { exports.insert(spelling(text, tree, node_child(tree, stmt, idx))) }
-        } else if sk == .VariableStatement && has_child(tree, stmt, .ExportKeyword) {
+        } else if sk == .VariableStatement && is_exp {
             for ch in node_children(tree, stmt) {
                 if node_kind(tree, ch) != .VariableDeclarationList { continue }
                 for decl in node_children(tree, ch) {
@@ -847,7 +1598,7 @@ priv fn find_ambient_tslib_exports(program: Program, files: [LinkedFile], mut ex
             for ch in node_children(tree, stmt) {
                 if node_kind(tree, ch) == .ModuleBlock {
                     let visited: Set<u64> = Set.new()
-                    collect_exports_from_nodes(program, files, f.path, text, tree, node_children(tree, ch), mut exports, mut visited, 0)
+                    collect_exports_from_nodes(program, files, f.path, text, tree, node_children(tree, ch), mut exports, mut visited, 0, true)
                 }
             }
         }
@@ -864,36 +1615,49 @@ priv fn first_decorator_span(tree: SyntaxTree, n: NodeId) -> Option<Span> {
     .None
 }
 
-priv fn helper_missing(has_tslib: bool, exports: Set<str>, name: str) -> bool {
-    !has_tslib || !exports.contains(name)
+priv struct HelperCheckState {
+    has_tslib: bool
+    is_cjs: bool
+    reported_no_tslib: bool = false
+    exports: Set<str>
+    requested: Set<str> = Set.new()
 }
 
-priv fn emit_missing_helper(mut errors: Vec<Diagnostic>, span: Span, has_tslib: bool, name: str) {
-    let msg = if !has_tslib {
-        "This syntax requires an imported helper but module 'tslib' cannot be found."
-    } else {
-        "This syntax requires an imported helper named '$name' which does not exist in 'tslib'. Consider upgrading your version of 'tslib'."
+priv fn request_import_helper(mut st: HelperCheckState, mut errors: Vec<Diagnostic>, span: Span, name: str) -> bool {
+    if !st.has_tslib {
+        if !st.reported_no_tslib {
+            st.reported_no_tslib = true
+            errors.push(Diagnostic {
+                code: 2354,
+                span,
+                message: "This syntax requires an imported helper but module 'tslib' cannot be found.",
+            })
+        }
+        return true
     }
-    errors.push(Diagnostic { code: 2354, span, message: move msg })
+    if !st.requested.insert(name.clone()) { return false }
+    if !st.exports.contains(name) {
+        errors.push(Diagnostic {
+            code: 2354,
+            span,
+            message: "This syntax requires an imported helper named '$name' which does not exist in 'tslib'. Consider upgrading your version of 'tslib'.",
+        })
+    }
+    false
 }
 
-priv fn check_class_import_helpers(tree: SyntaxTree, n: NodeId, options: CheckOptions, has_tslib: bool, exports: Set<str>,
+priv fn check_class_import_helpers(tree: SyntaxTree, n: NodeId, options: CheckOptions, mut st: HelperCheckState,
     mut errors: Vec<Diagnostic>) -> bool {
     let nd = node_data(tree, n)
     if first_decorator_span(tree, n) is .Some(dec_sp) {
         if options.experimental_decorators {
-            if helper_missing(has_tslib, exports, "__decorate") {
-                emit_missing_helper(mut errors, dec_sp, has_tslib, "__decorate")
-                return true
-            }
+            if request_import_helper(mut st, mut errors, dec_sp, "__decorate") { return true }
+            if options.decorator_metadata && request_import_helper(mut st, mut errors, dec_sp, "__metadata") { return true }
         } else {
             let needed: Vec<str> = ["__esDecorate", "__runInitializers"]
             if nd.kind == .ClassExpression { needed.push("__setFunctionName") }
             for h in needed {
-                if helper_missing(has_tslib, exports, h) {
-                    emit_missing_helper(mut errors, dec_sp, has_tslib, h)
-                    return true
-                }
+                if request_import_helper(mut st, mut errors, dec_sp, h) { return true }
             }
         }
     }
@@ -901,15 +1665,12 @@ priv fn check_class_import_helpers(tree: SyntaxTree, n: NodeId, options: CheckOp
         for ch in node_children(tree, n) {
             let cd = node_data(tree, ch)
             if cd.kind == .HeritageClause && cd.operator == .Extends {
-                if helper_missing(has_tslib, exports, "__extends") {
-                    let idx = name_index(tree, n)
-                    let sp = if idx < node_child_count(tree, n) {
-                        let k = node_data(tree, node_child(tree, n, idx))
-                        Span { start: k.start.to_u64(), end: k.span_end.to_u64() }
-                    } else { Span { start: nd.start.to_u64(), end: nd.span_end.to_u64() } }
-                    emit_missing_helper(mut errors, sp, has_tslib, "__extends")
-                    return true
-                }
+                let idx = name_index(tree, n)
+                let sp = if idx < node_child_count(tree, n) {
+                    let k = node_data(tree, node_child(tree, n, idx))
+                    Span { start: k.start.to_u64(), end: k.span_end.to_u64() }
+                } else { Span { start: nd.start.to_u64(), end: nd.span_end.to_u64() } }
+                if request_import_helper(mut st, mut errors, sp, "__extends") { return true }
             }
         }
     }
@@ -921,10 +1682,8 @@ priv fn check_class_import_helpers(tree: SyntaxTree, n: NodeId, options: CheckOp
         if dec_opt.is_none() && !has_accessor { continue }
         let sp = dec_opt ?? Span { start: md.start.to_u64(), end: md.span_end.to_u64() }
         if options.experimental_decorators && dec_opt.is_some() {
-            if helper_missing(has_tslib, exports, "__decorate") {
-                emit_missing_helper(mut errors, sp, has_tslib, "__decorate")
-                return true
-            }
+            if request_import_helper(mut st, mut errors, sp, "__decorate") { return true }
+            if options.decorator_metadata && request_import_helper(mut st, mut errors, sp, "__metadata") { return true }
         } else if !options.experimental_decorators {
             let needed: Vec<str> = if dec_opt.is_some() { ["__esDecorate", "__runInitializers"] } else { [] }
             let idx = name_index(tree, member)
@@ -944,40 +1703,100 @@ priv fn check_class_import_helpers(tree: SyntaxTree, n: NodeId, options: CheckOp
                 needed.push("__classPrivateFieldSet")
             }
             for h in needed {
-                if helper_missing(has_tslib, exports, h) {
-                    emit_missing_helper(mut errors, sp, has_tslib, h)
-                    return true
-                }
+                if request_import_helper(mut st, mut errors, sp, h) { return true }
             }
         }
     }
     false
 }
 
-priv fn find_missing_import_helper(tree: SyntaxTree, n: NodeId, text: str, options: CheckOptions, has_tslib: bool, exports: Set<str>,
+priv fn specifier_source_is_default(text: str, tree: SyntaxTree, spec: NodeId) -> bool {
+    if !node_has_children(tree, spec) { return false }
+    spelling(text, tree, node_first_child(tree, spec)) == "default"
+}
+
+priv fn check_private_write_target(tree: SyntaxTree, n: NodeId, compound: bool, mut st: HelperCheckState,
+    mut errors: Vec<Diagnostic>) -> bool {
+    let nd = node_data(tree, n)
+    if nd.kind == .ParenthesizedExpression && node_has_children(tree, n) {
+        return check_private_write_target(tree, node_first_child(tree, n), compound, mut st, mut errors)
+    }
+    if nd.kind == .PropertyAccessExpression && node_child_count(tree, n) >= 2 &&
+        node_kind(tree, node_last_child(tree, n)) == .PrivateIdentifier {
+        let sp = Span { start: nd.start.to_u64(), end: nd.span_end.to_u64() }
+        if request_import_helper(mut st, mut errors, sp, "__classPrivateFieldSet") { return true }
+        if compound && request_import_helper(mut st, mut errors, sp, "__classPrivateFieldGet") { return true }
+        return false
+    }
+    if nd.kind is .ObjectLiteralExpression | .ArrayLiteralExpression | .PropertyAssignment | .SpreadElement | .SpreadAssignment {
+        for ch in node_children(tree, n) {
+            if check_private_write_target(tree, ch, false, mut st, mut errors) { return true }
+        }
+    } else if nd.kind == .BinaryExpression && node_child_count(tree, n) >= 3 && node_kind(tree, node_child(tree, n, 1)) == .EqualsToken {
+        if check_private_write_target(tree, node_first_child(tree, n), false, mut st, mut errors) { return true }
+    }
+    false
+}
+
+priv fn check_default_specifier_helpers(text: str, tree: SyntaxTree, container: NodeId, spec_kind: Syntax,
+    mut st: HelperCheckState, mut errors: Vec<Diagnostic>) -> bool {
+    for item in node_children(tree, container) {
+        if node_kind(tree, item) != spec_kind || node_data(tree, item).operator == .Type { continue }
+        if specifier_source_is_default(text, tree, item) {
+            let idata = node_data(tree, item)
+            let isp = Span { start: idata.start.to_u64(), end: idata.span_end.to_u64() }
+            if request_import_helper(mut st, mut errors, isp, "__importDefault") { return true }
+        }
+    }
+    false
+}
+
+priv fn find_missing_import_helper(tree: SyntaxTree, n: NodeId, text: str, options: CheckOptions, mut st: HelperCheckState,
     mut errors: Vec<Diagnostic>) -> bool {
     let nd = node_data(tree, n)
     if nd.kind is .InterfaceDeclaration | .TypeAliasDeclaration | .EndOfFile | .EmptyStatement { return false }
     if has_child(tree, n, .DeclareKeyword) { return false }
     let nsp = Span { start: nd.start.to_u64(), end: nd.span_end.to_u64() }
-    if nd.kind == .ExportDeclaration && !options.esm_module && has_child(tree, n, .NamespaceExport) {
-        if helper_missing(has_tslib, exports, "__importStar") {
-            emit_missing_helper(mut errors, nsp, has_tslib, "__importStar")
-            return true
+    if nd.kind == .ImportDeclaration && st.is_cjs {
+        for ch in node_children(tree, n) {
+            if node_kind(tree, ch) != .ImportClause { continue }
+            if node_data(tree, ch).operator == .Type { break }
+            let has_default = false
+            let has_ns = false
+            for part in node_children(tree, ch) {
+                let pk = node_kind(tree, part)
+                if pk == .Identifier {
+                    has_default = true
+                } else if pk == .NamespaceImport {
+                    has_ns = true
+                    if request_import_helper(mut st, mut errors, nsp, "__importStar") { return true }
+                } else if pk == .NamedImports {
+                    if check_default_specifier_helpers(text, tree, part, .ImportSpecifier, mut st, mut errors) { return true }
+                }
+            }
+            if has_default && !has_ns {
+                if request_import_helper(mut st, mut errors, nsp, "__importDefault") { return true }
+            }
+        }
+    }
+    if nd.kind == .ExportDeclaration && st.is_cjs && nd.operator != .Type && has_child(tree, n, .StringLiteral) {
+        if has_child(tree, n, .NamespaceExport) {
+            if request_import_helper(mut st, mut errors, nsp, "__importStar") { return true }
+        } else if has_child(tree, n, .NamedExports) {
+            for ch in node_children(tree, n) {
+                if node_kind(tree, ch) != .NamedExports { continue }
+                if check_default_specifier_helpers(text, tree, ch, .ExportSpecifier, mut st, mut errors) { return true }
+            }
+        } else {
+            if request_import_helper(mut st, mut errors, nsp, "__exportStar") { return true }
         }
     }
     if nd.kind == .VariableDeclarationList && (nd.operator is .Using | .AwaitUsing) && options.target_year < 9999u16 {
-        if helper_missing(has_tslib, exports, "__addDisposableResource") {
-            emit_missing_helper(mut errors, nsp, has_tslib, "__addDisposableResource")
-            return true
-        }
-        if helper_missing(has_tslib, exports, "__disposeResources") {
-            emit_missing_helper(mut errors, nsp, has_tslib, "__disposeResources")
-            return true
-        }
+        if request_import_helper(mut st, mut errors, nsp, "__addDisposableResource") { return true }
+        if request_import_helper(mut st, mut errors, nsp, "__disposeResources") { return true }
     }
     if nd.kind is .ClassDeclaration | .ClassExpression {
-        if check_class_import_helpers(tree, n, options, has_tslib, exports, mut errors) { return true }
+        if check_class_import_helpers(tree, n, options, mut st, mut errors) { return true }
     }
     if nd.kind is .FunctionDeclaration | .FunctionExpression | .MethodDeclaration | .ArrowFunction &&
         has_child(tree, n, .AsyncKeyword) && (has_child(tree, n, .Block) || nd.kind == .ArrowFunction) {
@@ -987,59 +1806,54 @@ priv fn find_missing_import_helper(tree: SyntaxTree, n: NodeId, text: str, optio
             Span { start: k.start.to_u64(), end: k.span_end.to_u64() }
         } else { nsp }
         if has_child(tree, n, .AsteriskToken) {
-            if options.target_year < 2018u16 && helper_missing(has_tslib, exports, "__asyncGenerator") {
-                emit_missing_helper(mut errors, sp, has_tslib, "__asyncGenerator")
+            if options.target_year < 2018u16 && request_import_helper(mut st, mut errors, sp, "__asyncGenerator") {
                 return true
             }
         } else if options.target_year < 2017u16 {
-            if helper_missing(has_tslib, exports, "__awaiter") {
-                emit_missing_helper(mut errors, sp, has_tslib, "__awaiter")
-                return true
-            }
+            if request_import_helper(mut st, mut errors, sp, "__awaiter") { return true }
         }
     }
     if options.target_year < 2022u16 {
-        if nd.kind == .PropertyAccessExpression && node_child_count(tree, n) >= 2 &&
-            node_kind(tree, node_last_child(tree, n)) == .PrivateIdentifier {
-            if helper_missing(has_tslib, exports, "__classPrivateFieldGet") {
-                emit_missing_helper(mut errors, nsp, has_tslib, "__classPrivateFieldGet")
+        if nd.kind == .BinaryExpression && node_child_count(tree, n) >= 3 && is_assignment(node_kind(tree, node_child(tree, n, 1))) {
+            let is_compound = node_kind(tree, node_child(tree, n, 1)) != .EqualsToken
+            if check_private_write_target(tree, node_first_child(tree, n), is_compound, mut st, mut errors) {
                 return true
             }
+        }
+        if nd.kind is .PrefixUnaryExpression | .PostfixUnaryExpression && (nd.operator is .Increment | .Decrement) && node_has_children(tree, n) {
+            if check_private_write_target(tree, node_first_child(tree, n), true, mut st, mut errors) {
+                return true
+            }
+        }
+        if nd.kind == .PropertyAccessExpression && node_child_count(tree, n) >= 2 &&
+            node_kind(tree, node_last_child(tree, n)) == .PrivateIdentifier {
+            if request_import_helper(mut st, mut errors, nsp, "__classPrivateFieldGet") { return true }
         }
         if nd.kind == .BinaryExpression && node_child_count(tree, n) >= 3 &&
             node_kind(tree, node_child(tree, n, 1)) == .InKeyword && node_kind(tree, node_first_child(tree, n)) == .PrivateIdentifier {
-            if helper_missing(has_tslib, exports, "__classPrivateFieldIn") {
-                emit_missing_helper(mut errors, nsp, has_tslib, "__classPrivateFieldIn")
-                return true
-            }
+            if request_import_helper(mut st, mut errors, nsp, "__classPrivateFieldIn") { return true }
         }
     }
     if options.target_year < 2015u16 && nd.kind == .SpreadAssignment {
-        if helper_missing(has_tslib, exports, "__assign") {
-            emit_missing_helper(mut errors, nsp, has_tslib, "__assign")
-            return true
-        }
+        if request_import_helper(mut st, mut errors, nsp, "__assign") { return true }
     }
     if options.target_year < 2018u16 && nd.kind == .ObjectBindingPattern {
         for ch in node_children(tree, n) {
             if node_kind(tree, ch) == .BindingElement && has_child(tree, ch, .DotDotDotToken) {
-                if helper_missing(has_tslib, exports, "__rest") {
-                    let idx = name_index(tree, ch)
-                    let sp = if idx < node_child_count(tree, ch) {
-                        let k = node_data(tree, node_child(tree, ch, idx))
-                        Span { start: k.start.to_u64(), end: k.span_end.to_u64() }
-                    } else {
-                        let cd = node_data(tree, ch)
-                        Span { start: cd.start.to_u64(), end: cd.span_end.to_u64() }
-                    }
-                    emit_missing_helper(mut errors, sp, has_tslib, "__rest")
-                    return true
+                let idx = name_index(tree, ch)
+                let sp = if idx < node_child_count(tree, ch) {
+                    let k = node_data(tree, node_child(tree, ch, idx))
+                    Span { start: k.start.to_u64(), end: k.span_end.to_u64() }
+                } else {
+                    let cd = node_data(tree, ch)
+                    Span { start: cd.start.to_u64(), end: cd.span_end.to_u64() }
                 }
+                if request_import_helper(mut st, mut errors, sp, "__rest") { return true }
             }
         }
     }
     for ch in node_children(tree, n) {
-        if find_missing_import_helper(tree, ch, text, options, has_tslib, exports, mut errors) { return true }
+        if find_missing_import_helper(tree, ch, text, options, mut st, mut errors) { return true }
     }
     false
 }
@@ -1059,7 +1873,13 @@ priv fn check_import_helpers(program: Program, files: [LinkedFile], mut outputs:
         } else {
             find_ambient_tslib_exports(program, files, mut exports)
         }
-        let _ = find_missing_import_helper(files[i].tree, file.tree.root, files[i].text, options, has_tslib, exports, mut outputs[i].errors)
+        let is_cjs = match options.module_kind {
+            .CommonJS => true,
+            .Node16 | .Node18 | .Node20 | .NodeNext => resolve_require_mode(file.path, .None, program.resolution, program.manifests),
+            .ES2015 | .ES2020 | .ES2022 | .ESNext | .Preserve | .Unspecified => false,
+        }
+        let st = HelperCheckState { has_tslib, is_cjs, exports: move exports }
+        let _ = find_missing_import_helper(files[i].tree, file.tree.root, files[i].text, options, mut st, mut outputs[i].errors)
     }
 }
 
