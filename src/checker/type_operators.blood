@@ -117,6 +117,7 @@ priv fn key_set(mut c: Checker, operand: u32) -> u32 {
     if type_flag(type_at(c, id), TF_MAPPED_SHELL) {
         return mapped_shell_key_set(mut c, id)
     }
+    if extra_of(c, id).mapped_keys == ANY { return ANY }
     if type_flag(type_at(c, id), TF_IS_SHELL) {
         let origin = extra_of(c, id).generic_origin
         if origin != BAD && type_at(c, origin).form == .Record &&
@@ -162,7 +163,14 @@ priv fn key_set(mut c: Checker, operand: u32) -> u32 {
     // Declarations may be reopened, extending the member list. A cached
     // key set is valid only while that append-only list has the same size.
     let size = type_fields(c, id).len()
-    if size > 8 && lookup_key_set(c, id) is .Some(prior) && prior.0 == size { return prior.1 }
+    let merged_ns = if type_at(c, id).form == .Namespace {
+        id
+    } else if has_merged_namespaces(c) {
+        lookup_merged_namespace(c, id) ?? BAD
+    } else {
+        BAD
+    }
+    if merged_ns == BAD && size > 8 && lookup_key_set(c, id) is .Some(prior) && prior.0 == size { return prior.1 }
     let keys: Vec<u32> = []
     keys.reserve(size)
     for i in 0..size {
@@ -183,6 +191,24 @@ priv fn key_set(mut c: Checker, operand: u32) -> u32 {
             keys.push(owner_member_key_type(mut c, id, name, symbol_key))
         }
     }
+    if merged_ns != BAD {
+        if has_omitted_namespace(c, merged_ns) {
+            let _ = resolve_namespace_by_type(mut c, merged_ns)
+        }
+        let ns_entries: Vec<(str, u64)> = []
+        if module_members_view(c, merged_ns) is .Some(exports) {
+            for ename in exports.keys_view() {
+                if ename.is_empty() || ename == "export=" { continue }
+                let esym = exports.lookup(ename) ?? 0u64
+                if esym != 0 { ns_entries.push((ename.clone(), esym)) }
+            }
+        }
+        for entry in move ns_entries {
+            if namespace_export_type(mut c, merged_ns, entry.1).is_some() {
+                keys.push(owner_member_key_type(mut c, id, entry.0, false))
+            }
+        }
+    }
     if type_at(c, id).form is .Array | .Tuple {
         keys.push(NUMBER)
         keys.push(literal_type(mut c, STRING, "\"length\""))
@@ -194,8 +220,325 @@ priv fn key_set(mut c: Checker, operand: u32) -> u32 {
         }
     }
     let result = union_of(mut c, keys)
-    if size > 8 { c.store.key_sets.insert(id.to_u64(), pack_u32_pair(size.to_u32(), result)) }
+    if merged_ns == BAD && size > 8 { c.store.key_sets.insert(id.to_u64(), pack_u32_pair(size.to_u32(), result)) }
     result
+}
+
+priv fn union_enum_members(c: Checker, id: u32) -> Option<Vec<u32>> {
+    if type_at(c, id).form != .Enum { return .None }
+    let fields = type_fields(c, id)
+    if fields.is_empty() { return .None }
+    let members: Vec<u32> = Vec.with_capacity(fields.len())
+    for f in fields {
+        let fu = underlying(c, f.ty)
+        let ft = type_at(c, fu)
+        if ft.form != .Literal && extra_of(c, fu).enum_value == BAD { return .None }
+        members.push(f.ty)
+    }
+    .Some(move members)
+}
+
+priv fn mapped_direct_index(mut c: Checker, base: u32, key: u32) -> u32 {
+    if type_at(c, base).form != .Mapped || type_parts(c, base).len() != 2 { return BAD }
+    let kf = type_at(c, key).form
+    if kf == .Union || kf == .Enum { return BAD }
+    if !accepts_demand(mut c, type_at(c, base).base, key) { return BAD }
+    let param = type_parts(c, base)[0]
+    let body = type_parts(c, base)[1]
+    let res = substitute(mut c, body, mapper_single(param, key), 0)
+    if combined_mapped_optionality(c, base) > 0 && c.prog.options.strict_nulls {
+        return union_of(mut c, [res, UNDEFINED])
+    }
+    res
+}
+
+priv fn intersection_deferred_parts_are_mapped(c: Checker, id: u32) -> bool {
+    let parts = type_parts(c, id)
+    if parts.is_empty() { return false }
+    let has_mapped = false
+    for part in parts {
+        let pu = underlying(c, part)
+        if !deferred(c, pu) { continue }
+        if type_at(c, pu).form == .Mapped && type_parts(c, pu).len() == 2 {
+            has_mapped = true
+        } else {
+            return false
+        }
+    }
+    has_mapped
+}
+
+priv fn same_refined_type(c: Checker, left: u32, right: u32, depth: u64 = 0) -> bool {
+    if depth > 8 { return false }
+    let a = underlying(c, left)
+    let b = underlying(c, right)
+    if a == b || same_type(c, a, b) { return true }
+    let ta = type_at(c, a)
+    let tb = type_at(c, b)
+    if ta.form != tb.form { return false }
+    if is_mapping(ta.form) { return same_refined_type(c, ta.base, tb.base, depth + 1) }
+    if ta.form is .Indexed | .Template {
+        let pa = type_parts(c, a)
+        let pb = type_parts(c, b)
+        if pa.len() != pb.len() { return false }
+        return for i in 0..pa.len() {
+            if !same_refined_type(c, pa[i], pb[i], depth + 1) { break false }
+        } else { true }
+    }
+    false
+}
+
+priv fn deferred_key_upper_bound(mut c: Checker, raw: u32, depth: u64 = 0) -> u32 {
+    let id = underlying(c, raw)
+    if depth > 8 || id == BAD || id <= OBJECT { return id }
+    if !c.body.eval.refined_indexes.is_empty() {
+        let rlen = c.body.eval.refined_indexes.len()
+        for ri in 0..rlen {
+            let pair = c.body.eval.refined_indexes[ri]
+            if same_refined_type(c, id, pair.0) {
+                return deferred_key_upper_bound(mut c, pair.1, depth + 1)
+            }
+        }
+    }
+    let t_form = type_at(c, id).form
+    let t_base = type_at(c, id).base
+    if t_form == .Parameter {
+        if !c.body.eval.refined_params.is_empty() {
+            let r = substitute_refined_params(mut c, id, BAD)
+            if r != id { return deferred_key_upper_bound(mut c, r, depth + 1) }
+        }
+        return if t_base != BAD { deferred_key_upper_bound(mut c, t_base, depth + 1) } else { id }
+    }
+    if t_form == .Union {
+        let parts = type_parts_owned(c, id)
+        let out: Vec<u32> = Vec.with_capacity(parts.len())
+        let changed = false
+        for p in parts {
+            let bp = deferred_key_upper_bound(mut c, p, depth + 1)
+            if bp != p { changed = true }
+            out.push(bp)
+        }
+        return if changed { union_of(mut c, out) } else { id }
+    }
+    if t_form == .Extract {
+        let parts = type_parts_owned(c, id)
+        if parts.len() >= 2 {
+            let b0 = deferred_key_upper_bound(mut c, parts[0], depth + 1)
+            let b1 = deferred_key_upper_bound(mut c, parts[1], depth + 1)
+            if accepts_demand(mut c, b0, b1) { return b1 }
+            if accepts_demand(mut c, b1, b0) { return b0 }
+            if !deferred(c, b0) && !deferred(c, b1) { return filter_union(mut c, b0, b1, true) }
+            return if !deferred(c, b1) { b1 } else { b0 }
+        }
+        return id
+    }
+    if t_form == .Exclude {
+        let parts = type_parts_owned(c, id)
+        if parts.len() >= 2 {
+            let b0 = deferred_key_upper_bound(mut c, parts[0], depth + 1)
+            let b1 = deferred_key_upper_bound(mut c, parts[1], depth + 1)
+            if !deferred(c, b0) && !deferred(c, b1) { return filter_union(mut c, b0, b1, false) }
+            return b0
+        }
+        return id
+    }
+    if is_mapping(t_form) {
+        let inner = deferred_key_upper_bound(mut c, t_base, depth + 1)
+        if inner != BAD && inner != t_base {
+            let mapped = map_string(mut c, t_form, inner)
+            if mapped != BAD { return mapped }
+        }
+        return id
+    }
+    if t_form == .Template {
+        let tparts = type_parts_owned(c, id)
+        let new_parts: Vec<u32> = Vec.with_capacity(tparts.len())
+        let changed = false
+        let prod: u64 = 1
+        for i in 0..tparts.len() {
+            let tp = tparts[i]
+            if i % 2 == 1 {
+                let b = deferred_key_upper_bound(mut c, tp, depth + 1)
+                let bu = underlying(c, b)
+                let rep = if type_at(c, bu).form == .Parameter && type_at(c, bu).base == BAD { STRING } else { b }
+                if rep != tp { changed = true }
+                let ru = underlying(c, rep)
+                let count: u64 = if type_at(c, ru).form == .Union { type_parts(c, ru).len() }
+                    else if ru == BOOLEAN { 2 }
+                    else { 1 }
+                if prod <= 256 && count > 0 { prod *= count }
+                new_parts.push(rep)
+                continue
+            }
+            new_parts.push(tp)
+        }
+        if changed && prod <= 256 {
+            let expanded = expand_template(mut c, new_parts, Span { start: 0, end: 0 })
+            if expanded != BAD { return expanded }
+        }
+        return id
+    }
+    if t_form == .Conditional && type_parts(c, id).len() == 4 {
+        let cp = type_parts_owned(c, id)
+        let b2 = deferred_key_upper_bound(mut c, cp[2], depth + 1)
+        let b3 = deferred_key_upper_bound(mut c, cp[3], depth + 1)
+        if !deferred(c, b2) && !deferred(c, b3) { return union_of(mut c, [b2, b3]) }
+        return id
+    }
+    id
+}
+
+priv fn can_index_step(mut c: Checker, base: u32, key: u32, depth: u64, non_null: bool) -> bool {
+    let b = underlying(c, base)
+    let k = underlying(c, key)
+    if !deferred(c, b) && !deferred(c, k) && (!non_null || !(type_at(c, b).form is .Union | .Intersection)) {
+        return index_type(mut c, b, k, depth) != BAD
+    }
+    can_index_deferred(mut c, b, k, depth, non_null)
+}
+
+priv fn can_index_deferred(mut c: Checker, raw_base: u32, raw_key: u32, depth: u64 = 0, non_null: bool = false) -> bool {
+    let base = underlying(c, raw_base)
+    let key = underlying(c, raw_key)
+    if depth > 8 || base == BAD || key == BAD || base == ANY || base == NEVER || key == ANY || key == NEVER {
+        return true
+    }
+    if type_flag(type_at(c, base), TF_UNRESOLVED) || type_flag(type_at(c, key), TF_UNRESOLVED) {
+        return true
+    }
+    if is_standard(c) && !linked_prog(c).libraries_ready { return true }
+    let b_form = type_at(c, base).form
+    let k_form = type_at(c, key).form
+    if k_form == .Union {
+        for kp in type_parts_owned(c, key) {
+            if !can_index_step(mut c, base, kp, depth + 1, non_null) { return false }
+        }
+        return true
+    }
+    if k_form == .Intersection {
+        for kp in type_parts_owned(c, key) {
+            if can_index_step(mut c, base, kp, depth + 1, non_null) { return true }
+        }
+    }
+    if k_form is .Indexed | .Awaited { return true }
+    if k_form == .Extract {
+        let kp = type_parts_owned(c, key)
+        if kp.len() >= 2 && (can_index_step(mut c, base, kp[0], depth + 1, non_null) ||
+            can_index_step(mut c, base, kp[1], depth + 1, non_null)) {
+            return true
+        }
+    }
+    if k_form == .Exclude {
+        let kp = type_parts_owned(c, key)
+        if !kp.is_empty() && can_index_step(mut c, base, kp[0], depth + 1, non_null) {
+            return true
+        }
+    }
+    if k_form == .KeySet {
+        let kb = underlying(c, type_at(c, key).base)
+        if kb != BAD && type_at(c, kb).form == .Mapped && type_parts(c, kb).len() == 3 {
+            if can_index_step(mut c, base, type_parts(c, kb)[1], depth + 1, non_null) { return true }
+        }
+    }
+    if is_mapping(k_form) || k_form == .Template {
+        let ub = deferred_key_upper_bound(mut c, key, 0)
+        if ub != BAD && ub != key && can_index_step(mut c, base, ub, depth + 1, non_null) {
+            return true
+        }
+    }
+    if k_form == .Conditional && type_parts(c, key).len() == 4 {
+        let kp = type_parts_owned(c, key)
+        if can_index_step(mut c, base, kp[2], depth + 1, non_null) &&
+            can_index_step(mut c, base, kp[3], depth + 1, non_null) {
+            return true
+        }
+    }
+    let ks = key_set(mut c, base)
+    if ks != BAD && accepts_demand(mut c, ks, key) { return true }
+    if b_form == .Intersection {
+        let parts = type_parts_owned(c, base)
+        let nn = non_null
+        if !nn {
+            for p in parts {
+                let pu = underlying(c, p)
+                if is_non_null_marker(c, pu) || is_definitely_non_nullable(c, pu) { nn = true; break }
+            }
+        }
+        for p in parts {
+            let pu = underlying(c, p)
+            if is_non_null_marker(c, pu) { continue }
+            if can_index_step(mut c, pu, key, depth + 1, nn) { return true }
+        }
+    } else if b_form == .Union {
+        let parts = type_parts_owned(c, base)
+        let checked_any = false
+        let all_ok = for p in parts {
+            let pu = underlying(c, p)
+            if non_null && (pu == UNDEFINED || pu == NULL) { continue }
+            checked_any = true
+            if !can_index_step(mut c, pu, key, depth + 1, non_null) { break false }
+        } else { true }
+        if checked_any && all_ok { return true }
+    } else if b_form == .Conditional && type_parts(c, base).len() == 4 {
+        let parts = type_parts_owned(c, base)
+        let t_branch = underlying(c, parts[2])
+        let f_branch = underlying(c, parts[3])
+        let t_skip = t_branch == NEVER || t_branch == ANY || (non_null && (t_branch == UNDEFINED || t_branch == NULL))
+        let f_skip = f_branch == NEVER || f_branch == ANY || (non_null && (f_branch == UNDEFINED || f_branch == NULL))
+        if (t_skip || can_index_step(mut c, t_branch, key, depth + 1, non_null)) &&
+            (f_skip || can_index_step(mut c, f_branch, key, depth + 1, non_null)) {
+            return true
+        }
+    } else if b_form == .Parameter {
+        let bound = type_at(c, base).base
+        if bound != BAD && can_index_step(mut c, bound, key, depth + 1, non_null) { return true }
+    } else if b_form is .Array | .Tuple {
+        if numeric_index(c, key) || accepts_demand(mut c, NUMBER, key) { return true }
+        if !deferred(c, key) && index_type(mut c, base, key, depth + 1) != BAD { return true }
+    } else if b_form == .Mapped {
+        if type_parts(c, base).len() == 3 { return true }
+        let ms = extra_of(c, base).mapped_source
+        if ms != BAD && can_index_step(mut c, ms, key, depth + 1, non_null) { return true }
+        let mb = type_at(c, base).base
+        if mb != BAD && type_at(c, mb).form == .KeySet {
+            let ks_base = type_at(c, mb).base
+            if ks_base != BAD && ks_base != ms && can_index_step(mut c, ks_base, key, depth + 1, non_null) {
+                return true
+            }
+        }
+    } else if b_form == .Record {
+        if field_meta_of(c, base, "[number]").is_some() && (numeric_index(c, key) || accepts_demand(mut c, NUMBER, key)) {
+            return true
+        }
+        if !type_at(c, base).name.is_empty() && type_fields(c, base).is_empty() && !completed_record(c, base) {
+            return true
+        }
+    } else if b_form is .Indexed | .Awaited | .SelfType {
+        return true
+    } else if base <= OBJECT {
+        if base == STRING && (numeric_index(c, key) || accepts_demand(mut c, NUMBER, key)) { return true }
+        if !deferred(c, key) && member_type(mut c, base, index_name(c, key)).is_some() { return true }
+    }
+    if k_form == .Parameter {
+        let k_bound = type_at(c, key).base
+        if k_bound != BAD && can_index_step(mut c, base, k_bound, depth + 1, non_null) { return true }
+    }
+    if !c.body.eval.refined_params.is_empty() {
+        let rbase = substitute_refined_params(mut c, base, BAD)
+        let rkey = substitute_refined_params(mut c, key, BAD)
+        if (rbase != base || rkey != key) && can_index_step(mut c, rbase, rkey, depth + 1, non_null) {
+            return true
+        }
+    }
+    if !c.body.eval.refined_indexes.is_empty() {
+        let rlen = c.body.eval.refined_indexes.len()
+        for ri in 0..rlen {
+            let pair = c.body.eval.refined_indexes[ri]
+            if same_refined_type(c, base, pair.0) && can_index_step(mut c, pair.1, key, depth + 1, non_null) { return true }
+            if same_refined_type(c, key, pair.0) && can_index_step(mut c, base, pair.1, depth + 1, non_null) { return true }
+        }
+    }
+    false
 }
 
 priv fn index_name(c: Checker, key: u32) -> str {
@@ -204,14 +547,105 @@ priv fn index_name(c: Checker, key: u32) -> str {
     if t.form == .Literal && (t.base == SYMBOL || extra_of(c, key).enum_value != BAD) { literal_text(c, key) } else { t.name.replace("\"", "") }
 }
 
-priv fn index_type(mut c: Checker, object: u32, index: u32, depth: u64, include_undefined: bool = false) -> u32 {
+priv fn intersection_mapped_expr_index(mut c: Checker, base: u32, key: u32, depth: u64, include_undefined: bool) -> u32 {
+    if depth >= 16 { return BAD }
+    if type_at(c, key).form == .Union {
+        let kparts = type_parts_owned(c, key)
+        let result: Vec<u32> = []
+        for kp in kparts {
+            let item = intersection_mapped_expr_index(mut c, base, kp, depth + 1, include_undefined)
+            if item == BAD { return BAD }
+            result.push(item)
+        }
+        return union_of(mut c, result)
+    }
+    if union_enum_members(c, key) is .Some(emembers) {
+        let result: Vec<u32> = []
+        for em in emembers {
+            let item = intersection_mapped_expr_index(mut c, base, em, depth + 1, include_undefined)
+            if item == BAD { return BAD }
+            result.push(item)
+        }
+        return union_of(mut c, result)
+    }
+    let parts = type_parts_owned(c, base)
+    let result: Vec<u32> = []
+    let unmatched: Vec<u32> = []
+    for part in parts {
+        let pu = underlying(c, part)
+        let item = if !deferred(c, pu) {
+            index_type(mut c, pu, key, depth + 1, include_undefined)
+        } else {
+            mapped_direct_index(mut c, pu, key)
+        }
+        if item != BAD { result.push(item) }
+        else if deferred(c, pu) { unmatched.push(pu) }
+    }
+    if result.is_empty() { return BAD }
+    let resolved = intersection_of(mut c, result)
+    let safe = for um in unmatched {
+        let param = type_parts(c, um)[0]
+        let body = type_parts(c, um)[1]
+        let body_inst = substitute(mut c, body, mapper_single(param, key), 0)
+        if body_inst == BAD || body_inst == NEVER || body_inst == ANY ||
+            (!accepts_demand(mut c, resolved, body_inst) && !accepts_demand(mut c, body_inst, resolved)) {
+            break false
+        }
+    } else { true }
+    if safe { resolved } else { BAD }
+}
+
+priv fn intersection_concrete_parts_allow_mapped(
+    mut c: Checker,
+    parts: [u32],
+    k_bound: u32,
+    mapped_res: u32,
+    depth: u64,
+    include_undefined: bool,
+) -> bool {
+    let kb_u = underlying(c, k_bound)
+    if kb_u == BAD || deferred(c, kb_u) { return false }
+    let leaves: Vec<u32> = if type_at(c, kb_u).form == .Union {
+        type_parts_owned(c, kb_u)
+    } else if union_enum_members(c, kb_u) is .Some(em) {
+        move em
+    } else {
+        [kb_u]
+    }
+    if leaves.is_empty() { return false }
+    for part in parts {
+        let pu = underlying(c, part)
+        if deferred(c, pu) { continue }
+        for lf in leaves {
+            let lu = underlying(c, lf)
+            let lf_form = type_at(c, lu).form
+            let wide = lu == STRING || lu == NUMBER || lu == SYMBOL || lf_form == .Template || is_mapping(lf_form)
+            let c_item = index_type(mut c, pu, lu, depth + 1, include_undefined)
+            if c_item != BAD && !accepts_demand(mut c, c_item, mapped_res) { return false }
+            if wide {
+                load_all_members(mut c, pu)
+                let fields = type_fields(c, pu)
+                let fcount = fields.len()
+                for fi in 0..fcount {
+                    let f = type_fields(c, pu)[fi]
+                    if f.private_owner != 0 || f.protected_owner != 0 { continue }
+                    let fty = if f.optional && c.prog.options.strict_nulls { union_of(mut c, [f.ty, UNDEFINED]) } else { f.ty }
+                    if !accepts_demand(mut c, fty, mapped_res) { return false }
+                }
+            }
+        }
+    }
+    true
+}
+
+priv fn index_type(mut c: Checker, object: u32, index: u32, depth: u64, include_undefined: bool = false, expr_position: bool = false) -> u32 {
     let key = underlying(c, index)
     let key_form = type_at(c, key).form
     let wide_key = key == STRING || key == NUMBER || key == SYMBOL || key_form == .Template || is_mapping(key_form)
     if c.prog.libraries_ready && object > OBJECT {
         let obj_id = identity_type(c, object)
         if type_flag(type_at(c, obj_id), TF_DEFERRED_SHAPE) || type_flag(type_at(c, obj_id), TF_LAZY_MEMBERS) {
-            if !deferred(c, key) && key_form != .Union {
+            if !deferred(c, key) && key_form != .Union && key_form != .Enum {
                 if wide_key {
                     let sig = if key == NUMBER { "[number]" } else if key == SYMBOL { "[symbol]" } else { "[string]" }
                     request_member(mut c, object, sig)
@@ -229,15 +663,42 @@ priv fn index_type(mut c: Checker, object: u32, index: u32, depth: u64, include_
     if depth >= 16 || base == BAD || key == BAD { return BAD }
     if base == ANY { return ANY }
     if base == NEVER || key == NEVER { return NEVER }
-    if type_at(c, base).form == .Mapped && type_parts(c, base).len() == 2 &&
-        accepts_demand(mut c, type_at(c, base).base, key) && type_at(c, key).form == .Parameter {
-        let param = type_parts(c, base)[0]
-        let body = type_parts(c, base)[1]
-        let res = substitute(mut c, body, mapper_single(param, key), 0)
-        if combined_mapped_optionality(c, base) > 0 && c.prog.options.strict_nulls { return union_of(mut c, [res, UNDEFINED]) }
-        return res
+    if type_at(c, base).form == .Mapped && type_at(c, key).form == .Parameter {
+        let res = mapped_direct_index(mut c, base, key)
+        if res != BAD { return res }
+    }
+    if expr_position && type_at(c, base).form == .Intersection && deferred(c, base) && intersection_deferred_parts_are_mapped(c, base) {
+        if !deferred(c, key) {
+            let res = intersection_mapped_expr_index(mut c, base, key, depth, include_undefined)
+            if res != BAD { return res }
+        } else if type_at(c, key).form == .Parameter {
+            let preserve_indexed = c.body.eval.in_return_expr ||
+                (c.body.eval.expected_return != BAD &&
+                    type_at(c, underlying(c, c.body.eval.expected_return)).form == .Indexed)
+            let k_bound = type_at(c, key).base
+            if !preserve_indexed && k_bound != BAD {
+                let parts = type_parts_owned(c, base)
+                let result: Vec<u32> = []
+                let all_deferred_matched = for part in parts {
+                    let pu = underlying(c, part)
+                    if !deferred(c, pu) { continue }
+                    let item = mapped_direct_index(mut c, pu, key)
+                    if item == BAD { break false }
+                    result.push(item)
+                } else { true }
+                if all_deferred_matched && !result.is_empty() {
+                    let mapped_res = intersection_of(mut c, result)
+                    if intersection_concrete_parts_allow_mapped(mut c, parts.view_of(), k_bound, mapped_res, depth, include_undefined) {
+                        return mapped_res
+                    }
+                }
+            }
+        }
     }
     if deferred(c, base) || deferred(c, key) {
+        if c.body.eval.instantiation_depth == 0 && deferred(c, key) && !can_index_deferred(mut c, base, key) {
+            return BAD
+        }
         return add_type(mut c, Type {
             form: .Indexed,
             parts: [base, key],
@@ -251,6 +712,15 @@ priv fn index_type(mut c: Checker, object: u32, index: u32, depth: u64, include_
         for part in parts {
             let item = if by_key { index_type(mut c, base, part, depth + 1, include_undefined) }
                 else { index_type(mut c, part, key, depth + 1, include_undefined) }
+            if item == BAD { return BAD }
+            result.push(item)
+        }
+        return union_of(mut c, result)
+    }
+    if union_enum_members(c, key) is .Some(emembers) {
+        let result: Vec<u32> = []
+        for em in emembers {
+            let item = index_type(mut c, base, em, depth + 1, include_undefined)
             if item == BAD { return BAD }
             result.push(item)
         }
@@ -288,10 +758,14 @@ priv fn index_type(mut c: Checker, object: u32, index: u32, depth: u64, include_
         array_or_tuple_member_type(mut c, base, name)
     } else if type_at(c, base).form == .Intersection {
         intersection_member_type(mut c, base, name)
+    } else if type_at(c, base).form == .Namespace {
+        member_type(mut c, base, name)
     } else {
         match shell_member(mut c, base, name) {
             .Some(f) => .Some(with_method_overloads(mut c, base, name, move f)),
-            .None => .None,
+            .None => if has_merged_namespaces(c) && lookup_merged_namespace(c, base) is .Some(ns) {
+                member_type(mut c, ns, name)
+            } else { .None },
         }
     }
     let from_index_sig = false
