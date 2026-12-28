@@ -1,56 +1,113 @@
 namespace tsb
 
+priv fn is_definitely_falsy_spread(c: Checker, id: u32, depth: u64) -> bool {
+    if depth > 12 { return false }
+    let u = underlying(c, id)
+    if nullable(u) || u == NEVER { return true }
+    let ev = extra_of(c, u).enum_value
+    if ev != BAD && ev != u {
+        return is_definitely_falsy_spread(c, ev, depth + 1)
+    }
+    let t = type_at(c, u)
+    if t.form == .Literal && (t.name == "false" || t.name == "0" || t.name == "-0" || t.name == "0n" || t.name == "\"\"") {
+        return true
+    }
+    if t.form == .Parameter && t.base != BAD {
+        return is_definitely_falsy_spread(c, t.base, depth + 1)
+    }
+    if t.form == .Intersection {
+        for part in type_parts(c, u) {
+            if is_definitely_falsy_spread(c, part, depth + 1) { return true }
+        }
+        return false
+    }
+    if t.form is .Union | .Enum {
+        let parts = type_parts(c, u)
+        return !parts.is_empty() && for part in parts {
+            if !is_definitely_falsy_spread(c, part, depth + 1) { break false }
+        } else { true }
+    }
+    false
+}
+
 // Distribute spreads across object alternatives. When the only other
 // possibility is an empty object, represent the result with optional keys.
 priv fn spread_sources(mut c: Checker, value: u32, depth: u64) -> Vec<Type> {
     if depth > 16 { return [] }
     let id = underlying(c, value)
-    let t = type_at(c, id)
-    if t.form == .Parameter && t.base != BAD { return spread_sources(mut c, t.base, depth + 1) }
-    if t.form == .Intersection {
+    if id == ANY { return [Type { form: .Record }] }
+    let form = type_at(c, id).form
+    let base = type_at(c, id).base
+    if form == .Parameter && base != BAD { return spread_sources(mut c, base, depth + 1) }
+    if form == .Conditional && type_parts(c, id).len() >= 4 {
+        let parts = type_parts_owned(c, id)
+        let bound = union_of(mut c, [parts[2], parts[3]])
+        if bound != id { return spread_sources(mut c, bound, depth + 1) }
+    }
+    if form == .Indexed {
+        let bound = base_constraint_ro(c, id, 0)
+        if bound != BAD && bound != id { return spread_sources(mut c, bound, depth + 1) }
+    }
+    if form == .Intersection {
         let parts = type_parts_owned(c, id)
         let acc: Vec<Type> = []
         for part in parts {
+            if underlying(c, part) == UNKNOWN { continue }
             let items = spread_sources(mut c, part, depth + 1)
-            if items.is_empty() { continue }
+            if items.is_empty() { return [] }
             if acc.is_empty() {
                 acc = move items
             } else {
                 if acc.len() * items.len() > 128 { return [] }
                 let next: Vec<Type> = []
                 for left in acc {
-                    for right in items { next.push(merge_spread(mut c, left, right)) }
+                    for right in items { next.push(merge_spread(mut c, left, right, true)) }
                 }
                 acc = move next
             }
         }
         return move acc
     }
-    if t.form == .Union {
+    if form == .Union {
         let sources: Vec<Type> = []
         let empty = false
+        let saw_empty_obj = false
         let parts = type_parts_owned(c, id)
         for part in parts {
             if c.prog.libraries_ready { load_all_members(mut c, part) }
             require_shape(c, part)
+            materialize_shells_in(mut c, part)
             materialize_mapped_shells_in(mut c, part)
-            if nullable(part) || (type_at(c, part).form == .Record && type_fields(c, part).is_empty()) ||
-                (type_at(c, part).form == .Literal && (type_at(c, part).name == "false" || type_at(c, part).name == "0" || type_at(c, part).name == "\"\"")) {
+            fill_early_instance(mut c, part)
+            let pu = underlying(c, part)
+            if is_definitely_falsy_spread(c, pu, 0) {
                 empty = true
+                continue
+            }
+            if type_at(c, pu).form == .Record && type_fields(c, pu).is_empty() {
+                empty = true
+                saw_empty_obj = true
                 continue
             }
             let items = spread_sources(mut c, part, depth + 1)
             if items.is_empty() { return [] }
             for item in move items { sources.push(move item) }
         }
+        if sources.is_empty() {
+            return if saw_empty_obj { [Type { form: .Record }] } else { [] }
+        }
         if empty && sources.len() == 1 {
-            for field in mut sources[0].fields { field.optional = true }
+            for field in mut sources[0].fields {
+                if !is_index_name(field.name) { field.optional = true }
+            }
         } else if empty && !sources.is_empty() { sources.push(Type { form: .Record }) }
         return move sources
     }
-    if id != OBJECT && !(t.form is .Record | .Array | .Tuple | .Function | .ClassValue | .Parameter | .Intersection | .Mapped | .Namespace) { return [] }
+    if id != OBJECT && !(form is .Record | .Array | .Tuple | .Function | .ClassValue | .Parameter | .Intersection | .Mapped | .Namespace) { return [] }
     if c.prog.libraries_ready { load_all_members(mut c, id) }
+    materialize_shells_in(mut c, id)
     materialize_mapped_shells_in(mut c, id)
+    fill_early_instance(mut c, id)
     let obj = Type { form: .Record }
     for field in type_fields(c, id) {
         if field.prototype || field.private_owner != 0 || field.protected_owner != 0 || field.name.is_empty() { continue }
@@ -62,11 +119,37 @@ priv fn spread_sources(mut c: Checker, value: u32, depth: u64) -> Vec<Type> {
     [move obj]
 }
 
-priv fn merge_spread(mut c: Checker, previous: Type, source: Type) -> Type {
+priv fn merge_spread(mut c: Checker, previous: Type, source: Type, preserve_index: bool = false) -> Type {
     let result = Type { form: .Record, flags: previous.flags & TF_OBJECT_LITERAL }
+    let prev_empty = previous.fields.is_empty()
     // A required property replaces an earlier entry. An optional one
     // merges at the earlier key's position, keeping its presence guarantee.
+    // Index signatures survive only when the left side is empty, both sides
+    // declare them, or when merging intersection constituents.
     for field in source.fields {
+        if is_index_name(field.name) {
+            if prev_empty {
+                result.fields.push(field.clone())
+            } else {
+                let matched = for old in previous.fields {
+                    if old.name == field.name {
+                        let merged = field.clone()
+                        merged.ty = if preserve_index {
+                            intersection_of(mut c, [old.ty, field.ty])
+                        } else {
+                            union_of(mut c, [old.ty, field.ty])
+                        }
+                        merged.readonly = false
+                        result.fields.push(move merged)
+                        break true
+                    }
+                } else { false }
+                if !matched && preserve_index {
+                    result.fields.push(field.clone())
+                }
+            }
+            continue
+        }
         if field.optional {
             let existing = for old in previous.fields { if old.name == field.name { break true } } else { false }
             if existing { continue }
@@ -74,6 +157,13 @@ priv fn merge_spread(mut c: Checker, previous: Type, source: Type) -> Type {
         result.fields.push(field.clone())
     }
     for old in previous.fields {
+        if is_index_name(old.name) {
+            if preserve_index {
+                let in_source = for field in source.fields { if field.name == old.name { break true } } else { false }
+                if !in_source { result.fields.push(old.clone()) }
+            }
+            continue
+        }
         let item = old.clone()
         let replaced = for field in source.fields {
             if field.name != old.name { continue }
