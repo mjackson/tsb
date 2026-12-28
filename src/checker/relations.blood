@@ -393,7 +393,7 @@ priv fn intersection_constraints_fit(c: Checker, mut rel: RelCtx, to: u32, from:
     for pi in 0..b_parts.len() {
         let u = underlying(c, b_parts[pi])
         let eff = if !restrictive && type_at(c, u).form == .Parameter && type_at(c, u).base != BAD {
-            underlying(c, type_at(c, u).base)
+            resolve_constraint(c, u)
         } else { u }
         if type_at(c, eff).form == .Union && union_idx.is_none() { union_idx = .Some(pi) }
         constraints.push(eff)
@@ -681,6 +681,308 @@ priv fn same_type_in_path(c: Checker, path: Vec<(u32,u32)>, to: u32, from: u32) 
     !type_mentions_bound_param(c, path, to, 0)
 }
 
+priv fn compare_keyset_record(c: Checker, mut rel: RelCtx, tb: u32, from: u32, next_depth: u64) -> bool {
+    if from == STRING { return field_meta_of(c, tb, "[string]").is_some() }
+    if from == NUMBER {
+        return field_meta_of(c, tb, "[number]").is_some() || field_meta_of(c, tb, "[string]").is_some()
+    }
+    if from == SYMBOL { return field_meta_of(c, tb, "[symbol]").is_some() }
+    let b = type_at(c, from)
+    if b.form == .Literal {
+        let kname = index_name(c, from)
+        if !is_index_name(kname) && field_of(c, tb, kname) is .Some(fm) && !fm.index_signature &&
+            fm.private_owner == 0 && fm.protected_owner == 0 {
+            if b.base == SYMBOL {
+                if fm.symbol_key { return true }
+            } else if lookup_field_key_type(c, (tb, kname.clone())) is .Some(kt) {
+                if same_type(c, kt, from) { return true }
+            } else if b.base == STRING {
+                return true
+            }
+        }
+        if b.base == STRING { return field_meta_of(c, tb, "[string]").is_some() }
+        if b.base == NUMBER {
+            return field_meta_of(c, tb, "[number]").is_some() || field_meta_of(c, tb, "[string]").is_some()
+        }
+        if b.base == SYMBOL { return field_meta_of(c, tb, "[symbol]").is_some() }
+    }
+    if b.form == .Template || is_mapping(b.form) {
+        return field_meta_of(c, tb, "[string]").is_some()
+    }
+    false
+}
+
+priv fn compare_keyset_target(c: Checker, mut rel: RelCtx, target_base: u32, from: u32, next_depth: u64, key_depth: u64) -> bool {
+    if key_depth > 16 { return false }
+    let tb = resolve_bound_target(c, rel.path, target_base)
+    if tb == BAD { return true }
+    if tb == NEVER || tb == ANY {
+        return type_at(c, from).form == .KeySet ||
+            compatible(c, mut rel, STRING, from, next_depth) ||
+            compatible(c, mut rel, NUMBER, from, next_depth) ||
+            compatible(c, mut rel, SYMBOL, from, next_depth)
+    }
+    if type_at(c, from).form == .KeySet && compatible_swapped(c, mut rel, type_at(c, from).base, tb, next_depth) {
+        return true
+    }
+    let t = type_at(c, tb)
+    let te = type_extra(c, t)
+    match t.form {
+        .Union => {
+            let parts = type_parts(c, tb)
+            if parts.is_empty() { return false }
+            for p in parts {
+                if !compare_keyset_target(c, mut rel, p, from, next_depth, key_depth + 1) { return false }
+            }
+            true
+        }
+        .Intersection => {
+            for p in type_parts(c, tb) {
+                if compare_keyset_target(c, mut rel, p, from, next_depth, key_depth + 1) { return true }
+            }
+            false
+        }
+        .Conditional => {
+            let parts = type_parts(c, tb)
+            if parts.len() != 4 { return false }
+            let gens = extra_generics(c, tb)
+            let saved = rel.path.len()
+            for g in gens {
+                let gb = type_at(c, g).base
+                rel.path.push((PATH_BIND_TARGET | g, if gb != BAD { gb } else { UNKNOWN }))
+            }
+            let tt = resolve_bound_target(c, rel.path, parts[2])
+            let ft = resolve_bound_target(c, rel.path, parts[3])
+            let ok = if tt == ANY || tt == NEVER {
+                compare_keyset_target(c, mut rel, ft, from, next_depth, key_depth + 1)
+            } else if ft == ANY || ft == NEVER {
+                compare_keyset_target(c, mut rel, tt, from, next_depth, key_depth + 1)
+            } else {
+                compare_keyset_target(c, mut rel, tt, from, next_depth, key_depth + 1) &&
+                    compare_keyset_target(c, mut rel, ft, from, next_depth, key_depth + 1)
+            }
+            restore_path(mut rel.path, saved)
+            ok
+        }
+        .Mapped => {
+            let parts = type_parts(c, tb)
+            if parts.len() == 2 {
+                return compatible(c, mut rel, t.base, from, next_depth)
+            }
+            if parts.is_empty() && te.mapped_source != BAD {
+                return compare_keyset_target(c, mut rel, te.mapped_source, from, next_depth, key_depth + 1)
+            }
+            false
+        }
+        .Parameter => {
+            t.base != BAD && !has_restrictive_entry(rel.path) && type_at(c, from).form != .KeySet &&
+                compare_keyset_target(c, mut rel, t.base, from, next_depth, key_depth + 1)
+        }
+        .Record => {
+            if type_flag(t, TF_MAPPED_SHELL) {
+                if te.mapped_kind == MS_UTILITY && te.mapped_source != BAD {
+                    return compare_keyset_target(c, mut rel, te.mapped_source, from, next_depth, key_depth + 1)
+                }
+                if te.mapped_kind == MS_PICK && te.mapped_keys != BAD {
+                    return compatible(c, mut rel, te.mapped_keys, from, next_depth)
+                }
+                note_mapped_miss(mut rel, tb)
+                return false
+            }
+            compare_keyset_record(c, mut rel, tb, from, next_depth)
+        }
+        _ => false,
+    }
+}
+
+priv fn indexed_intersection_union_arms(c: Checker, path: Vec<(u32,u32)>, obj_id: u32) -> Option<u32> {
+    let u = resolve_bound_source(c, path, obj_id)
+    if !has_restrictive_entry(path) && type_at(c, u).form == .Parameter && type_at(c, u).base != BAD {
+        u = resolve_constraint(c, u)
+    }
+    if type_at(c, u).form != .Intersection { return .None }
+    for part in type_parts(c, u) {
+        let pu = resolve_bound_source(c, path, part)
+        if !has_restrictive_entry(path) && type_at(c, pu).form == .Parameter && type_at(c, pu).base != BAD {
+            pu = resolve_constraint(c, pu)
+        }
+        if type_at(c, pu).form == .Union && !type_parts(c, pu).is_empty() { return .Some(pu) }
+    }
+    .None
+}
+
+priv fn compare_indexed_intersection_union(
+    c: Checker,
+    mut rel: RelCtx,
+    to: u32,
+    from: u32,
+    next_depth: u64,
+) -> bool {
+    let parts = type_parts(c, from)
+    if parts.len() < 2 { return false }
+    let obj_id = parts[0]
+    let key_id = parts[1]
+    let include_undef = type_flag(type_at(c, from), TF_INDEX_INCLUDE_UNDEFINED)
+    if indexed_intersection_union_arms(c, rel.path, obj_id) is .Some(u_id) {
+        let ok = for arm in type_parts(c, u_id) {
+            if !compare_indexed_pair(c, mut rel, to, arm, key_id, next_depth, 1, false, include_undef, 0) { break false }
+        } else { true }
+        if ok { return true }
+    }
+    let obj = resolve_bound_source(c, rel.path, obj_id)
+    if type_at(c, obj).form != .Intersection { return false }
+    let strip = intersection_strip_mask(c, obj)
+    let non_null = strip == 3
+    for part in type_parts(c, obj) {
+        let pu = resolve_bound_source(c, rel.path, part)
+        if type_at(c, pu).form != .Indexed { continue }
+        let inner = type_parts(c, pu)
+        if inner.len() < 2 { continue }
+        let .Some(u_id) = indexed_intersection_union_arms(c, rel.path, inner[0]) else { continue }
+        let k0 = identity_type(c, inner[1])
+        if type_at(c, k0).form != .Literal { continue }
+        let kname = index_name(c, k0)
+        if is_index_name(kname) { continue }
+        let ok = for arm in type_parts(c, u_id) {
+            let .Some(fm) = field_meta_of(c, arm, kname) else { break false }
+            if !non_null && fm.optional && c.prog.options.strict_nulls { break false }
+            if !compare_indexed_pair(c, mut rel, to, fm.ty, key_id, next_depth, 1, non_null, include_undef, 0) { break false }
+        } else { true }
+        if ok { return true }
+    }
+    false
+}
+
+priv fn collect_target_indexed_objs(
+    c: Checker,
+    path: Vec<(u32,u32)>,
+    id: u32,
+    non_null: bool,
+    depth: u64,
+    mut out: Vec<u32>,
+) -> bool {
+    if depth > 8 || id == BAD { return false }
+    let u = resolve_bound_target(c, path, id)
+    if u == BAD || u == NEVER || u == ANY || u == UNKNOWN { return false }
+    let t = type_at(c, u)
+    if t.form == .Parameter {
+        return t.base != BAD && !has_restrictive_entry(path) &&
+            collect_target_indexed_objs(c, path, t.base, non_null, depth + 1, mut out)
+    }
+    if t.form == .Intersection {
+        let parts = type_parts(c, u)
+        if parts.is_empty() { return false }
+        let has_marker = false
+        let non_markers: Vec<u32> = []
+        for p in parts {
+            if is_non_null_marker(c, p) { has_marker = true }
+            else { non_markers.push(p) }
+        }
+        if non_markers.len() == 1 {
+            return collect_target_indexed_objs(c, path, non_markers[0], non_null || has_marker, depth + 1, mut out)
+        }
+        return false
+    }
+    if t.form == .Union {
+        let parts = type_parts(c, u)
+        if parts.is_empty() { return false }
+        let had = false
+        for p in parts {
+            let pu = identity_type(c, p)
+            if non_null && (pu == UNDEFINED || pu == NULL) { continue }
+            if !collect_target_indexed_objs(c, path, p, non_null, depth + 1, mut out) { return false }
+            had = true
+        }
+        return had
+    }
+    if t.form == .Indexed {
+        let parts = type_parts(c, u)
+        if parts.len() < 2 { return false }
+        let key = resolve_bound_target(c, path, parts[1])
+        if type_at(c, key).form != .Literal { return false }
+        let kname = literal_key_name(c, type_at(c, key))
+        if is_index_name(kname) { return false }
+        let inner_objs: Vec<u32> = []
+        if !collect_target_indexed_objs(c, path, parts[0], false, depth + 1, mut inner_objs) || inner_objs.is_empty() {
+            return false
+        }
+        for io in inner_objs {
+            let .Some(f) = field_meta_of(c, io, kname) else { return false }
+            if !non_null && f.optional && c.prog.options.strict_nulls { return false }
+            if !collect_target_indexed_objs(c, path, f.ty, non_null, depth + 1, mut out) { return false }
+        }
+        return true
+    }
+    if t.form == .Record {
+        require_shape(c, u)
+        if type_flag(t, TF_DEFERRED_SHAPE) || type_flag(t, TF_MAPPED_SHELL) || type_flag(t, TF_IS_SHELL) { return false }
+        out.push(u)
+        return true
+    }
+    false
+}
+
+priv fn compare_indexed_target_writing_constraint(
+    c: Checker,
+    mut rel: RelCtx,
+    to: u32,
+    from: u32,
+    next_depth: u64,
+) -> bool {
+    let a_parts = type_parts(c, to)
+    if a_parts.len() < 2 { return false }
+    let raw_obj = resolve_bound_target(c, rel.path, a_parts[0])
+    let objs: Vec<u32> = []
+    if !collect_target_indexed_objs(c, rel.path, raw_obj, false, 0, mut objs) || objs.is_empty() { return false }
+    // Only apply when the object resolved through a generic/intersection constraint (the direct record case
+    // is already handled by compare_indexed_target).
+    if objs.len() == 1 && objs[0] == raw_obj { return false }
+    let key = base_constraint_ro(c, resolve_bound_target(c, rel.path, a_parts[1]), 0)
+    if key == BAD { return false }
+    let keys: Vec<u32> = []
+    let kt = type_at(c, key)
+    if kt.form == .Literal {
+        keys.push(key)
+    } else if kt.form == .Union && !type_parts(c, key).is_empty() {
+        for kp in type_parts(c, key) {
+            let ku = identity_type(c, kp)
+            if type_at(c, ku).form != .Literal { return false }
+            keys.push(ku)
+        }
+    } else {
+        return false
+    }
+    for k in keys {
+        let kname = literal_key_name(c, type_at(c, k))
+        if is_index_name(kname) { return false }
+        let fields: Vec<Field> = []
+        for obj in objs {
+            let .Some(f) = field_of(c, obj, kname) else { return false }
+            if f.index_signature { return false }
+            fields.push(move f)
+        }
+        let fit = if fields.len() == 1 {
+            let f = fields[0]
+            if f.optional && c.prog.options.exact_optional {
+                compatible(c, mut rel, f.ty, from, next_depth)
+            } else {
+                field_accepts_source(c, mut rel, f, from, next_depth)
+            }
+        } else {
+            for f in fields {
+                let ok = if f.optional && c.prog.options.exact_optional {
+                    compatible(c, mut rel, f.ty, from, next_depth)
+                } else {
+                    field_accepts_source(c, mut rel, f, from, next_depth)
+                }
+                if ok { break true }
+            } else { false }
+        }
+        if !fit { return false }
+    }
+    true
+}
+
 priv fn compare_types(c: Checker, mut rel: RelCtx, target: u32, source: u32, depth: u64, method_callback: bool) -> bool
     requires depth <= 64
 {
@@ -715,7 +1017,8 @@ priv fn compare_types(c: Checker, mut rel: RelCtx, target: u32, source: u32, dep
         for t in type_parts(c, from) { if !compatible(c, mut rel, to, t, next_depth) { return false } }
         return true
     }
-    if b.form == .Indexed && compare_indexed_source(c, mut rel, to, from, next_depth) { return true }
+    if b.form == .Indexed && (compare_indexed_source(c, mut rel, to, from, next_depth) ||
+        compare_indexed_intersection_union(c, mut rel, to, from, next_depth)) { return true }
     if deferred_source_fits(c, mut rel, to, from, next_depth) { return true }
     if b.form == .Mapped && a.form != .Mapped {
         if be.mapped_apparent != BAD && be.mapped_apparent != from &&
@@ -744,6 +1047,7 @@ priv fn compare_types(c: Checker, mut rel: RelCtx, target: u32, source: u32, dep
     }
     if b.form == .Intersection && a.form == .Record {
         if intersection_indexed_non_null_fits(c, mut rel, to, from, next_depth) { return true }
+        if intersection_constraints_fit(c, mut rel, to, from, next_depth) { return true }
         if ae.generic_origin != BAD {
             for part in type_parts(c, from) {
                 if extra_of(c, underlying(c, part)).generic_origin == ae.generic_origin &&
@@ -754,10 +1058,12 @@ priv fn compare_types(c: Checker, mut rel: RelCtx, target: u32, source: u32, dep
         }
     }
     if to == VOID && from == UNDEFINED { return true }
-    if a.form == .Indexed && compare_indexed_target(c, mut rel, to, from, next_depth) { return true }
+    if a.form == .Indexed && (compare_indexed_target(c, mut rel, to, from, next_depth) ||
+        compare_indexed_target_writing_constraint(c, mut rel, to, from, next_depth)) { return true }
     if from == UNKNOWN || nullable(from) || from == VOID { return false }
     if b.form == .Literal && to == b.base { return true }
     if (to == STRING || a.name == "String") && (b.form == .Template || is_mapping(b.form)) { return true }
+    if a.form == .KeySet && compare_keyset_target(c, mut rel, a.base, from, next_depth, 0) { return true }
     if compare_template_or_mapping(c, mut rel, to, from, next_depth) is .Some(result) { return result }
     if a.form == .Conditional && compare_conditional_target(c, mut rel, to, from, next_depth) { return true }
     if b.form == .Conditional { return false }
@@ -887,10 +1193,21 @@ priv fn accepts_demand(mut c: Checker, target: u32, source: u32, strict_arity: b
 
 priv fn materialize_wide_members(mut c: Checker, target: u32, source: u32, depth: u64 = 0) -> bool {
     let to = identity_type(c, target)
-    let from = identity_type(c, source)
-    if !c.store.has_shells || to <= OBJECT || from <= OBJECT || depth > 3 { return false }
+    let raw_from = identity_type(c, source)
+    if !c.store.has_shells || to <= OBJECT || raw_from == BAD || depth > 3 { return false }
+    let from = raw_from
+    if type_at(c, from).form != .Record {
+        let key_type = if type_at(c, from).form == .Template || is_mapping(type_at(c, from).form) { STRING } else { widen(c, from) }
+        let wrapper = wrapper_for(c, key_type)
+        if wrapper != 0 && wrapper != from { from = wrapper }
+    }
+    if from <= OBJECT { return false }
     let mat = c.store.materialized_count
     let walked = false
+    if from != raw_from && type_at(c, to).form == .Record && !type_flag(type_at(c, to), TF_MAPPED_SHELL) {
+        materialize_for_relation(mut c, to, from)
+        walked = c.store.materialized_count != mat
+    }
     if type_at(c, to).form != .Record || type_at(c, from).form != .Record {
         // The items of a union, an array or a tuple.
         let targets = relation_items(c, to)
@@ -1140,16 +1457,40 @@ priv fn overlaps_loaded(mut c: Checker, a: u32, b: u32, strict: bool) -> bool {
 
 priv fn infer_arguments_demand(mut c: Checker, param: u32, actual: u32, generics: Vec<u32>,
     mut env: Map<u32,u32>, widening: bool, single: bool = false) {
+    let saved = env.clone()
     if !c.prog.libraries_ready {
         infer_arguments(mut c, param, actual, generics, mut env, widening, 0, single)
-        return
+    } else {
+        if demand_missed(c) { let _ = try_load_missed(mut c) }
+        for _ in 0..32 {
+            infer_arguments(mut c, param, actual, generics, mut env, widening, 0, single)
+            if !try_load_missed(mut c) { break }
+            env = saved.clone()
+        }
     }
-    if demand_missed(c) { let _ = try_load_missed(mut c) }
-    let saved = env.clone()
-    for _ in 0..32 {
-        infer_arguments(mut c, param, actual, generics, mut env, widening, 0, single)
-        if !try_load_missed(mut c) { return }
-        env = saved.clone()
+    if !c.store.has_shells { return }
+    let missing = for g in generics { if !env.contains(g) { break true } } else { false }
+    if !missing { return }
+    let actual_u = identity_type(c, actual)
+    let param_u = identity_type(c, param)
+    let mat = c.store.materialized_count
+    if type_flag(type_at(c, actual_u), TF_IS_SHELL) && !type_flag(type_at(c, actual_u), TF_MAPPED_SHELL) &&
+        !type_flag(type_at(c, actual_u), TF_DEFERRED_SHAPE) {
+        materialize_shell(mut c, actual_u)
     }
+    if type_flag(type_at(c, param_u), TF_IS_SHELL) && !type_flag(type_at(c, param_u), TF_MAPPED_SHELL) &&
+        !type_flag(type_at(c, param_u), TF_DEFERRED_SHAPE) {
+        materialize_shell(mut c, param_u)
+    } else if type_at(c, param_u).form == .Union {
+        for p in type_parts_owned(c, param_u) {
+            let pu = identity_type(c, p)
+            if type_flag(type_at(c, pu), TF_IS_SHELL) && !type_flag(type_at(c, pu), TF_MAPPED_SHELL) &&
+                !type_flag(type_at(c, pu), TF_DEFERRED_SHAPE) {
+                materialize_shell(mut c, pu)
+            }
+        }
+    }
+    if c.store.materialized_count == mat { return }
+    env = saved
     infer_arguments(mut c, param, actual, generics, mut env, widening, 0, single)
 }
