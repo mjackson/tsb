@@ -183,14 +183,313 @@ priv fn collect_binding_merged_entries(c: Checker, pattern: NodeId, exported: bo
     }
 }
 
+priv fn is_adjacent_in_source(text: str, prev_end: u64, next_start: u64) -> bool {
+    let limit = std.num.min(next_start, text.len())
+    let i = prev_end
+    while i < limit {
+        let b = text.byte(i)
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            i += 1
+            continue
+        }
+        if i + 1 < limit && b == '/' && text.byte(i + 1) == '/' {
+            i += 2
+            while i < limit && text.byte(i) != '\n' && text.byte(i) != '\r' { i += 1 }
+            continue
+        }
+        if i + 1 < limit && b == '/' && text.byte(i + 1) == '*' {
+            i += 2
+            while i + 1 < limit && !(text.byte(i) == '*' && text.byte(i + 1) == '/') { i += 1 }
+            if i + 1 < limit { i += 2 } else { return false }
+            continue
+        }
+        return false
+    }
+    true
+}
+
+priv fn fn_decl_error_key(c: Checker, item: NodeId) -> Option<(NodeId, str, bool)> {
+    let idx = c_name_index(c, item)
+    if idx < c_child_count(c, item) {
+        let key = c_child(c, item, idx)
+        if c_kind(c, key) == .Identifier {
+            let name = c_spelling(c, key)
+            if !name.is_empty() { return .Some((key, move name, true)) }
+        }
+    }
+    if c_has_child(c, item, .DefaultKeyword) {
+        return .Some((item, "default", false))
+    }
+    .None
+}
+
+priv fn symbol_has_duplicate_fn_impl(c: Checker, sym: u64) -> bool {
+    if sym == 0 { return false }
+    let nfiles = decl_site_file_count(c)
+    let bodies: u64 = 0
+    for site in collect_decl_sites(c, sym) {
+        if site.kind != .FunctionDeclaration { continue }
+        let fidx = site.file.to_u64()
+        if fidx >= nfiles { continue }
+        let tree = decl_site_tree(c, fidx)
+        if has_child(tree, site.node, .Block) {
+            bodies += 1
+            if bodies >= 2 { return true }
+        }
+    }
+    false
+}
+
+priv fn node_is_in_ambient_module(tree: SyntaxTree, cur: NodeId, target: NodeId, in_amb: bool) -> bool {
+    if cur == target { return in_amb }
+    let k = node_kind(tree, cur)
+    if !(k is .SourceFile | .ModuleDeclaration | .ModuleBlock) { return false }
+    let next_amb = in_amb || (k == .ModuleDeclaration && has_child(tree, cur, .DeclareKeyword))
+    let td = node_data(tree, target)
+    for i in 0..node_child_count(tree, cur) {
+        let ch = node_child(tree, cur, i)
+        if ch == target { return next_amb }
+        let ck = node_kind(tree, ch)
+        if ck is .ModuleDeclaration | .ModuleBlock {
+            let cd = node_data(tree, ch)
+            if td.start >= cd.start && td.span_end <= cd.span_end {
+                return node_is_in_ambient_module(tree, ch, target, next_amb)
+            }
+        }
+    }
+    false
+}
+
+priv fn site_is_ambient_fn(tree: SyntaxTree, root: NodeId, site_node: NodeId, file_ambient: bool) -> bool {
+    if file_ambient || has_child(tree, site_node, .DeclareKeyword) { return true }
+    node_is_in_ambient_module(tree, root, site_node, false)
+}
+
+priv fn node_in_block(tree: SyntaxTree, block_node: NodeId, target: NodeId) -> bool {
+    for i in 0..node_child_count(tree, block_node) {
+        if node_child(tree, block_node, i) == target { return true }
+    }
+    false
+}
+
+priv fn check_function_overload_modifiers(mut c: Checker, block_node: NodeId, fns: [(u64, NodeId, NodeId, str, bool, bool)]) {
+    let cur_file = current_file_index(c).to_u32()
+    let fidx = cur_file.to_u64()
+    let file_ambient = linked_prog(c).files[fidx].ambient
+    let file_root = linked_prog(c).files[fidx].root
+    let ambient_block = is_ambient(c)
+    let implicit_exp = block_is_ambient_export_context(c, block_node)
+    // Cache canonical (has_overloads, canon_export, canon_ambient) per symbol in this file.
+    let canon_cache: Map<u64, (bool, bool, bool)> = Map.new()
+    for entry in fns {
+        let item = entry.1
+        let key = entry.2
+        if c_kind(c, key) != .Identifier { continue }
+        let sym = symbol_at(c, key)
+        if sym == 0 { continue }
+        if !canon_cache.contains(sym) {
+            let sites: Vec<DeclSite> = [s for s in collect_decl_sites(c, sym) if s.file == cur_file && s.kind == .FunctionDeclaration]
+            if sites.len() < 2 {
+                canon_cache.insert(sym, (false, false, false))
+            } else {
+                let first = sites[0]
+                let canon = first
+                let tree = checker_tree(c)
+                let first_in_block = node_in_block(tree, block_node, first.node)
+                for s in sites {
+                    if has_child(tree, s.node, .Block) {
+                        let same_container = if first_in_block { node_in_block(tree, block_node, s.node) }
+                            else { s.parent == first.parent }
+                        if same_container { canon = s }
+                        break
+                    }
+                }
+                let canon_amb = site_is_ambient_fn(tree, file_root, canon.node, file_ambient)
+                let canon_in_block = node_in_block(tree, block_node, canon.node)
+                let canon_implicit_exp = if canon_in_block { implicit_exp }
+                    else { canon_amb && node_is_in_ambient_module(tree, file_root, canon.node, false) }
+                let canon_exp = has_child(tree, canon.node, .ExportKeyword) || (canon_implicit_exp && !has_child(tree, canon.node, .DeclareKeyword))
+                canon_cache.insert(sym, (true, canon_exp, canon_amb))
+            }
+        }
+        let info = canon_cache.lookup(sym) ?? (false, false, false)
+        if !info.0 { continue }
+        let item_exp = c_has_child(c, item, .ExportKeyword) || (implicit_exp && !c_has_child(c, item, .DeclareKeyword))
+        let item_amb = ambient_block || c_has_child(c, item, .DeclareKeyword)
+        if item_exp != info.1 {
+            problem(mut c, key, 2383, "Overload signatures must all be exported or non-exported.")
+        } else if item_amb != info.2 {
+            problem(mut c, key, 2384, "Overload signatures must all be ambient or non-ambient.")
+        }
+    }
+}
+
+priv fn check_function_overloads(mut c: Checker, block_node: NodeId) {
+    let n_children = c_child_count(c, block_node)
+    if n_children == 0 { return }
+    let ambient_block = is_ambient(c)
+    // Track per-name body counts in this block as fallback when sym == 0,
+    // plus symbol-level duplicate body check (handles cross-file script merges).
+    let local_bodies: Map<str, u64> = Map.new()
+    let dup_syms: Map<u64, bool> = Map.new()
+    let fns: Vec<(u64, NodeId, NodeId, str, bool, bool)> = []
+    for pos in 0..n_children {
+        let item = c_child(c, block_node, pos)
+        if c_kind(c, item) != .FunctionDeclaration { continue }
+        let .Some((key, name, has_ident)) = fn_decl_error_key(c, item) else { continue }
+        let has_body = c_has_child(c, item, .Block)
+        let is_decl = ambient_block || c_has_child(c, item, .DeclareKeyword)
+        if has_body {
+            let prev = local_bodies.lookup(name) ?? 0u64
+            local_bodies.insert(name.clone(), prev + 1)
+        }
+        if has_ident {
+            let sym = symbol_at(c, key)
+            if sym != 0 && !dup_syms.contains(sym) {
+                dup_syms.insert(sym, symbol_has_duplicate_fn_impl(c, sym))
+            }
+        }
+        fns.push((pos, item, key, move name, has_body, is_decl))
+    }
+    if fns.is_empty() { return }
+    check_function_overload_modifiers(mut c, block_node, fns.view_of())
+    for i in 0..fns.len() {
+        let entry = fns[i]
+        let pos = entry.0
+        let item = entry.1
+        let key = entry.2
+        let name = entry.3
+        let has_body = entry.4
+        let is_decl = entry.5
+        let has_ident = c_kind(c, key) == .Identifier
+        let sym = if has_ident { symbol_at(c, key) } else { 0 }
+        let dup = !is_javascript(c) && has_ident &&
+            (if sym != 0 { dup_syms.lookup(sym) ?? false } else { (local_bodies.lookup(name) ?? 0u64) >= 2 })
+        if dup {
+            problem(mut c, key, 2393, "Duplicate function implementation.")
+        }
+        if is_decl || has_body { continue }
+        // Non-ambient overload signature without a body: must be immediately followed
+        // by another overload or implementation with the same name.
+        // Reparsed JSDoc @overload signatures have their span inside the JSDoc comment.
+        let is_reparsed = c_text(c, item) == "overload"
+        if pos + 1 < n_children {
+            let next = c_child(c, block_node, pos + 1)
+            let next_start = c_data(c, next).start.to_u64()
+            let prev_end = c_data(c, item).span_end.to_u64()
+            if c_kind(c, next) == .FunctionDeclaration &&
+                (is_reparsed || is_adjacent_in_source(checker_text(c), prev_end, next_start)) {
+                if fn_decl_error_key(c, next) is .Some((nkey, nname, _)) {
+                    if nname == name { continue }
+                    if !is_reparsed && c_has_child(c, next, .Block) {
+                        problem(mut c, nkey, 2389, "Function implementation name must be '$name'.")
+                        continue
+                    }
+                }
+            }
+        }
+        if is_reparsed { continue }
+        problem(mut c, key, 2391, "Function implementation is missing or not immediately following the declaration.")
+    }
+}
+
+priv fn check_collision_binding_ident(mut c: Checker, pattern: NodeId, allow_object: bool) {
+    let pk = c_kind(c, pattern)
+    if pk == .Identifier {
+        let name = c_spelling(c, pattern)
+        if name == "require" || name == "exports" || (allow_object && name == "Object") {
+            problem(mut c, pattern, 2441, "Duplicate identifier '$name'. Compiler reserves name '$name' in top level scope of a module.")
+        }
+        return
+    }
+    if pk == .BindingElement {
+        let bi = c_name_index(c, pattern)
+        if bi < c_child_count(c, pattern) {
+            check_collision_binding_ident(mut c, c_child(c, pattern, bi), allow_object)
+        }
+        return
+    }
+    if pk is .ObjectBindingPattern | .ArrayBindingPattern {
+        for ci in 0..c_child_count(c, pattern) {
+            check_collision_binding_ident(mut c, c_child(c, pattern, ci), allow_object)
+        }
+    }
+}
+
+priv fn check_require_exports_object_collisions(mut c: Checker, block_node: NodeId) {
+    if is_ambient(c) || c_kind(c, block_node) != .SourceFile || !is_module_file(c) { return }
+    if c.prog.options.module_kind != .CommonJS { return }
+    for i in 0..c_child_count(c, block_node) {
+        let item = c_child(c, block_node, i)
+        if c_has_child(c, item, .DeclareKeyword) { continue }
+        let ik = c_kind(c, item)
+        if ik == .VariableStatement {
+            for li in 0..c_child_count(c, item) {
+                let list = c_child(c, item, li)
+                if c_kind(c, list) != .VariableDeclarationList { continue }
+                for di in 0..c_child_count(c, list) {
+                    let decl = c_child(c, list, di)
+                    if c_has_children(c, decl) {
+                        check_collision_binding_ident(mut c, c_first_child(c, decl), true)
+                    }
+                }
+            }
+            continue
+        }
+        if ik == .ImportDeclaration {
+            if c_child_count(c, item) < 2 { continue }
+            let clause = c_first_child(c, item)
+            if c_kind(c, clause) != .ImportClause || import_clause_phase(checker_text(c), checker_tree(c), clause) == .Type { continue }
+            for gi in 0..c_child_count(c, clause) {
+                let group = c_child(c, clause, gi)
+                let gk = c_kind(c, group)
+                if gk == .Identifier {
+                    check_collision_binding_ident(mut c, group, true)
+                } else if gk == .NamespaceImport && c_has_children(c, group) {
+                    check_collision_binding_ident(mut c, c_first_child(c, group), true)
+                } else if gk == .NamedImports {
+                    for si in 0..c_child_count(c, group) {
+                        let spec = c_child(c, group, si)
+                        if c_op(c, spec) == .Type || !c_has_children(c, spec) { continue }
+                        check_collision_binding_ident(mut c, c_last_child(c, spec), true)
+                    }
+                }
+            }
+            continue
+        }
+        if ik == .ImportEqualsDeclaration {
+            if c_op(c, item) == .Type { continue }
+            if decl_ident_name(c, item) is .Some((key, _)) {
+                check_collision_binding_ident(mut c, key, true)
+            }
+            continue
+        }
+        if ik == .ModuleDeclaration {
+            if c_op(c, item) == .Global { continue }
+            if !module_value_in(checker_text(c), checker_tree(c), item, true) { continue }
+            if decl_ident_name(c, item) is .Some((key, _)) {
+                check_collision_binding_ident(mut c, key, true)
+            }
+            continue
+        }
+        if ik is .ClassDeclaration | .EnumDeclaration | .FunctionDeclaration {
+            if decl_ident_name(c, item) is .Some((key, _)) {
+                check_collision_binding_ident(mut c, key, ik != .ClassDeclaration)
+            }
+        }
+    }
+}
+
 priv fn check_interface_cycles(mut c: Checker, block_node: NodeId) {
     if is_standard(c) || is_skip_decl_checks(c) { return }
+    check_function_overloads(mut c, block_node)
     check_type_parameter_lists_identical(mut c, block_node)
     check_class_function_merges_and_statics(mut c, block_node)
     check_merged_interface_member_conflicts(mut c, block_node)
     for ci in 0..c_child_count(c, block_node) {
         let n = c_child(c, block_node, ci)
-        if c_kind(c, n) != .InterfaceDeclaration { continue }
+        let nk = c_kind(c, n)
+        if !(nk is .InterfaceDeclaration | .ClassDeclaration) { continue }
         let idx = c_name_index(c, n)
         if idx >= c_child_count(c, n) { continue }
         let key = c_child(c, n, idx)
@@ -210,7 +509,11 @@ priv fn check_interface_cycles(mut c: Checker, block_node: NodeId) {
             for next in extra_bases(c, target) { stack.push(next) }
         }
         if cyclic {
-            problem(mut c, key, 2310, "Type '${type_at(c, id).name}' recursively references itself as a base type.")
+            if nk == .InterfaceDeclaration {
+                problem(mut c, key, 2310, "Type '${type_at(c, id).name}' recursively references itself as a base type.")
+            } else {
+                problem(mut c, key, 2506, "'${type_at(c, id).name}' is referenced directly or indirectly in its own base expression.")
+            }
         }
     }
 }
@@ -668,6 +971,7 @@ priv fn type_parameter_lists_match(mut c: Checker, decl_id: u32, decls: [NodeId]
 // bodies, matching TypeScript's checkExportsOnMergedDeclarations.
 priv fn check_merged_declarations(mut c: Checker, block_node: NodeId) {
     check_internal_import_equals_cycles(mut c, block_node)
+    check_require_exports_object_collisions(mut c, block_node)
     let implicit_export = block_is_ambient_export_context(c, block_node)
     let groups: Map<str,Vec<MergedDeclEntry>> = Map.new()
     let order: Vec<str> = []

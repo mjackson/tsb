@@ -313,11 +313,210 @@ priv fn collect_base_fields(c: Checker, base: u32, mut out: Vec<Field>, depth: u
     }
 }
 
+priv fn collect_base_fields_with_this(mut c: Checker, base: u32, receiver: u32, mut out: Vec<Field>, depth: u64 = 0) {
+    if depth >= 32 { return }
+    let p = underlying(c, base)
+    if p == BAD { return }
+    let t = type_at(c, p)
+    match t.form {
+        .Intersection => {
+            let parts = type_parts_owned(c, p)
+            for part in parts { collect_base_fields_with_this(mut c, part, receiver, mut out, depth + 1) }
+        },
+        .Record | .Enum => {
+            let p_self = extra_of(c, p).self_id
+            let sub_self = p_self != BAD && receiver != BAD && p_self != receiver
+            if !sub_self {
+                for f in type_fields(c, p) { out.push(f.clone()) }
+            } else {
+                let fields = type_fields_owned(c, p)
+                for f in move fields {
+                    if uses_receiver(c, f.ty, p_self, 0) {
+                        f.ty = substitute(mut c, f.ty, mapper_single(p_self, receiver), 0)
+                    }
+                    if f.write_type != 0 && uses_receiver(c, f.write_type, p_self, 0) {
+                        f.write_type = substitute(mut c, f.write_type, mapper_single(p_self, receiver), 0)
+                    }
+                    out.push(move f)
+                }
+            }
+        },
+        _ => collect_base_fields(c, p, mut out, depth),
+    }
+}
+
 priv fn record_fields(c: Checker, id: u32) -> Vec<Field> {
     if type_at(c, id).form != .Intersection { return type_fields_owned(c, id) }
     let collected: Vec<Field> = []
     collect_base_fields(c, id, mut collected)
     move collected
+}
+
+priv fn flatten_intersection_bases(c: Checker, ty: u32, mut out: Vec<u32>, depth: u64 = 0) {
+    if depth >= 16 || ty == BAD { return }
+    let u = identity_type(c, ty)
+    if u == BAD { return }
+    if type_at(c, u).form == .Intersection {
+        for part in type_parts(c, u) { flatten_intersection_bases(c, part, mut out, depth + 1) }
+    } else {
+        out.push(u)
+    }
+}
+
+priv fn substitute_inherited_receiver(mut c: Checker, mut field: Field, self_id: u32, receiver: u32) {
+    if self_id != BAD && receiver != BAD {
+        if uses_receiver(c, field.ty, self_id, 0) {
+            field.ty = substitute(mut c, field.ty, mapper_single(self_id, receiver), 0)
+        }
+        if field.write_type != 0 && uses_receiver(c, field.write_type, self_id, 0) {
+            field.write_type = substitute(mut c, field.write_type, mapper_single(self_id, receiver), 0)
+        }
+    }
+    field.inherited = true
+}
+
+priv fn is_definitely_non_nullable(c: Checker, ty: u32, depth: u64 = 0) -> bool {
+    if depth >= 16 || ty == BAD { return false }
+    let u = identity_type(c, ty)
+    if u == NULL || u == UNDEFINED || u == UNKNOWN || u == VOID || u == ANY { return false }
+    if u == NEVER { return true }
+    let t = type_at(c, u)
+    match t.form {
+        .Parameter | .SelfType => t.base != BAD && is_definitely_non_nullable(c, t.base, depth + 1),
+        .Union => {
+            let parts = type_parts(c, u)
+            !parts.is_empty() && for p in parts {
+                if !is_definitely_non_nullable(c, p, depth + 1) { break false }
+            } else { true }
+        },
+        .Intersection => {
+            let parts = type_parts(c, u)
+            for p in parts {
+                if is_definitely_non_nullable(c, p, depth + 1) { break true }
+            } else { false }
+        },
+        .Record | .Array | .Tuple | .Function | .Literal | .Enum | .ClassValue | .Namespace | .Intrinsic => true,
+        _ => false,
+    }
+}
+
+priv fn intersect_with_empty_object(mut c: Checker, ty: u32, empty_obj: u32) -> u32 {
+    let u = identity_type(c, ty)
+    if u == BAD || u == ANY || u == NEVER { return ty }
+    if u == NULL || u == UNDEFINED { return NEVER }
+    if u == UNKNOWN { return empty_obj }
+    if is_definitely_non_nullable(c, u) { return ty }
+    if type_at(c, u).form == .Union {
+        let parts = type_parts_owned(c, u)
+        let kept: Vec<u32> = []
+        let all_clean = true
+        for p in parts {
+            let pu = identity_type(c, p)
+            if pu == NULL || pu == UNDEFINED { continue }
+            if !is_definitely_non_nullable(c, pu) { all_clean = false }
+            kept.push(p)
+        }
+        if all_clean {
+            if kept.is_empty() { return NEVER }
+            return union_of(mut c, kept)
+        }
+    }
+    intersection_of(mut c, [ty, empty_obj])
+}
+
+priv fn merge_intersection_field_type(mut c: Checker, a: u32, b: u32) -> u32 {
+    if a == b { return a }
+    if is_empty_object_type(c, b) { return intersect_with_empty_object(mut c, a, b) }
+    if is_empty_object_type(c, a) { return intersect_with_empty_object(mut c, b, a) }
+    intersection_of(mut c, [a, b])
+}
+
+priv fn inherit_intersection_members(mut c: Checker, id: u32, parent: u32) {
+    let flat: Vec<u32> = []
+    flatten_intersection_bases(c, parent, mut flat)
+    if flat.is_empty() { return }
+    let own_names: Set<str> = Set.new()
+    for f in type_fields(c, id) {
+        if !f.name.is_empty() { let _ = own_names.insert(f.name.clone()) }
+    }
+    let receiver = extra_of(c, id).self_id
+    let inherited: Vec<Field> = []
+    let prop_pos: Map<str, u64> = Map.new()
+    for raw in flat {
+        let part = identity_type(c, raw)
+        if part == BAD || part == id { continue }
+        if type_flag(type_at(c, part), TF_IS_SHELL) { materialize_shell(mut c, part) }
+        if c.prog.libraries_ready && !is_lazy_type(type_at(c, id)) && is_lazy_type(type_at(c, part)) {
+            load_all_members(mut c, part)
+        }
+        if type_flag(type_at(c, part), TF_DEFERRED_SHAPE) || type_flag(type_at(c, part), TF_LAZY_MEMBERS) { continue }
+        if type_at(c, part).form == .Array {
+            inherit_members(mut c, id, part)
+            continue
+        }
+        let collected: Vec<Field> = []
+        if type_at(c, part).form is .Tuple | .ClassValue | .Namespace {
+            collect_base_fields(c, part, mut collected)
+        }
+        let part_fields = if !collected.is_empty() { move collected } else { type_fields_owned(c, part) }
+        let self_id = extra_of(c, part).self_id
+        for field in move part_fields {
+            if !field.name.is_empty() && own_names.contains(field.name) { continue }
+            substitute_inherited_receiver(mut c, mut field, self_id, receiver)
+            if !field.name.is_empty() && !field.method {
+                if prop_pos.lookup(field.name) is .Some(idx) {
+                    let prev = inherited[idx]
+                    if !prev.method {
+                        let merged_opt = prev.optional && field.optional
+                        let merged_ro = prev.readonly && field.readonly
+                        let same_ty = prev.ty == field.ty
+                        let add_undef_prev = !merged_opt && prev.optional && c.prog.options.strict_nulls &&
+                            !same_ty && !is_definitely_non_nullable(c, field.ty) && !is_empty_object_type(c, field.ty)
+                        let add_undef_field = !merged_opt && field.optional && c.prog.options.strict_nulls &&
+                            !same_ty && !is_definitely_non_nullable(c, prev.ty) && !is_empty_object_type(c, prev.ty)
+                        let prev_ty = if add_undef_prev { union_of(mut c, [prev.ty, UNDEFINED]) } else { prev.ty }
+                        let field_ty = if add_undef_field { union_of(mut c, [field.ty, UNDEFINED]) } else { field.ty }
+                        let merged_ty = merge_intersection_field_type(mut c, prev_ty, field_ty)
+                        let merged_write: u32 = if prev.write_type != 0 || field.write_type != 0 {
+                            let pw_base = if prev.write_type != 0 { prev.write_type } else if !prev.readonly { prev.ty } else { 0u32 }
+                            let fw_base = if field.write_type != 0 { field.write_type } else if !field.readonly { field.ty } else { 0u32 }
+                            let same_w = pw_base == fw_base
+                            let add_w_prev = pw_base != 0u32 && !merged_opt && prev.optional && c.prog.options.strict_nulls &&
+                                !same_w && (fw_base == 0u32 || (!is_definitely_non_nullable(c, fw_base) && !is_empty_object_type(c, fw_base)))
+                            let add_w_field = fw_base != 0u32 && !merged_opt && field.optional && c.prog.options.strict_nulls &&
+                                !same_w && (pw_base == 0u32 || (!is_definitely_non_nullable(c, pw_base) && !is_empty_object_type(c, pw_base)))
+                            let pw = if add_w_prev { union_of(mut c, [pw_base, UNDEFINED]) } else { pw_base }
+                            let fw = if add_w_field { union_of(mut c, [fw_base, UNDEFINED]) } else { fw_base }
+                            if pw != 0u32 && fw != 0u32 { merge_intersection_field_type(mut c, pw, fw) }
+                            else if pw != 0u32 { pw }
+                            else { fw }
+                        } else { 0u32 }
+                        inherited[idx].optional = merged_opt
+                        inherited[idx].readonly = merged_ro
+                        inherited[idx].ty = merged_ty
+                        inherited[idx].write_type = merged_write
+                        continue
+                    }
+                } else {
+                    prop_pos.insert(field.name.clone(), inherited.len())
+                }
+            }
+            inherited.push(move field)
+        }
+        copy_field_displays(mut c, part, id)
+        if type_at(c, id).base == BAD {
+            let pbase = type_at(c, part).base
+            with_type_mut(mut c, id) { mut _t => _t.base = pbase }
+        }
+    }
+    if !inherited.is_empty() {
+        append_type_fields(mut c, id, move inherited)
+        let id_t = type_at(c, id)
+        if (!type_flag(id_t, TF_DECLARED_RECORD) || completed_record(c, id)) &&
+            !type_flag(id_t, TF_INSTANTIATING | TF_DEFERRED_SHAPE | TF_LAZY_MEMBERS) {
+            bump_cache_epoch(mut c)
+        }
+    }
 }
 
 priv fn inherit_members(mut c: Checker, id: u32, base: u32) {
@@ -329,8 +528,7 @@ priv fn inherit_members(mut c: Checker, id: u32, base: u32) {
     }
     if type_flag(type_at(c, parent), TF_DEFERRED_SHAPE) || type_flag(type_at(c, parent), TF_LAZY_MEMBERS) { return }
     if type_at(c, parent).form == .Intersection {
-        let parts = type_parts_owned(c, parent)
-        for part in parts { inherit_members(mut c, id, part) }
+        inherit_intersection_members(mut c, id, parent)
         return
     }
     if type_at(c, parent).form == .Array {
@@ -377,10 +575,7 @@ priv fn inherit_members(mut c: Checker, id: u32, base: u32) {
                 if hidden { continue }
             }
         }
-        if self_id != BAD && receiver != BAD && uses_receiver(c, field.ty, self_id, 0) {
-            field.ty = substitute(mut c, field.ty, mapper_single(self_id, receiver), 0)
-        }
-        field.inherited = true
+        substitute_inherited_receiver(mut c, mut field, self_id, receiver)
         inherited.push(move field)
     }
     append_type_fields(mut c, id, move inherited)
@@ -908,7 +1103,8 @@ priv fn check_base(mut c: Checker, n: NodeId, id: u32, base: u32, implements_int
         check_class_override_modifiers(mut c, n, base, base_name)
     }
     let required_fields: Vec<Field> = []
-    collect_base_fields(c, base, mut required_fields)
+    let receiver = extra_of(c, id).self_id
+    collect_base_fields_with_this(mut c, base, receiver, mut required_fields)
     if required_fields.is_empty() { return }
     let name = declared_name(checker_tree(c), n)
     let child_name = type_name(c, id)
@@ -939,7 +1135,9 @@ priv fn check_base(mut c: Checker, n: NodeId, id: u32, base: u32, implements_int
             let vis_mismatch = member_visibility_mismatch(c, id, required, actual, is_iface, implements_interface)
             let own = declares_member(c, id, required.name)
             let multi_iface_inherited = is_iface && !own && !single_base
-            let sig_ok = member_signature_fits(mut c, id, required, actual, !is_iface || own, has_overloads(required_fields, required.name),
+            let sig_ok = member_signature_fits(mut c, id, required, actual,
+                !is_iface || own || (single_base && type_at(c, parent).form == .Intersection),
+                has_overloads(required_fields, required.name),
                 !is_iface || own || single_base)
             if sig_ok && multi_iface_inherited && !holds_overload(c, id, required.name, required.ty, 0) &&
                 required.ty != actual.ty && !has_overloads(required_fields, required.name) {
@@ -958,7 +1156,7 @@ priv fn check_base(mut c: Checker, n: NodeId, id: u32, base: u32, implements_int
             let incompatible = vis_mismatch || opt_mismatch || !sig_ok
             if !incompatible { continue }
             if is_iface {
-                if own { own_mismatch = true }
+                if own || required.index_signature { own_mismatch = true }
                 else { base_mismatch = true }
             } else {
                 mismatch = true
