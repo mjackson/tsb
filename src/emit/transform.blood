@@ -616,9 +616,41 @@ priv fn terminate_statement(mut plan: Transform, source: str, tree: SyntaxTree, 
     }
 }
 
+priv fn stage3_ctor_param_inits(mut plan: Transform, source: str, tree: SyntaxTree, cls: NodeId) fails { Unsupported } {
+    let body_pos: u64 = 0
+    for part in node_children(tree, cls) {
+        let pk = node_kind(tree, part)
+        if body_pos == 0 && !(pk is .Decorator | .ExportKeyword | .DefaultKeyword | .AbstractKeyword |
+            .DeclareKeyword | .Identifier | .TypeParameter | .HeritageClause) {
+            body_pos = node_span_of(tree, part).start
+        }
+        if pk != .Constructor || !has_child(tree, part, .Block) { continue }
+        let names = constructor_properties(source, tree, part)?
+        if names.is_empty() { return }
+        if body_pos == 0 || source.byte(body_pos - 1) != '{' { fail Unsupported { at: node_start(tree, part) } }
+        let fields = ""
+        for name in names {
+            fields.push("$name = $name; ")
+        }
+        plan.edits.push(Edit { start: body_pos, end: body_pos, replacement: move fields })
+        return
+    }
+}
+
 priv fn transforms(source: str, tree: SyntaxTree, root: NodeId, bindings: Bindings, jsx: JsxEmit, commonjs: bool, facts: EmitFacts,
     downlevel: DownlevelOptions = DownlevelOptions {}, rewrite_extensions: bool = false, typed_javascript: bool = false,
-    has_parse_errors: bool = false) -> Transform fails { Unsupported } {
+    has_parse_errors: bool = false, defer_stage3_decorators: bool = false) -> Transform fails { Unsupported } {
+    let preserve_stage3_syntax = defer_stage3_decorators || (!downlevel.downlevel_using && !downlevel.experimental_decorators)
+    let stage1_downlevel = if defer_stage3_decorators {
+        let d = downlevel
+        d.define_fields = true
+        d.native_fields = true
+        d.downlevel_private = false
+        d.downlevel_static_blocks = false
+        d
+    } else {
+        downlevel
+    }
     let plan = Transform { replacements: facts.values.clone(), type_imports: type_only_imports(source, tree, root, bindings, facts), metadata: facts.metadata.clone(),
         moved_refs: facts.metadata.uses.clone(), preserve_enums: facts.preserve_enums, isolated: facts.isolated,
         downlevel_exponentiation: downlevel.downlevel_exponentiation,
@@ -632,7 +664,7 @@ priv fn transforms(source: str, tree: SyntaxTree, root: NodeId, bindings: Bindin
     if downlevel.experimental_decorators && !bindings.javascript {
         prepare_legacy_class_aliases(mut plan, source, tree, root, bindings)
     }
-    let cf = init_class_fields_state(downlevel)
+    let cf = init_class_fields_state(stage1_downlevel)
     let lower_jsx = lowers_jsx(jsx.mode)
     let pending: Vec<NodeId> = [root]
     while !pending.is_empty() {
@@ -692,7 +724,7 @@ priv fn transforms(source: str, tree: SyntaxTree, root: NodeId, bindings: Bindin
             continue
         }
         let skipped_children: Set<u64> = Set.new()
-        if fn_has_cf_default_param(tree, n, downlevel) {
+        if !defer_stage3_decorators && fn_has_cf_default_param(tree, n, stage1_downlevel) {
             ensure_class_refs(bindings, mut cf)
             lower_cf_default_params(mut plan, source, tree, n, jsx, mut cf, pending.len(), mut skipped_children)?
         }
@@ -709,19 +741,45 @@ priv fn transforms(source: str, tree: SyntaxTree, root: NodeId, bindings: Bindin
                 let assigned = plan.assigned_classes.contains(n_start) && !(commonjs && unnamed_class(tree, n))
                 // The semicolon keeps text that follows the class from continuing it.
                 if assigned { plan.edits.push(Edit { start: n_end, end: n_end, replacement: ";" }) }
-                skipped_children = class_fields_downlevel(mut plan, source, tree, n, jsx, downlevel, commonjs, mut cf, pending.len())?
-                if assigned { assign_class(mut plan, source, tree, n) }
+                let skip_cf_dl = defer_stage3_decorators ||
+                    (preserve_stage3_syntax && downlevel.define_fields && downlevel.native_fields &&
+                        !downlevel.downlevel_private && !downlevel.downlevel_static_blocks)
+                if skip_cf_dl {
+                    for part in node_children(tree, n) {
+                        if node_kind(tree, part) is .Constructor | .MethodDeclaration { rewrite_quoted_constructor(mut plan, source, tree, part) }
+                    }
+                    if downlevel.define_fields && downlevel.native_fields {
+                        parameter_edits(mut plan, source, tree, n)?
+                    } else {
+                        stage3_ctor_param_inits(mut plan, source, tree, n)?
+                    }
+                    publish_class(mut plan, source, tree, n)
+                } else {
+                    skipped_children = class_fields_downlevel(mut plan, source, tree, n, jsx, downlevel, commonjs, mut cf, pending.len())?
+                }
+                if assigned {
+                    if defer_stage3_decorators { assign_class_stage3(mut plan, source, tree, n) }
+                    else { assign_class(mut plan, source, tree, n) }
+                }
                 if plan.published_classes.remove(n_start) is .Some(publish) { plan.edits.push(publish) }
             },
             // Import aliases wait until every other use is known.
             .ImportDeclaration | .ExportDeclaration | .ImportEqualsDeclaration => continue,
             .Decorator => {
-                if !plan.erased_decorators.contains((n_start, n_end)) {
-                    erase(mut plan, n_start, n_end)
+                if preserve_stage3_syntax {
+                    // Preserve Stage 3 decorators for Stage 2 AST lowering (or native ESNext emit)
+                    // while visiting children so TypeScript type annotations inside `@dec(...)` are erased.
+                } else {
+                    if !plan.erased_decorators.contains((n_start, n_end)) {
+                        erase(mut plan, n_start, n_end)
+                    }
+                    continue
                 }
-                continue
             },
             .AccessorKeyword => {
+                if preserve_stage3_syntax {
+                    continue
+                }
                 if has_parse_errors {
                     erase(mut plan, n_start, n_end)
                     continue
@@ -765,6 +823,16 @@ priv fn transforms(source: str, tree: SyntaxTree, root: NodeId, bindings: Bindin
             if skipped_children.contains(i) { i += 1; continue }
             let child = node_child(tree, n, i)
             let ckind = node_kind(tree, child)
+            if ckind == .Decorator && preserve_stage3_syntax &&
+                !(n_kind is .ClassDeclaration | .ClassExpression | .MethodDeclaration | .GetAccessor | .SetAccessor | .PropertyDeclaration) {
+                let cs = node_start(tree, child)
+                let ce = node_end(tree, child)
+                if !plan.erased_decorators.contains((cs, ce)) {
+                    erase(mut plan, cs, ce)
+                }
+                i += 1
+                continue
+            }
             if parameter_property(tree, child) && n_kind != .Constructor && !has_parse_errors { fail Unsupported { at: node_start(tree, child) } }
             if (ckind == .ImportEqualsDeclaration && type_alias(facts, tree, child)) ||
                 (ckind == .EnumDeclaration && omitted_enum(plan, tree, child)) {
@@ -877,4 +945,17 @@ priv fn push_exp_assign_children(plan: Transform, tree: SyntaxTree, n: NodeId, m
         pending.push(subs[k])
     }
     true
+}
+
+priv fn assign_class_stage3(mut plan: Transform, source: str, tree: SyntaxTree, cls: NodeId) {
+    let at = node_start(tree, cls)
+    for child in node_children(tree, cls) {
+        let ck = node_kind(tree, child)
+        if ck == .Decorator { break }
+        if ck is .ExportKeyword | .DefaultKeyword | .AbstractKeyword {
+            at = node_end(tree, child)
+        }
+    }
+    let name = if unnamed_class(tree, cls) { fresh_name(source, "_default") } else { spelling(source, tree, node_child(tree, cls, name_index(tree, cls))) }
+    plan.edits.push(Edit { start: at, end: at, replacement: " var $name = ", rank: OPEN_STMT })
 }

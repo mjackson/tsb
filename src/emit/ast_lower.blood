@@ -10,6 +10,7 @@ priv struct AstLowerOptions {
     remove_comments: bool = false
     crlf: bool = false
     force_ast_path: bool = false
+    skip_stage3_decorators: bool = false
     defines: Vec<DefineEntry> = []
 }
 
@@ -24,6 +25,9 @@ priv fn needs_ast_lowering(tree: SyntaxTree, root: NodeId, options: AstLowerOpti
         if source.is_empty() || tree_mentions_define_root(source, tree, root, options.defines.view_of()) {
             return true
         }
+    }
+    if options.downlevel.downlevel_using && !options.downlevel.experimental_decorators && !options.skip_stage3_decorators && node_contains_stage3_decorator(tree, root) {
+        return true
     }
     if options.downlevel.downlevel_logical_assignment && node_contains_logical_assignment(tree, root) {
         return true
@@ -40,6 +44,44 @@ priv fn needs_ast_lowering(tree: SyntaxTree, root: NodeId, options: AstLowerOpti
     false
 }
 
+priv fn tree_has_unnamed_default_class(tree: SyntaxTree, root: NodeId) -> bool {
+    for stmt in node_children(tree, root) {
+        if node_kind(tree, stmt) == .ClassDeclaration &&
+            has_child(tree, stmt, .ExportKeyword) &&
+            has_child(tree, stmt, .DefaultKeyword) {
+            let nidx = name_index(tree, stmt)
+            if nidx >= node_child_count(tree, stmt) || node_kind(tree, node_child(tree, stmt, nidx)) != .Identifier {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn prefix_unqualified_helper_calls(text: str, helper_name: str, prefix: str) -> str {
+    let out = ""
+    let last: u64 = 0
+    let prev_dot = false
+    let s = Scanner { pos: 0 }
+    while s.pos < text.len() {
+        let tok = scan(mut s, text)
+        if tok.kind == .EndOfFile { break }
+        if !prev_dot && tok.kind == .Identifier && tok.span.end <= text.len() && text[tok.span.start..tok.span.end] == helper_name {
+            let k = tok.span.end
+            while k < text.len() && (text.byte(k) == ' ' || text.byte(k) == '\t') { k += 1 }
+            if k < text.len() && text.byte(k) == '(' {
+                out.push(text[last..tok.span.start])
+                out.push(prefix)
+                last = tok.span.start
+            }
+        }
+        prev_dot = tok.span.end <= text.len() && text[tok.span.start..tok.span.end] == "."
+    }
+    if last == 0 { return text.clone() }
+    out.push(text[last..text.len()])
+    move out
+}
+
 /// Stage-2 AST lowering pipeline hook operating on the intermediate JS AST
 /// produced by Stage 1. Future lowering passes (ES5/ES2015-ES2022 downleveling,
 /// destructuring, generators/async, etc.) plug into this pipeline.
@@ -49,9 +91,21 @@ priv fn lower_js_ast(
     root: NodeId,
     bindings: Bindings,
     options: AstLowerOptions,
-) -> (NodeId, Es2018Helpers) {
+    has_unnamed_default_export: bool = false,
+) -> (NodeId, Es2018Helpers, DecoratorHelpers) {
     let cur = root
     let helpers = Es2018Helpers {}
+    let dec_helpers = DecoratorHelpers {}
+    if options.downlevel.downlevel_using && !options.downlevel.experimental_decorators && !options.skip_stage3_decorators && node_contains_stage3_decorator(tree, cur) {
+        cur = lower_stage3_decorators(
+            source,
+            mut tree,
+            cur,
+            options,
+            has_unnamed_default_export,
+            mut dec_helpers,
+        )
+    }
     if !options.defines.is_empty() {
         cur = lower_defines(source, mut tree, cur, options.defines.view_of())
     }
@@ -78,7 +132,7 @@ priv fn lower_js_ast(
         cur = lower_object_rest(source, mut tree, cur, bindings, mut helpers)
         cur = lower_es2018_async(source, mut tree, cur, bindings, mut helpers)
     }
-    (cur, move helpers)
+    (cur, move helpers, move dec_helpers)
 }
 
 // Convert a zero-based `(line0, col0)` UTF-16 Source Map v3 coordinate to a
@@ -265,6 +319,15 @@ priv fn emit_two_path_with_pieces(
         )?
     }
     let need_maps = maps || track_pieces
+    let stage3_dec = lower_opts.downlevel.downlevel_using &&
+        !lower_opts.downlevel.experimental_decorators &&
+        !lower_opts.skip_stage3_decorators &&
+        node_contains_stage3_decorator(file.tree, file.root)
+    let has_unnamed_default = if stage3_dec {
+        tree_has_unnamed_default_class(file.tree, file.root)
+    } else {
+        false
+    }
     let stage1 = emit_modern_fast_path(
         source,
         file,
@@ -279,6 +342,7 @@ priv fn emit_two_path_with_pieces(
         false,
         lower_opts.downlevel,
         false,
+        stage3_dec,
     )?.0
 
     let input_has_errors = !file.errors.is_empty()
@@ -286,7 +350,14 @@ priv fn emit_two_path_with_pieces(
     let stage2_parsed = parse_context(stage1.js, ParseOptions { javascript: true, jsx: keep_jsx }, false, false)?
     if !input_has_errors && first_blocking_parse_error(stage2_parsed.errors) is .Some(at) { fail Unsupported { at } }
     let stage2_bindings = bind_file(stage1.js, stage2_parsed)
-    let (lowered_root, es2018_helpers) = lower_js_ast(stage1.js, mut stage2_parsed.tree, stage2_parsed.root, stage2_bindings, lower_opts)
+    let (lowered_root, es2018_helpers, dec_helpers) = lower_js_ast(
+        stage1.js,
+        mut stage2_parsed.tree,
+        stage2_parsed.root,
+        stage2_bindings,
+        lower_opts,
+        has_unnamed_default,
+    )
 
     let printed = print_ast(stage1.js, stage2_parsed.tree, lowered_root, CodegenOptions {
         compact: false,
@@ -308,6 +379,85 @@ priv fn emit_two_path_with_pieces(
             m2 = ";$m2"
         }
     }
+
+    // Pass 3: when Stage 3 decorators deferred class-fields/private/static-block
+    // downleveling (e.g. ES2015 or useDefineForClassFields: false), run the
+    // class-fields downleveler on the lowered JS and compose its mappings.
+    let needs_pass3 = stage3_dec && (
+        !lower_opts.downlevel.define_fields ||
+        !lower_opts.downlevel.native_fields ||
+        lower_opts.downlevel.downlevel_private ||
+        lower_opts.downlevel.downlevel_static_blocks
+    )
+    if needs_pass3 {
+        let pass3_dl = DownlevelOptions {
+            define_fields: lower_opts.downlevel.define_fields,
+            native_fields: lower_opts.downlevel.native_fields,
+            downlevel_private: lower_opts.downlevel.downlevel_private,
+            downlevel_static_blocks: lower_opts.downlevel.downlevel_static_blocks,
+            import_helpers: false,
+            no_emit_helpers: true,
+        }
+        let pass3_parsed = parse_context(final_js, ParseOptions { javascript: false, jsx: keep_jsx }, false, false)?
+        if !input_has_errors && first_blocking_parse_error(pass3_parsed.errors) is .Some(at) { fail Unsupported { at } }
+        let pass3_bindings = bind_file(final_js, pass3_parsed)
+        let pass3_jsx = if keep_jsx { JsxEmit { mode: "preserve" } } else { JsxEmit {} }
+        let pass3 = emit_modern_fast_path(
+            final_js,
+            pass3_parsed,
+            pass3_bindings,
+            false,
+            need_maps,
+            pass3_jsx,
+            false,
+            EmitFacts { preserve_enums: true, keep_imports: true },
+            false,
+            false,
+            false,
+            pass3_dl,
+            false,
+            false,
+        )?.0
+        let p3_js = move pass3.js
+        let p3_tslib = if commonjs && lower_opts.downlevel.import_helpers {
+            if dec_helpers.tslib_var.is_empty() { dec_helpers.tslib_var = "tslib_1" }
+            "${dec_helpers.tslib_var}."
+        } else { "" }
+        if p3_js.contains("__classPrivateFieldGet(") {
+            request_dec_private_get(mut dec_helpers)
+            if !p3_tslib.is_empty() {
+                p3_js = prefix_unqualified_helper_calls(p3_js, "__classPrivateFieldGet", p3_tslib)
+            }
+        }
+        if p3_js.contains("__classPrivateFieldSet(") {
+            request_dec_private_set(mut dec_helpers)
+            if !p3_tslib.is_empty() {
+                p3_js = prefix_unqualified_helper_calls(p3_js, "__classPrivateFieldSet", p3_tslib)
+            }
+        }
+        if p3_js.contains("__classPrivateFieldIn(") {
+            request_dec_private_in(mut dec_helpers)
+            if !p3_tslib.is_empty() {
+                p3_js = prefix_unqualified_helper_calls(p3_js, "__classPrivateFieldIn", p3_tslib)
+            }
+        }
+        final_js = move p3_js
+        if need_maps && !pass3.mappings.is_empty() {
+            m2 = compose_vlq_mappings(pass3.mappings, m2)
+        }
+    }
+
+    let (dec_helped_js, dec_helped_m2) = inject_decorator_helpers(
+        final_js,
+        m2,
+        dec_helpers,
+        commonjs,
+        lower_opts.downlevel.import_helpers,
+        lower_opts.downlevel.no_emit_helpers,
+        need_maps,
+    )
+    final_js = move dec_helped_js
+    m2 = move dec_helped_m2
 
     let (helped_js, helped_m2) = inject_es2018_helpers(
         final_js,
@@ -364,6 +514,7 @@ priv fn emit_modern_with_defines_and_pieces(
             source_map: options.source_map,
             remove_comments: options.remove_comments,
             crlf: options.crlf,
+            skip_stage3_decorators: bindings.javascript && !file.javascript_errors.is_empty(),
             defines: defines.to_vec(),
         }
         return emit_two_path_with_pieces(
