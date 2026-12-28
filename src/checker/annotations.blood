@@ -17,6 +17,108 @@ priv fn ensure_library_type(mut c: Checker, symbol: u64) {
     let _ = get_declared_type_of_symbol(mut c, symbol)
 }
 
+priv fn class_extends_unresolved_value(c: Checker, sym: u64) -> bool {
+    for site in collect_decl_sites(c, sym) {
+        if site.kind != .ClassDeclaration { continue }
+        let fidx = site.file.to_u64()
+        let tree = linked_file_tree(c, fidx)
+        for ch in node_children(tree, site.node) {
+            let cd = node_data(tree, ch)
+            if cd.kind != .HeritageClause || cd.operator != .Extends { continue }
+            for base_node in node_children(tree, ch) {
+                if !node_has_children(tree, base_node) { continue }
+                let expr = node_first_child(tree, base_node)
+                let bsym = lookup_position(linked_prog(c).files[fidx].symbols, node_start(tree, expr)) ?? 0
+                if bsym == 0 || value_type_state_of(c, bsym) == RES_IN_PROGRESS ||
+                    resolution_active(c, bsym, .ValueType) ||
+                    (value_at(c, bsym).is_none() && (decl_flags(c, bsym) & CLASS) == 0) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn lookup_uncompleted_record_member(mut c: Checker, operand_node: NodeId, base: u32, name: str) -> u32 {
+    if name.is_empty() || c.body.eval.instantiation_depth >= 16 { return BAD }
+    let cur = operand_node
+    while c_kind(c, cur) == .ParenthesizedType && c_has_children(c, cur) {
+        cur = c_first_child(c, cur)
+    }
+    if c_kind(c, cur) != .TypeReference || !c_has_children(c, cur) { return BAD }
+    let name_node = c_first_child(c, cur)
+    let sym = if c_kind(c, name_node) == .QualifiedName {
+        qualified_target(mut c, name_node, true)
+    } else {
+        symbol_at(c, name_node)
+    }
+    if sym == 0 || resolution_active(c, sym, .HeritageBase) || class_extends_unresolved_value(c, sym) { return BAD }
+    let sites = collect_decl_sites(c, sym)
+    for site in sites {
+        if !(site.kind is .InterfaceDeclaration | .ClassDeclaration) { continue }
+        if (site.flags & DS_OMITTED) != 0 && !linked_prog(c).libraries_ready { continue }
+        let fidx = site.file.to_u64()
+        if c.shared.is_some() && (fidx != current_file_index(c) || (site.flags & DS_OMITTED) != 0) { continue }
+        let saved = enter_file_context(mut c, fidx, (site.flags & DS_AMBIENT) != 0, (site.flags & DS_LOCAL) != 0)
+        let found = BAD
+        let nd_len = c_child_count(c, site.node)
+        for pos in 0..nd_len {
+            let part = c_child(c, site.node, pos)
+            let pk = c_kind(c, part)
+            if !(pk is .PropertySignature | .PropertyDeclaration | .MethodSignature | .GetAccessor) { continue }
+            if site.kind == .ClassDeclaration && c_has_child(c, part, .StaticKeyword) { continue }
+            let idx = c_name_index(c, part)
+            let part_len = c_child_count(c, part)
+            if idx >= part_len { continue }
+            let key = c_child(c, part, idx)
+            let .Some(mname) = c_key_name(c, key) else { continue }
+            if mname != name { continue }
+            let lookup_key = (site.file, part.raw)
+            if c.body.eval.active_index_lookups.contains(lookup_key) { break }
+            let optional = c_has_child(c, part, .QuestionToken)
+            c.body.eval.active_index_lookups.push(lookup_key)
+            c.body.eval.instantiation_depth += 1
+            let ty = if pk == .MethodSignature {
+                signature_type(mut c, part, BAD)
+            } else {
+                let ann: NodeId = NodeId { raw: 0 }
+                for ci in (idx + 1)..part_len {
+                    let ch = c_child(c, part, ci)
+                    if annotation_node(c_kind(c, ch)) {
+                        ann = ch
+                        break
+                    }
+                }
+                if ann.raw != 0 { read_type(mut c, ann) } else if pk == .PropertySignature { ANY } else { BAD }
+            }
+            c.body.eval.instantiation_depth -= 1
+            let _ = c.body.eval.active_index_lookups.pop() ?? (0u32, 0u32)
+            if optional && c.prog.options.strict_nulls && ty != BAD {
+                ty = union_of(mut c, [ty, UNDEFINED])
+            }
+            found = ty
+            break
+        }
+        exit_file_context(mut c, move saved)
+        if found != BAD {
+            let bu = identity_type(c, base)
+            let origin = extra_of(c, bu).generic_origin
+            if origin != BAD {
+                let gens = extra_generics_owned(c, origin)
+                let bargs = extra_arguments_owned(c, bu)
+                if !gens.is_empty() && gens.len() == bargs.len() {
+                    let (env, mark) = mapper_from_slices(mut c, gens, bargs)
+                    found = substitute(mut c, found, env, 0)
+                    mapper_restore(mut c, mark)
+                }
+            }
+            return found
+        }
+    }
+    BAD
+}
+
 priv fn ensure_type_operand_completed(mut c: Checker, operand_node: NodeId) {
     if c.body.eval.in_read_defaults { return }
     let cur = operand_node
@@ -33,6 +135,7 @@ priv fn ensure_type_operand_completed(mut c: Checker, operand_node: NodeId) {
     if sym == 0 { return }
     if is_standard(c) && !linked_prog(c).libraries_ready && linked_prog(c).omitted_types.contains(sym) { return }
     if decl_type_state_of(c, sym) == RES_RESOLVED { return }
+    if class_extends_unresolved_value(c, sym) { return }
     let _ = get_declared_type_of_symbol(mut c, sym)
 }
 
@@ -557,13 +660,16 @@ priv fn apply_arguments(mut c: Checker, n: NodeId, id: u32, name: str, move args
     }
     let prev_overflow = c.body.eval.instantiation_overflow
     let prev_in_progress = c.body.eval.saw_in_progress_dep
+    let prev_truncated = c.body.eval.saw_instantiation_truncation
     c.body.eval.instantiation_overflow = false
     c.body.eval.saw_in_progress_dep = false
+    c.body.eval.saw_instantiation_truncation = false
     c.body.eval.instantiation_depth += 1
     let res = substitute(mut c, id, replacements, 0)
     c.body.eval.instantiation_depth -= 1
     mapper_restore(mut c, rmark)
-    if cacheable && !c.body.eval.instantiation_overflow && !c.body.eval.saw_in_progress_dep && res != BAD {
+    let truncated = c.body.eval.saw_instantiation_truncation
+    if cacheable && !truncated && !c.body.eval.instantiation_overflow && !c.body.eval.saw_in_progress_dep && res != BAD {
         store_cached_instance(mut c, id, args, res)
     }
     if c.body.eval.instantiation_overflow && !prev_overflow && !is_skip_decl_checks(c) && !is_standard(c) {
@@ -571,6 +677,11 @@ priv fn apply_arguments(mut c: Checker, n: NodeId, id: u32, name: str, move args
     }
     c.body.eval.instantiation_overflow = prev_overflow
     c.body.eval.saw_in_progress_dep = prev_in_progress || c.body.eval.saw_in_progress_dep
+    c.body.eval.saw_instantiation_truncation = if c.body.eval.instantiation_depth > 0 {
+        prev_truncated || truncated
+    } else {
+        prev_truncated
+    }
     res
 }
 
@@ -693,6 +804,16 @@ priv fn read_annotation(mut c: Checker, n: NodeId) -> u32 {
             let idx_node = c_child(c, n, 1)
             let index = read_type(mut c, idx_node)
             let id = index_type(mut c, base, index, 0)
+            if id == BAD && base != BAD && index != BAD && type_at(c, underlying(c, index)).form == .Literal {
+                let bu = identity_type(c, base)
+                let base_origin = if bu > OBJECT && extra_of(c, bu).generic_origin != BAD { extra_of(c, bu).generic_origin } else { bu }
+                if base_origin > OBJECT && type_at(c, base_origin).form == .Record && !type_flag(type_at(c, base_origin), TF_MAPPED_SHELL) &&
+                    !completed_record(c, base_origin) {
+                    let key_name = index_name(c, underlying(c, index))
+                    let direct = lookup_uncompleted_record_member(mut c, c_first_child(c, n), base, key_name)
+                    if direct != BAD { id = direct }
+                }
+            }
             let is_sym_index = widen(c, identity_type(c, index)) == SYMBOL
             if id != BAD && is_sym_index && symbol_reads_string_signature(mut c, base, index) {
                 problem(mut c, idx_node, 2538, "Type '${type_name(c, index)}' cannot be used as an index type.")
