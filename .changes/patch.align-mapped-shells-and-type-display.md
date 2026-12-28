@@ -1,0 +1,1 @@
+Fix mapped types over self-referential or inherited interfaces dropping inherited members when instantiated before interface completion, and align best-common-type subtype reduction, object-literal union normalization, computed index signature formatting, generic default printing, nested tuple deduplication, and instantiated `Pick` display with TypeScript 7.1.2.
