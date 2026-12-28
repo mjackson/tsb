@@ -30,34 +30,76 @@ priv fn destructuring_context(mut c: Checker, lhs: NodeId) -> u32 {
     BAD
 }
 
-priv fn unused_comma_left(tree: SyntaxTree, n: NodeId) -> bool {
+priv fn unused_comma_left(tree: SyntaxTree, n: NodeId, depth: u64 = 0) -> bool {
+    if depth > 64 { return false }
     let last = n
-    loop {
-        let lk = node_kind(tree, last)
-        if lk == .ParenthesizedExpression && node_has_children(tree, last) {
-            last = node_first_child(tree, last)
-        } else if lk == .BinaryExpression && node_child_count(tree, last) >= 3 && node_kind(tree, node_child(tree, last, 1)) == .CommaToken {
-            last = node_child(tree, last, 2)
-        } else { break }
+    while node_kind(tree, last) == .ParenthesizedExpression && node_has_children(tree, last) {
+        last = node_first_child(tree, last)
     }
     let lk = node_kind(tree, last)
-    if lk == .BinaryExpression && node_child_count(tree, last) >= 3 && is_assignment(node_kind(tree, node_child(tree, last, 1))) {
+    if lk == .BinaryExpression && node_child_count(tree, last) >= 3 {
+        let op_idx: u64 = if node_child_count(tree, last) == 4 { 2 } else { 1 }
+        let op = node_kind(tree, node_child(tree, last, op_idx))
+        if is_assignment(op) { return false }
+        return unused_comma_left(tree, node_first_child(tree, last), depth + 1) &&
+            unused_comma_left(tree, node_child(tree, last, op_idx + 1), depth + 1)
+    }
+    if lk == .ConditionalExpression && node_child_count(tree, last) >= 5 {
+        return unused_comma_left(tree, node_child(tree, last, 2), depth + 1) &&
+            unused_comma_left(tree, node_child(tree, last, 4), depth + 1)
+    }
+    if lk == .PrefixUnaryExpression {
+        return node_op(tree, last) is .Not | .Plus | .Minus | .BitNot
+    }
+    lk is .Identifier | .StringLiteral | .RegularExpressionLiteral | .TaggedTemplateExpression |
+        .TemplateExpression | .NoSubstitutionTemplateLiteral | .NumericLiteral | .BigIntLiteral |
+        .TrueKeyword | .FalseKeyword | .NullKeyword | .UndefinedKeyword |
+        .FunctionExpression | .ClassExpression | .ArrowFunction |
+        .ArrayLiteralExpression | .ObjectLiteralExpression | .TypeOfExpression |
+        .NonNullExpression | .JsxSelfClosingElement | .JsxElement
+}
+
+priv fn check_assignment_reference(mut c: Checker, lhs: NodeId) -> bool {
+    let cur = unwrap_expr_assertions(c, lhs)
+    let ck = c_kind(c, cur)
+    if !(ck is .Identifier | .PropertyAccessExpression | .ElementAccessExpression) {
+        problem(mut c, lhs, 2364, "The left-hand side of an assignment expression must be a variable or a property access.")
         return false
     }
-    if lk == .PrefixUnaryExpression && node_has_children(tree, last) {
-        return !(node_op(tree, last) is .Increment | .Decrement) && unused_comma_left(tree, node_first_child(tree, last))
+    if expr_has_optional_chain(c, cur) {
+        problem(mut c, lhs, 2779, "The left-hand side of an assignment expression may not be an optional property access.")
+        return false
     }
-    if lk == .TypeOfExpression && node_has_children(tree, last) {
-        return unused_comma_left(tree, node_first_child(tree, last))
+    true
+}
+
+// 0u8 = assignable, 1u8 = const (TS2588), 2u8 = non-variable binding (suppresses arithmetic LHS errors).
+priv fn check_assignment_ident_binding(mut c: Checker, ident: NodeId) -> u8 {
+    let symbol = symbol_at(c, ident)
+    let flags = decl_flags(c, symbol)
+    let name = c_spelling(c, ident)
+    if symbol == 0 && name == "undefined" {
+        problem(mut c, ident, 2539, "Cannot assign to 'undefined' because it is not a variable.")
+        return 2u8
     }
-    if lk == .PropertyAccessExpression && node_has_children(tree, last) {
-        return unused_comma_left(tree, node_first_child(tree, last))
+    if c.prog.linked && checker_imports(c).contains(c_start(c, ident)) {
+        check_type_only_use(mut c, ident)
+        problem(mut c, ident, 2632, "Cannot assign to '$name' because it is an import.")
+        return 2u8
     }
-    if lk == .ElementAccessExpression && node_child_count(tree, last) >= 2 {
-        return unused_comma_left(tree, node_first_child(tree, last)) && unused_comma_left(tree, node_child(tree, last, 1))
+    if decl_at(c, symbol).constant {
+        problem(mut c, ident, 2588, "Cannot assign to '$name' because it is a constant.")
+        return 1u8
     }
-    lk is .Identifier | .StringLiteral | .NumericLiteral | .BigIntLiteral |
-        .NoSubstitutionTemplateLiteral | .TrueKeyword | .FalseKeyword | .NullKeyword | .BinaryExpression
+    if (flags & (ENUM | CONST_ENUM | CLASS | FUNCTION | MODULE)) != 0 {
+        let code: u64 = if (flags & CLASS) != 0 { 2629 } else if (flags & FUNCTION) != 0 { 2630 }
+            else if (flags & MODULE) != 0 { 2631 } else { 2628 }
+        let role = match code { 2629 => "class", 2630 => "function", 2631 => "namespace", _ => "enum" }
+        let article = if code == 2628 { "an" } else { "a" }
+        problem(mut c, ident, code, "Cannot assign to '$name' because it is $article $role.")
+        return 2u8
+    }
+    0u8
 }
 
 priv fn infer_assignment(mut c: Checker, n: NodeId, lhs: NodeId, rhs: NodeId) -> u32 {
@@ -69,11 +111,16 @@ priv fn infer_assignment(mut c: Checker, n: NodeId, lhs: NodeId, rhs: NodeId) ->
         return value
     }
     if constructor_conflict(mut c, lhs) { return infer(mut c, rhs, BAD) }
-    let symbol = symbol_at(c, lhs)
+    let paren_lhs = lhs
+    while c_kind(c, paren_lhs) == .ParenthesizedExpression && c_has_children(c, paren_lhs) {
+        paren_lhs = c_first_child(c, paren_lhs)
+    }
+    let paren_lhs_kind = c_kind(c, paren_lhs)
+    let symbol = symbol_at(c, paren_lhs)
     let prev_access_owner = c.body.eval.last_access_owner
     c.body.eval.last_access_owner = BAD
-    let target = if lhs_kind == .Identifier { value_of(mut c, lhs, false) }
-        else if lhs_kind is .PropertyAccessExpression | .ElementAccessExpression { access_type(mut c, lhs, true) }
+    let target = if paren_lhs_kind == .Identifier { value_of(mut c, paren_lhs, false) }
+        else if paren_lhs_kind is .PropertyAccessExpression | .ElementAccessExpression { access_type(mut c, paren_lhs, true) }
         else { infer(mut c, lhs, BAD) }
     let lhs_owner = c.body.eval.last_access_owner
     c.body.eval.last_access_owner = prev_access_owner
@@ -100,28 +147,11 @@ priv fn infer_assignment(mut c: Checker, n: NodeId, lhs: NodeId, rhs: NodeId) ->
         if member == .Constructor && c.body.eval.super_context.in_constructor { return actual }
     }
     let rhs_kind = c_kind(c, rhs)
-    if lhs_kind == .Identifier {
-        let flags = decl_flags(c, symbol)
-        let name = c_spelling(c, lhs)
-        if symbol == 0 && name == "undefined" {
-            problem(mut c, lhs, 2539, "Cannot assign to 'undefined' because it is not a variable.")
-            return ANY
-        }
-        if c.prog.linked && checker_imports(c).contains(c_start(c, lhs)) {
-            check_type_only_use(mut c, lhs)
-            problem(mut c, lhs, 2632, "Cannot assign to '$name' because it is an import.")
-            return actual
-        }
-        if decl_at(c, symbol).constant {
-            problem(mut c, lhs, 2588, "Cannot assign to '$name' because it is a constant.")
-            return actual
-        }
-        if (flags & (ENUM | CONST_ENUM | CLASS | FUNCTION | MODULE)) != 0 {
-            let code: u64 = if (flags & CLASS) != 0 { 2629 } else if (flags & FUNCTION) != 0 { 2630 }
-                else if (flags & MODULE) != 0 { 2631 } else { 2628 }
-            let role = match code { 2629 => "class", 2630 => "function", 2631 => "namespace", _ => "enum" }
-            problem(mut c, lhs, code, "Cannot assign to '$name' because it is a $role.")
-            return actual
+    if !check_assignment_reference(mut c, lhs) { return actual }
+    if paren_lhs_kind == .Identifier {
+        let bind_err = check_assignment_ident_binding(mut c, paren_lhs)
+        if bind_err != 0u8 {
+            return if bind_err == 2u8 && symbol == 0 && c_spelling(c, paren_lhs) == "undefined" { ANY } else { actual }
         }
         invalidate_properties(mut c, symbol)
         c.body.flow.unassigned.remove(symbol)
@@ -150,7 +180,7 @@ priv fn infer_assignment(mut c: Checker, n: NodeId, lhs: NodeId, rhs: NodeId) ->
     } else if type_at(c, actual).form == .Function && !extra_generics(c, actual).is_empty() && target == VOID {
         assignment(mut c, target, actual, rhs)
     } else { assignment(mut c, target, actual, lhs) }
-    if lhs_kind == .Identifier && symbol != 0 {
+    if paren_lhs_kind == .Identifier && symbol != 0 {
         let narrowed = if decl_at(c, symbol).evolving && actual != BAD {
             if rhs_kind == .ArrayLiteralExpression && !c_has_children(c, rhs) { array_of(mut c, ANY) }
             else { inferred_value(mut c, actual) }
@@ -336,30 +366,25 @@ priv fn logical_result_type(mut c: Checker, op: Syntax, lhs: NodeId, a: u32, b: 
 }
 
 priv fn check_relational_comparison(mut c: Checker, n: NodeId, op: Syntax, lhs: NodeId, rhs: NodeId, a: u32, b: u32) {
-    let check_rel = true
-    let la = a
-    let rb = b
-    if c.prog.options.strict_nulls {
-        let (na, a_null) = check_non_null_operand(mut c, lhs, a)
-        let (nb, b_null) = check_non_null_operand(mut c, rhs, b)
-        la = na
-        rb = nb
-        if a_null && la == BAD { check_rel = false }
-        if b_null && rb == BAD { check_rel = false }
-    }
-    if !check_rel { return }
-    let lt = underlying(c, la)
-    let rt = underlying(c, rb)
     let op_str = match op {
         .LessThanToken => "<", .GreaterThanToken => ">",
         .LessThanEqualsToken => "<=", _ => ">=",
     }
-    if has_symbol_operand(c, lt) {
+    if has_symbol_operand(c, a) {
         problem(mut c, lhs, 2469, "The '$op_str' operator cannot be applied to type 'symbol'.")
-    } else if has_symbol_operand(c, rt) {
+        return
+    }
+    if has_symbol_operand(c, b) {
         problem(mut c, rhs, 2469, "The '$op_str' operator cannot be applied to type 'symbol'.")
-    } else if !relational_comparable(c, lt, rt) {
-        problem(mut c, n, 2365, "Operator '$op_str' cannot be applied to types '${type_name(c, a)}' and '${type_name(c, b)}'.")
+        return
+    }
+    let (na, a_null) = check_non_null_operand(mut c, lhs, a)
+    let (nb, b_null) = check_non_null_operand(mut c, rhs, b)
+    if (a_null && na == BAD) || (b_null && nb == BAD) { return }
+    let lt = underlying(c, na)
+    let rt = underlying(c, nb)
+    if !relational_comparable(mut c, lt, rt) {
+        problem(mut c, n, 2365, "Operator '$op_str' cannot be applied to types '${type_name(c, na)}' and '${type_name(c, nb)}'.")
     }
 }
 
@@ -386,18 +411,22 @@ priv fn infer_logical_assignment(mut c: Checker, n: NodeId, op: Syntax, lhs: Nod
         _ => .QuestionQuestionToken,
     }
     if constructor_conflict(mut c, lhs) { return infer(mut c, rhs, expected) }
-    let lhs_kind = c_kind(c, lhs)
-    let symbol = symbol_at(c, lhs)
-    let a = if lhs_kind == .Identifier { value_of(mut c, lhs, false) }
-        else if lhs_kind is .PropertyAccessExpression | .ElementAccessExpression { access_type(mut c, lhs, true) }
+    let paren_lhs = lhs
+    while c_kind(c, paren_lhs) == .ParenthesizedExpression && c_has_children(c, paren_lhs) {
+        paren_lhs = c_first_child(c, paren_lhs)
+    }
+    let paren_lhs_kind = c_kind(c, paren_lhs)
+    let symbol = symbol_at(c, paren_lhs)
+    let a = if paren_lhs_kind == .Identifier { value_of(mut c, paren_lhs, false) }
+        else if paren_lhs_kind is .PropertyAccessExpression | .ElementAccessExpression { access_type(mut c, paren_lhs, true) }
         else { infer(mut c, lhs, BAD) }
-    let prior_access: Option<(u64, u32)> = if lhs_kind is .PropertyAccessExpression | .ElementAccessExpression {
-        current_access_type(mut c, lhs)
+    let prior_access: Option<(u64, u32)> = if paren_lhs_kind is .PropertyAccessExpression | .ElementAccessExpression {
+        current_access_type(mut c, paren_lhs)
     } else { .None }
-    let read_a = if lhs_kind == .Identifier && symbol != 0 { value_at(c, symbol) ?? a }
+    let read_a = if paren_lhs_kind == .Identifier && symbol != 0 { value_at(c, symbol) ?? a }
         else if prior_access is .Some((_, cur_ty)) { cur_ty }
         else { a }
-    let slot = constructor_member_slot(c, lhs)
+    let slot = constructor_member_slot(c, paren_lhs)
     let current = if slot is .Some(s) { value_at(c, s) ?? a } else { a }
     let before_super = c.body.eval.super_context.before_call
     let target_ctx = if a != BAD && a != ANY { a } else { expected }
@@ -405,37 +434,31 @@ priv fn infer_logical_assignment(mut c: Checker, n: NodeId, op: Syntax, lhs: Nod
     c.body.eval.super_context.before_call = before_super
     if base_op != .QuestionQuestionToken { check_truth_test(mut c, lhs, read_a) }
     let declared_access = a
-    if lhs_kind == .Identifier {
-        let flags = decl_flags(c, symbol)
-        let name = c_spelling(c, lhs)
-        if decl_at(c, symbol).constant {
-            problem(mut c, lhs, 2588, "Cannot assign to '$name' because it is a constant.")
-        } else if (flags & (ENUM | CONST_ENUM | CLASS | FUNCTION | MODULE)) != 0 {
-            let code: u64 = if (flags & CLASS) != 0 { 2629 } else if (flags & FUNCTION) != 0 { 2630 }
-                else if (flags & MODULE) != 0 { 2631 } else { 2628 }
-            let role = match code { 2629 => "class", 2630 => "function", 2631 => "namespace", _ => "enum" }
-            problem(mut c, lhs, code, "Cannot assign to '$name' because it is a $role.")
-        } else {
+    let ref_ok = check_assignment_reference(mut c, lhs)
+    let bind_err: u8 = 0u8
+    if ref_ok && paren_lhs_kind == .Identifier {
+        bind_err = check_assignment_ident_binding(mut c, paren_lhs)
+        if bind_err == 0u8 {
             invalidate_properties(mut c, symbol)
             c.body.flow.unassigned.remove(symbol)
             c.body.flow.initialized.insert(symbol)
         }
-    } else if lhs_kind is .PropertyAccessExpression | .ElementAccessExpression {
-        invalidate_access_slot(mut c, lhs)
-        if prior_access.is_some() && current_access_type(mut c, lhs) is .Some((_, dec_ty)) {
+    } else if ref_ok && paren_lhs_kind is .PropertyAccessExpression | .ElementAccessExpression {
+        invalidate_access_slot(mut c, paren_lhs)
+        if prior_access.is_some() && current_access_type(mut c, paren_lhs) is .Some((_, dec_ty)) {
             declared_access = dec_ty
         }
     }
-    if !optional_write(mut c, lhs, b, false) {
+    if ref_ok && bind_err == 0u8 && !optional_write(mut c, lhs, b, false) {
         assignment(mut c, a, b, lhs)
     }
-    let rhs_val = if lhs_kind == .Identifier && symbol != 0 && decl_at(c, symbol).evolving && b != BAD {
+    let rhs_val = if paren_lhs_kind == .Identifier && symbol != 0 && decl_at(c, symbol).evolving && b != BAD {
         if read_a == UNDEFINED && c_kind(c, rhs) == .ArrayLiteralExpression && !c_has_children(c, rhs) {
             array_of(mut c, ANY)
         } else { inferred_value(mut c, b) }
     } else { b }
     let result = logical_result_type(mut c, base_op, lhs, read_a, rhs_val)
-    if lhs_kind == .Identifier && symbol != 0 {
+    if paren_lhs_kind == .Identifier && symbol != 0 && bind_err == 0u8 {
         let next = if decl_at(c, symbol).evolving { result }
             else { logical_assignment_flow_type(mut c, base_op, a, read_a, b) }
         set_value(mut c, symbol, next)
@@ -478,8 +501,9 @@ priv fn binary_type(mut c: Checker, n: NodeId, expected: u32) -> u32 {
         if op == .QuestionQuestionToken { check_nullish_coalesce_left(mut c, lhs) }
         else { check_truth_test(mut c, lhs, a) }
     }
-    if op == .CommaToken && c.prog.options.allow_unreachable != .Some(true) && c_kind(c, rhs) != .ArrowFunction &&
-        !(c_kind(c, lhs) == .NumericLiteral && c_spelling(c, lhs) == "0" && c_kind(c, rhs) is .PropertyAccessExpression | .ElementAccessExpression) &&
+    if op == .CommaToken && c.prog.options.allow_unreachable != .Some(true) &&
+        c_start(c, op_node) < c_end(c, op_node) && c_kind(c, rhs) != .ArrowFunction &&
+        !is_indirect_call(c, n, lhs, rhs) &&
         unused_comma_left(checker_tree(c), lhs) {
         problem(mut c, lhs, 2695, "Left side of comma operator is unused and has no side effects.")
     }
@@ -488,8 +512,27 @@ priv fn binary_type(mut c: Checker, n: NodeId, expected: u32) -> u32 {
         .BarEqualsToken | .CaretEqualsToken | .AmpersandEqualsToken | .AsteriskEqualsToken |
         .MinusEqualsToken | .PercentEqualsToken | .SlashEqualsToken | .AsteriskAsteriskEqualsToken |
         .LessThanLessThanEqualsToken | .GreaterThanGreaterThanEqualsToken | .GreaterThanGreaterThanGreaterThanEqualsToken {
-        let (na, la_null) = check_non_null_operand(mut c, lhs, a)
+        let is_compound = is_assignment(op)
+        let (bind_err, eff_a) = if is_compound {
+            check_compound_lhs_binding(mut c, lhs, a)
+        } else {
+            (0u8, a)
+        }
+        let (na, la_null) = check_non_null_operand(mut c, lhs, eff_a)
         let (nb, lb_null) = check_non_null_operand(mut c, rhs, b)
+        if is_boolean_like(c, na) && is_boolean_like(c, nb) {
+            let suggested = match op {
+                .BarToken | .BarEqualsToken => "||",
+                .CaretToken | .CaretEqualsToken => "!==",
+                .AmpersandToken | .AmpersandEqualsToken => "&&",
+                _ => "",
+            }
+            if !suggested.is_empty() {
+                let op_str = binary_op_text(op)
+                problem(mut c, op_node, 2447, "The '$op_str' operator is not allowed for boolean types. Consider using '$suggested' instead.")
+                return NUMBER
+            }
+        }
         let la_bad = !(la_null && na == BAD) && invalid_arithmetic(c, na)
         let lb_bad = !(lb_null && nb == BAD) && invalid_arithmetic(c, nb)
         if la_bad {
@@ -498,11 +541,22 @@ priv fn binary_type(mut c: Checker, n: NodeId, expected: u32) -> u32 {
         if lb_bad {
             problem(mut c, rhs, 2363, "Invalid right-hand side of an arithmetic operation.")
         }
-        if !(la_null && na == BAD) && !(lb_null && nb == BAD) && !la_bad && !lb_bad {
-            check_bigint_arithmetic(mut c, n, op, na, nb)
+        let result_ty = arithmetic_result_type(mut c, n, op, na, nb, !(la_null && na == BAD) && !(lb_null && nb == BAD) && !la_bad && !lb_bad)
+        if is_compound && !la_bad && !lb_bad {
+            if check_assignment_reference(mut c, lhs) && bind_err == 0u8 && eff_a != BAD && result_ty != BAD {
+                check_compound_write(mut c, lhs, eff_a, result_ty)
+            }
         }
+        return if result_ty == BAD { NUMBER } else { result_ty }
     } else if op == .PlusEqualsToken {
-        return check_plus_operands(mut c, n, "+=", lhs, rhs, a, b)
+        let (bind_err, eff_a) = check_compound_lhs_binding(mut c, lhs, a)
+        let (res, ok) = check_plus_operands_ex(mut c, n, "+=", lhs, rhs, eff_a, b)
+        if ok {
+            if check_assignment_reference(mut c, lhs) && bind_err == 0u8 && eff_a != BAD && res != BAD {
+                check_compound_write(mut c, lhs, eff_a, res)
+            }
+        }
+        return res
     }
     let l = widen(c, a)
     let r = widen(c, b)
@@ -510,11 +564,8 @@ priv fn binary_type(mut c: Checker, n: NodeId, expected: u32) -> u32 {
         .CommaToken => b,
         .BarBarToken | .AmpersandAmpersandToken | .QuestionQuestionToken => logical_result_type(mut c, op, lhs, a, b),
         .EqualsEqualsToken | .ExclamationEqualsToken | .EqualsEqualsEqualsToken | .ExclamationEqualsEqualsToken => {
-            if !nullable(a) && !nullable(b) && !overlaps_demand(mut c, a, b, true) &&
-                !keyset_overlaps(mut c, a, b) &&
-                !(type_at(c, underlying(c, b)).form == .Intersection && assertion_overlap(c, b, a)) &&
-                !(type_at(c, underlying(c, a)).form == .Intersection && assertion_overlap(c, a, b)) {
-                problem(mut c, n, 2367, "This comparison appears to be unintentional because the types have no overlap.")
+            if !nullable(underlying(c, a)) && !nullable(underlying(c, b)) && !equality_types_overlap(mut c, a, b, 0) {
+                problem(mut c, n, 2367, "This comparison appears to be unintentional because the types '${type_name(c, a)}' and '${type_name(c, b)}' have no overlap.")
             }
             BOOLEAN
         },
@@ -610,10 +661,10 @@ priv fn is_string_add_operand(c: Checker, id: u32, depth: u64 = 0) -> bool {
     false
 }
 
-priv fn check_plus_operands(mut c: Checker, expr: NodeId, op_str: str, lhs_node: NodeId, rhs_node: NodeId, left: u32, right: u32) -> u32 {
+priv fn check_plus_operands_ex(mut c: Checker, expr: NodeId, op_str: str, lhs_node: NodeId, rhs_node: NodeId, left: u32, right: u32) -> (u32, bool) {
     let ul0 = underlying(c, left)
     let ur0 = underlying(c, right)
-    let (nl, nr) = if ul0 != ANY && ur0 != ANY && ul0 != BAD && ur0 != BAD &&
+    let (nl, nr) = if c.prog.options.strict_nulls && ul0 != ANY && ur0 != ANY && ul0 != BAD && ur0 != BAD &&
         !is_string_add_operand(c, left) && !is_string_add_operand(c, right) {
         let (a, _) = check_non_null_operand(mut c, lhs_node, left)
         let (b, _) = check_non_null_operand(mut c, rhs_node, right)
@@ -637,13 +688,20 @@ priv fn check_plus_operands(mut c: Checker, expr: NodeId, op_str: str, lhs_node:
     if result_ty is .Some(res) {
         if has_symbol_operand(c, nl) {
             problem(mut c, lhs_node, 2469, "The '$op_str' operator cannot be applied to type 'symbol'.")
+            return (res, false)
         } else if has_symbol_operand(c, nr) {
             problem(mut c, rhs_node, 2469, "The '$op_str' operator cannot be applied to type 'symbol'.")
+            return (res, false)
         }
-        return res
+        return (res, true)
     }
     problem(mut c, expr, 2365, "Operator '$op_str' cannot be applied to types '${type_name(c, nl)}' and '${type_name(c, nr)}'.")
-    ANY
+    (ANY, false)
+}
+
+priv fn check_plus_operands(mut c: Checker, expr: NodeId, op_str: str, lhs_node: NodeId, rhs_node: NodeId, left: u32, right: u32) -> u32 {
+    let (res, _) = check_plus_operands_ex(mut c, expr, op_str, lhs_node, rhs_node, left, right)
+    res
 }
 
 // A long addition chain must preserve left-to-right string coercion without
@@ -744,9 +802,14 @@ priv fn property_key(mut c: Checker, key: NodeId, class_property: bool = false, 
         let expr = c_first_child(c, key)
         let ek = c_kind(c, expr)
         if ek == .PropertyAccessExpression && c_has_children(c, expr) &&
-            c_spelling(c, c_first_child(c, expr)) == "Symbol" {
-            c.body.eval.last_computed_key_symbol = true
-            return "[${c_spelling(c, expr)}]"
+            c_spelling(c, c_first_child(c, expr)) == "Symbol" &&
+            ((c.prog.real_lib && !c.prog.libraries_ready) ||
+             (!c.prog.real_lib && symbol_at(c, c_first_child(c, expr)) == 0)) {
+            let prop_name = c_spelling(c, c_last_child(c, expr))
+            if is_builtin_symbol_member(prop_name) {
+                c.body.eval.last_computed_key_symbol = true
+                return "[${c_spelling(c, expr)}]"
+            }
         }
         if constructor_conflict(mut c, expr) { return "[${c_spelling(c, expr)}]" }
         if declared_unique_key(c, expr) is .Some(name) {
@@ -794,6 +857,18 @@ priv fn property_key(mut c: Checker, key: NodeId, class_property: bool = false, 
             }
         }
         let u = underlying(c, t)
+        if u == SYMBOL && ek == .PropertyAccessExpression && c_has_children(c, expr) &&
+            c_spelling(c, c_first_child(c, expr)) == "Symbol" {
+            let root_sym = symbol_at(c, c_first_child(c, expr))
+            let root_ty = if root_sym != 0 { value_at(c, root_sym) ?? BAD } else { BAD }
+            if root_ty != BAD && type_at(c, underlying(c, root_ty)).name == "SymbolConstructor" {
+                let sym_key = "[Symbol.${c_spelling(c, c_last_child(c, expr))}]"
+                if names_unique_symbol(c, sym_key) {
+                    c.body.eval.last_computed_key_symbol = true
+                    return move sym_key
+                }
+            }
+        }
         if type_at(c, u).form == .Literal && (type_at(c, u).base is STRING | NUMBER | SYMBOL) {
             if type_at(c, u).base == SYMBOL {
                 c.body.eval.last_computed_key_symbol = true
@@ -853,7 +928,243 @@ priv fn relational_numeric(c: Checker, id: u32, depth: u64 = 0) -> bool {
     false
 }
 
-priv fn relational_comparable(c: Checker, lt: u32, rt: u32, depth: u64 = 0) -> bool {
+priv fn is_indirect_call(c: Checker, n: NodeId, lhs: NodeId, rhs: NodeId) -> bool {
+    if !(c_kind(c, lhs) == .NumericLiteral && c_spelling(c, lhs) == "0") { return false }
+    if !(c_kind(c, rhs) is .PropertyAccessExpression | .ElementAccessExpression ||
+        (c_kind(c, rhs) == .Identifier && c_spelling(c, rhs) == "eval")) { return false }
+    let parent = find_parent_node(c, n)
+    if parent == NODE_NONE || c_kind(c, parent) != .ParenthesizedExpression { return false }
+    let gp = find_parent_node(c, parent)
+    if gp == NODE_NONE || !c_has_children(c, gp) { return false }
+    let gpk = c_kind(c, gp)
+    (gpk == .CallExpression || gpk == .TaggedTemplateExpression) && c_first_child(c, gp) == parent
+}
+
+priv fn is_builtin_symbol_member(name: str) -> bool {
+    name is "asyncDispose" | "asyncIterator" | "dispose" | "hasInstance" | "isConcatSpreadable" |
+        "iterator" | "match" | "matchAll" | "metadata" | "replace" | "search" | "species" |
+        "split" | "toPrimitive" | "toStringTag" | "unscopables"
+}
+
+priv fn check_compound_lhs_binding(mut c: Checker, lhs: NodeId, a: u32) -> (u8, u32) {
+    let paren_lhs = lhs
+    while c_kind(c, paren_lhs) == .ParenthesizedExpression && c_has_children(c, paren_lhs) {
+        paren_lhs = c_first_child(c, paren_lhs)
+    }
+    if c_kind(c, paren_lhs) == .Identifier {
+        let bind_err = check_assignment_ident_binding(mut c, paren_lhs)
+        return (bind_err, if bind_err != 0u8 { BAD } else { a })
+    }
+    (0u8, a)
+}
+
+priv fn check_compound_write(mut c: Checker, lhs: NodeId, read_ty: u32, result_ty: u32) {
+    let cur = unwrap_expr_assertions(c, lhs)
+    let ck = c_kind(c, cur)
+    let write_ty = if ck == .Identifier {
+        widen_for_relational(mut c, read_ty, 0)
+    } else if ck is .PropertyAccessExpression | .ElementAccessExpression {
+        access_type(mut c, cur, true)
+    } else {
+        read_ty
+    }
+    if ck == .Identifier {
+        let sym = symbol_at(c, cur)
+        if sym != 0 {
+            invalidate_properties(mut c, sym)
+            if !c.body.flow.unassigned.contains(sym) {
+                let decl_ty = declared_type_of(c, sym)
+                let base_ty = if decl_ty != BAD { decl_ty } else { write_ty }
+                if base_ty != BAD {
+                    set_value(mut c, sym, narrow_by_assignment(mut c, base_ty, result_ty))
+                }
+            }
+        }
+    } else if ck is .PropertyAccessExpression | .ElementAccessExpression {
+        invalidate_access_slot(mut c, cur)
+    }
+    if !optional_write(mut c, lhs, result_ty, false) {
+        assignment(mut c, write_ty, result_ty, lhs)
+    }
+}
+
+priv fn param_has_circular_constraint(c: Checker, start: u32) -> bool {
+    let cur = type_at(c, start).base
+    for _ in 0..16 {
+        if cur == BAD { return false }
+        let u = underlying(c, cur)
+        if u == start { return true }
+        if type_at(c, u).form != .Parameter { return false }
+        cur = type_at(c, u).base
+    }
+    true
+}
+
+priv fn param_reaches_param(c: Checker, start: u32, target: u32, depth: u64 = 0) -> bool {
+    if depth > 12 || start == BAD || target == BAD { return false }
+    if start == target { return true }
+    if depth == 0 && param_has_circular_constraint(c, start) { return false }
+    let base = type_at(c, start).base
+    if base == BAD { return false }
+    let bu = underlying(c, base)
+    if bu == target { return true }
+    let bt = type_at(c, bu)
+    if bt.form == .Parameter {
+        return param_reaches_param(c, bu, target, depth + 1)
+    }
+    if bt.form is .Intersection | .Union {
+        for p in type_parts(c, bu) {
+            let pu = underlying(c, p)
+            if pu == target { return true }
+            if type_at(c, pu).form == .Parameter && param_reaches_param(c, pu, target, depth + 1) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn enum_literal_overlaps(c: Checker, enum_id: u32, lit_id: u32) -> bool {
+    let et = type_at(c, enum_id)
+    let lt = type_at(c, lit_id)
+    if et.form != .Enum || lt.form != .Literal { return false }
+    if lt.base != STRING && lt.base != NUMBER { return false }
+    let parts = type_parts(c, enum_id)
+    if parts.is_empty() {
+        return lt.base == NUMBER && et.base != STRING
+    }
+    for part in parts {
+        let pu = underlying(c, part)
+        if lt.base == NUMBER && pu == NUMBER { return true }
+        let pt = type_at(c, pu)
+        if pt.form == .Literal && pt.base == lt.base && pt.name == lt.name {
+            return true
+        }
+    }
+    false
+}
+
+priv fn indexed_concrete_constraint(mut c: Checker, id: u32) -> u32 {
+    let cur = underlying(c, id)
+    let res = resolve_indexed_base_constraint(mut c, cur, 0)
+    if res != BAD && res != cur {
+        let ru = underlying(c, res)
+        if type_at(c, ru).form != .Indexed { return ru }
+    }
+    let bc = base_constraint_ro(c, cur, 0)
+    if bc != BAD && bc != cur {
+        let bu = underlying(c, bc)
+        if type_at(c, bu).form != .Indexed { return bu }
+    }
+    BAD
+}
+
+priv fn is_all_optional_plain_record(c: Checker, id: u32) -> bool {
+    let u = underlying(c, id)
+    let t = type_at(c, u)
+    if t.form != .Record || type_flag(t, TF_IS_SHELL) || type_flag(t, TF_MAPPED_SHELL) || t.base != BAD {
+        return false
+    }
+    if extra_of(c, u).generic_origin != BAD || !extra_bases(c, u).is_empty() { return false }
+    if !record_call_sigs(c, u, false).is_empty() || !record_call_sigs(c, u, true).is_empty() { return false }
+    let fields = type_fields(c, u)
+    if fields.is_empty() { return false }
+    for f in fields {
+        if !f.optional || f.index_signature || f.private_owner != 0 || is_index_name(f.name) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn equality_types_overlap(mut c: Checker, a: u32, b: u32, depth: u64 = 0) -> bool {
+    if depth > 12 { return true }
+    let la = underlying(c, a)
+    let rb = underlying(c, b)
+    if la == rb || la == BAD || rb == BAD || la == ANY || rb == ANY ||
+        la == UNKNOWN || rb == UNKNOWN || la == NEVER || rb == NEVER ||
+        (!c.prog.options.strict_nulls && (nullable(la) || nullable(rb))) {
+        return true
+    }
+    let lf = type_at(c, la).form
+    let rf = type_at(c, rb).form
+    if lf == .Union {
+        let parts = type_parts_owned(c, la)
+        for p in parts {
+            if equality_types_overlap(mut c, p, b, depth + 1) { return true }
+        }
+        return false
+    }
+    if rf == .Union {
+        let parts = type_parts_owned(c, rb)
+        for p in parts {
+            if equality_types_overlap(mut c, a, p, depth + 1) { return true }
+        }
+        return false
+    }
+    if lf == .Indexed && rf == .Indexed {
+        let lc = indexed_concrete_constraint(mut c, la)
+        let rc = indexed_concrete_constraint(mut c, rb)
+        if lc != BAD && rc != BAD {
+            return equality_types_overlap(mut c, lc, rc, depth + 1)
+        }
+        return overlaps_demand(mut c, a, b, true)
+    }
+    if lf == .Indexed {
+        let lc = indexed_concrete_constraint(mut c, la)
+        if lc != BAD {
+            return equality_types_overlap(mut c, lc, b, depth + 1)
+        }
+        if rf != .Parameter { return true }
+    }
+    if rf == .Indexed {
+        let rc = indexed_concrete_constraint(mut c, rb)
+        if rc != BAD {
+            return equality_types_overlap(mut c, a, rc, depth + 1)
+        }
+        if lf != .Parameter { return true }
+    }
+    if lf == .Parameter && rf == .Parameter {
+        return param_reaches_param(c, la, rb, 0) || param_reaches_param(c, rb, la, 0)
+    }
+    if lf == .Parameter {
+        let base = type_at(c, la).base
+        return base == BAD || equality_types_overlap(mut c, base, b, depth + 1)
+    }
+    if rf == .Parameter {
+        let base = type_at(c, rb).base
+        return base == BAD || equality_types_overlap(mut c, a, base, depth + 1)
+    }
+    if lf == .Enum && rf == .Literal && enum_literal_overlaps(c, la, rb) {
+        return true
+    }
+    if rf == .Enum && lf == .Literal && enum_literal_overlaps(c, rb, la) {
+        return true
+    }
+    if !c.prog.options.exact_optional && is_all_optional_plain_record(c, la) && is_all_optional_plain_record(c, rb) {
+        return true
+    }
+    overlaps_demand(mut c, a, b, true) ||
+        keyset_overlaps(mut c, a, b) ||
+        (rf == .Intersection && assertion_overlap(c, b, a)) ||
+        (lf == .Intersection && assertion_overlap(c, a, b))
+}
+
+priv fn widen_for_relational(mut c: Checker, id: u32, depth: u64 = 0) -> u32 {
+    if depth > 8 { return id }
+    let u = underlying(c, id)
+    let t = type_at(c, u)
+    if t.form == .Literal { return widen(c, u) }
+    if t.form == .Union {
+        let parts = type_parts_owned(c, u)
+        let widened: Vec<u32> = []
+        for p in parts { widened.push(widen_for_relational(mut c, p, depth + 1)) }
+        return union_of(mut c, widened)
+    }
+    id
+}
+
+priv fn relational_comparable(mut c: Checker, lt: u32, rt: u32, depth: u64 = 0) -> bool {
     if depth > 8 { return true }
     if lt == BAD || rt == BAD || lt == ANY || rt == ANY || lt == NEVER || rt == NEVER || lt == UNKNOWN || rt == UNKNOWN { return true }
     if !c.prog.options.strict_nulls && (nullable(lt) || nullable(rt)) { return true }
@@ -861,36 +1172,23 @@ priv fn relational_comparable(c: Checker, lt: u32, rt: u32, depth: u64 = 0) -> b
     let rn = relational_numeric(c, rt)
     if ln && rn { return true }
     if ln || rn { return false }
-    if type_at(c, lt).form == .Parameter {
-        return type_at(c, lt).base == BAD || relational_comparable(c, underlying(c, type_at(c, lt).base), rt, depth + 1)
-    }
-    if type_at(c, rt).form == .Parameter {
-        return type_at(c, rt).base == BAD || relational_comparable(c, lt, underlying(c, type_at(c, rt).base), depth + 1)
-    }
-    let lw = widen(c, lt)
-    let rw = widen(c, rt)
-    if lw == rw { return true }
-    accepts(c, lt, rt) || accepts(c, rt, lt) || overlaps(c, lt, rt, 0, true)
+    let wl = widen_for_relational(mut c, lt, 0)
+    let wr = widen_for_relational(mut c, rt, 0)
+    if underlying(c, wl) == underlying(c, wr) { return true }
+    equality_types_overlap(mut c, wl, wr, 0)
 }
 
 priv fn check_non_null_operand(mut c: Checker, expr: NodeId, ty: u32) -> (u32, bool) {
-    if !c.prog.options.strict_nulls { return (ty, false) }
     let u = underlying(c, ty)
-    if u == UNKNOWN {
+    if c.prog.options.strict_nulls && u == UNKNOWN {
         unknown_operand(mut c, expr)
         return (BAD, true)
     }
     if nullable(u) {
-        let ek = c_kind(c, expr)
-        if ek == .NullKeyword || (ek == .Identifier && c_spelling(c, expr) == "undefined") ||
-            !(ek is .Identifier | .PropertyAccessExpression | .ElementAccessExpression) {
-            problem(mut c, expr, 18050, "The value '${type_name(c, u)}' cannot be used here.")
-        } else {
-            let _ = check_present(mut c, expr, u)
-        }
+        let _ = check_present(mut c, expr, u)
         return (BAD, true)
     }
-    if type_at(c, u).form == .Union && contains_nullable(c, u) {
+    if c.prog.options.strict_nulls && type_at(c, u).form == .Union && contains_nullable(c, u) {
         let stripped = check_present(mut c, expr, u)
         return (stripped, true)
     }
@@ -948,7 +1246,8 @@ priv fn check_increment_reference(mut c: Checker, operand: NodeId) -> bool {
             let code: u64 = if (flags & CLASS) != 0 { 2629 } else if (flags & FUNCTION) != 0 { 2630 }
                 else if (flags & MODULE) != 0 { 2631 } else { 2628 }
             let role = match code { 2629 => "class", 2630 => "function", 2631 => "namespace", _ => "enum" }
-            problem(mut c, cur, code, "Cannot assign to '$name' because it is a $role.")
+            let article = if code == 2628 { "an" } else { "a" }
+            problem(mut c, cur, code, "Cannot assign to '$name' because it is $article $role.")
             return true
         }
         if decl_at(c, sym).constant {
@@ -1109,14 +1408,15 @@ priv fn numeric_kind_mask(c: Checker, id: u32, depth: u64 = 0) -> u8 {
     0u8
 }
 
-priv fn check_bigint_arithmetic(mut c: Checker, n: NodeId, op: Syntax, a: u32, b: u32) {
-    let lm = numeric_kind_mask(c, a)
-    let rm = numeric_kind_mask(c, b)
-    let mixed = (lm == 3u8) || (rm == 3u8) || (lm == 1u8 && rm == 2u8) || (lm == 2u8 && rm == 1u8)
-    let ushr_bigint = (op is .GreaterThanGreaterThanGreaterThanToken | .GreaterThanGreaterThanGreaterThanEqualsToken) &&
-        ((lm & 2u8) != 0u8 || (rm & 2u8) != 0u8)
-    if !mixed && !ushr_bigint { return }
-    let op_str = match op {
+priv fn is_boolean_like(c: Checker, id: u32) -> bool {
+    let u = underlying(c, id)
+    if u == BOOLEAN { return true }
+    let t = type_at(c, u)
+    t.form == .Literal && t.base == BOOLEAN
+}
+
+priv fn binary_op_text(op: Syntax) -> str {
+    match op {
         .BarToken => "|", .CaretToken => "^", .AmpersandToken => "&",
         .AsteriskToken => "*", .MinusToken => "-", .PercentToken => "%",
         .SlashToken => "/", .AsteriskAsteriskToken => "**",
@@ -1129,7 +1429,34 @@ priv fn check_bigint_arithmetic(mut c: Checker, n: NodeId, op: Syntax, a: u32, b
         .GreaterThanGreaterThanGreaterThanEqualsToken => ">>>=",
         _ => "+=",
     }
-    problem(mut c, n, 2365, "Operator '$op_str' cannot be applied to types '${type_name(c, a)}' and '${type_name(c, b)}'.")
+}
+
+priv fn is_bigint_or_any_operand(c: Checker, id: u32) -> bool {
+    let u = underlying(c, id)
+    u == ANY || u == BAD || u == UNKNOWN || is_bigint_add_operand(c, id)
+}
+
+priv fn arithmetic_result_type(mut c: Checker, n: NodeId, op: Syntax, a: u32, b: u32, report: bool) -> u32 {
+    let ua = underlying(c, a)
+    let ub = underlying(c, b)
+    let lm = numeric_kind_mask(c, a)
+    let rm = numeric_kind_mask(c, b)
+    let both_any = (ua == ANY || ua == BAD || ua == UNKNOWN) && (ub == ANY || ub == BAD || ub == UNKNOWN)
+    if both_any || ((lm & 2u8) == 0u8 && (rm & 2u8) == 0u8) {
+        return NUMBER
+    }
+    if is_bigint_or_any_operand(c, a) && is_bigint_or_any_operand(c, b) {
+        if report && (op is .GreaterThanGreaterThanGreaterThanToken | .GreaterThanGreaterThanGreaterThanEqualsToken) {
+            let op_str = binary_op_text(op)
+            problem(mut c, n, 2365, "Operator '$op_str' cannot be applied to types '${type_name(c, a)}' and '${type_name(c, b)}'.")
+        }
+        return BIGINT
+    }
+    if report {
+        let op_str = binary_op_text(op)
+        problem(mut c, n, 2365, "Operator '$op_str' cannot be applied to types '${type_name(c, a)}' and '${type_name(c, b)}'.")
+    }
+    BAD
 }
 
 priv fn has_symbol_operand(c: Checker, id: u32, depth: u64 = 0) -> bool {
@@ -1167,7 +1494,7 @@ priv fn invalid_arithmetic(c: Checker, id: u32, depth: u64 = 0) -> bool {
     let ty = type_at(c, t)
     if ty.form == .Enum { return ty.base == STRING }
     if ty.form == .Parameter {
-        return ty.base != BAD && invalid_arithmetic(c, ty.base, depth + 1)
+        return ty.base == BAD || invalid_arithmetic(c, ty.base, depth + 1)
     }
     if ty.form == .Indexed {
         let base = base_constraint_ro(c, t, 0)
