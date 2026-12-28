@@ -182,7 +182,11 @@ priv fn write_declaration_signature_inner(mut w: DeclarationWriter, c: Checker, 
             else if is_empty_array_binding_param(c, p, target, inferred) {
                 "Iterable<any, void, undefined>"
             }
-            else { declared_type(mut w, c, p, inferred, w.strip_internal) ?? { return false } }
+            else {
+                let req_init = c.prog.options.strict_nulls && node_op(tree, p) == .Equals &&
+                    !has_child(tree, p, .QuestionToken) && last_required is .Some(lr) && pos <= lr
+                declared_type(mut w, c, p, inferred, w.strip_internal, req_init) ?? { return false }
+            }
         if ty.contains("unique symbol") { w.unresolved_unique_symbols = true }
         if name != "this" { index += 1 }
         let (rest, mark, fty) = finalize_ast_param_parts(c, p, pos, last_required, inferred, move ty, true)
@@ -558,9 +562,24 @@ priv fn resolve_function_ref_name(w: DeclarationWriter, c: Checker, rhs: NodeId,
         return .Some("typeof $rname")
     }
     if uk == .PropertyAccessExpression && type_at(c, id).form == .Function && is_decl_entity_name_expr(tree, unwrapped) {
-        let root = root_expr_ident(checker_text(c), tree, unwrapped)
+        let root_node = unwrapped
+        while node_kind(tree, root_node) == .PropertyAccessExpression && node_has_children(tree, root_node) {
+            root_node = node_first_child(tree, root_node)
+        }
+        let root = if node_kind(tree, root_node) == .Identifier { spelling(checker_text(c), tree, root_node) } else { "" }
         if root.is_empty() || root == "this" || root == "super" || is_omitted_name(w, root) { return .None }
-        if w.scope.is_empty() && !w.top_scope_names.contains(root) && lookup_global(c, root).is_none() { return .None }
+        if w.value_params.contains(root) { return .None }
+        let root_sym = symbol_at(c, root_node)
+        let recv = node_first_child(tree, unwrapped)
+        let is_unshadowed_global_this = root == "globalThis" && root_sym == 0 && recv == root_node
+        if !is_unshadowed_global_this {
+            let is_global_root = lookup_global(c, root) is .Some(g) && (root_sym == 0 || root_sym == g.id)
+            if w.scope.is_empty() && !w.top_scope_names.contains(root) && !is_global_root { return .None }
+            let recv_ty = resolve_entity_name_type(c, recv) ?? BAD
+            if recv_ty == BAD { return .None }
+            let rf = type_at(c, underlying(c, recv_ty)).form
+            if !(rf is .Namespace | .ClassValue | .Enum) { return .None }
+        }
         let expr_text = safe_slice(checker_text(c), node_start(tree, unwrapped), node_end(tree, unwrapped))
         if expr_text.is_empty() || expr_text == self_name || expr_text.contains(" ") || expr_text.contains("\n") || expr_text.contains("/") { return .None }
         if !w.scope.is_empty() {
@@ -582,11 +601,16 @@ priv fn resolve_function_ref_name(w: DeclarationWriter, c: Checker, rhs: NodeId,
     .None
 }
 
-priv fn fn_expr_has_explicit_types(tree: SyntaxTree, fn_node: NodeId) -> bool {
+priv fn fn_expr_has_explicit_types(text: view str, tree: SyntaxTree, fn_node: NodeId) -> bool {
     if has_child(tree, fn_node, .FullSignature) { return false }
     if has_child(tree, fn_node, .TypeParameter) || has_type_annotation(tree, fn_node) { return true }
     for ch in node_children(tree, fn_node) {
         if node_kind(tree, ch) == .Parameter && annotated_member(tree, ch) { return true }
+    }
+    if single_return_expr(tree, fn_node) is .Some(ret_expr) {
+        if assertion_type_node(text, tree, ret_expr).is_some() { return true }
+        let u = unwrap_isolated_parens(tree, ret_expr)
+        if node_kind(tree, u) is .PropertyAccessExpression | .ObjectLiteralExpression { return true }
     }
     false
 }
@@ -620,7 +644,7 @@ priv fn type_param_default_accessible(c: Checker, n: NodeId, fn_tparams: Set<str
 
 priv fn format_function_expr_type(mut w: DeclarationWriter, c: Checker, fn_node: NodeId, sig: u32) -> Option<str> {
     let tree = checker_tree(c)
-    if sig == BAD || type_at(c, sig).form != .Function || !fn_expr_has_explicit_types(tree, fn_node) { return .None }
+    if sig == BAD || type_at(c, sig).form != .Function || !fn_expr_has_explicit_types(checker_text(c), tree, fn_node) { return .None }
     let fn_tparams: Set<str> = Set.new()
     for ch in node_children(tree, fn_node) {
         if node_kind(tree, ch) != .TypeParameter || !node_has_children(tree, ch) { continue }
@@ -662,7 +686,9 @@ priv fn format_function_expr_type(mut w: DeclarationWriter, c: Checker, fn_node:
         let ty_opt: Option<str> = if is_empty_array_binding_param(c, p, target, inferred) {
             .Some("Iterable<any, void, undefined>")
         } else {
-            declared_type(mut w, c, p, inferred, w.strip_internal)
+            let req_init = c.prog.options.strict_nulls && node_op(tree, p) == .Equals &&
+                !has_child(tree, p, .QuestionToken) && last_required is .Some(lr) && pos <= lr
+            declared_type(mut w, c, p, inferred, w.strip_internal, req_init)
         }
         let .Some(ty) = ty_opt else {
             truncate_names(mut w.type_params, prev_tp)
@@ -680,6 +706,19 @@ priv fn format_function_expr_type(mut w: DeclarationWriter, c: Checker, fn_node:
     let ret: Option<str> = if extra_of(c, sig).predicate != BAD && !type_flag(type_at(c, sig), TF_ANNOTATED_RETURN) {
         record_used_type(mut w, extra_of(c, sig).predicate)
         .Some(predicate_text(c, sig, 0))
+    } else if !has_type_annotation(tree, fn_node) && single_return_expr(tree, fn_node) is .Some(ret_expr) &&
+        assertion_type_node(checker_text(c), tree, ret_expr).is_none() {
+        let ret_id = type_at(c, sig).base
+        if resolve_function_ref_name(w, c, ret_expr, ret_id) is .Some(tref) {
+            .Some(move tref)
+        } else {
+            let ov = collect_obj_literal_overrides(mut w, c, ret_expr, ret_id)
+            if print_dts_record_with_overrides(mut w, c, ret_id, move ov) is .Some(oty) {
+                .Some(move oty)
+            } else {
+                declared_type(mut w, c, fn_node, ret_id, w.strip_internal)
+            }
+        }
     } else {
         declared_type(mut w, c, fn_node, type_at(c, sig).base, w.strip_internal)
     }
@@ -788,6 +827,13 @@ priv fn collect_obj_literal_overrides(mut w: DeclarationWriter, c: Checker, expr
                 !(type_flag(type_at(c, f.ty), TF_ANNOTATED_RETURN) && identity_type(c, type_at(c, f.ty).base) == f.ty) {
                 if resolve_function_ref_name(w, c, val_node, f.ty, "", true) is .Some(tref) {
                     out.props.insert(move pname, move tref)
+                } else {
+                    let vu = unwrap_isolated_parens(tree, val_node)
+                    if node_kind(tree, vu) is .ArrowFunction | .FunctionExpression {
+                        if format_function_expr_type(mut w, c, vu, f.ty) is .Some(fty) {
+                            out.props.insert(move pname, move fty)
+                        }
+                    }
                 }
             }
         } else if pk == .SetAccessor {
@@ -842,6 +888,123 @@ priv fn print_dts_record_with_overrides(mut w: DeclarationWriter, c: Checker, re
     res
 }
 
+priv fn hex_val(b: u8) -> i64 {
+    if b >= '0' && b <= '9' { return (b - '0').to_i64() }
+    if b >= 'a' && b <= 'f' { return (b - 'a' + 10).to_i64() }
+    if b >= 'A' && b <= 'F' { return (b - 'A' + 10).to_i64() }
+    -1
+}
+
+priv fn parse_hex4(s: view str, pos: u64) -> Option<u32> {
+    if pos + 4 > s.len() { return .None }
+    let v: u32 = 0
+    for i in 0..4 {
+        let d = hex_val(s.byte(pos + i))
+        if d < 0 { return .None }
+        v = v * 16 + d.to_u32()
+    }
+    .Some(v)
+}
+
+priv fn hex4_upper(v: u32) -> str {
+    let digits = "0123456789ABCDEF"
+    let out = ""
+    for shift in [12u32, 8u32, 4u32, 0u32] {
+        let idx = ((v >> shift) & 15u32).to_u64()
+        out.push(digits[idx..idx + 1])
+    }
+    move out
+}
+
+priv fn format_surrogate_string_literal(raw: view str) -> Option<str> {
+    if raw.len() < 2 { return .None }
+    let q = raw.byte(0)
+    if (q != '"' && q != '\'') || raw.byte(raw.len() - 1) != q { return .None }
+    let inner = raw[1..raw.len() - 1]
+    let units: Vec<u32> = []
+    let i: u64 = 0
+    let saw_surrogate = false
+    while i < inner.len() {
+        let b = inner.byte(i)
+        if b == '\\' && i + 1 < inner.len() {
+            let n = inner.byte(i + 1)
+            if n == 'u' && i + 6 <= inner.len() && parse_hex4(inner, i + 2) is .Some(u) {
+                if u >= 0xD800u32 && u <= 0xDFFFu32 { saw_surrogate = true }
+                units.push(u)
+                i += 6
+                continue
+            }
+            if n == 'u' && i + 2 < inner.len() && inner.byte(i + 2) == '{' {
+                let close = inner.find_from("}", i + 3) ?? { return .None }
+                if close == i + 3 { return .None }
+                let v: u32 = 0
+                for j in i + 3..close {
+                    let d = hex_val(inner.byte(j))
+                    if d < 0 || v > 0x10FFFFu32 { return .None }
+                    v = v * 16 + d.to_u32()
+                }
+                if v > 0x10FFFFu32 { return .None }
+                if v >= 0xD800u32 && v <= 0xDFFFu32 { saw_surrogate = true }
+                units.push(v)
+                i = close + 1
+                continue
+            }
+            return .None
+        }
+        if b >= 128 { return .None }
+        units.push(b.to_u32())
+        i += 1
+    }
+    if !saw_surrogate { return .None }
+    let out = "\""
+    let k: u64 = 0
+    while k < units.len() {
+        let u = units[k]
+        if u >= 0xD800u32 && u <= 0xDBFFu32 && k + 1 < units.len() && units[k + 1] >= 0xDC00u32 && units[k + 1] <= 0xDFFFu32 {
+            let cp = 0x10000u32 + ((u - 0xD800u32) << 10) + (units[k + 1] - 0xDC00u32)
+            let b0 = (0xF0u32 | (cp >> 18)).to_u8()
+            let b1 = (0x80u32 | ((cp >> 12) & 0x3Fu32)).to_u8()
+            let b2 = (0x80u32 | ((cp >> 6) & 0x3Fu32)).to_u8()
+            let b3 = (0x80u32 | (cp & 0x3Fu32)).to_u8()
+            out.push(std.text.from_utf8([b0, b1, b2, b3]) ?? "")
+            k += 2
+            continue
+        }
+        if u >= 0xD800u32 && u <= 0xDFFFu32 {
+            out.push("\\u${hex4_upper(u)}")
+        } else if u == 0x00u32 {
+            if k + 1 < units.len() && units[k + 1] >= 48u32 && units[k + 1] <= 57u32 {
+                out.push("\\u0000")
+            } else {
+                out.push("\\0")
+            }
+        } else if u == 0x08u32 {
+            out.push("\\b")
+        } else if u == 0x09u32 {
+            out.push("\\t")
+        } else if u == 0x0Au32 {
+            out.push("\\n")
+        } else if u == 0x0Cu32 {
+            out.push("\\f")
+        } else if u == 0x0Du32 {
+            out.push("\\r")
+        } else if u < 0x20u32 {
+            out.push("\\u${hex4_upper(u)}")
+        } else if u == 34u32 {
+            out.push("\\\"")
+        } else if u == 92u32 {
+            out.push("\\\\")
+        } else if u < 128u32 {
+            out.push(std.text.from_utf8([u.to_u8()]) ?? "")
+        } else {
+            return .None
+        }
+        k += 1
+    }
+    out.push("\"")
+    .Some(move out)
+}
+
 priv fn format_ident_declarator(mut w: DeclarationWriter, c: Checker, key: NodeId, decl: NodeId, constant: bool) -> Option<str> {
     let tree = checker_tree(c)
     let sym = symbol_at(c, key)
@@ -875,9 +1038,23 @@ priv fn format_ident_declarator(mut w: DeclarationWriter, c: Checker, key: NodeI
         else if obj_ty is .Some(oty) { move oty }
         else if is_binding_elem { inferred_declaration_type(mut w, c, id)? }
         else { declared_type(mut w, c, decl, id, w.strip_internal)? }
+    if !ann && node_kind(tree, decl) == .VariableDeclaration && node_op(tree, decl) == .Equals &&
+        type_at(c, id).form == .Literal && type_at(c, id).base == STRING && ty.contains("\u{FFFD}") {
+        let init = unwrap_isolated_parens(tree, node_last_child(tree, decl))
+        if is_const_assertion(checker_text(c), tree, init) {
+            init = unwrap_isolated_parens(tree, node_first_child(tree, init))
+        }
+        if node_kind(tree, init) == .StringLiteral {
+            let raw = safe_slice(checker_text(c), node_start(tree, init), node_end(tree, init))
+            if format_surrogate_string_literal(raw) is .Some(escaped) { ty = move escaped }
+        }
+    }
     if !is_unique_decl && ty.contains("unique symbol") { w.unresolved_unique_symbols = true }
-    let init_is_literal = node_kind(tree, decl) != .VariableDeclaration || node_op(tree, decl) != .Equals ||
-        readonly_initializer_is_literal_value(c, node_last_child(tree, decl), false)
+    let reused_assert = !ann && !is_binding_elem && decl_assertion_type_node(c, decl).is_some()
+    let is_const_assert = !ann && node_kind(tree, decl) == .VariableDeclaration && node_op(tree, decl) == .Equals &&
+        is_const_assertion(checker_text(c), tree, unwrap_isolated_parens(tree, node_last_child(tree, decl)))
+    let init_is_literal = !reused_assert && !is_const_assert && (node_kind(tree, decl) != .VariableDeclaration || node_op(tree, decl) != .Equals ||
+        readonly_initializer_is_literal_value(c, node_last_child(tree, decl), false))
     let literal = constant && !ann && !is_binding_elem && init_is_literal &&
         type_at(c, id).form == .Literal && type_at(c, id).base != SYMBOL && extra_of(c, id).enum_owner == BAD
     let separator = if literal { " = " } else { ": " }
@@ -1235,11 +1412,14 @@ priv fn readonly_initializer_is_literal_value(c: Checker, expr: NodeId, is_enum:
     }
     if kind is .PropertyAccessExpression | .ElementAccessExpression && node_has_children(tree, cur) {
         let base_ty = const_receiver(c, node_first_child(tree, cur))
-        if base_ty != BAD && type_at(c, base_ty).form == .ClassValue {
-            if is_enum { return true }
-            if kind == .PropertyAccessExpression && node_child_count(tree, cur) == 2 {
+        if base_ty != BAD {
+            let bf = type_at(c, underlying(c, base_ty)).form
+            if bf == .ClassValue && is_enum { return true }
+            if bf is .ClassValue | .Record && kind == .PropertyAccessExpression && node_child_count(tree, cur) == 2 {
                 let pname = spelling(checker_text(c), tree, node_child(tree, cur, 1))
-                if field_of(c, base_ty, pname) is .Some(f) { return f.readonly }
+                if field_of(c, base_ty, pname) is .Some(f) {
+                    return f.readonly && (bf == .ClassValue || type_flag(type_at(c, f.ty), TF_FRESH))
+                }
             }
         }
     }
@@ -1273,6 +1453,8 @@ priv fn declaration_class_member(mut w: DeclarationWriter, mut c: Checker, class
     if has_child(tree, part, .AbstractKeyword) { prefix.push("abstract ") }
     if has_child(tree, part, .ReadonlyKeyword) { prefix.push("readonly ") }
     if has_child(tree, part, .AccessorKeyword) { prefix.push("accessor ") }
+    if has_child(tree, part, .InKeyword) { prefix.push("in ") }
+    if has_child(tree, part, .OutKeyword) { prefix.push("out ") }
     if pk == .GetAccessor && !is_late_index { prefix.push("get ") }
     if pk == .SetAccessor && !is_late_index { prefix.push("set ") }
     let has_q = has_child(tree, part, .QuestionToken)
@@ -1312,13 +1494,23 @@ priv fn declaration_class_member(mut w: DeclarationWriter, mut c: Checker, class
                 format_function_expr_type(mut w, c, init, prop_ty_id)
             } else { .None }
         } else { .None }
+        let need_undef = !ann && has_q && has_eq && c.prog.options.strict_nulls
         let ty = if is_static && is_ro && !ann && creates_symbol(c, part) { "unique symbol" }
             else if prop_fn_ty is .Some(fty) { move fty }
-            else { declared_type(mut w, c, part, prop_ty_id, w.strip_internal) ?? { return false } }
+            else { declared_type(mut w, c, part, prop_ty_id, w.strip_internal, need_undef) ?? { return false } }
+        if need_undef && !type_includes_undefined(c, prop_ty_id) {
+            ty = append_undefined_type(move ty)
+        }
         if !is_unique_decl && ty.contains("unique symbol") { w.unresolved_unique_symbols = true }
         let is_const_prop = is_ro && !ann && has_eq &&
             !has_child(checker_tree(c), part, .AbstractKeyword) && !has_child(checker_tree(c), part, .DeclareKeyword) && !has_q && !is_late_index
-        let init_fresh = is_const_prop && readonly_initializer_is_literal_value(c, node_last_child(checker_tree(c), part), extra_of(c, prop_ty_id).enum_owner != BAD)
+        let reused_assert = !ann && decl_assertion_type_node(c, part).is_some()
+        let is_const_assert = !ann && has_eq &&
+            is_const_assertion(checker_text(c), checker_tree(c), unwrap_isolated_parens(checker_tree(c), node_last_child(checker_tree(c), part)))
+        let init_node = unwrap_isolated_parens(checker_tree(c), node_last_child(checker_tree(c), part))
+        let init_fresh = is_const_prop && !reused_assert && !is_const_assert &&
+            (readonly_initializer_is_literal_value(c, init_node, extra_of(c, prop_ty_id).enum_owner != BAD) ||
+             (node_kind(checker_tree(c), init_node) == .PropertyAccessExpression && type_flag(type_at(c, prop_ty_id), TF_FRESH)))
         let is_lit = init_fresh && type_at(c, prop_ty_id).form == .Literal &&
             type_at(c, prop_ty_id).base != SYMBOL && extra_of(c, prop_ty_id).enum_owner == BAD
         let is_enum_lit = init_fresh && type_at(c, prop_ty_id).form != .Union &&
@@ -1492,6 +1684,55 @@ priv fn eval_nonfinite_enum(source: str, tree: SyntaxTree, expr: NodeId, prev: M
     }
 }
 
+priv fn format_js_enum_number(value: EnumConstant) -> str {
+    let raw = constant_text(value)
+    let e_pos = raw.find("e") ?? raw.find("E") ?? { return move raw }
+    let sign = if raw.starts_with("-") { "-" } else { "" }
+    let mant_start: u64 = if sign.is_empty() { 0 } else { 1 }
+    let mant = raw[mant_start..e_pos]
+    let exp_str = raw[e_pos + 1..raw.len()]
+    let exp_neg = exp_str.starts_with("-")
+    let exp_digits = if exp_neg || exp_str.starts_with("+") { exp_str[1..exp_str.len()] } else { exp_str }
+    let exp: i64 = 0
+    for i in 0..exp_digits.len() {
+        let b = exp_digits.byte(i)
+        if b < '0' || b > '9' { return move raw }
+        exp = exp * 10 + (b - '0').to_i64()
+    }
+    if exp_neg { exp = -exp }
+    let digits = ""
+    let int_len: i64 = (mant.find(".") ?? mant.len()).to_i64()
+    for i in 0..mant.len() {
+        let b = mant.byte(i)
+        if b != '.' { digits.push(mant[i..i + 1]) }
+    }
+    let shift = int_len + exp
+    if exp >= 0 && exp < 21 {
+        let out = sign.clone()
+        if shift >= digits.len().to_i64() {
+            out.push(digits)
+            let zeros = shift - digits.len().to_i64()
+            for _ in 0..zeros { out.push("0") }
+        } else {
+            let cut = shift.to_u64()
+            out.push(digits[0..cut])
+            out.push(".")
+            out.push(digits[cut..digits.len()])
+        }
+        return move out
+    }
+    if exp < 0 && exp >= -6 && shift <= 0 {
+        let out = "${sign}0."
+        let zeros = -shift
+        for _ in 0..zeros { out.push("0") }
+        out.push(digits)
+        return move out
+    }
+    let exp_sign = if exp < 0 { "-" } else { "+" }
+    let abs_exp = if exp < 0 { -exp } else { exp }
+    "$sign${mant}e$exp_sign$abs_exp"
+}
+
 priv fn declaration_enum(mut w: DeclarationWriter, c: Checker, n: NodeId, mut scope: EnumScope) -> bool {
     let tree = checker_tree(c)
     let idx = name_index(tree, n)
@@ -1522,7 +1763,7 @@ priv fn declaration_enum(mut w: DeclarationWriter, c: Checker, n: NodeId, mut sc
         if node_child_count(tree, item) > 1 { collect_enum_references(mut known, c, node_child(tree, item, 1)) }
         if enum_constant(mut scope, known, name, checker_text(c), tree, item, mut next) is .Some(value) {
             if value.text.is_none() { eval_vals.insert(key_name, value.number) }
-            let literal = if value.text is .Some(text) { std.json.encode(text) } else { constant_text(value) }
+            let literal = if value.text is .Some(text) { std.json.encode(text) } else { format_js_enum_number(value) }
             declaration_text(mut w, " = $literal")
         } else if node_child_count(tree, item) > 1 &&
             eval_nonfinite_enum(checker_text(c), tree, node_child(tree, item, 1), eval_vals) is .Some(v) && !std.f64.is_finite(v) {
@@ -1677,6 +1918,7 @@ priv fn type_needs_dts_printer_inner(w: DeclarationWriter, c: Checker, id: u32, 
                             let needs_accessor_dts = !is_javascript(c) && (is_auto_accessor_field(f) ||
                                 (f.getter && !f.readonly && (!is_obj_lit_rec || (f.write_type != 0 && f.write_type != f.ty))))
                             if (f.readonly && f.method) || (f.method && type_flag(type_at(c, f.ty), TF_IMPLEMENTATION)) ||
+                                (is_obj_lit_rec && f.method && f.optional) ||
                                 needs_accessor_dts ||
                                 is_synthetic_index_key(f.name) || (f.index_signature && f.optional) { break true }
                             if f.index_signature && !seen_idx_kinds.insert(dts_index_sig_kind(f.name)) { break true }
@@ -1931,7 +2173,8 @@ priv fn print_dts_field(mut w: DeclarationWriter, c: Checker, owner: u32, f: Fie
     }
     if f.method && !f.readonly && type_at(c, f.ty).form == .Function && assigned_text.is_none() {
         let sig_str = print_dts_function(mut w, c, f.ty, true, depth + 1, mut active)?
-        return .Some("$key$mark$sig_str; ")
+        let mmark = if is_obj_lit { "" } else { mark }
+        return .Some("$key$mmark$sig_str; ")
     }
     let val = assigned_text ?? print_dts_type_inner(mut w, c, f.ty, depth + 1, mut active)?
     let ro = if f.readonly { "readonly " } else { "" }

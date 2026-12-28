@@ -412,7 +412,88 @@ priv fn is_valid_dts_type_syntax(rendered: str) -> bool {
     parsed.errors.is_empty()
 }
 
-priv fn declared_type(mut w: DeclarationWriter, c: Checker, n: NodeId, inferred: u32, strip_internal: bool = false) -> Option<str> {
+priv fn assertion_type_node(text: view str, tree: SyntaxTree, expr: NodeId) -> Option<NodeId> {
+    let cur = unwrap_isolated_parens(tree, expr)
+    let kind = node_kind(tree, cur)
+    if kind == .AsExpression && !is_const_assertion(text, tree, cur) && node_child_count(tree, cur) >= 2 {
+        let tn = node_last_child(tree, cur)
+        if annotation_node(node_kind(tree, tn)) { return .Some(tn) }
+    } else if kind == .TypeAssertionExpression && node_has_children(tree, cur) {
+        let tn = node_first_child(tree, cur)
+        if annotation_node(node_kind(tree, tn)) { return .Some(tn) }
+    }
+    .None
+}
+
+priv fn single_return_expr(tree: SyntaxTree, fn_node: NodeId) -> Option<NodeId> {
+    if has_child(tree, fn_node, .AsyncKeyword) || has_child(tree, fn_node, .AsteriskToken) { return .None }
+    if !node_has_children(tree, fn_node) { return .None }
+    let body = node_last_child(tree, fn_node)
+    let bk = node_kind(tree, body)
+    if node_kind(tree, fn_node) == .ArrowFunction && bk != .Block { return .Some(body) }
+    if bk == .Block && node_child_count(tree, body) == 1 {
+        let stmt = node_first_child(tree, body)
+        if node_kind(tree, stmt) == .ReturnStatement && node_has_children(tree, stmt) {
+            return .Some(node_first_child(tree, stmt))
+        }
+    }
+    .None
+}
+
+priv fn assertion_type_is_simple_for_undef(tree: SyntaxTree, tn: NodeId) -> (bool, bool) {
+    let cur = tn
+    while node_kind(tree, cur) == .ParenthesizedType && node_has_children(tree, cur) {
+        cur = node_first_child(tree, cur)
+    }
+    match node_kind(tree, cur) {
+        .UnionType => {
+            let has_undef = false
+            for ch in node_children(tree, cur) {
+                let (ok, u) = assertion_type_is_simple_for_undef(tree, ch)
+                if !ok { return (false, false) }
+                if u { has_undef = true }
+            }
+            (true, has_undef)
+        },
+        .AnyKeyword | .UnknownKeyword | .UndefinedKeyword => (true, true),
+        .StringKeyword | .NumberKeyword | .BooleanKeyword | .BigIntKeyword | .SymbolKeyword |
+        .ObjectKeyword | .VoidKeyword | .NeverKeyword | .NullKeyword | .LiteralType |
+        .TemplateLiteralType | .TupleType | .ArrayType | .FunctionType | .ConstructorType |
+        .TypeLiteral | .ThisType => (true, false),
+        _ => (false, false),
+    }
+}
+
+priv fn assertion_type_reusable(tree: SyntaxTree, tn: NodeId) -> bool {
+    match node_kind(tree, tn) {
+        .TypeLiteral | .IntersectionType | .UnionType => true,
+        .ImportType => has_child(tree, tn, .ImportAttributes),
+        _ => false,
+    }
+}
+
+priv fn decl_assertion_type_node(c: Checker, n: NodeId) -> Option<NodeId> {
+    if is_javascript(c) { return .None }
+    let tree = checker_tree(c)
+    let text = checker_text(c)
+    let expr: Option<NodeId> = match node_kind(tree, n) {
+        .VariableDeclaration | .PropertyDeclaration | .Parameter => {
+            if node_op(tree, n) == .Equals && node_has_children(tree, n) {
+                .Some(node_last_child(tree, n))
+            } else { .None }
+        },
+        .ExportAssignment => export_assignment_expr(tree, n),
+        .GetAccessor | .ArrowFunction | .FunctionExpression | .FunctionDeclaration | .MethodDeclaration => {
+            single_return_expr(tree, n)
+        },
+        _ => .None,
+    }
+    let e = expr?
+    let tn = assertion_type_node(text, tree, e)?
+    if assertion_type_reusable(tree, tn) { .Some(tn) } else { .None }
+}
+
+priv fn declared_type(mut w: DeclarationWriter, c: Checker, n: NodeId, inferred: u32, strip_internal: bool = false, need_add_undef: bool = false) -> Option<str> {
     let tree = checker_tree(c)
     for child in node_children(tree, n) {
         if annotation_node(node_kind(tree, child)) {
@@ -421,6 +502,15 @@ priv fn declared_type(mut w: DeclarationWriter, c: Checker, n: NodeId, inferred:
                 return .Some(move rendered)
             }
             break
+        }
+    }
+    if inferred != BAD && decl_assertion_type_node(c, n) is .Some(tn) {
+        let can_reuse = !need_add_undef || assertion_type_is_simple_for_undef(tree, tn).0
+        if can_reuse {
+            let rendered = render_declaration_node(c, tn, strip_internal)
+            if !rendered.is_empty() && is_valid_dts_type_syntax(rendered) {
+                return .Some(move rendered)
+            }
         }
     }
     if inferred == BAD { return .Some("any") }
@@ -816,6 +906,41 @@ priv fn collect_file_expandos(text: view str, tree: SyntaxTree, root: NodeId, b:
     (move by_key, move refs)
 }
 
+priv fn is_type_only_import_binding(c: Checker, ident: NodeId) -> bool {
+    let sym = symbol_at(c, ident)
+    if sym == 0 { return false }
+    let target = resolve_alias_sym(c, sym)
+    if target == 0 { return false }
+    let val_mask = VALUES | CLASS | ENUM | MODULE
+    (decl_flags(c, target) & TYPES) != 0 && (decl_flags(c, target) & val_mask) == 0 && (decl_flags(c, sym) & val_mask) == 0
+}
+
+priv fn collect_type_only_import_names(c: Checker, root: NodeId) -> Set<str> {
+    let out: Set<str> = Set.new()
+    let tree = checker_tree(c)
+    let text = checker_text(c)
+    for stmt in node_children(tree, root) {
+        if node_kind(tree, stmt) != .ImportDeclaration { continue }
+        for ch in node_children(tree, stmt) {
+            if node_kind(tree, ch) != .ImportClause { continue }
+            for part in node_children(tree, ch) {
+                let pk = node_kind(tree, part)
+                if pk == .Identifier && is_type_only_import_binding(c, part) {
+                    out.insert(spelling(text, tree, part))
+                } else if pk == .NamedImports {
+                    for spec in node_children(tree, part) {
+                        if node_kind(tree, spec) == .ImportSpecifier && node_has_children(tree, spec) {
+                            let local = node_last_child(tree, spec)
+                            if is_type_only_import_binding(c, local) { out.insert(spelling(text, tree, local)) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    move out
+}
+
 // Only public overloads belong in the surface. Body-local declarations and
 // initializers have already contributed their types to the shared checker.
 priv fn declaration_output_with_types(
@@ -864,7 +989,8 @@ priv fn declaration_output_with_types(
         return .None
     }
     if !w.prunable.is_empty() {
-        let omitted = unused_declarations(w.out.js, verify.tree, verify.root, w.prunable)
+        let type_only_imports = collect_type_only_import_names(c, root)
+        let omitted = unused_declarations(w.out.js, verify.tree, verify.root, w.prunable, type_only_imports)
         if !omitted.is_empty() {
             // Reprint the retained surface so map offsets and the ambient
             // export marker agree with the reduced declaration file.
@@ -988,7 +1114,11 @@ priv fn declaration_export_assignment(mut w: DeclarationWriter, mut c: Checker, 
         }
     }
     if sym == 0 { return false }
-    let ty = declared_type(mut w, c, n, ty_id) ?? { return false }
+    let obj_ty: Option<str> = if !has_type_annotation(tree, n) {
+        let ov = collect_obj_literal_overrides(mut w, c, expr, ty_id)
+        print_dts_record_with_overrides(mut w, c, ty_id, move ov)
+    } else { .None }
+    let ty = if obj_ty is .Some(oty) { move oty } else { declared_type(mut w, c, n, ty_id) ?? { return false } }
     if ty.contains("unique symbol") { w.unresolved_unique_symbols = true }
     let name = fresh_name(checker_text(c), "_default")
     let is_lit = !has_type_annotation(tree, n) && is_primitive_literal_expr(tree, unwrapped) &&
