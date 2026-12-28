@@ -53,6 +53,11 @@ priv fn make_record_shell(mut c: Checker, origin: u32, move new_args: Vec<u32>) 
     let shell_name = type_at(c, origin).name.clone()
     let shell = add_type_extra(mut c, Type { form: .Record, flags: shell_flags, name: move shell_name },
         TypeExtra { generic_origin: origin, arguments: move new_args })
+    if extra_of(c, origin).self_id != BAD {
+        let self_ty = add_type(mut c, Type { form: .SelfType, base: shell, name: "this" })
+        let ex_idx = type_at(c, shell).extra
+        with_extra_mut(mut c, ex_idx) { mut e => e.self_id = self_ty }
+    }
     c.store.has_shells = true
     if can_cache {
         let n = extra_arguments(c, shell).len()
@@ -94,7 +99,8 @@ priv fn shell_member(mut c: Checker, id: u32, name: str) -> Option<Field> {
     let orig_field = field_of(c, origin, name) ?? { return .None }
     let generics = extra_generics_owned(c, origin)
     if shell_args.len() != generics.len() { return .Some(orig_field) }
-    let (env, mark) = generic_mapper(mut c, generics, shell_args, extra_of(c, origin).self_id, id)
+    let self_target = if extra_of(c, id).self_id != BAD { extra_of(c, id).self_id } else { id }
+    let (env, mark) = generic_mapper(mut c, generics, shell_args, extra_of(c, origin).self_id, self_target)
     let matches: Vec<Field> = []
     for f in type_fields(c, origin) {
         if f.name == name { matches.push(f.clone()) }
@@ -133,7 +139,8 @@ priv fn materialize_shell(mut c: Checker, id: u32) {
     memo_insert(mut c, mut memo, origin, id)
     c.body.eval.instantiating_origins.push(origin)
     if orig_te.self_id != BAD {
-        let receiver = add_type(mut c, Type { form: .SelfType, base: id, name: "this" })
+        let existing_self = extra_of(c, id).self_id
+        let receiver = if existing_self != BAD { existing_self } else { add_type(mut c, Type { form: .SelfType, base: id, name: "this" }) }
         memo_insert(mut c, mut memo, orig_te.self_id, receiver)
         orig_te.self_id = receiver
     }
@@ -206,7 +213,8 @@ priv fn ensure_shell_bases(mut c: Checker, id: u32, depth: u64 = 0) {
     let args = extra_arguments_owned(c, u)
     let generics = extra_generics_owned(c, origin)
     if args.len() != generics.len() { return }
-    let (env, mark) = generic_mapper(mut c, generics, args, extra_of(c, origin).self_id, u)
+    let self_target = if extra_of(c, u).self_id != BAD { extra_of(c, u).self_id } else { u }
+    let (env, mark) = generic_mapper(mut c, generics, args, extra_of(c, origin).self_id, self_target)
     let resolved: Vec<u32> = Vec.with_capacity(orig_bases.len())
     for b in orig_bases {
         let rb = substitute(mut c, b, env, 0)
@@ -724,28 +732,34 @@ priv fn instantiate(mut c: Checker, id: u32, args: TypeMapper, mut memo: MemoFra
         for g in mut te.generics {
             if mapper_contains(c, args, g) { continue }
             let bound = type_at(c, g).base
+            let dflt = lookup_default(c, g)
             let captured = tag == .Function && (for i in 0..args_len {
                 let (_, v) = mapper_entry_at(c, args, i)
                 if type_mentions_id(c, v, g, 0) { break true }
             } else { false })
-            if bound == BAD {
-                if captured {
-                    let name = type_at(c, g).name.clone()
-                    let fresh = add_type(mut c, Type { form: .Parameter, name: move name })
-                    memo_insert(mut c, mut memo, g, fresh)
-                    let (next_fresh, _) = mapper_with(mut c, fresh_map, g, fresh)
-                    fresh_map = next_fresh
-                    g = fresh
-                }
-                continue
+            let new_bound = bound
+            if bound != BAD {
+                memo_materialize_pending(mut c, mut memo, INST_PENDING)
+                let snap = memo_snapshot(c, mut memo)
+                new_bound = instantiate(mut c, bound, args, mut memo, depth + 1)
+                memo_truncate(mut c, mut memo, move snap)
             }
-            memo_materialize_pending(mut c, mut memo, INST_PENDING)
-            let snap = memo_snapshot(c, mut memo)
-            let new_bound = instantiate(mut c, bound, args, mut memo, depth + 1)
-            memo_truncate(mut c, mut memo, move snap)
-            if captured || (new_bound != bound && !equivalent_types(c, new_bound, bound)) {
+            let new_dflt: Option<u32> = if dflt is .Some(d) {
+                memo_materialize_pending(mut c, mut memo, INST_PENDING)
+                let snap = memo_snapshot(c, mut memo)
+                let nd = instantiate(mut c, d, args, mut memo, depth + 1)
+                memo_truncate(mut c, mut memo, move snap)
+                .Some(nd)
+            } else { .None }
+            let bound_changed = bound != BAD && new_bound != bound && !equivalent_types(c, new_bound, bound)
+            let dflt_changed = if dflt is .Some(d) && new_dflt is .Some(nd) {
+                nd != d && !equivalent_types(c, nd, d)
+            } else { false }
+            if captured || bound_changed || dflt_changed {
                 let name = type_at(c, g).name.clone()
-                let fresh = add_type(mut c, Type { form: .Parameter, name: move name, base: new_bound })
+                let flags = type_at(c, g).flags
+                let fresh = add_type(mut c, Type { form: .Parameter, flags, name: move name, base: new_bound })
+                if new_dflt is .Some(nd) { c.store.defaults.insert(fresh, nd) }
                 memo_insert(mut c, mut memo, g, fresh)
                 let (next_fresh, _) = mapper_with(mut c, fresh_map, g, fresh)
                 fresh_map = next_fresh
@@ -754,9 +768,15 @@ priv fn instantiate(mut c: Checker, id: u32, args: TypeMapper, mut memo: MemoFra
         }
         if !mapper_is_empty(fresh_map) {
             for g in te.generics {
-                if type_at(c, g).base != BAD && mapper_has_value(c, fresh_map, g) {
-                    let updated = substitute(mut c, type_at(c, g).base, fresh_map, depth + 1)
-                    with_type_mut(mut c, g) { mut _t => _t.base = updated }
+                if mapper_has_value(c, fresh_map, g) {
+                    if type_at(c, g).base != BAD {
+                        let updated = substitute(mut c, type_at(c, g).base, fresh_map, depth + 1)
+                        with_type_mut(mut c, g) { mut _t => _t.base = updated }
+                    }
+                    if lookup_default(c, g) is .Some(d) {
+                        let updated_d = substitute(mut c, d, fresh_map, depth + 1)
+                        if updated_d != d { c.store.defaults.insert(g, updated_d) }
+                    }
                 }
             }
         }
