@@ -294,6 +294,62 @@ priv fn jsx_namespace_from_module(mut c: Checker, ns: u32) -> u32 {
     lookup_namespace_type(c, jsx_target) ?? resolve_namespace_of_symbol(mut c, jsx_target)
 }
 
+priv fn jsx_tree_declares_top_level_jsx(text: view str, tree: SyntaxTree, root: NodeId) -> bool {
+    if root == NODE_NONE { return false }
+    for si in 0..node_child_count(tree, root) {
+        let stmt = node_child(tree, root, si)
+        if node_kind(tree, stmt) == .ModuleDeclaration {
+            for ci in 0..node_child_count(tree, stmt) {
+                let ch = node_child(tree, stmt, ci)
+                if node_kind(tree, ch) == .Identifier {
+                    if spelling(text, tree, ch) == "JSX" { return true }
+                    break
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn jsx_tree_declares_global_jsx(text: view str, tree: SyntaxTree, root: NodeId) -> bool {
+    if root == NODE_NONE { return false }
+    for si in 0..node_child_count(tree, root) {
+        let stmt = node_child(tree, root, si)
+        if node_kind(tree, stmt) == .ModuleDeclaration && node_child_count(tree, stmt) >= 2 {
+            let is_global = for ci in 0..node_child_count(tree, stmt) {
+                let ch = node_child(tree, stmt, ci)
+                if node_kind(tree, ch) == .Identifier && spelling(text, tree, ch) == "global" { break true }
+            } else { false }
+            if is_global {
+                let body = node_last_child(tree, stmt)
+                if node_kind(tree, body) == .ModuleBlock && jsx_tree_declares_top_level_jsx(text, tree, body) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn jsx_is_local_module_jsx(c: Checker, gb_id: u64, is_auto_runtime: bool) -> bool {
+    if !is_auto_runtime { return false }
+    let idx = current_file_index(c)
+    if idx >= linked_file_count(c) { return false }
+    let lf = linked_prog(c).files[idx]
+    if lf.ambient { return false }
+    if gb_id != 0 && (gb_id < lf.sym_start || gb_id >= lf.sym_end) { return false }
+    if !jsx_tree_declares_top_level_jsx(lf.text, lf.tree, lf.root) { return false }
+    if jsx_tree_declares_global_jsx(lf.text, lf.tree, lf.root) { return false }
+    for fi in 0..linked_file_count(c) {
+        if fi == idx { continue }
+        let other = linked_prog(c).files[fi]
+        if other.root == NODE_NONE { continue }
+        if !other.module_file && jsx_tree_declares_top_level_jsx(other.text, other.tree, other.root) { return false }
+        if jsx_tree_declares_global_jsx(other.text, other.tree, other.root) { return false }
+    }
+    true
+}
+
 priv fn jsx_namespace_at(mut c: Checker) -> u32 {
     let pragmas = parse_jsx_pragmas(checker_text(c))
     let opts = linked_prog(c).options
@@ -315,10 +371,17 @@ priv fn jsx_namespace_at(mut c: Checker) -> u32 {
     let root = jsx_element_factory_root(pragmas, linked_prog(c).jsx_factory, linked_prog(c).react_namespace)
     let factory_ns = jsx_lookup_factory_namespace(mut c, root)
     if factory_ns != BAD { return factory_ns }
+    let is_auto = opts.jsx_mode is .ReactJsx | .ReactJsxDev
     if lookup_global(c, "JSX") is .Some(gb) {
+        if jsx_is_local_module_jsx(c, gb.id, is_auto) {
+            return BAD
+        }
         let target = follow_alias_chain(c, gb.id).0
         let gns = lookup_namespace_type(c, target) ?? resolve_namespace_of_symbol(mut c, target)
         if gns != BAD { return gns }
+    }
+    if c.store.known.jsx_namespace != BAD && jsx_is_local_module_jsx(c, 0, is_auto) {
+        return BAD
     }
     c.store.known.jsx_namespace
 }
@@ -419,12 +482,72 @@ priv fn jsx_attr_container_kind(mut c: Checker, ns: u32, container_name: str, re
     .Missing
 }
 
+priv fn jsx_collect_class_static_fields(mut c: Checker, id: u32, mut seen: Set<str>, mut fields: Vec<Field>, depth: u64 = 0) {
+    if depth > 8 || id == BAD { return }
+    let u = underlying(c, id)
+    if c.prog.libraries_ready { load_all_members(mut c, u) }
+    if type_flag(type_at(c, u), TF_IS_SHELL) { materialize_shell(mut c, u) }
+    for f in type_fields(c, u) {
+        if !f.name.is_empty() && !f.index_signature && seen.insert(f.name.clone()) {
+            fields.push(f.clone())
+        }
+    }
+    let bases = extra_bases_owned(c, u)
+    for b in bases { jsx_collect_class_static_fields(mut c, b, mut seen, mut fields, depth + 1) }
+}
+
+priv fn jsx_collect_merged_ns_fields(mut c: Checker, id: u32, mut seen: Set<str>, mut fields: Vec<Field>) {
+    if !has_merged_namespaces(c) { return }
+    let .Some(owner) = lookup_merged_namespace(c, id) else { return }
+    let pairs: Vec<(str, u64)> = []
+    if module_members_view(c, owner) is .Some(exports) {
+        for name in exports.keys_view() {
+            let sym = exports.lookup(name) ?? 0
+            if sym != 0 { pairs.push((name.clone(), sym)) }
+        }
+    }
+    for pair in pairs {
+        if namespace_export_type(mut c, owner, pair.1) is .Some(v) && seen.insert(pair.0.clone()) {
+            fields.push(Field { name: pair.0.clone(), ty: v })
+        }
+    }
+}
+
+// Wrap a `.ClassValue` or merged-namespace `.Function` constructor type with a `.Record` of its static/expando
+// fields so conditional-type `infer` in `LibraryManagedAttributes<C, P>` (e.g. `C extends { defaultProps: infer D }`)
+// can match static properties while preserving the component's call/construct signatures.
+priv fn jsx_managed_ctor_type(mut c: Checker, ctor_ty: u32) -> u32 {
+    let u = underlying(c, ctor_ty)
+    if u == BAD { return ctor_ty }
+    let form = type_at(c, u).form
+    if form == .ClassValue {
+        let seen: Set<str> = Set.new()
+        let fields: Vec<Field> = []
+        jsx_collect_class_static_fields(mut c, u, mut seen, mut fields, 0)
+        jsx_collect_merged_ns_fields(mut c, u, mut seen, mut fields)
+        if fields.is_empty() { return ctor_ty }
+        let static_rec = add_type(mut c, Type { form: .Record, fields: move fields })
+        return intersection_of(mut c, [ctor_ty, static_rec])
+    }
+    if form == .Function && has_merged_namespaces(c) {
+        let seen: Set<str> = Set.new()
+        let fields: Vec<Field> = []
+        jsx_collect_merged_ns_fields(mut c, u, mut seen, mut fields)
+        if !fields.is_empty() {
+            let static_rec = add_type(mut c, Type { form: .Record, fields: move fields })
+            return intersection_of(mut c, [ctor_ty, static_rec])
+        }
+    }
+    ctor_ty
+}
+
 priv fn jsx_apply_managed_attributes(mut c: Checker, ns: u32, ctor_ty: u32, props_ty: u32) -> u32 {
     let managed = jsx_type_in(mut c, ns, "LibraryManagedAttributes")
     if managed == BAD || ctor_ty == BAD || props_ty == BAD { return props_ty }
     let generics = extra_generics_owned(c, managed)
     if generics.len() < 2 { return props_ty }
-    let inst = jsx_instantiate_type(mut c, managed, [ctor_ty, props_ty])
+    let effective_ctor = jsx_managed_ctor_type(mut c, ctor_ty)
+    let inst = jsx_instantiate_type(mut c, managed, [effective_ctor, props_ty])
     if inst != BAD { inst } else { props_ty }
 }
 
@@ -719,7 +842,7 @@ priv fn jsx_is_array_like(c: Checker, id: u32, depth: u64 = 0) -> bool {
         }
         if t.name.starts_with("Iterable<") || t.name.starts_with("ReadonlyArray<") || t.name.starts_with("Array<") { return true }
     }
-    if t.form == .Intersection {
+    if t.form is .Intersection | .Union {
         for p in type_parts(c, u) { if jsx_is_array_like(c, p, depth + 1) { return true } }
     }
     false
@@ -728,7 +851,8 @@ priv fn jsx_is_array_like(c: Checker, id: u32, depth: u64 = 0) -> bool {
 priv fn jsx_partition_array_like(mut c: Checker, target: u32) -> (u32, u32) {
     let u = underlying(c, target)
     if u == BAD || u == ANY { return (target, target) }
-    if type_at(c, u).form == .Union {
+    let form = type_at(c, u).form
+    if form == .Union {
         let arr: Vec<u32> = []
         let non: Vec<u32> = []
         let parts = type_parts_owned(c, u)
@@ -737,6 +861,20 @@ priv fn jsx_partition_array_like(mut c: Checker, target: u32) -> (u32, u32) {
         }
         let arr_ty = if arr.is_empty() { NEVER } else { union_of(mut c, arr) }
         let non_ty = if non.is_empty() { NEVER } else { union_of(mut c, non) }
+        return (arr_ty, non_ty)
+    }
+    if form == .Intersection {
+        let parts = type_parts_owned(c, u)
+        let arr_parts: Vec<u32> = []
+        let non_parts: Vec<u32> = []
+        let any_arr = false
+        for p in parts {
+            let (pa, pn) = jsx_partition_array_like(mut c, p)
+            if pa != NEVER { any_arr = true; arr_parts.push(pa) } else { arr_parts.push(p) }
+            if pn != NEVER { non_parts.push(pn) } else { non_parts.push(p) }
+        }
+        let arr_ty = if any_arr { intersection_of(mut c, arr_parts) } else { NEVER }
+        let non_ty = intersection_of(mut c, non_parts)
         return (arr_ty, non_ty)
     }
     if jsx_is_array_like(c, u) { (target, NEVER) } else { (NEVER, target) }
@@ -916,6 +1054,30 @@ priv fn jsx_prop_slot(mut c: Checker, props: u32, name: str) -> Option<FieldMeta
     jsx_prop_slot_disc(mut c, props, name, [], empty, true, false, "", 0)
 }
 
+// Whether excess property checking applies to `target` (mirrors TS `isExcessPropertyCheckTarget`).
+priv fn jsx_is_excess_property_check_target(c: Checker, target: u32, depth: u64 = 0) -> bool {
+    if depth > 6 || target == BAD { return false }
+    let u = underlying(c, target)
+    if u == OBJECT { return true }
+    let form = type_at(c, u).form
+    if form == .Record { return true }
+    if form == .Union {
+        for p in type_parts(c, u) {
+            if jsx_is_excess_property_check_target(c, p, depth + 1) { return true }
+        }
+        return false
+    }
+    if form == .Intersection {
+        let parts = type_parts(c, u)
+        if parts.is_empty() { return false }
+        for p in parts {
+            if !jsx_is_excess_property_check_target(c, p, depth + 1) { return false }
+        }
+        return true
+    }
+    false
+}
+
 // Whether `props` allows arbitrary extra properties (e.g. `any`, `unknown`, `object`, `[string]`, or a type parameter).
 priv fn jsx_allows_excess_props(mut c: Checker, props: u32, depth: u64 = 0) -> bool {
     if depth > 6 { return true }
@@ -923,6 +1085,7 @@ priv fn jsx_allows_excess_props(mut c: Checker, props: u32, depth: u64 = 0) -> b
     if u == BAD || u == ANY || u == UNKNOWN || u == OBJECT { return true }
     let t = type_at(c, u)
     if t.form == .Parameter { return true }
+    if depth == 0 && !jsx_is_excess_property_check_target(c, u, 0) { return true }
     if t.form == .Record {
         if c.prog.libraries_ready { load_all_members(mut c, u) }
         if type_flag(type_at(c, u), TF_MAPPED_SHELL) { materialize_mapped_shell(mut c, u) }
@@ -943,6 +1106,10 @@ priv fn jsx_allows_excess_props(mut c: Checker, props: u32, depth: u64 = 0) -> b
     if t.form == .Union {
         let parts = type_parts_owned(c, u)
         for p in parts {
+            let pu = underlying(c, p)
+            if pu == BAD || pu == ANY || pu == UNKNOWN || pu == OBJECT { return true }
+            if type_at(c, pu).form == .Parameter { return true }
+            if !jsx_is_excess_property_check_target(c, pu, 0) { continue }
             if jsx_allows_excess_props(mut c, p, depth + 1) { return true }
         }
         return false
@@ -1082,7 +1249,6 @@ priv fn jsx_select_overload(mut c: Checker, ns: u32, n: NodeId, opening: NodeId,
         }
         if !cand.is_construct && cand.sig != BAD && type_params(c, cand.sig).is_empty() {
             if preview.is_empty() && !has_spread && !has_children { return cand }
-            continue
         }
         if !generics.is_empty() {
             for pair in preview {
@@ -1208,10 +1374,26 @@ priv fn jsx_resolve_value_tag(mut c: Checker, ns: u32, n: NodeId, opening: NodeI
             let min_g = min_generic_arity(c, owner)
             let max_g = gens.len()
             if explicit.len() < min_g || explicit.len() > max_g {
-                if min_g == max_g {
-                    problem(mut c, tag, 2558, "Expected $max_g type arguments, but got ${explicit.len()}.")
+                let ocount = c_child_count(c, opening)
+                let ta_span = if ocount > 2 {
+                    Span { start: c_start(c, c_child(c, opening, 1)), end: c_end(c, c_child(c, opening, ocount - 2)) }
                 } else {
-                    problem(mut c, tag, 2558, "Expected $min_g-$max_g type arguments, but got ${explicit.len()}.")
+                    diagnostic_span(c, tag)
+                }
+                if min_g == max_g {
+                    problem_at(mut c, ta_span, 2558, "Expected $max_g type arguments, but got ${explicit.len()}.")
+                } else {
+                    problem_at(mut c, ta_span, 2558, "Expected $min_g-$max_g type arguments, but got ${explicit.len()}.")
+                }
+            } else {
+                for i in 0..std.num.min(explicit.len(), gens.len()) {
+                    let bound = type_at(c, gens[i]).base
+                    if bound != BAD && bound != ANY && bound != UNKNOWN {
+                        let sub_bound = if !env.is_empty() { substitute_map(mut c, bound, env, 0) } else { bound }
+                        if !jsx_accepts(mut c, sub_bound, explicit[i]) {
+                            assignment(mut c, sub_bound, explicit[i], c_child(c, opening, i + 1), 2344)
+                        }
+                    }
                 }
             }
         } else if !gens.is_empty() {
@@ -1234,6 +1416,33 @@ priv fn jsx_derives_from_origin(c: Checker, id: u32, origin: u32, depth: u64 = 0
     false
 }
 
+priv fn jsx_all_top_type_args(c: Checker, args: Vec<u32>) -> bool {
+    if args.is_empty() { return false }
+    for a in args {
+        let ua = underlying(c, a)
+        if ua != ANY && ua != UNKNOWN && !(type_at(c, ua).form == .Record && type_fields(c, ua).is_empty()) {
+            return false
+        }
+    }
+    true
+}
+
+// Collect names of members declared on `id` or any subclass base below `stop_origin`
+// (excluding members inherited unmodified from `stop_origin` itself).
+priv fn jsx_collect_overridden_member_names(c: Checker, id: u32, stop_origin: u32, mut out: Set<str>, depth: u64 = 0) {
+    if depth > 8 || id == BAD { return }
+    let u = underlying(c, id)
+    if u == stop_origin || extra_of(c, u).generic_origin == stop_origin { return }
+    for f in type_fields(c, u) {
+        if !f.inherited && !f.name.is_empty() && !f.index_signature {
+            let _ = out.insert(f.name.clone())
+        }
+    }
+    for b in extra_bases(c, u) {
+        jsx_collect_overridden_member_names(c, b, stop_origin, mut out, depth + 1)
+    }
+}
+
 priv fn jsx_element_class_accepts(mut c: Checker, elem_class: u32, ret_ty: u32) -> bool {
     if jsx_accepts(mut c, elem_class, ret_ty) { return true }
     let u_ec = underlying(c, elem_class)
@@ -1245,26 +1454,43 @@ priv fn jsx_element_class_accepts(mut c: Checker, elem_class: u32, ret_ty: u32) 
     }
     if type_flag(type_at(c, u_ec), TF_IS_SHELL) { materialize_shell(mut c, u_ec) }
     if type_flag(type_at(c, u_ret), TF_IS_SHELL) { materialize_shell(mut c, u_ret) }
+    // Direct generic class/interface instantiation (e.g. `React.Component<any, any>` inside `JSX.ElementType`).
+    let direct_orig = extra_of(c, u_ec).generic_origin
+    if direct_orig != BAD && jsx_all_top_type_args(c, extra_arguments_owned(c, u_ec)) &&
+        jsx_derives_from_origin(c, u_ret, direct_orig, 0) {
+        if c.prog.libraries_ready { load_all_members(mut c, direct_orig) }
+        let overridden: Set<str> = Set.new()
+        jsx_collect_overridden_member_names(c, u_ret, direct_orig, mut overridden, 0)
+        let ec_fields = [(f.name.clone(), f.ty, f.optional) for f in type_fields(c, u_ec)
+            if !f.name.is_empty() && !f.index_signature]
+        let all_ok = for ef in ec_fields {
+            if ef.0 != "render" && !overridden.contains(ef.0) { continue }
+            if member_type(mut c, u_ret, ef.0) is .Some(rf) {
+                if !jsx_accepts(mut c, ef.1, rf.ty) { break false }
+            } else if member_type(mut c, direct_orig, ef.0) is .Some(of) {
+                if !jsx_accepts(mut c, ef.1, of.ty) { break false }
+            } else if !ef.2 {
+                break false
+            }
+        } else { true }
+        if all_ok { return true }
+    }
     let bases = extra_bases_owned(c, u_ec)
     for b in bases {
         let ub = underlying(c, b)
         let orig = extra_of(c, ub).generic_origin
         if orig == BAD { continue }
-        let args = extra_arguments_owned(c, ub)
-        if args.is_empty() { continue }
-        let all_top = for a in args {
-            let ua = underlying(c, a)
-            if ua != ANY && ua != UNKNOWN && !(type_at(c, ua).form == .Record && type_fields(c, ua).is_empty()) {
-                break false
-            }
-        } else { true }
-        if !all_top || !jsx_derives_from_origin(c, u_ret, orig, 0) { continue }
-        // Verify all own members declared on `elem_class` (not inherited from `ub`/`orig`) plus `render`.
+        if !jsx_all_top_type_args(c, extra_arguments_owned(c, ub)) || !jsx_derives_from_origin(c, u_ret, orig, 0) { continue }
+        // Verify all own members declared on `elem_class` (not inherited from `ub`/`orig`),
+        // plus `render` and any members overridden on `u_ret` below `orig`.
         if c.prog.libraries_ready { load_all_members(mut c, orig) }
+        let overridden: Set<str> = Set.new()
+        jsx_collect_overridden_member_names(c, u_ret, orig, mut overridden, 0)
         let all_ec_fields = [(f.name.clone(), f.ty, f.optional) for f in type_fields(c, u_ec)
             if !f.name.is_empty() && !f.index_signature]
         let own_ok = for ef in all_ec_fields {
-            if ef.0 != "render" && (member_type(mut c, ub, ef.0).is_some() || member_type(mut c, orig, ef.0).is_some()) {
+            if ef.0 != "render" && !overridden.contains(ef.0) &&
+                (member_type(mut c, ub, ef.0).is_some() || member_type(mut c, orig, ef.0).is_some()) {
                 continue
             }
             if member_type(mut c, u_ret, ef.0) is .Some(rf) {
@@ -1276,6 +1502,103 @@ priv fn jsx_element_class_accepts(mut c: Checker, elem_class: u32, ret_ty: u32) 
             }
         } else { true }
         if own_ok { return true }
+    }
+    false
+}
+
+priv fn jsx_ctor_flags_compatible(c: Checker, target_id: u32, source_id: u32) -> bool {
+    let t_fn = type_at(c, target_id)
+    let s_ty = type_at(c, source_id)
+    if !type_flag(t_fn, TF_ABSTRACT_CONSTRUCTOR) && type_flag(s_ty, TF_ABSTRACT_CONSTRUCTOR) { return false }
+    if !type_flag(t_fn, TF_PRIVATE_CONSTRUCTOR) && !type_flag(t_fn, TF_PROTECTED_CONSTRUCTOR) &&
+        (type_flag(s_ty, TF_PRIVATE_CONSTRUCTOR) || type_flag(s_ty, TF_PROTECTED_CONSTRUCTOR)) { return false }
+    if type_flag(t_fn, TF_PROTECTED_CONSTRUCTOR) && type_flag(s_ty, TF_PRIVATE_CONSTRUCTOR) { return false }
+    true
+}
+
+priv fn jsx_ctor_sig_accepts_class(mut c: Checker, target_sig: u32, src_cand: JsxSigCandidate) -> bool {
+    let ts = underlying(c, target_sig)
+    let t_fn = type_at(c, ts)
+    if t_fn.form != .Function || !t_fn.construct { return false }
+    if src_cand.owner_class != BAD {
+        let su_cls = underlying(c, src_cand.owner_class)
+        if !jsx_ctor_flags_compatible(c, ts, su_cls) { return false }
+        if type_flag(t_fn, TF_PRIVATE_CONSTRUCTOR) && t_fn.base != type_at(c, su_cls).base { return false }
+    }
+    if src_cand.sig != BAD {
+        if !jsx_ctor_flags_compatible(c, ts, underlying(c, src_cand.sig)) { return false }
+    }
+    let t_ret = t_fn.base
+    let s_ret = if src_cand.owner_class != BAD { type_at(c, src_cand.owner_class).base }
+        else if src_cand.sig != BAD { type_at(c, underlying(c, src_cand.sig)).base }
+        else { BAD }
+    if t_ret == BAD || s_ret == BAD { return false }
+    let s_ret_refreshed = jsx_refresh_return_type(mut c, s_ret)
+    if !jsx_element_class_accepts(mut c, t_ret, s_ret_refreshed) { return false }
+    if src_cand.sig == BAD { return true }
+    let ss = underlying(c, src_cand.sig)
+    let t_has_rest = type_at(c, ts).rest && !type_params(c, ts).is_empty()
+    let s_has_rest = type_at(c, ss).rest && !type_params(c, ss).is_empty()
+    let t_tys = [p.ty for p in type_params(c, ts)]
+    let s_tys = [p.ty for p in type_params(c, ss)]
+    let s_req: u64 = 0
+    for i in 0..type_params(c, ss).len() {
+        if !type_params(c, ss)[i].optional && !(s_has_rest && i + 1 == s_tys.len()) { s_req = i + 1 }
+    }
+    if !t_has_rest && s_req > t_tys.len() { return false }
+    for i in 0..s_tys.len() {
+        if s_has_rest && i + 1 == s_tys.len() { break }
+        let s_ty = s_tys[i]
+        let t_ty = if i < t_tys.len() && !(t_has_rest && i + 1 == t_tys.len()) {
+            t_tys[i]
+        } else if t_has_rest {
+            let rt = underlying(c, t_tys[t_tys.len() - 1])
+            if type_at(c, rt).form == .Array { type_at(c, rt).base } else { ANY }
+        } else {
+            continue
+        }
+        if t_ty != ANY && s_ty != ANY && !jsx_accepts(mut c, s_ty, t_ty) { return false }
+    }
+    true
+}
+
+priv fn jsx_collect_union_branches(c: Checker, id: u32, mut out: Vec<u32>, depth: u64 = 0) {
+    if depth > 8 || id == BAD { return }
+    let u = underlying(c, id)
+    if type_at(c, u).form == .Union {
+        for p in type_parts(c, u) { jsx_collect_union_branches(c, p, mut out, depth + 1) }
+        return
+    }
+    out.push(u)
+}
+
+priv fn jsx_element_type_accepts(mut c: Checker, constraint: u32, check_ty: u32, ref_kind: JsxRefKind, depth: u64 = 0) -> bool {
+    if depth > 6 { return false }
+    if jsx_accepts(mut c, constraint, check_ty) { return true }
+    let cu = underlying(c, check_ty)
+    if type_at(c, cu).form == .Union {
+        let parts = type_parts_owned(c, cu)
+        if !parts.is_empty() {
+            let all_ok = for p in parts {
+                if !jsx_element_type_accepts(mut c, constraint, p, ref_kind, depth + 1) { break false }
+            } else { true }
+            if all_ok { return true }
+        }
+    }
+    if !(ref_kind is .Component | .Mixed) { return false }
+    let (src_cands, is_ctor) = jsx_collect_type_sigs(mut c, check_ty, 0)
+    if !is_ctor || src_cands.is_empty() { return false }
+    let branches: Vec<u32> = []
+    jsx_collect_union_branches(c, constraint, mut branches, 0)
+    for br in branches {
+        let (tgt_cands, tgt_ctor) = jsx_collect_type_sigs(mut c, br, 0)
+        if !tgt_ctor { continue }
+        for tc in tgt_cands {
+            if tc.sig == BAD { continue }
+            for sc in src_cands {
+                if jsx_ctor_sig_accepts_class(mut c, tc.sig, sc) { return true }
+            }
+        }
     }
     false
 }
@@ -1303,7 +1626,7 @@ priv fn jsx_refresh_return_type(mut c: Checker, ret_ty: u32) -> u32 {
 priv fn jsx_check_component_return(mut c: Checker, ns: u32, tag: NodeId, intrinsic: bool,
     tag_ty: u32, ref_kind: JsxRefKind, raw_ret_ty: u32) {
     let elem_type_sym = jsx_type_in(mut c, ns, "ElementType")
-    if elem_type_sym != BAD {
+    if elem_type_sym != BAD && !(type_at(c, elem_type_sym).form is .Enum | .Namespace) {
         let constraint = jsx_instantiate_type(mut c, elem_type_sym, [])
         if constraint != BAD && constraint != ANY {
             let check_ty = if intrinsic {
@@ -1311,7 +1634,7 @@ priv fn jsx_check_component_return(mut c: Checker, ns: u32, tag: NodeId, intrins
             } else {
                 tag_ty
             }
-            if check_ty != BAD && check_ty != ANY && !jsx_accepts(mut c, constraint, check_ty) {
+            if check_ty != BAD && check_ty != ANY && !jsx_element_type_accepts(mut c, constraint, check_ty, ref_kind) {
                 problem(mut c, tag, 2786, "'${c_spelling(c, tag)}' cannot be used as a JSX component.")
             }
         }
@@ -1422,7 +1745,7 @@ priv fn check_jsx(mut c: Checker, n: NodeId) -> u32 {
 
 priv struct JsxAttrResult {
     objects: Vec<Type> = [Type { form: .Record, flags: TF_OBJECT_LITERAL }]
-    explicit_attrs: Vec<(str, NodeId, u32)> = []
+    explicit_attrs: Vec<(str, NodeId, NodeId, u32)> = []
     explicit_overwritten: Set<str> = Set.new()
     disc_attrs: Vec<(str, u32)> = []
     present_names: Set<str> = Set.new()
@@ -1431,6 +1754,15 @@ priv struct JsxAttrResult {
     has_spread: bool = false
     has_invalid_spread: bool = false
     deferred_spreads: Vec<u32> = []
+}
+
+priv fn jsx_check_expr_comma(mut c: Checker, expr_node: NodeId) {
+    if c_kind(c, expr_node) != .JsxExpression || !c_has_children(c, expr_node) { return }
+    let inner = c_last_child(c, expr_node)
+    if c_kind(c, inner) == .BinaryExpression && c_child_count(c, inner) >= 3 &&
+        c_kind(c, c_child(c, inner, 1)) == .CommaToken {
+        grammar_error(mut c, inner, 18007, "JSX expressions may not use the comma operator. Did you mean to write an array?")
+    }
 }
 
 priv fn jsx_objects_have_fields(objects: Vec<Type>) -> bool {
@@ -1599,10 +1931,12 @@ priv fn check_jsx_attributes(mut c: Checker, n: NodeId, opening: NodeId, props: 
         } else {
             slot.ty
         }
-        let got = if c_child_count(c, attr) == 1 {
+        let init_node = if c_child_count(c, attr) == 1 { NODE_NONE } else { c_child(c, attr, 1) }
+        if init_node != NODE_NONE { jsx_check_expr_comma(mut c, init_node) }
+        let got = if init_node == NODE_NONE {
             literal_type(mut c, BOOLEAN, "true")
         } else {
-            infer(mut c, c_child(c, attr, 1), want)
+            infer(mut c, init_node, want)
         }
         if !context.generics.is_empty() && slot.ty != BAD {
             infer_arguments(mut c, slot.ty, got, context.generics, mut context.env, true, 0)
@@ -1614,7 +1948,7 @@ priv fn check_jsx_attributes(mut c: Checker, n: NodeId, opening: NodeId, props: 
         jsx_set_field_on_objects(mut res.objects, name, got)
         explicit_nodes.insert(name.clone(), attr)
         let _ = res.explicit_overwritten.remove(name)
-        res.explicit_attrs.push((move name, key, got))
+        res.explicit_attrs.push((move name, key, init_node, got))
     }
     move res
 }
@@ -1638,34 +1972,120 @@ priv fn jsx_finalize_generic_env(mut c: Checker, generics: Vec<u32>, mut env: Ma
     }
 }
 
-// Check if `target` is a weak object/intersection type with no properties in common with `source` (TS2559).
-priv fn jsx_is_weak_props_mismatch(mut c: Checker, target: u32, source: u32, depth: u64 = 0) -> bool {
-    if depth > 6 || target == BAD || source == BAD { return false }
-    let su = underlying(c, source)
-    if type_at(c, su).form != .Record || type_fields(c, su).is_empty() { return false }
+// Check whether `target` is a weak type (all properties optional, >= 1 optional property, no index/call/construct sigs).
+// Returns `(is_weak, has_optional)` so anonymous `{}` inside an intersection does not disable weakness while named/mapped empty types like `Readonly<{}>` do.
+priv fn jsx_classify_weak_target(mut c: Checker, target: u32, depth: u64 = 0) -> (bool, bool) {
+    if depth > 6 || target == BAD { return (false, false) }
     let tu = underlying(c, target)
     let tform = type_at(c, tu).form
     if tform == .Record {
         if c.prog.libraries_ready { load_all_members(mut c, tu) }
         if type_flag(type_at(c, tu), TF_MAPPED_SHELL) { materialize_mapped_shell(mut c, tu) }
         if type_flag(type_at(c, tu), TF_IS_SHELL) { materialize_shell(mut c, tu) }
-        let fields = type_fields(c, tu)
-        if fields.is_empty() { return false }
-        for f in fields {
-            if !f.optional || f.index_signature || is_index_name(f.name) { return false }
-            if field_meta_of(c, su, f.name).is_some() { return false }
+        if !record_call_sigs(c, tu, false).is_empty() || !record_call_sigs(c, tu, true).is_empty() {
+            return (false, false)
         }
-        return true
+        let fields = type_fields(c, tu)
+        if fields.is_empty() {
+            return (jsx_is_anonymous_empty_record(c, tu), false)
+        }
+        for f in fields {
+            if !f.optional || f.index_signature || is_index_name(f.name) { return (false, false) }
+        }
+        return (true, true)
     }
     if tform == .Intersection {
         let parts = type_parts_owned(c, tu)
-        if parts.is_empty() { return false }
+        if parts.is_empty() { return (false, false) }
+        let any_opt = false
         for p in parts {
-            if !jsx_is_weak_props_mismatch(mut c, p, source, depth + 1) { return false }
+            let (ok, has_opt) = jsx_classify_weak_target(mut c, p, depth + 1)
+            if !ok { return (false, false) }
+            if has_opt { any_opt = true }
         }
-        return true
+        return (any_opt, any_opt)
+    }
+    (false, false)
+}
+
+priv fn jsx_target_has_prop_name(c: Checker, target: u32, name: str, depth: u64 = 0) -> bool {
+    if depth > 6 || target == BAD { return false }
+    let tu = underlying(c, target)
+    let tform = type_at(c, tu).form
+    if tform == .Record {
+        return field_meta_of(c, tu, name).is_some()
+    }
+    if tform == .Intersection {
+        for p in type_parts(c, tu) {
+            if jsx_target_has_prop_name(c, p, name, depth + 1) { return true }
+        }
     }
     false
+}
+
+// Check if `target` is a weak object/intersection type with no properties in common with `source` (TS2559).
+// Hyphenated JSX attribute names (e.g. `data-prop`, `ignore-prop`) count as known properties per TS `isKnownProperty`.
+priv fn jsx_is_weak_props_mismatch(mut c: Checker, target: u32, source: u32, depth: u64 = 0) -> bool {
+    if depth > 6 || target == BAD || source == BAD { return false }
+    let su = underlying(c, source)
+    let sform = type_at(c, su).form
+    if sform == .Parameter {
+        let base = type_at(c, su).base
+        if base != BAD { return jsx_is_weak_props_mismatch(mut c, target, base, depth + 1) }
+        return false
+    }
+    if sform == .Intersection {
+        let (is_weak, has_opt) = jsx_classify_weak_target(mut c, target, 0)
+        if !is_weak || !has_opt { return false }
+        let any_props = false
+        let parts = type_parts_owned(c, su)
+        for p in parts {
+            let pu = underlying(c, p)
+            let pform = type_at(c, pu).form
+            let eff = if pform == .Parameter && type_at(c, pu).base != BAD { underlying(c, type_at(c, pu).base) } else { pu }
+            if type_at(c, eff).form != .Record || type_fields(c, eff).is_empty() { continue }
+            for sf in type_fields(c, eff) {
+                if sf.name.is_empty() || sf.index_signature || is_index_name(sf.name) { continue }
+                any_props = true
+                if jsx_target_has_prop_name(c, target, sf.name, 0) { return false }
+            }
+        }
+        return any_props
+    }
+    if sform != .Record || type_fields(c, su).is_empty() { return false }
+    let (is_weak, has_opt) = jsx_classify_weak_target(mut c, target, 0)
+    if !is_weak || !has_opt { return false }
+    for sf in type_fields(c, su) {
+        if sf.name.is_empty() || sf.index_signature || is_index_name(sf.name) { continue }
+        if sf.name.contains("-") { return false }
+        if jsx_target_has_prop_name(c, target, sf.name, 0) { return false }
+    }
+    true
+}
+
+priv fn jsx_did_you_mean_call_or_construct(mut c: Checker, want: u32, source: u32) -> bool {
+    let (cands, _) = jsx_collect_type_sigs(mut c, source, 0)
+    for cand in cands {
+        let ret = if cand.owner_class != BAD { type_at(c, cand.owner_class).base }
+            else if cand.sig != BAD { type_at(c, underlying(c, cand.sig)).base }
+            else { BAD }
+        if ret != BAD && jsx_accepts(mut c, want, ret) { return true }
+    }
+    false
+}
+
+priv fn jsx_report_child_assignment(mut c: Checker, want: u32, got: u32, child: NodeId) {
+    if c_kind(c, child) == .JsxExpression && c_has_children(c, child) && jsx_did_you_mean_call_or_construct(mut c, want, got) {
+        assignment(mut c, want, got, c_last_child(c, child))
+        return
+    }
+    let su = underlying(c, got)
+    if c_kind(c, child) is .JsxElement | .JsxSelfClosingElement &&
+        type_at(c, su).form == .Record && !type_at(c, su).name.is_empty() && !extra_bases(c, su).is_empty() {
+        problem(mut c, child, 2322, "Type '${type_name(c, got)}' is not assignable to type '${type_name(c, want)}'.")
+        return
+    }
+    assignment(mut c, want, got, child)
 }
 
 priv fn check_jsx_children(mut c: Checker, n: NodeId, opening: NodeId, tag: NodeId,
@@ -1692,10 +2112,17 @@ priv fn check_jsx_children(mut c: Checker, n: NodeId, opening: NodeId, tag: Node
         let value = if ck == .JsxText {
             STRING
         } else {
+            if ck == .JsxExpression { jsx_check_expr_comma(mut c, child) }
             let v = infer(mut c, child, elem_want)
             if ck == .JsxExpression && c_has_child(c, child, .DotDotDotToken) {
                 let u = underlying(c, v)
-                if u != BAD && u != ANY && !jsx_is_array_like(c, u) {
+                let inner = c_last_child(c, child)
+                while c_kind(c, inner) == .ParenthesizedExpression && c_has_children(c, inner) {
+                    inner = c_first_child(c, inner)
+                }
+                let is_missing_jsx_elem = u == ANY &&
+                    (c_kind(c, inner) is .JsxElement | .JsxSelfClosingElement | .JsxFragment)
+                if (u != BAD && u != ANY && !jsx_is_array_like(c, u)) || is_missing_jsx_elem {
                     problem(mut c, child, 2609, "JSX spread child must be an array type.")
                 }
             }
@@ -1710,14 +2137,16 @@ priv fn check_jsx_children(mut c: Checker, n: NodeId, opening: NodeId, tag: Node
     } else {
         array_of(mut c, union_of(mut c, child_types.clone()))
     }
-    if !children_prop.is_empty() {
+    let record_children_prop = !children_prop.is_empty() &&
+        (children_prop_declared || (c.prog.options.jsx_mode is .ReactJsx | .ReactJsxDev))
+    if record_children_prop {
         jsx_set_field_on_objects(mut attr_res.objects, children_prop, children_ty)
-        if !context.generics.is_empty() && slot is .Some(field) {
-            infer_arguments(mut c, field.ty, children_ty, context.generics, mut context.env, true, 0)
-            if !context.env.is_empty() {
-                let expected = jsx_slot_expected_type(mut c, field)
-                want = substitute_map(mut c, expected, context.env, 0)
-            }
+    }
+    if !children_prop.is_empty() && !context.generics.is_empty() && slot is .Some(field) {
+        infer_arguments(mut c, field.ty, children_ty, context.generics, mut context.env, true, 0)
+        if !context.env.is_empty() {
+            let expected = jsx_slot_expected_type(mut c, field)
+            want = substitute_map(mut c, expected, context.env, 0)
         }
     }
     if context.candidates.len() > 1 { return false }
@@ -1752,7 +2181,7 @@ priv fn check_jsx_children(mut c: Checker, n: NodeId, opening: NodeId, tag: Node
                 if c_kind(c, child) == .JsxText {
                     problem(mut c, child, 2747, "'${c_spelling(c, tag)}' components don't accept text as child elements. Text in JSX has the type 'string', but the expected type of '$children_prop' is '${type_name(c, want)}'.")
                 } else {
-                    assignment(mut c, elem_want, child_types[idx], child)
+                    jsx_report_child_assignment(mut c, elem_want, child_types[idx], child)
                 }
                 reported = true
             }
@@ -1768,14 +2197,14 @@ priv fn check_jsx_children(mut c: Checker, n: NodeId, opening: NodeId, tag: Node
     if c_kind(c, only) == .JsxText {
         problem(mut c, only, 2747, "'${c_spelling(c, tag)}' components don't accept text as child elements. Text in JSX has the type 'string', but the expected type of '$children_prop' is '${type_name(c, want)}'.")
     } else {
-        assignment(mut c, want, child_types[0], only)
+        jsx_report_child_assignment(mut c, want, child_types[0], only)
     }
     true
 }
 
 // Resolve generic arguments for an overload candidate and find its first failing explicit attribute (if any).
 priv fn jsx_candidate_props_and_failing_attr(mut c: Checker, ns: u32, opening: NodeId, tag_ty: u32,
-    cand: JsxSigCandidate, explicit: Vec<u32>, attr_res: JsxAttrResult, attrs_ty: u32) -> (u32, u32, bool, Option<NodeId>) {
+    cand: JsxSigCandidate, explicit: Vec<u32>, attr_res: JsxAttrResult, attrs_ty: u32) -> (u32, u32, bool, Option<(str, NodeId)>) {
     let (props, _, owner, env) = jsx_candidate_props_and_return(mut c, ns, opening, tag_ty, cand, explicit, false)
     if explicit.is_empty() && owner != BAD {
         let gens = extra_generics_owned(c, owner)
@@ -1786,28 +2215,29 @@ priv fn jsx_candidate_props_and_failing_attr(mut c: Checker, ns: u32, opening: N
         }
     }
     let allows_excess = jsx_allows_excess_props(mut c, props) || !attr_res.deferred_spreads.is_empty()
-    let bad_attr: Option<NodeId> = for entry in attr_res.explicit_attrs {
-        if attr_res.explicit_overwritten.contains(entry.0) { continue }
+    let bad_attr: Option<(str, NodeId)> = for entry in attr_res.explicit_attrs {
+        let attr_ty = if attr_res.explicit_overwritten.contains(entry.0) {
+            if member_type(mut c, attrs_ty, entry.0) is .Some(mf) { mf.ty } else { continue }
+        } else {
+            entry.3
+        }
         let slot_opt = jsx_prop_slot(mut c, props, entry.0)
         if slot_opt is .Some(slot) {
             let expected = jsx_slot_expected_type(mut c, slot)
-            if expected != BAD && !jsx_accepts(mut c, expected, entry.2) {
-                break .Some(entry.1)
+            if expected != BAD && !jsx_accepts(mut c, expected, attr_ty) {
+                break .Some((entry.0.clone(), entry.1))
             }
         } else if !allows_excess && !entry.0.contains("-") {
-            break .Some(entry.1)
+            break .Some((entry.0.clone(), entry.1))
         }
     } else { .None }
-    (props, owner, allows_excess, bad_attr)
+    (props, owner, allows_excess, move bad_attr)
 }
 
 // Check if a single overload candidate matches the fully resolved attributes type.
 priv fn jsx_candidate_matches_final(mut c: Checker, ns: u32, opening: NodeId, tag_ty: u32,
     cand: JsxSigCandidate, explicit: Vec<u32>, attr_res: JsxAttrResult, attrs_ty: u32,
     has_children: bool, children_prop: str) -> bool {
-    if !cand.is_construct && cand.sig != BAD && type_params(c, cand.sig).is_empty() {
-        return !jsx_objects_have_fields(attr_res.objects) && attr_res.deferred_spreads.is_empty() && !has_children
-    }
     let (props, owner, allows_excess, bad_attr) = jsx_candidate_props_and_failing_attr(mut c, ns, opening, tag_ty, cand, explicit, attr_res, attrs_ty)
     if !explicit.is_empty() && owner != BAD {
         let max_g = extra_generics(c, owner).len()
@@ -1829,6 +2259,7 @@ priv fn jsx_candidate_matches_final(mut c: Checker, ns: u32, opening: NodeId, ta
             }
         }
     }
+    if jsx_is_weak_props_mismatch(mut c, props, attrs_ty, 0) { return false }
     if !attr_res.has_spread && jsx_is_pure_record_or_intersection(c, props) {
         let su = underlying(c, attrs_ty)
         let seen: Set<str> = Set.new()
@@ -1847,7 +2278,7 @@ priv fn jsx_overload_error_span(mut c: Checker, ns: u32, opening: NodeId, tag_ty
     cand: JsxSigCandidate, explicit: Vec<u32>, attr_res: JsxAttrResult, attrs_ty: u32,
     fallback: Span) -> Span {
     let (_, _, _, bad_attr) = jsx_candidate_props_and_failing_attr(mut c, ns, opening, tag_ty, cand, explicit, attr_res, attrs_ty)
-    if bad_attr is .Some(key) { diagnostic_span(c, key) } else { fallback }
+    if bad_attr is .Some(pair) && !pair.0.contains("-") { diagnostic_span(c, pair.1) } else { fallback }
 }
 
 // Expand a single union/constrained-parameter discriminant field on a fresh JSX attributes object
@@ -1892,7 +2323,144 @@ priv fn jsx_discriminated_union_accepts(mut c: Checker, props: u32, attr_res: Js
     false
 }
 
-priv fn jsx_finalize_attributes_check(mut c: Checker, ns: u32, n: NodeId, opening: NodeId,
+priv fn jsx_collect_intersection_parts(c: Checker, id: u32, mut out: Vec<u32>, depth: u64 = 0) {
+    if depth > 8 || id == BAD { return }
+    let u = underlying(c, id)
+    if type_at(c, u).form == .Intersection {
+        for p in type_parts_owned(c, u) {
+            jsx_collect_intersection_parts(c, p, mut out, depth + 1)
+        }
+        return
+    }
+    out.push(id)
+}
+
+// When an intersection props target omits TS's top-level TS2322 wrapper (matching relater.go:4864):
+// both `JSX.IntrinsicAttributes` and `JSX.IntrinsicClassAttributes` must exist and at least one must be a constituent.
+priv fn jsx_intersection_unwraps_constituent_error(mut c: Checker, ns: u32, props: u32) -> bool {
+    let pu = underlying(c, props)
+    if type_at(c, pu).form != .Intersection { return false }
+    let ia = jsx_type_in(mut c, ns, "IntrinsicAttributes")
+    let ica = jsx_type_in(mut c, ns, "IntrinsicClassAttributes")
+    if ia == BAD || ica == BAD { return false }
+    let u_ia = underlying(c, ia)
+    let u_ica = underlying(c, ica)
+    let flat: Vec<u32> = []
+    jsx_collect_intersection_parts(c, pu, mut flat, 0)
+    for p in flat {
+        let up = underlying(c, p)
+        if up == u_ia || up == u_ica || extra_of(c, up).generic_origin == u_ica { return true }
+    }
+    false
+}
+
+priv fn jsx_report_intersection_or_record_missing(mut c: Checker, ns: u32, is_intrinsic: bool, props: u32, attrs_ty: u32, tag_span: Span) -> bool {
+    let pu = underlying(c, props)
+    if type_at(c, pu).form == .Intersection {
+        if jsx_intersection_unwraps_constituent_error(mut c, ns, pu) {
+            let flat: Vec<u32> = []
+            jsx_collect_intersection_parts(c, pu, mut flat, 0)
+            for part in flat {
+                if jsx_report_missing_props(mut c, part, attrs_ty, tag_span) { return true }
+            }
+            return false
+        }
+        if is_intrinsic && type_at(c, props).name.is_empty() {
+            return jsx_report_missing_props(mut c, props, attrs_ty, tag_span)
+        }
+        // Check if any required property is missing; if so, report TS2322 on the intersection type.
+        let su = underlying(c, attrs_ty)
+        if type_at(c, su).form is .Record | .ClassValue {
+            let seen: Set<str> = Set.new()
+            let req: Vec<(str, u32)> = []
+            jsx_collect_required_names(mut c, pu, mut seen, mut req, 0)
+            for entry in req {
+                if field_meta_of(c, su, entry.0).is_none() {
+                    let to = type_name(c, props)
+                    let from = type_name(c, widen(c, attrs_ty))
+                    problem_at(mut c, tag_span, 2322, "Type '$from' is not assignable to type '$to'.")
+                    return true
+                }
+            }
+        }
+        return false
+    }
+    jsx_report_missing_props(mut c, props, attrs_ty, tag_span)
+}
+
+priv fn jsx_is_non_context_sensitive_fn_expr(c: Checker, raw: NodeId) -> bool {
+    if raw == NODE_NONE { return false }
+    let cur = raw
+    while c_kind(c, cur) is .JsxExpression | .ParenthesizedExpression && c_has_children(c, cur) {
+        cur = c_last_child(c, cur)
+    }
+    let k = c_kind(c, cur)
+    if !(k is .ArrowFunction | .FunctionExpression) { return false }
+    let has_param = false
+    for i in 0..c_child_count(c, cur) {
+        let ch = c_child(c, cur, i)
+        if c_kind(c, ch) != .Parameter { continue }
+        has_param = true
+        let has_type = for pi in 0..c_child_count(c, ch) {
+            let pk = c_kind(c, c_child(c, ch, pi))
+            if pk != .Identifier && pk != .ObjectBindingPattern && pk != .ArrayBindingPattern &&
+                pk != .DotDotDotToken && pk != .QuestionToken {
+                break true
+            }
+        } else { false }
+        if !has_type { return false }
+    }
+    has_param
+}
+
+// Prefer contravariant inference candidates from explicitly annotated callback parameters when they
+// conflict with covariant candidates (matching TypeScript's `getInferredType` candidate selection).
+priv fn jsx_apply_contravariant_inference(mut c: Checker, props: u32, attr_res: JsxAttrResult,
+    generics: Vec<u32>, mut env: Map<u32, u32>) {
+    if generics.is_empty() || props == BAD { return }
+    let contra_locked: Set<u32> = Set.new()
+    for entry in attr_res.explicit_attrs {
+        if !jsx_is_non_context_sensitive_fn_expr(c, entry.2) { continue }
+        let slot_opt = jsx_prop_slot(mut c, props, entry.0)
+        let .Some(slot) = slot_opt else { continue }
+        let su = underlying(c, slot.ty)
+        if type_at(c, su).form == .Union {
+            let fn_part = BAD
+            for p in type_parts(c, su) {
+                let pu = underlying(c, p)
+                if pu == UNDEFINED || pu == NULL { continue }
+                if type_at(c, pu).form == .Function && fn_part == BAD { fn_part = pu }
+                else { fn_part = BAD; break }
+            }
+            if fn_part != BAD { su = fn_part }
+        }
+        let eu = underlying(c, entry.3)
+        if type_at(c, su).form != .Function || type_at(c, eu).form != .Function { continue }
+        let t_tys = [p.ty for p in type_params(c, su)]
+        let s_tys = [p.ty for p in type_params(c, eu)]
+        let n = if t_tys.len() < s_tys.len() { t_tys.len() } else { s_tys.len() }
+        if n == 0 { continue }
+        let contra_env: Map<u32, u32> = Map.new()
+        for i in 0..n {
+            infer_arguments(mut c, t_tys[i], s_tys[i], generics, mut contra_env, true, 0)
+        }
+        for g in generics {
+            if contra_locked.contains(g) { continue }
+            if contra_env.lookup(g) is .Some(contra_ty) && contra_ty != BAD && contra_ty != ANY {
+                if env.lookup(g) is .Some(cov_ty) && cov_ty != BAD && cov_ty != ANY {
+                    if !jsx_accepts(mut c, contra_ty, cov_ty) {
+                        env.insert(g, contra_ty)
+                    }
+                } else {
+                    env.insert(g, contra_ty)
+                }
+                let _ = contra_locked.insert(g)
+            }
+        }
+    }
+}
+
+priv fn jsx_finalize_attributes_check(mut c: Checker, ns: u32, is_intrinsic: bool, n: NodeId, opening: NodeId,
     tag_span: Span, props: u32, children_prop: str, context: JsxContext, attr_res: JsxAttrResult, children_errored: bool) {
     if attr_res.has_spread_any || attr_res.has_invalid_spread || props == BAD || props == ANY || props == UNKNOWN { return }
     let attrs_ty = jsx_build_attrs_type(mut c, attr_res)
@@ -1912,17 +2480,32 @@ priv fn jsx_finalize_attributes_check(mut c: Checker, ns: u32, n: NodeId, openin
     let has_union = jsx_has_union_part(c, props)
     let allows_excess = jsx_allows_excess_props(mut c, props) || !attr_res.deferred_spreads.is_empty()
     let reported_explicit = false
+    let has_hyphen_mismatch = false
     for entry in attr_res.explicit_attrs {
         let name = entry.0
         let key = entry.1
-        let got = entry.2
-        if attr_res.explicit_overwritten.contains(name) { continue }
+        let init_node = entry.2
+        let is_overwritten = attr_res.explicit_overwritten.contains(name)
+        let got = if is_overwritten {
+            if member_type(mut c, attrs_ty, name) is .Some(mf) { mf.ty } else { continue }
+        } else {
+            entry.3
+        }
         let slot_opt = jsx_prop_slot(mut c, props, name)
         if slot_opt is .Some(slot) {
             let expected = jsx_slot_expected_type(mut c, slot)
             if !has_union && expected != BAD && !jsx_accepts(mut c, expected, got) {
-                assignment(mut c, expected, got, key)
-                reported_explicit = true
+                if name.contains("-") {
+                    has_hyphen_mismatch = true
+                } else {
+                    if !is_overwritten && init_node != NODE_NONE && is_elaboratable_node(c, init_node) &&
+                        elaborate_error(mut c, init_node, expected, got, 2322, 0) {
+                        reported_explicit = true
+                    } else {
+                        assignment(mut c, expected, got, key)
+                        reported_explicit = true
+                    }
+                }
             }
         } else if !allows_excess && !name.contains("-") {
             problem(mut c, key, 2322, "Property '$name' does not exist on type '${type_name(c, props)}'.")
@@ -1930,17 +2513,166 @@ priv fn jsx_finalize_attributes_check(mut c: Checker, ns: u32, n: NodeId, openin
         }
     }
     if reported_explicit || children_errored { return }
-    if !attr_res.has_spread && jsx_is_pure_record_or_intersection(c, props) {
-        let _ = jsx_report_missing_props(mut c, props, attrs_ty, tag_span)
+    if attr_res.deferred_spreads.is_empty() && jsx_is_weak_props_mismatch(mut c, props, attrs_ty, 0) {
+        problem_at(mut c, tag_span, 2559, "Type '${type_name(c, attrs_ty)}' has no properties in common with type '${type_name(c, props)}'.")
         return
     }
-    if !jsx_accepts(mut c, props, attrs_ty) {
-        if has_union && jsx_discriminated_union_accepts(mut c, props, attr_res) { return }
-        if attr_res.deferred_spreads.is_empty() && jsx_report_missing_props(mut c, props, attrs_ty, tag_span) {
+    if !has_hyphen_mismatch && !attr_res.has_spread && jsx_is_pure_record_or_intersection(c, props) {
+        let _ = jsx_report_intersection_or_record_missing(mut c, ns, is_intrinsic, props, attrs_ty, tag_span)
+        return
+    }
+    if has_hyphen_mismatch || !jsx_accepts(mut c, props, attrs_ty) {
+        if !has_hyphen_mismatch && has_union && jsx_discriminated_union_accepts(mut c, props, attr_res) { return }
+        if !has_hyphen_mismatch && attr_res.deferred_spreads.is_empty() && jsx_report_intersection_or_record_missing(mut c, ns, is_intrinsic, props, attrs_ty, tag_span) {
+            return
+        }
+        if type_at(c, underlying(c, props)).form == .Intersection && !jsx_intersection_unwraps_constituent_error(mut c, ns, props) {
+            let to = type_name(c, props)
+            let from = type_name(c, widen(c, attrs_ty))
+            problem_at(mut c, tag_span, 2322, "Type '$from' is not assignable to type '$to'.")
             return
         }
         assignment_at(mut c, props, attrs_ty, tag_span)
     }
+}
+
+priv fn jsx_check_empty_type_args(mut c: Checker, opening: NodeId, tag: NodeId) {
+    if c_child_count(c, opening) != 2 { return }
+    let attributes = c_last_child(c, opening)
+    let text = checker_text(c)
+    let start = c_end(c, tag)
+    let end = c_start(c, attributes)
+    if start >= end || end > text.len() { return }
+    let i = start
+    while i < end {
+        let b = text.byte(i)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' { i += 1; continue }
+        break
+    }
+    if i >= end || text.byte(i) != '<' { return }
+    let lt = i
+    i += 1
+    while i < end {
+        let b = text.byte(i)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' { i += 1; continue }
+        break
+    }
+    if i < end && text.byte(i) == '>' {
+        grammar_error_at(mut c, Span { start: lt, end: i + 1 }, 1099, "Type argument list cannot be empty.")
+    }
+}
+
+priv fn jsx_check_namespaced_tag_grammar(mut c: Checker, tag: NodeId) {
+    if c_kind(c, tag) != .JsxNamespacedName || !c_has_children(c, tag) { return }
+    if !(c.prog.options.jsx_mode is .React | .ReactJsx | .ReactJsxDev) { return }
+    let ns_node = c_first_child(c, tag)
+    let ns_text = c_spelling(c, ns_node)
+    if ns_text.is_empty() { return }
+    let b0 = ns_text.byte(0)
+    if !(b0 >= 'a' && b0 <= 'z') {
+        grammar_error(mut c, tag, 2639, "React components cannot include JSX namespace names")
+    }
+}
+
+priv fn jsx_factory_entity_name(c: Checker) -> str {
+    let pragmas = parse_jsx_pragmas(checker_text(c))
+    if pragmas.has_jsx && !pragmas.jsx_factory.is_empty() { return pragmas.jsx_factory }
+    let prog = linked_prog(c)
+    if !prog.jsx_factory.is_empty() { return prog.jsx_factory.clone() }
+    if !prog.react_namespace.is_empty() { return "${prog.react_namespace}.createElement" }
+    "React.createElement"
+}
+
+priv fn jsx_resolve_entity_value_type(mut c: Checker, entity: view str) -> u32 {
+    let root = jsx_entity_root(entity)
+    if root.is_empty() { return BAD }
+    let sym = jsx_find_file_symbol(c, root)
+    if sym == 0 {
+        if lookup_global(c, root) is .Some(gb) { sym = gb.id }
+    }
+    if sym == 0 { return BAD }
+    let target = follow_alias_chain(c, sym).0
+    let cur = value_at(c, target) ?? BAD
+    if cur == BAD {
+        cur = lookup_namespace_type(c, target) ?? resolve_namespace_of_symbol(mut c, target)
+    }
+    if cur == BAD { return BAD }
+    let bytes: [u8] = entity
+    let i = root.len()
+    while i < bytes.len() && cur != BAD {
+        if bytes[i] != '.' { return BAD }
+        i += 1
+        let start = i
+        while i < bytes.len() && bytes[i] != '.' { i += 1 }
+        let seg = entity[start..i].clone()
+        let ns_owner = if type_at(c, cur).form == .Namespace { cur }
+            else if has_merged_namespaces(c) { lookup_merged_namespace(c, cur) ?? BAD }
+            else { BAD }
+        if ns_owner == BAD { return BAD }
+        if member_type(mut c, ns_owner, seg) is .Some(mf) {
+            cur = mf.ty
+        } else {
+            return BAD
+        }
+    }
+    cur
+}
+
+priv fn jsx_min_required_args(c: Checker, sig: u32) -> u64 {
+    let su = underlying(c, sig)
+    if su == BAD || type_at(c, su).form != .Function { return 0 }
+    let params = type_params(c, su)
+    let has_rest = type_at(c, su).rest
+    let req: u64 = 0
+    for i in 0..params.len() {
+        let p = params[i]
+        if has_rest && i + 1 == params.len() { break }
+        if !p.optional { req = i + 1 }
+    }
+    req
+}
+
+// Check TS6229: function component expects more required arguments than the JSX factory supplies.
+priv fn jsx_check_tag_factory_arity(mut c: Checker, tag: NodeId, tag_ty: u32) {
+    if c.prog.options.jsx_mode is .ReactJsx | .ReactJsxDev { return }
+    if tag_ty == BAD || tag_ty == ANY || c_kind(c, tag) == .JsxNamespacedName { return }
+    let (tag_cands, tag_is_ctor) = jsx_collect_type_sigs(mut c, tag_ty, 0)
+    if tag_cands.is_empty() || tag_is_ctor { return }
+    let factory_name = jsx_factory_entity_name(c)
+    let factory_ty = jsx_resolve_entity_value_type(mut c, factory_name)
+    if factory_ty == BAD || factory_ty == ANY { return }
+    let (fac_cands, fac_is_ctor) = jsx_collect_type_sigs(mut c, factory_ty, 0)
+    if fac_cands.is_empty() || fac_is_ctor { return }
+    let has_first_param_sigs = false
+    let max_param_count: u64 = 0
+    for fc in fac_cands {
+        if fc.sig == BAD { continue }
+        let fsu = underlying(c, fc.sig)
+        if type_at(c, fsu).form != .Function || type_params(c, fsu).is_empty() { continue }
+        let first_param = type_params(c, fsu)[0].ty
+        let (param_cands, param_is_ctor) = jsx_collect_type_sigs(mut c, first_param, 0)
+        if param_cands.is_empty() || param_is_ctor { continue }
+        for pc in param_cands {
+            if pc.sig == BAD { continue }
+            let psu = underlying(c, pc.sig)
+            if type_at(c, psu).form != .Function { continue }
+            has_first_param_sigs = true
+            if type_at(c, psu).rest { return }
+            let pcount = type_params(c, psu).len()
+            if pcount > max_param_count { max_param_count = pcount }
+        }
+    }
+    if !has_first_param_sigs { return }
+    let min_req: u64 = 1000000
+    let any_sig = false
+    for tc in tag_cands {
+        if tc.sig == BAD || tc.is_construct { continue }
+        any_sig = true
+        let req = jsx_min_required_args(c, tc.sig)
+        if req < min_req { min_req = req }
+    }
+    if !any_sig || min_req <= max_param_count { return }
+    problem(mut c, tag, 6229, "Tag '${c_spelling(c, tag)}' expects at least '$min_req' arguments, but the JSX factory '$factory_name' provides at most '$max_param_count'.")
 }
 
 priv fn check_jsx_inner(mut c: Checker, n: NodeId, opening: NodeId) -> u32 {
@@ -1953,15 +2685,21 @@ priv fn check_jsx_inner(mut c: Checker, n: NodeId, opening: NodeId) -> u32 {
     let tag_span = Span { start: nd.start.to_u64(), end: nd.start.to_u64() }
     let tag = opening
     let is_intrinsic = false
-    let (children_prop, children_prop_declared) = match jsx_attr_container_kind(mut c, ns, "ElementChildrenAttribute") {
-        .Named(cname) => (move cname, true),
-        .Missing => ("children", false),
-        .Empty => ("", false),
+    let (children_prop, children_prop_declared) = if c.prog.options.jsx_mode is .ReactJsx | .ReactJsxDev {
+        ("children", true)
+    } else {
+        match jsx_attr_container_kind(mut c, ns, "ElementChildrenAttribute") {
+            .Named(cname) => (move cname, true),
+            .Missing => ("children", false),
+            .Empty => ("", false),
+        }
     }
     let attr_res = JsxAttrResult {}
     if nd.kind != .JsxFragment && c_child_count(c, opening) >= 2 {
         tag = c_first_child(c, opening)
         tag_span = name_span(checker_tree(c), tag)
+        jsx_check_namespaced_tag_grammar(mut c, tag)
+        jsx_check_empty_type_args(mut c, opening, tag)
         is_intrinsic = jsx_intrinsic(checker_text(c), checker_tree(c), tag)
         if is_intrinsic {
             check_intrinsic_type_args(mut c, opening)
@@ -1995,6 +2733,7 @@ priv fn check_jsx_inner(mut c: Checker, n: NodeId, opening: NodeId) -> u32 {
     if !context.generics.is_empty() && props != BAD {
         let combined_attrs = jsx_build_attrs_type(mut c, attr_res)
         infer_arguments(mut c, props, combined_attrs, context.generics, mut context.env, true, 0)
+        jsx_apply_contravariant_inference(mut c, props, attr_res, context.generics, mut context.env)
         jsx_finalize_generic_env(mut c, context.generics, mut context.env)
         if !context.env.is_empty() {
             props = substitute_map(mut c, props, context.env, 0)
@@ -2005,7 +2744,8 @@ priv fn check_jsx_inner(mut c: Checker, n: NodeId, opening: NodeId) -> u32 {
     }
     if nd.kind != .JsxFragment && c_child_count(c, opening) >= 2 && !context.skip_attr_check {
         jsx_check_component_return(mut c, ns, tag, is_intrinsic, context.tag_ty, context.ref_kind, context.return_ty)
-        jsx_finalize_attributes_check(mut c, ns, n, opening, tag_span, props, children_prop, context, attr_res, children_errored)
+        if !is_intrinsic { jsx_check_tag_factory_arity(mut c, tag, context.tag_ty) }
+        jsx_finalize_attributes_check(mut c, ns, is_intrinsic, n, opening, tag_span, props, children_prop, context, attr_res, children_errored)
     }
     if result != BAD { result } else { ANY }
 }
