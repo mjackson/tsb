@@ -1,0 +1,1 @@
+Fix equality overlap (TS2367), relational comparison (TS2365/TS2469), arithmetic, bitwise boolean (TS2447), null/undefined operand (TS18050/TS2532), assignment target (TS2364/TS2779), compound assignment write/definite-assignment, comma operator (TS2695), and computed `Symbol.*` property key (TS2464) diagnostics to match TypeScript 7.1.2 semantics.
