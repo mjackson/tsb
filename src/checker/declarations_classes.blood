@@ -1187,8 +1187,7 @@ priv fn field_type(c: Checker, init: u32, readonly: bool) -> u32 {
     init
 }
 
-priv fn lhs_assigns_this_member(c: Checker, lhs: NodeId, key_node: NodeId, name: str, depth: u64) -> bool {
-    if depth >= 16 { return false }
+priv fn lhs_directly_assigns_this_member(c: Checker, lhs: NodeId, key_node: NodeId, name: str) -> bool {
     let cur = lhs
     while c_kind(c, cur) == .ParenthesizedExpression && c_has_children(c, cur) { cur = c_first_child(c, cur) }
     let k = c_kind(c, cur)
@@ -1210,6 +1209,15 @@ priv fn lhs_assigns_this_member(c: Checker, lhs: NodeId, key_node: NodeId, name:
             c_key_name(c, idx_expr) is .Some(kn) && kn == name { return true }
         return false
     }
+    false
+}
+
+priv fn lhs_assigns_this_member(c: Checker, lhs: NodeId, key_node: NodeId, name: str, depth: u64) -> bool {
+    if depth >= 16 { return false }
+    if lhs_directly_assigns_this_member(c, lhs, key_node, name) { return true }
+    let cur = lhs
+    while c_kind(c, cur) == .ParenthesizedExpression && c_has_children(c, cur) { cur = c_first_child(c, cur) }
+    let k = c_kind(c, cur)
     if k == .ObjectLiteralExpression {
         for ci in 0..c_child_count(c, cur) {
             let prop = c_child(c, cur, ci)
@@ -1236,47 +1244,367 @@ priv fn lhs_assigns_this_member(c: Checker, lhs: NodeId, key_node: NodeId, name:
     false
 }
 
-priv fn stmt_may_return(tree: SyntaxTree, n: NodeId, depth: u64 = 0) -> bool {
-    if depth >= 32 { return true }
-    let k = node_kind(tree, n)
-    if k == .ReturnStatement { return true }
-    if k is .FunctionDeclaration | .FunctionExpression | .ArrowFunction |
-        .ClassDeclaration | .ClassExpression | .MethodDeclaration |
-        .GetAccessor | .SetAccessor | .Constructor {
-        return false
+@derive(Copy, Eq)
+priv enum DefAssign {
+    Unassigned,
+    Assigned,
+    EarlyReturn,
+    Throws,
+}
+
+priv fn expr_definitely_assigns(c: Checker, expr: NodeId, key_node: NodeId, name: str, depth: u64 = 0) -> bool {
+    if depth >= 32 { return false }
+    let cur = expr
+    while c_kind(c, cur) == .ParenthesizedExpression && c_has_children(c, cur) { cur = c_first_child(c, cur) }
+    if c_kind(c, cur) == .BinaryExpression && c_child_count(c, cur) >= 3 {
+        let op = c_kind(c, c_child(c, cur, 1))
+        if op == .EqualsToken {
+            if lhs_assigns_this_member(c, c_first_child(c, cur), key_node, name, 0) { return true }
+            return expr_definitely_assigns(c, c_last_child(c, cur), key_node, name, depth + 1)
+        }
+        if op == .CommaToken {
+            return expr_definitely_assigns(c, c_first_child(c, cur), key_node, name, depth + 1) ||
+                expr_definitely_assigns(c, c_last_child(c, cur), key_node, name, depth + 1)
+        }
     }
-    for ch in node_children(tree, n) {
-        if stmt_may_return(tree, ch, depth + 1) { return true }
+    false
+}
+
+priv fn merge_branch_def_assign(a: DefAssign, b: DefAssign) -> DefAssign {
+    if a == .EarlyReturn || b == .EarlyReturn { return .EarlyReturn }
+    if a == .Throws && b == .Throws { return .Throws }
+    if (a is .Assigned | .Throws) && (b is .Assigned | .Throws) { return .Assigned }
+    .Unassigned
+}
+
+priv fn stmt_def_assign(c: Checker, n: NodeId, key_node: NodeId, name: str, depth: u64 = 0) -> DefAssign {
+    if depth >= 32 { return .Unassigned }
+    let k = c_kind(c, n)
+    if k == .Block {
+        for ci in 0..c_child_count(c, n) {
+            let s = stmt_def_assign(c, c_child(c, n, ci), key_node, name, depth + 1)
+            if s != .Unassigned { return s }
+        }
+        return .Unassigned
+    }
+    if k == .ReturnStatement {
+        if c_has_children(c, n) && expr_definitely_assigns(c, c_first_child(c, n), key_node, name, 0) {
+            return .Assigned
+        }
+        return .EarlyReturn
+    }
+    if k == .ThrowStatement { return .Throws }
+    if k == .ExpressionStatement && c_has_children(c, n) {
+        return if expr_definitely_assigns(c, c_first_child(c, n), key_node, name, 0) { .Assigned } else { .Unassigned }
+    }
+    if k == .LabeledStatement && c_child_count(c, n) >= 2 {
+        return stmt_def_assign(c, c_child(c, n, 1), key_node, name, depth + 1)
+    }
+    if k == .IfStatement && c_child_count(c, n) >= 2 {
+        if expr_definitely_assigns(c, c_first_child(c, n), key_node, name, 0) { return .Assigned }
+        let t = stmt_def_assign(c, c_child(c, n, 1), key_node, name, depth + 1)
+        if c_child_count(c, n) >= 3 {
+            let e = stmt_def_assign(c, c_child(c, n, 2), key_node, name, depth + 1)
+            return merge_branch_def_assign(t, e)
+        }
+        return if t == .EarlyReturn { .EarlyReturn } else { .Unassigned }
+    }
+    if k == .TryStatement && c_has_children(c, n) {
+        let try_block = c_first_child(c, n)
+        let catch_block = NODE_NONE
+        let finally_block = NODE_NONE
+        for ci in 1..c_child_count(c, n) {
+            let part = c_child(c, n, ci)
+            if c_kind(c, part) == .CatchClause {
+                if c_has_children(c, part) { catch_block = c_last_child(c, part) }
+            } else {
+                finally_block = part
+            }
+        }
+        if finally_block != NODE_NONE {
+            let f = stmt_def_assign(c, finally_block, key_node, name, depth + 1)
+            if f is .Assigned | .Throws { return f }
+        }
+        let tb = stmt_def_assign(c, try_block, key_node, name, depth + 1)
+        if catch_block != NODE_NONE {
+            let cb = stmt_def_assign(c, catch_block, key_node, name, depth + 1)
+            return merge_branch_def_assign(tb, cb)
+        }
+        return tb
+    }
+    if k == .SwitchStatement && c_child_count(c, n) >= 2 {
+        if expr_definitely_assigns(c, c_first_child(c, n), key_node, name, 0) { return .Assigned }
+        let cb = c_child(c, n, 1)
+        if c_kind(c, cb) != .CaseBlock { return .Unassigned }
+        let has_default = false
+        let all_assigned = true
+        let pending_group = false
+        let group_state = DefAssign.Unassigned
+        let clause_count = c_child_count(c, cb)
+        for ci in 0..clause_count {
+            let cl = c_child(c, cb, ci)
+            let clk = c_kind(c, cl)
+            if !(clk is .CaseClause | .DefaultClause) { continue }
+            if clk == .DefaultClause { has_default = true }
+            let start_idx: u64 = if clk == .CaseClause { 1 } else { 0 }
+            let cl_children = c_child_count(c, cl)
+            if start_idx >= cl_children {
+                pending_group = true
+                continue
+            }
+            pending_group = false
+            let broke = for si in start_idx..cl_children {
+                let st = c_child(c, cl, si)
+                if c_kind(c, st) == .BreakStatement { break true }
+                if group_state == .Unassigned {
+                    group_state = stmt_def_assign(c, st, key_node, name, depth + 1)
+                }
+            } else { false }
+            if group_state == .EarlyReturn { return .EarlyReturn }
+            if broke || ci + 1 == clause_count || (group_state is .Assigned | .Throws) {
+                if !(group_state is .Assigned | .Throws) { all_assigned = false }
+                group_state = .Unassigned
+            }
+        }
+        if pending_group { all_assigned = false }
+        return if has_default && all_assigned { .Assigned } else { .Unassigned }
+    }
+    .Unassigned
+}
+
+priv fn block_definitely_assigns(c: Checker, block: NodeId, key_node: NodeId, name: str) -> bool {
+    stmt_def_assign(c, block, key_node, name, 0) is .Assigned | .Throws
+}
+
+priv fn body_definitely_assigns(c: Checker, n: NodeId, member_kind: Syntax, key_node: NodeId, name: str) -> bool {
+    let tree = checker_tree(c)
+    for part in node_children(tree, n) {
+        if node_kind(tree, part) != member_kind { continue }
+        for ch in node_children(tree, part) {
+            if node_kind(tree, ch) == .Block && block_definitely_assigns(c, ch, key_node, name) {
+                return true
+            }
+        }
     }
     false
 }
 
 priv fn constructor_definitely_assigns(c: Checker, n: NodeId, key_node: NodeId, name: str) -> bool {
-    if constructor_assigns(c, n, name) { return true }
-    let tree = checker_tree(c)
-    for part in node_children(tree, n) {
-        if node_kind(tree, part) != .Constructor { continue }
-        let body_opt: Option<NodeId> = for ch in node_children(tree, part) {
-            if node_kind(tree, ch) == .Block { break .Some(ch) }
-        } else { .None }
-        let .Some(body) = body_opt else { continue }
-        for stmt in node_children(tree, body) {
-            let sk = node_kind(tree, stmt)
-            if sk == .ReturnStatement { break }
-            if sk == .ThrowStatement { return true }
-            if sk == .ExpressionStatement && node_has_children(tree, stmt) {
-                let expr = node_first_child(tree, stmt)
-                while node_kind(tree, expr) == .ParenthesizedExpression && node_has_children(tree, expr) {
-                    expr = node_first_child(tree, expr)
-                }
-                if node_kind(tree, expr) == .BinaryExpression && node_child_count(tree, expr) >= 3 && node_kind(tree, node_child(tree, expr, 1)) == .EqualsToken {
-                    if lhs_assigns_this_member(c, node_first_child(tree, expr), key_node, name, 0) { return true }
-                }
-            }
-            if stmt_may_return(tree, stmt, 0) { break }
-        }
+    constructor_assigns(c, n, name) || body_definitely_assigns(c, n, .Constructor, key_node, name)
+}
+
+priv fn stmt_has_ts_prop_write(c: Checker, n: NodeId, key_node: NodeId, name: str, depth: u64 = 0) -> bool {
+    if depth >= 32 { return false }
+    let k = c_kind(c, n)
+    if is_nested_body_boundary(k) { return false }
+    if k == .BinaryExpression && c_child_count(c, n) >= 3 && c_kind(c, c_child(c, n, 1)) == .EqualsToken {
+        if lhs_directly_assigns_this_member(c, c_first_child(c, n), key_node, name) { return true }
+    }
+    for ci in 0..c_child_count(c, n) {
+        if stmt_has_ts_prop_write(c, c_child(c, n, ci), key_node, name, depth + 1) { return true }
     }
     false
+}
+
+priv fn eval_ts_prop_writes_in_expr(mut c: Checker, n: NodeId, key_node: NodeId, name: str,
+    mut types: Vec<u32>, mut saw_empty_array: bool, unconditional: bool, depth: u64 = 0) {
+    if depth >= 32 { return }
+    let k = c_kind(c, n)
+    if is_nested_body_boundary(k) { return }
+    if k == .ParenthesizedExpression && c_has_children(c, n) {
+        eval_ts_prop_writes_in_expr(mut c, c_first_child(c, n), key_node, name, mut types, mut saw_empty_array, unconditional, depth + 1)
+        return
+    }
+    if k == .BinaryExpression && c_child_count(c, n) >= 3 {
+        let op = c_kind(c, c_child(c, n, 1))
+        if op == .EqualsToken {
+            let rhs = c_last_child(c, n)
+            eval_ts_prop_writes_in_expr(mut c, rhs, key_node, name, mut types, mut saw_empty_array, false, depth + 1)
+            if lhs_directly_assigns_this_member(c, c_first_child(c, n), key_node, name) {
+                let is_empty = empty_array_literal(checker_tree(c), rhs)
+                if is_empty {
+                    saw_empty_array = true
+                    types.push(array_of(mut c, ANY))
+                } else {
+                    let rhs_ty = widen_fresh(mut c, infer(mut c, rhs, BAD))
+                    if rhs_ty != BAD {
+                        if unconditional {
+                            saw_empty_array = false
+                            types.clear()
+                        }
+                        types.push(rhs_ty)
+                    }
+                }
+            }
+            return
+        }
+        if op == .CommaToken {
+            eval_ts_prop_writes_in_expr(mut c, c_first_child(c, n), key_node, name, mut types, mut saw_empty_array, unconditional, depth + 1)
+            eval_ts_prop_writes_in_expr(mut c, c_last_child(c, n), key_node, name, mut types, mut saw_empty_array, unconditional, depth + 1)
+            return
+        }
+    }
+    for ci in 0..c_child_count(c, n) {
+        eval_ts_prop_writes_in_expr(mut c, c_child(c, n, ci), key_node, name, mut types, mut saw_empty_array, false, depth + 1)
+    }
+}
+
+priv fn eval_ts_prop_writes_in_stmt(mut c: Checker, n: NodeId, key_node: NodeId, name: str,
+    mut types: Vec<u32>, mut saw_empty_array: bool, mut saw_early_return: bool, top_level: bool = false, depth: u64 = 0) {
+    if depth >= 32 { return }
+    let k = c_kind(c, n)
+    if is_nested_body_boundary(k) { return }
+    if k == .ReturnStatement {
+        if c_has_children(c, n) {
+            eval_ts_prop_writes_in_expr(mut c, c_first_child(c, n), key_node, name, mut types, mut saw_empty_array, false, 0)
+        }
+        saw_early_return = true
+        return
+    }
+    if k == .VariableStatement {
+        for ci in 0..c_child_count(c, n) {
+            let ch = c_child(c, n, ci)
+            if c_kind(c, ch) == .VariableDeclarationList { check_variables(mut c, ch, false) }
+        }
+        return
+    }
+    if k == .ExpressionStatement && c_has_children(c, n) {
+        eval_ts_prop_writes_in_expr(mut c, c_first_child(c, n), key_node, name, mut types, mut saw_empty_array, top_level && !saw_early_return, 0)
+        return
+    }
+    for ci in 0..c_child_count(c, n) {
+        let child_top = top_level && !saw_early_return && k == .Block
+        eval_ts_prop_writes_in_stmt(mut c, c_child(c, n, ci), key_node, name, mut types, mut saw_empty_array, mut saw_early_return, child_top, depth + 1)
+    }
+}
+
+priv struct SpeculativePropEval {
+    errors_before: u64
+    constraints_before: u64
+    observations_before: u64
+    missed_kind: u64
+    missed_target: u64
+    unsupported_before: Option<u64>
+    was_suppressed: bool
+    mark: u64
+    saved_deferred: Map<u64,u32>
+    old_this: u32
+    old_static: u32
+    old_super: SuperContext
+}
+
+priv fn begin_speculative_prop_eval(mut c: Checker, n: NodeId, id: u32, owner: u32, is_static: bool) -> SpeculativePropEval {
+    let saved = SpeculativePropEval {
+        errors_before: c.body.out.errors.len(),
+        constraints_before: c.body.out.constraints.len(),
+        observations_before: c.body.out.observations.len(),
+        missed_kind: demand_miss_kind(c),
+        missed_target: demand_miss_target(c),
+        unsupported_before: c.body.out.unsupported,
+        was_suppressed: c.body.eval.suppress_observations,
+        mark: mark_values(mut c),
+        saved_deferred: c.body.out.deferred_members.clone(),
+        old_this: c.body.eval.this_type,
+        old_static: c.body.eval.static_owner,
+        old_super: c.body.eval.super_context,
+    }
+    c.body.eval.suppress_observations = true
+    c.body.flow.evaluating_writes += 1
+    let static_id = if is_static { owner } else { BAD }
+    c.body.eval.super_context = class_context(c, n, id, static_id)
+    c.body.eval.static_owner = if is_static { id } else { saved.old_static }
+    c.body.eval.this_type = if is_static { owner } else { extra_of(c, id).self_id }
+    move saved
+}
+
+priv fn end_speculative_prop_eval(mut c: Checker, move saved: SpeculativePropEval, bodies: [(NodeId, NodeId)]) {
+    c.body.eval.super_context = saved.old_super
+    c.body.eval.static_owner = saved.old_static
+    c.body.eval.this_type = saved.old_this
+    restore_values(mut c, saved.mark)
+    c.body.out.deferred_members = move saved.saved_deferred
+    for entry in bodies {
+        for ci in 0..c_child_count(c, entry.0) { forget_local_types(mut c, c_child(c, entry.0, ci)) }
+    }
+    c.body.eval.suppress_observations = saved.was_suppressed
+    c.body.flow.evaluating_writes -= 1
+    truncate_errors(mut c, saved.errors_before)
+    c.body.out.constraints.truncate(saved.constraints_before)
+    c.body.out.observations.truncate(saved.observations_before)
+    if saved.missed_kind != DM_NONE {
+        restore_demand_miss(c, saved.missed_kind, saved.missed_target)
+    } else if demand_miss_kind(c) == DM_INTERFACE {
+        set_demand_miss(c, false)
+    }
+    c.body.out.unsupported = saved.unsupported_before
+}
+
+// TypeScript 4.0+ control-flow property type inference from constructor / static
+// block `this.x = ...` assignments in `noImplicitAny` mode.
+priv fn infer_ts_class_property_from_body(mut c: Checker, n: NodeId, key: NodeId, id: u32, owner: u32, name: str) -> (u32, bool) {
+    if c.body.flow.evaluating_writes > 1 { return (BAD, false) }
+    let is_static = owner != id
+    let bodies: Vec<(NodeId, NodeId)> = []
+    for ci in 0..c_child_count(c, n) {
+        let member = c_child(c, n, ci)
+        let mk = c_kind(c, member)
+        if is_static && mk != .ClassStaticBlockDeclaration { continue }
+        if !is_static && mk != .Constructor { continue }
+        let block = NODE_NONE
+        for bi in 0..c_child_count(c, member) {
+            let ch = c_child(c, member, bi)
+            if c_kind(c, ch) == .Block { block = ch; break }
+        }
+        if block != NODE_NONE && stmt_has_ts_prop_write(c, block, key, name, 0) {
+            bodies.push((member, block))
+        }
+    }
+    if bodies.is_empty() { return (BAD, false) }
+    let saved = begin_speculative_prop_eval(mut c, n, id, owner, is_static)
+    let write_types: Vec<u32> = []
+    let saw_empty_array = false
+    let chosen_block = NODE_NONE
+    for entry in bodies {
+        let member = entry.0
+        let block = entry.1
+        if !is_static {
+            let ctor_sig = signature_type(mut c, member, BAD, true, false)
+            resolve_deferred_param_inits(mut c, member, ctor_sig)
+            let saw_early_return = false
+            eval_ts_prop_writes_in_stmt(mut c, block, key, name, mut write_types, mut saw_empty_array, mut saw_early_return, true, 0)
+            chosen_block = block
+        } else {
+            // Match tsgo flow.go `getFlowTypeInStaticBlocks`: first static block
+            // with a non-nullable (or empty-array) assignment determines the type.
+            let block_types: Vec<u32> = []
+            let block_empty_arr = false
+            let block_early_ret = false
+            eval_ts_prop_writes_in_stmt(mut c, block, key, name, mut block_types, mut block_empty_arr, mut block_early_ret, true, 0)
+            if block_empty_arr {
+                write_types = move block_types
+                saw_empty_array = true
+                chosen_block = block
+                break
+            }
+            let has_non_null = for wt in block_types { if !only_nullable(c, wt) { break true } } else { false }
+            if has_non_null {
+                write_types = move block_types
+                chosen_block = block
+                break
+            }
+        }
+    }
+    end_speculative_prop_eval(mut c, move saved, bodies)
+    if write_types.is_empty() { return (BAD, false) }
+    if saw_empty_array { return (array_of(mut c, ANY), true) }
+    let non_nullable = for wt in write_types { if !only_nullable(c, wt) { break true } } else { false }
+    if !non_nullable { return (BAD, false) }
+    if c.prog.options.strict_nulls {
+        let def_assigned = if chosen_block != NODE_NONE { block_definitely_assigns(c, chosen_block, key, name) }
+            else { false }
+        if !def_assigned { write_types.push(UNDEFINED) }
+    }
+    (union_of(mut c, write_types), false)
 }
 
 priv fn fill_property_member_type(mut c: Checker, n: NodeId, part: NodeId, pos: u64, key: NodeId, id: u32, owner: u32, name: str,
@@ -1326,10 +1654,20 @@ priv fn fill_property_member_type(mut c: Checker, n: NodeId, part: NodeId, pos: 
             ty = if init == BAD { ANY } else if readonly { init } else { inferred_value(mut c, init) }
         } else { assignment(mut c, ty, init, key) }
     } else if ty == BAD && !ann_mem {
-        if owner != id { ty = static_initializer_type(c, n, owner, name) }
-        if ty == BAD {
+        let empty_arr_prop = false
+        if !is_javascript(c) && class_member && !ambient && pd.kind == .PropertyDeclaration &&
+            c.prog.options.implicit_any && !c_has_child(c, part, .AbstractKeyword) && !c_has_child(c, part, .DeclareKeyword) {
+            let (inferred_ty, is_empty_arr) = infer_ts_class_property_from_body(mut c, n, key, id, owner, name)
+            ty = inferred_ty
+            empty_arr_prop = is_empty_arr
+        }
+        if ty == BAD && owner != id { ty = static_initializer_type(c, n, owner, name) }
+        if empty_arr_prop {
+            problem(mut c, key, 7008, "Member '$name' implicitly has an 'any[]' type.")
+        } else if ty == BAD {
             if c.prog.options.implicit_any &&
                 !(ambient && (kd.kind == .PrivateIdentifier || c_has_child(c, part, .PrivateKeyword))) &&
+                !(owner != id && !ambient && name == "prototype") &&
                 !(is_javascript(c) && constructor_assigns(c, n, name)) {
                 problem(mut c, key, 7008, "Member '$name' implicitly has an 'any' type.")
             }
