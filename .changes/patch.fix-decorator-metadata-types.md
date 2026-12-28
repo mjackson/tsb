@@ -1,1 +1,0 @@
-Emit `Object` in decorator metadata for interfaces and other types without a runtime value, instead of importing a name that does not exist, and describe type aliases, enums, unions and qualified names like tsc

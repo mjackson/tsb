@@ -1,1 +1,0 @@
-Fix a false "not assignable to the same property in base type" error when a class or interface redeclares an optional member of its base with `undefined` in its type, such as `a: string | undefined` over `a?: string`. The check still applies with `exactOptionalPropertyTypes`.

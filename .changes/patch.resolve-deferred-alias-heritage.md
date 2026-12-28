@@ -1,1 +1,0 @@
-Fix missing inherited members when an interface extends a forward-declared or cross-file generic type alias. Previously, type arguments on uncompleted alias base types were dropped during preparation and derived interfaces missed inherited properties, causing false missing-property and excess-property errors in downstream types and expressions.

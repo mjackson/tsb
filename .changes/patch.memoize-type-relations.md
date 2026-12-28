@@ -1,1 +1,0 @@
-Memoize settled structural subtype, assignability, and type-identity checks with a cycle-safe cache so generic- and recursion-heavy TypeScript projects avoid redundant re-traversal while keeping single-threaded and parallel diagnostics identical.

@@ -1,1 +1,0 @@
-Fix false `TS2344` and `TS2322` errors when a generic `Extract`, `Exclude`, or conditional type is used where its possible results are allowed, such as passing `Extract<keyof T, string>` to a type parameter that extends `string`.

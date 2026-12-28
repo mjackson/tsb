@@ -1,1 +1,0 @@
-Narrow optional-chaining receivers on equality, truthiness, and `typeof` checks (such as `close?.[0] === open[0]` and `frame?.maskedSrc === maskedSrc`) when the compared type rules out `undefined` or `null`, and narrow discriminated unions nested inside intersections when comparing discriminant properties against typed expressions or testing their truthiness.

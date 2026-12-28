@@ -1,1 +1,0 @@
-Fix `noUncheckedIndexedAccess` adding `undefined` to type-level indexed access types such as `T[K]`, `Record<string, number>[string]`, and `T[number]` while preserving `undefined` on expression-level reads from index signatures, arrays, strings, and out-of-bounds tuple rest elements.

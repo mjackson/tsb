@@ -1,1 +1,0 @@
-Fix false TS2370 errors on rest parameters typed as indexed accesses into generic record shells and mapped types (such as `@types/node` event maps), and evaluate `[number]` and positional indexing on variadic tuples so mapped types and computed property names over spread tuples resolve to their literal member unions.

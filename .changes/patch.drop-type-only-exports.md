@@ -1,1 +1,0 @@
-Remove names that only refer to types from emitted `export { ... }` lists, `export default` and `export =`, including re-exports through several files, so the JavaScript no longer asks a module for an export it does not have.

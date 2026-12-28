@@ -1,1 +1,0 @@
-Fix type checking that never finished when an interface or class extended a DOM interface such as `Element` after a global declaration had merged with it, and stop rejecting valid overrides of overloaded generic methods such as `closest`

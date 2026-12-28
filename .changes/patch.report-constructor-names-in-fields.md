@@ -1,1 +1,0 @@
-Report `TS2301` and `TS2844` when an instance field refers to a name which its constructor also declares, unless class fields are emitted natively (`target` ES2022 or later with `useDefineForClassFields`).

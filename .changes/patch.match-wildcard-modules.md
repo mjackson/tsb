@@ -1,1 +1,0 @@
-Match imports against ambient modules with a wildcard, such as `declare module "*.svg"` and the ones in `vite/client`. Exact names and files win over patterns, and the pattern with the longest text before its `*` wins over the others. Imports from a module declared without a body, such as `declare module "*.txt"`, are `any`.

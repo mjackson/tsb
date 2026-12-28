@@ -1,1 +1,0 @@
-Print generated CommonJS `require("...")` specifiers with double quotes, including `import x = require('...')` and specifiers rewritten by `rewriteRelativeImportExtensions`, to match `tsc`. Specifiers with unpaired surrogates keep them, and `rewriteRelativeImportExtensions` no longer rewrites `.d.mts`, `.d.cts` and `.d.<ext>.ts` specifiers.

@@ -1,1 +1,0 @@
-Fix control-flow narrowing for non-nullable type parameters in unions (such as `options?.prop` when `Options extends ClampOptions | undefined`), logical assignment operators (`??=`, `||=`, `&&=`) on property accesses and private fields, `'prop' in expr` checks on private fields and property paths, and type narrowing inside unannotated class field arrow initializers.
