@@ -3161,9 +3161,9 @@ test('Milestone 5 tsconfig options: verbatimModuleSyntax, erasableSyntaxOnly, is
     ].join('\n')
   })
   res.run(tsb, ['-p', '.'])
-  res.write('app.ts', 'import { hidden } from "bare-lib/secret";\nexport const h = hidden;\n')
+  res.write('app.ts', 'import { hidden } from "bare-lib/secret.js";\nexport const h = hidden;\n')
   assert.match(res.run(tsb, ['-p', '.'], 2).stderr, /TS2307/)
-  // Turning off resolvePackageJsonExports lets bare-lib/secret resolve directly.
+  // Turning off resolvePackageJsonExports lets bare-lib/secret.js resolve directly.
   res.run(tsb, ['-p', '.', '--resolvePackageJsonExports=false'])
 
   // 4. Symlinked pnpm-style workspace package resolution
