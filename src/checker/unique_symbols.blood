@@ -67,10 +67,272 @@ priv fn unique_symbol_type(c: Checker, id: u32) -> bool {
     u.form == .Literal && u.base == SYMBOL
 }
 
+// Whether `name` is a canonical finite numeric literal property name
+// (excluding NaN, Infinity, -Infinity, and -0, which are never numeric
+// literal types in TypeScript `keyof`).
+priv fn is_finite_numeric_key(name: str) -> bool {
+    name != "NaN" && name != "Infinity" && name != "-Infinity" && name != "-0" && numeric_key(name)
+}
+
+priv fn is_quoted_display(display: str) -> bool {
+    display.starts_with("\"") || display.starts_with("'")
+}
+
+// Record the property name type of a mapped/picked field so `keyof` and type
+// printing preserve numeric vs string literal keys and enum/union key types.
+priv fn record_mapped_field_key_type(mut c: Checker, owner: u32, name: str, key_ty: u32) {
+    if key_ty == BAD || owner <= OBJECT { return }
+    let ku = underlying(c, key_ty)
+    let kt = type_at(c, ku)
+    let should_store = (kt.form == .Literal && kt.base == NUMBER) ||
+        (kt.form == .Literal && kt.base == STRING && is_finite_numeric_key(name)) ||
+        (kt.form == .Literal && extra_of(c, ku).enum_owner != BAD) ||
+        (kt.form is .Union | .Template)
+    if should_store {
+        c.store.field_key_types.insert((owner, name.clone()), key_ty)
+    }
+}
+
+priv fn owner_has_member(mut c: Checker, id: u32, name: str, depth: u64 = 0) -> bool {
+    if depth > 8 || id <= OBJECT { return false }
+    let u = underlying(c, id)
+    if u <= OBJECT { return false }
+    let t = type_at(c, u)
+    if type_flag(t, TF_MAPPED_SHELL) {
+        let te = type_extra(c, t)
+        let mkind = te.mapped_kind
+        let msrc = te.mapped_source
+        let mkeys = te.mapped_keys
+        if mkind == MS_UTILITY {
+            return msrc != BAD && owner_has_member(mut c, msrc, name, depth + 1)
+        }
+        if mkind == MS_PICK {
+            if msrc != BAD && owner_has_member(mut c, msrc, name, depth + 1) {
+                if selected_key_type_for(mut c, msrc, mkeys, name, false, true, depth + 1).1 != NEVER {
+                    return true
+                }
+            }
+            return msrc != BAD && mkeys != BAD && mapped_source_has_index_field(c, msrc) &&
+                picked_index_key_type(mut c, msrc, mkeys, name) != NEVER
+        }
+        if mkind == MS_OMIT {
+            return msrc != BAD && owner_has_member(mut c, msrc, name, depth + 1) &&
+                selected_key_type_for(mut c, msrc, mkeys, name, false, false, depth + 1).1 != NEVER
+        }
+        if mkind == MS_EXPLICIT {
+            if msrc != BAD {
+                if !owner_has_member(mut c, msrc, name, depth + 1) { return false }
+                return mkeys == BAD || accepts_demand(mut c, mkeys, owner_member_key_type(mut c, msrc, name, false, depth + 1))
+            }
+            return mkeys != BAD && find_explicit_key_part(mut c, mkeys, name) != BAD
+        }
+        return false
+    }
+    if type_flag(t, TF_IS_SHELL) {
+        for f in type_fields(c, u) {
+            if f.name == name { return true }
+        }
+        let origin = type_extra(c, t).generic_origin
+        if origin != BAD && origin != u {
+            return owner_has_member(mut c, origin, name, depth + 1)
+        }
+        return false
+    }
+    if t.form == .Record || t.form == .Tuple {
+        return field_of(c, u, name).is_some()
+    }
+    if t.form == .Intersection {
+        for p in type_parts_owned(c, u) {
+            if owner_has_member(mut c, p, name, depth + 1) { return true }
+        }
+        return false
+    }
+    if t.form == .Union {
+        let parts = type_parts_owned(c, u)
+        if parts.is_empty() { return false }
+        for p in parts {
+            if !owner_has_member(mut c, p, name, depth + 1) { return false }
+        }
+        return true
+    }
+    false
+}
+
+priv fn lookup_quoted_display(c: Checker, owner: u32, name: str, depth: u64 = 0) -> Option<str> {
+    if depth > 8 || owner <= OBJECT { return .None }
+    let u = underlying(c, owner)
+    if u <= OBJECT { return .None }
+    if lookup_field_display(c, (u, name.clone())) is .Some(disp) && is_quoted_display(disp) {
+        return .Some(move disp)
+    }
+    let t = type_at(c, u)
+    if type_flag(t, TF_MAPPED_SHELL) {
+        let src = type_extra(c, t).mapped_source
+        if src != BAD { return lookup_quoted_display(c, src, name, depth + 1) }
+        return .None
+    }
+    let origin = type_extra(c, t).generic_origin
+    if origin != BAD && origin != u {
+        if lookup_quoted_display(c, origin, name, depth + 1) is .Some(disp) { return .Some(move disp) }
+    }
+    if t.form is .Intersection | .Union {
+        for p in type_parts(c, u) {
+            if lookup_quoted_display(c, p, name, depth + 1) is .Some(disp) { return .Some(move disp) }
+        }
+    }
+    for parent in extra_bases(c, u) {
+        if lookup_quoted_display(c, parent, name, depth + 1) is .Some(disp) { return .Some(move disp) }
+    }
+    .None
+}
+
+priv fn lookup_owner_key_type(mut c: Checker, owner: u32, name: str, depth: u64 = 0) -> Option<u32> {
+    if depth > 8 || owner <= OBJECT { return .None }
+    let u = underlying(c, owner)
+    if u <= OBJECT { return .None }
+    if lookup_field_key_type(c, (u, name.clone())) is .Some(kt) { return .Some(kt) }
+    if lookup_field_display(c, (u, name.clone())) is .Some(disp) && is_quoted_display(disp) {
+        return .Some(literal_type(mut c, STRING, std.json.encode(name)))
+    }
+    let t = type_at(c, u)
+    let is_mapped = type_flag(t, TF_MAPPED_SHELL)
+    let te = type_extra(c, t)
+    let mkind = te.mapped_kind
+    let msrc = te.mapped_source
+    let mkeys = te.mapped_keys
+    let origin = te.generic_origin
+    let form = t.form
+    if is_mapped {
+        if mkind == MS_EXPLICIT && msrc == BAD && mkeys != BAD {
+            let found = find_explicit_key_part(mut c, mkeys, name)
+            if found != BAD { return .Some(found) }
+        }
+        if mkind == MS_PICK && msrc != BAD && mkeys != BAD {
+            let from_src = if owner_has_member(mut c, msrc, name, depth + 1) {
+                selected_key_type_for(mut c, msrc, mkeys, name, false, true, depth + 1).1
+            } else { NEVER }
+            let from_idx = if mapped_source_has_index_field(c, msrc) {
+                picked_index_key_type(mut c, msrc, mkeys, name)
+            } else { NEVER }
+            if from_src != NEVER && from_idx != NEVER { return .Some(union_of(mut c, [from_src, from_idx])) }
+            if from_src != NEVER { return .Some(from_src) }
+            if from_idx != NEVER { return .Some(from_idx) }
+            return .None
+        }
+        if mkind == MS_OMIT && msrc != BAD && mkeys != BAD {
+            if !owner_has_member(mut c, msrc, name, depth + 1) { return .None }
+            let filtered = selected_key_type_for(mut c, msrc, mkeys, name, false, false, depth + 1).1
+            if filtered != NEVER { return .Some(filtered) }
+            return .None
+        }
+        if msrc != BAD {
+            return lookup_owner_key_type(mut c, msrc, name, depth + 1)
+        }
+        return .None
+    }
+    if origin != BAD && origin != u {
+        if lookup_owner_key_type(mut c, origin, name, depth + 1) is .Some(kt) { return .Some(kt) }
+    }
+    if form == .Tuple && is_finite_numeric_key(name) && field_of(c, u, name).is_some() {
+        return .Some(literal_type(mut c, STRING, std.json.encode(name)))
+    }
+    if form == .Intersection {
+        let parts = type_parts_owned(c, u)
+        let found: Vec<u32> = []
+        let any_default = false
+        for p in parts {
+            let pu = underlying(c, p)
+            if pu <= OBJECT { continue }
+            if !owner_has_member(mut c, pu, name, depth + 1) { continue }
+            if lookup_owner_key_type(mut c, pu, name, depth + 1) is .Some(kt) {
+                if !found.contains(kt) { found.push(kt) }
+            } else {
+                any_default = true
+            }
+        }
+        if !found.is_empty() {
+            if any_default && is_finite_numeric_key(name) {
+                let num_ty = literal_type(mut c, NUMBER, name.clone())
+                if !found.contains(num_ty) { found.push(num_ty) }
+            }
+            return .Some(if found.len() == 1 { found[0] } else { union_of(mut c, found) })
+        }
+        return .None
+    }
+    if form == .Union {
+        let parts = type_parts_owned(c, u)
+        for p in parts {
+            if lookup_owner_key_type(mut c, p, name, depth + 1) is .Some(kt) { return .Some(kt) }
+        }
+        return .None
+    }
+    for parent in extra_bases_owned(c, u) {
+        if lookup_owner_key_type(mut c, parent, name, depth + 1) is .Some(kt) { return .Some(kt) }
+    }
+    .None
+}
+
+// The type of a member's name in `keyof` for a specific owning type,
+// preserving numeric literal keys, quoted string literal keys, unique symbols,
+// and explicit mapped/computed key types as in getLiteralTypeFromProperty.
+priv fn owner_member_key_type(mut c: Checker, owner: u32, name: str, symbol_key: bool, depth: u64 = 0) -> u32 {
+    if symbol_key { return unique_key_type(mut c, name) }
+    if lookup_owner_key_type(mut c, owner, name, depth) is .Some(kt) { return kt }
+    if is_finite_numeric_key(name) { return literal_type(mut c, NUMBER, name.clone()) }
+    literal_type(mut c, STRING, std.json.encode(name))
+}
+
 // The type of a member's name in `keyof`, as in getLiteralTypeFromProperty.
 priv fn member_key_type(mut c: Checker, name: str, symbol_key: bool) -> u32 {
     if symbol_key { return unique_key_type(mut c, name) }
     literal_type(mut c, STRING, std.json.encode(name))
+}
+
+priv fn copy_record_displays_deep(mut c: Checker, from: u32, to: u32, depth: u64 = 0) {
+    if depth > 8 || from <= OBJECT || to <= OBJECT { return }
+    let u = underlying(c, from)
+    if u <= OBJECT { return }
+    copy_field_displays(mut c, u, to)
+    let t = type_at(c, u)
+    let is_mapped = type_flag(t, TF_MAPPED_SHELL)
+    let src = if is_mapped { type_extra(c, t).mapped_source } else { BAD }
+    let origin = type_extra(c, t).generic_origin
+    let form = t.form
+    if is_mapped {
+        if src != BAD { copy_record_displays_deep(mut c, src, to, depth + 1) }
+        return
+    }
+    if origin != BAD && origin != u {
+        copy_record_displays_deep(mut c, origin, to, depth + 1)
+    }
+    if form == .Intersection {
+        for p in type_parts_owned(c, u) {
+            copy_record_displays_deep(mut c, p, to, depth + 1)
+        }
+    }
+}
+
+// Copy both `field_displays` and explicit `field_key_types` from `from` (including
+// intersection constituents and shells) onto the fields already present on `to`.
+priv fn copy_record_key_metadata(mut c: Checker, from: u32, to: u32) {
+    if from <= OBJECT || to <= OBJECT { return }
+    copy_record_displays_deep(mut c, from, to)
+    let names: Vec<str> = []
+    for f in type_fields(c, to) {
+        if !f.name.is_empty() && !f.index_signature && !f.symbol_key {
+            names.push(f.name.clone())
+        }
+    }
+    for name in names {
+        if lookup_field_key_type(c, (to, name.clone())).is_some() { continue }
+        if lookup_owner_key_type(mut c, from, name) is .Some(kt) {
+            let ku = underlying(c, kt)
+            if type_at(c, ku).form == .Literal && type_at(c, ku).base == NUMBER {
+                clear_field_display(mut c, to, name)
+            }
+            record_mapped_field_key_type(mut c, to, name, kt)
+        }
+    }
 }
 
 // The resolved type of a computed key identifier whose type was not yet known
