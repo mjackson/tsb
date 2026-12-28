@@ -47,8 +47,147 @@ priv fn expects_literal(c: Checker, expected: u32, depth: u64 = 0) -> bool {
     }
 }
 
+priv const DS_SPACE_VALUE: u8 = 1
+priv const DS_SPACE_TYPE: u8 = 2
+priv const DS_SPACE_NAMESPACE: u8 = 4
+
+priv fn is_global_module_block(tree: SyntaxTree, block_node: NodeId) -> bool {
+    if node_kind(tree, block_node) != .ModuleBlock { return false }
+    let target_start = node_start(tree, block_node)
+    let target_end = node_end(tree, block_node)
+    let cur = NodeId { raw: 0u32 }
+    for _ in 0..64 {
+        let next = NODE_NONE
+        for ch in node_children(tree, cur) {
+            if ch == block_node {
+                let cd = node_data(tree, cur)
+                return cd.kind == .ModuleDeclaration && cd.operator == .Global
+            }
+            let d = node_data(tree, ch)
+            if d.span_start <= target_start && target_end <= d.span_end {
+                next = ch
+                break
+            }
+        }
+        if next == NODE_NONE { return false }
+        cur = next
+    }
+    false
+}
+
+priv fn block_is_ambient_export_context(c: Checker, block_node: NodeId) -> bool {
+    if !is_ambient(c) { return false }
+    let kind = c_kind(c, block_node)
+    if !(kind is .SourceFile | .ModuleBlock) { return false }
+    if kind == .SourceFile && !is_module_file(c) { return false }
+    if kind == .ModuleBlock && is_global_module_block(checker_tree(c), block_node) { return false }
+    for i in 0..c_child_count(c, block_node) {
+        let ck = c_kind(c, c_child(c, block_node, i))
+        if ck is .ExportDeclaration | .ExportAssignment { return false }
+    }
+    true
+}
+
+priv fn alias_decl_spaces(c: Checker, sym: u64) -> u8 {
+    if sym == 0 { return DS_SPACE_VALUE }
+    let (target, cyclic) = follow_alias_chain(c, sym)
+    if cyclic { return DS_SPACE_VALUE }
+    let flags = decl_flags(c, target)
+    let spaces: u8 = 0
+    if (flags & VALUES) != 0 { spaces |= DS_SPACE_VALUE }
+    if (flags & TYPES) != 0 { spaces |= DS_SPACE_TYPE }
+    if (flags & (NAMESPACE | MODULE)) != 0 { spaces |= DS_SPACE_NAMESPACE }
+    if spaces == 0 { DS_SPACE_VALUE } else { spaces }
+}
+
+priv fn import_target_spaces(c: Checker, sym: u64, is_ns_import: bool) -> u8 {
+    if is_ns_import { return DS_SPACE_VALUE | DS_SPACE_NAMESPACE }
+    if sym == 0 { return 0 }
+    let prog = linked_prog(c)
+    if prog.alias_targets.is_empty() {
+        return if lookup_namespace_type(c, sym).is_some() { DS_SPACE_VALUE | DS_SPACE_NAMESPACE } else { 0 }
+    }
+    let .Some(first) = prog.alias_targets.lookup(sym) else {
+        return if lookup_namespace_type(c, sym).is_some() { DS_SPACE_VALUE | DS_SPACE_NAMESPACE } else { 0 }
+    }
+    if first == 0 || first == sym { return 0 }
+    let cur = first
+    let spaces: u8 = 0
+    let seen: Vec<u64> = [sym]
+    for _ in 0..64 {
+        let flags = decl_flags(c, cur)
+        if (flags & VALUES) != 0 { spaces |= DS_SPACE_VALUE }
+        if (flags & TYPES) != 0 { spaces |= DS_SPACE_TYPE }
+        if (flags & (NAMESPACE | MODULE | ENUM | CONST_ENUM)) != 0 { spaces |= DS_SPACE_NAMESPACE }
+        let .Some(next) = prog.alias_targets.lookup(cur) else { break }
+        if next == 0 || next == cur || seen.contains(next) { break }
+        seen.push(cur)
+        cur = next
+    }
+    if spaces == 0 { DS_SPACE_VALUE } else { spaces }
+}
+
+@derive(Copy)
+priv struct MergedDeclEntry {
+    key: NodeId
+    error_node: NodeId
+    spaces: u8
+    target_spaces: u8
+    exported: bool
+    default_export: bool
+    is_import: bool
+    is_import_equals: bool
+    triggers_export_check: bool
+    is_instantiated_non_ambient_ns: bool
+    is_non_ambient_fn: bool
+    is_non_ambient_cls: bool
+}
+
+priv fn push_merged_entry(mut groups: Map<str,Vec<MergedDeclEntry>>, move name: str, entry: MergedDeclEntry) {
+    if name.is_empty() { return }
+    let list = groups.remove(name) ?? Vec.new<MergedDeclEntry>()
+    list.push(entry)
+    groups.insert(move name, move list)
+}
+
+priv fn collect_binding_merged_entries(c: Checker, pattern: NodeId, exported: bool, mut groups: Map<str,Vec<MergedDeclEntry>>) {
+    let pk = c_kind(c, pattern)
+    if pk == .Identifier {
+        push_merged_entry(mut groups, c_spelling(c, pattern), MergedDeclEntry {
+            key: pattern,
+            error_node: pattern,
+            spaces: DS_SPACE_VALUE,
+            target_spaces: 0,
+            exported,
+            default_export: false,
+            is_import: false,
+            is_import_equals: false,
+            triggers_export_check: true,
+            is_instantiated_non_ambient_ns: false,
+            is_non_ambient_fn: false,
+            is_non_ambient_cls: false,
+        })
+        return
+    }
+    if pk == .BindingElement {
+        let bi = c_name_index(c, pattern)
+        if bi < c_child_count(c, pattern) {
+            collect_binding_merged_entries(c, c_child(c, pattern, bi), exported, mut groups)
+        }
+        return
+    }
+    if pk is .ObjectBindingPattern | .ArrayBindingPattern {
+        for ci in 0..c_child_count(c, pattern) {
+            collect_binding_merged_entries(c, c_child(c, pattern, ci), exported, mut groups)
+        }
+    }
+}
+
 priv fn check_interface_cycles(mut c: Checker, block_node: NodeId) {
     if is_standard(c) || is_skip_decl_checks(c) { return }
+    check_type_parameter_lists_identical(mut c, block_node)
+    check_class_function_merges_and_statics(mut c, block_node)
+    check_merged_interface_member_conflicts(mut c, block_node)
     for ci in 0..c_child_count(c, block_node) {
         let n = c_child(c, block_node, ci)
         if c_kind(c, n) != .InterfaceDeclaration { continue }
@@ -76,39 +215,679 @@ priv fn check_interface_cycles(mut c: Checker, block_node: NodeId) {
     }
 }
 
-// Reopened declarations share one symbol. Check the group before resolving
-// its bodies, so errors point at all conflicting declarations.
-priv fn check_merged_declarations(mut c: Checker, block_node: NodeId) {
-    let first: Map<str,u64> = Map.new()
-    let reported: Set<u64> = Set.new()
-    for i in 0..c_child_count(c, block_node) {
-        let item = c_child(c, block_node, i)
-        let ik = c_kind(c, item)
-        if !(ik is .InterfaceDeclaration | .TypeAliasDeclaration) { continue }
+priv fn check_merged_interface_member_conflicts(mut c: Checker, block_node: NodeId) {
+    let cur_file = current_file_index(c).to_u32()
+    let nfiles = decl_site_file_count(c)
+    for ci in 0..c_child_count(c, block_node) {
+        let item = c_child(c, block_node, ci)
+        if c_kind(c, item) != .InterfaceDeclaration { continue }
         let idx = c_name_index(c, item)
         if idx >= c_child_count(c, item) { continue }
         let key = c_child(c, item, idx)
-        let name = c_spelling(c, key)
-        let slot = "${std.text.show(ik)}:$name"
-        let .Some(j) = first.lookup(slot) else {
-            first.insert(slot.clone(), i)
-            continue
-        }
-        let prior = c_child(c, block_node, j)
-        let code: u64 = 0
-        let message = ""
-        if c_has_child(c, prior, .ExportKeyword) != c_has_child(c, item, .ExportKeyword) {
-            code = 2395
-            message = "Individual declarations in merged declaration '$name' must be all exported or all local."
-        } else if ik == .InterfaceDeclaration {
-            if !same_type_parameters(mut c, prior, item) {
-                code = 2428
-                message = "All declarations of '$name' must have identical type parameters."
+        let sym = symbol_at(c, key)
+        if sym == 0 { continue }
+        let sites: Vec<DeclSite> = [s for s in collect_decl_sites(c, sym) if s.kind == .InterfaceDeclaration]
+        if sites.len() < 2 { continue }
+        let other_props: Set<str> = Set.new()
+        let other_methods: Set<str> = Set.new()
+        for site in sites {
+            if site.file == cur_file && site.node == item { continue }
+            let fidx = site.file.to_u64()
+            if fidx >= nfiles { continue }
+            let tree = decl_site_tree(c, fidx)
+            let text = decl_site_text(c, fidx)
+            for mi in 0..node_child_count(tree, site.node) {
+                let mem = node_child(tree, site.node, mi)
+                let mk = node_kind(tree, mem)
+                if !(mk is .PropertySignature | .MethodSignature) { continue }
+                let mni = name_index(tree, mem)
+                if mni >= node_child_count(tree, mem) { continue }
+                let mkey = node_child(tree, mem, mni)
+                if key_name(text, tree, mkey) is .Some(mname) && !mname.is_empty() {
+                    if mk == .PropertySignature { let _ = other_props.insert(move mname) }
+                    else { let _ = other_methods.insert(move mname) }
+                }
             }
         }
-        if code == 0 { continue }
-        if reported.insert(j) { problem(mut c, c_child(c, prior, c_name_index(c, prior)), code, message.clone()) }
-        problem(mut c, key, code, move message)
+        if other_props.is_empty() && other_methods.is_empty() { continue }
+        for mi in 0..c_child_count(c, item) {
+            let mem = c_child(c, item, mi)
+            let mk = c_kind(c, mem)
+            if !(mk is .PropertySignature | .MethodSignature) { continue }
+            let mni = c_name_index(c, mem)
+            if mni >= c_child_count(c, mem) { continue }
+            let mkey = c_child(c, mem, mni)
+            let .Some(mname) = c_key_name(c, mkey) else { continue }
+            if mname.is_empty() { continue }
+            let conflict = if mk == .PropertySignature { other_methods.contains(mname) } else { other_props.contains(mname) }
+            if conflict {
+                problem(mut c, mkey, 2300, "Duplicate identifier '$mname'.")
+            }
+        }
+    }
+}
+
+priv fn check_internal_import_equals_cycles(mut c: Checker, block_node: NodeId) {
+    let edges: Map<u64,u64> = Map.new()
+    let items: Vec<(NodeId, u64, str)> = []
+    for i in 0..c_child_count(c, block_node) {
+        let item = c_child(c, block_node, i)
+        if c_kind(c, item) != .ImportEqualsDeclaration { continue }
+        let idx = c_name_index(c, item)
+        if idx + 1 >= c_child_count(c, item) { continue }
+        let key = c_child(c, item, idx)
+        if c_kind(c, key) != .Identifier { continue }
+        let rhs = c_child(c, item, idx + 1)
+        if c_kind(c, rhs) == .ExternalModuleReference { continue }
+        let alias = symbol_at(c, key)
+        if alias == 0 { continue }
+        let root = rhs
+        while c_kind(c, root) == .QualifiedName && c_has_children(c, root) {
+            root = c_first_child(c, root)
+        }
+        let target = symbol_at(c, root)
+        if target == 0 { continue }
+        edges.insert(alias, target)
+        items.push((item, alias, c_spelling(c, key)))
+    }
+    if items.is_empty() { return }
+    let cur_file = current_file_index(c).to_u32()
+    let limit = items.len() + 1
+    for entry in items {
+        let item = entry.0
+        let alias = entry.1
+        let name = entry.2
+        let cur = edges.lookup(alias) ?? 0
+        let cyclic = false
+        for _ in 0..limit {
+            if cur == 0 { break }
+            if cur == alias { cyclic = true; break }
+            cur = edges.lookup(cur) ?? 0
+        }
+        if cyclic && !is_decl_checked(c, cur_file, item) {
+            problem(mut c, item, 2303, "Circular definition of import alias '$name'.")
+            mark_decl_checked(mut c, cur_file, item)
+        }
+    }
+}
+
+priv fn has_non_ambient_class_site(c: Checker, sym: u64) -> bool {
+    for site in collect_decl_sites(c, sym) {
+        if site.kind == .ClassDeclaration && (site.flags & DS_AMBIENT) == 0 { return true }
+    }
+    false
+}
+
+priv fn module_block_is_ambient_export_context_in(tree: SyntaxTree, mb: NodeId, in_ambient: bool) -> bool {
+    if !in_ambient { return false }
+    for i in 0..node_child_count(tree, mb) {
+        let item = node_child(tree, mb, i)
+        let ik = node_kind(tree, item)
+        if ik is .ExportDeclaration | .ExportAssignment { return false }
+    }
+    true
+}
+
+priv fn decl_site_file_count(c: Checker) -> u64 {
+    if c.shared is .Some(s) { return s.prog.files.len() }
+    c.prog.files.len()
+}
+
+priv fn decl_site_tree(c: Checker, idx: u64) -> view SyntaxTree from { c } {
+    if c.shared is .Some(s) { return s.prog.files[idx].tree }
+    c.prog.files[idx].tree
+}
+
+priv fn decl_site_text(c: Checker, idx: u64) -> view str from { c } {
+    if c.shared is .Some(s) { return s.prog.files[idx].text }
+    c.prog.files[idx].text
+}
+
+priv fn collect_class_static_names(c: Checker, sym: u64) -> Set<str> {
+    let names: Set<str> = Set.new()
+    let nfiles = decl_site_file_count(c)
+    for site in collect_decl_sites(c, sym) {
+        if site.kind != .ClassDeclaration { continue }
+        let fidx = site.file.to_u64()
+        if fidx >= nfiles { continue }
+        let tree = decl_site_tree(c, fidx)
+        let text = decl_site_text(c, fidx)
+        for mi in 0..node_child_count(tree, site.node) {
+            let mem = node_child(tree, site.node, mi)
+            let mk = node_kind(tree, mem)
+            if !(mk is .PropertyDeclaration | .MethodDeclaration | .GetAccessor | .SetAccessor) { continue }
+            if !has_child(tree, mem, .StaticKeyword) { continue }
+            let mni = name_index(tree, mem)
+            if mni >= node_child_count(tree, mem) { continue }
+            let mkey = node_child(tree, mem, mni)
+            if node_kind(tree, mkey) != .Identifier { continue }
+            let mname = spelling(text, tree, mkey)
+            if !mname.is_empty() { let _ = names.insert(move mname) }
+        }
+    }
+    names
+}
+
+priv fn collect_binding_names_in(c: Checker, fidx: u64, pat: NodeId, mut names: Set<str>) {
+    let tree = decl_site_tree(c, fidx)
+    let pk = node_kind(tree, pat)
+    if pk == .Identifier {
+        let mname = spelling(decl_site_text(c, fidx), tree, pat)
+        if !mname.is_empty() { let _ = names.insert(move mname) }
+        return
+    }
+    if pk == .BindingElement {
+        let bi = name_index(tree, pat)
+        if bi < node_child_count(tree, pat) {
+            collect_binding_names_in(c, fidx, node_child(tree, pat, bi), mut names)
+        }
+        return
+    }
+    if pk is .ObjectBindingPattern | .ArrayBindingPattern {
+        for ci in 0..node_child_count(tree, pat) {
+            collect_binding_names_in(c, fidx, node_child(tree, pat, ci), mut names)
+        }
+    }
+}
+
+priv fn collect_namespace_exported_value_names(c: Checker, sym: u64) -> Set<str> {
+    let names: Set<str> = Set.new()
+    let nfiles = decl_site_file_count(c)
+    for site in collect_decl_sites(c, sym) {
+        if site.kind != .ModuleDeclaration { continue }
+        let fidx = site.file.to_u64()
+        if fidx >= nfiles { continue }
+        let tree = decl_site_tree(c, fidx)
+        let text = decl_site_text(c, fidx)
+        if node_data(tree, site.node).operator == .Global { continue }
+        let ns_ambient = (site.flags & DS_AMBIENT) != 0 || has_child(tree, site.node, .DeclareKeyword)
+        for mi in 0..node_child_count(tree, site.node) {
+            let mb = node_child(tree, site.node, mi)
+            if node_kind(tree, mb) != .ModuleBlock { continue }
+            let implicit_export = module_block_is_ambient_export_context_in(tree, mb, ns_ambient)
+            for i in 0..node_child_count(tree, mb) {
+                let item = node_child(tree, mb, i)
+                let ik = node_kind(tree, item)
+                if ik == .VariableStatement {
+                    let exported = has_child(tree, item, .ExportKeyword) || (implicit_export && !has_child(tree, item, .DeclareKeyword))
+                    if !exported { continue }
+                    for li in 0..node_child_count(tree, item) {
+                        let list = node_child(tree, item, li)
+                        if node_kind(tree, list) != .VariableDeclarationList { continue }
+                        for di in 0..node_child_count(tree, list) {
+                            let decl = node_child(tree, list, di)
+                            if !node_has_children(tree, decl) { continue }
+                            collect_binding_names_in(c, fidx, node_first_child(tree, decl), mut names)
+                        }
+                    }
+                    continue
+                }
+                let is_value_decl = match ik {
+                    .FunctionDeclaration | .ClassDeclaration | .EnumDeclaration => true,
+                    .ModuleDeclaration => node_data(tree, item).operator != .Global && module_value_in(text, tree, item, true),
+                    _ => false,
+                }
+                if !is_value_decl { continue }
+                let exported = has_child(tree, item, .ExportKeyword) || (implicit_export && !has_child(tree, item, .DeclareKeyword))
+                if !exported { continue }
+                let idx = name_index(tree, item)
+                if idx >= node_child_count(tree, item) { continue }
+                let key = node_child(tree, item, idx)
+                if node_kind(tree, key) != .Identifier { continue }
+                let mname = spelling(text, tree, key)
+                if !mname.is_empty() { let _ = names.insert(move mname) }
+            }
+        }
+    }
+    names
+}
+
+priv fn check_namespace_class_member_conflicts(mut c: Checker, ns_block: NodeId, class_statics: Set<str>) {
+    let implicit_export = block_is_ambient_export_context(c, ns_block)
+    for i in 0..c_child_count(c, ns_block) {
+        let item = c_child(c, ns_block, i)
+        let ik = c_kind(c, item)
+        if ik == .VariableStatement {
+            let exported = c_has_child(c, item, .ExportKeyword) || (implicit_export && !c_has_child(c, item, .DeclareKeyword))
+            if !exported { continue }
+            for li in 0..c_child_count(c, item) {
+                let list = c_child(c, item, li)
+                if c_kind(c, list) != .VariableDeclarationList { continue }
+                for di in 0..c_child_count(c, list) {
+                    let decl = c_child(c, list, di)
+                    if !c_has_children(c, decl) { continue }
+                    let key = c_first_child(c, decl)
+                    if c_kind(c, key) != .Identifier { continue }
+                    let mname = c_spelling(c, key)
+                    if mname == "prototype" || class_statics.contains(mname) {
+                        problem(mut c, key, 2300, "Duplicate identifier '$mname'.")
+                    }
+                }
+            }
+            continue
+        }
+        let is_value_decl = match ik {
+            .FunctionDeclaration | .ClassDeclaration | .EnumDeclaration => true,
+            .ModuleDeclaration => c_op(c, item) != .Global && module_value_in(checker_text(c), checker_tree(c), item, true),
+            _ => false,
+        }
+        if !is_value_decl { continue }
+        let exported = c_has_child(c, item, .ExportKeyword) || (implicit_export && !c_has_child(c, item, .DeclareKeyword))
+        if !exported { continue }
+        let idx = c_name_index(c, item)
+        if idx >= c_child_count(c, item) { continue }
+        let key = c_child(c, item, idx)
+        if c_kind(c, key) != .Identifier { continue }
+        let mname = c_spelling(c, key)
+        if mname == "prototype" || class_statics.contains(mname) {
+            problem(mut c, key, 2300, "Duplicate identifier '$mname'.")
+        }
+    }
+}
+
+priv fn check_class_function_merges_and_statics(mut c: Checker, block_node: NodeId) {
+    for ci in 0..c_child_count(c, block_node) {
+        let item = c_child(c, block_node, ci)
+        let ik = c_kind(c, item)
+        if !(ik is .ClassDeclaration | .FunctionDeclaration | .ModuleDeclaration) { continue }
+        if ik == .ModuleDeclaration && c_op(c, item) == .Global { continue }
+        let idx = c_name_index(c, item)
+        if idx >= c_child_count(c, item) { continue }
+        let key = c_child(c, item, idx)
+        if c_kind(c, key) != .Identifier { continue }
+        let sym = symbol_at(c, key)
+        if sym == 0 { continue }
+        let flags = decl_flags(c, sym)
+        // TS2813 / TS2814: non-ambient class merged with function declaration(s).
+        if (ik is .ClassDeclaration | .FunctionDeclaration) && (flags & (CLASS | FUNCTION)) == (CLASS | FUNCTION) &&
+            has_non_ambient_class_site(c, sym) {
+            let name = c_spelling(c, key)
+            if ik == .ClassDeclaration {
+                problem(mut c, key, 2813, "Class declaration cannot implement overload list for '$name'.")
+            } else {
+                problem(mut c, key, 2814, "Function with bodies can only merge with classes that are ambient.")
+            }
+        }
+        // TS2300: class static members colliding with merged namespace exports (and 'prototype').
+        if ik == .ModuleDeclaration && (flags & CLASS) != 0 {
+            let class_statics = collect_class_static_names(c, sym)
+            for mi in 0..c_child_count(c, item) {
+                let mb = c_child(c, item, mi)
+                if c_kind(c, mb) == .ModuleBlock {
+                    let prev_amb = c.body.eval.ambient_override
+                    c.body.eval.ambient_override = prev_amb || c_has_child(c, item, .DeclareKeyword)
+                    check_namespace_class_member_conflicts(mut c, mb, class_statics)
+                    c.body.eval.ambient_override = prev_amb
+                }
+            }
+        } else if ik == .ClassDeclaration && (flags & MODULE) != 0 {
+            let ns_exports = collect_namespace_exported_value_names(c, sym)
+            if !ns_exports.is_empty() {
+                for mi in 0..c_child_count(c, item) {
+                    let mem = c_child(c, item, mi)
+                    let mk = c_kind(c, mem)
+                    if !(mk is .PropertyDeclaration | .MethodDeclaration | .GetAccessor | .SetAccessor) { continue }
+                    if !c_has_child(c, mem, .StaticKeyword) { continue }
+                    let mni = c_name_index(c, mem)
+                    if mni >= c_child_count(c, mem) { continue }
+                    let mkey = c_child(c, mem, mni)
+                    if c_kind(c, mkey) != .Identifier { continue }
+                    let mname = c_spelling(c, mkey)
+                    if ns_exports.contains(mname) {
+                        problem(mut c, mkey, 2300, "Duplicate identifier '$mname'.")
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn decl_ident_name(c: Checker, item: NodeId) -> Option<(NodeId, str)> {
+    let idx = c_name_index(c, item)
+    if idx >= c_child_count(c, item) { return .None }
+    let key = c_child(c, item, idx)
+    if c_kind(c, key) != .Identifier { return .None }
+    let name = c_spelling(c, key)
+    if name.is_empty() { return .None }
+    .Some((key, move name))
+}
+
+priv fn check_type_parameter_lists_identical(mut c: Checker, block_node: NodeId) {
+    let groups: Map<str,Vec<NodeId>> = Map.new()
+    let order: Vec<str> = []
+    for ci in 0..c_child_count(c, block_node) {
+        let item = c_child(c, block_node, ci)
+        let ik = c_kind(c, item)
+        if !(ik is .InterfaceDeclaration | .ClassDeclaration) { continue }
+        let .Some((_, name)) = decl_ident_name(c, item) else { continue }
+        if groups.remove(name) is .Some(list) {
+            list.push(item)
+            groups.insert(move name, move list)
+        } else {
+            order.push(name.clone())
+            groups.insert(move name, [item])
+        }
+    }
+    for name in order {
+        let .Some(decls) = groups.remove(name) else { continue }
+        if decls.len() < 2 { continue }
+        let first_key = c_child(c, decls[0], c_name_index(c, decls[0]))
+        let sym = symbol_at(c, first_key)
+        let decl_id = if sym != 0 { lookup_type(c, sym) ?? BAD } else { BAD }
+        if decl_id == BAD { continue }
+        if !type_parameter_lists_match(mut c, decl_id, decls.view_of()) {
+            let msg = "All declarations of '$name' must have identical type parameters."
+            for d in decls {
+                problem(mut c, c_child(c, d, c_name_index(c, d)), 2428, msg.clone())
+            }
+        }
+    }
+}
+
+priv fn type_param_constraint_node(c: Checker, param: NodeId) -> Option<NodeId> {
+    let pd = c_data(c, param)
+    let pi = c_name_index(c, param)
+    let has_c = pi + 1 < pd.child_len.to_u64() && !(pd.operator == .Equals && pi + 2 == pd.child_len.to_u64())
+    if has_c { .Some(c_child(c, param, pi + 1)) } else { .None }
+}
+
+priv fn type_param_default_node(c: Checker, param: NodeId) -> Option<NodeId> {
+    let pd = c_data(c, param)
+    if pd.operator == .Equals && pd.child_len >= 2 { .Some(c_last_child(c, param)) } else { .None }
+}
+
+priv fn type_parameter_lists_match(mut c: Checker, decl_id: u32, decls: [NodeId]) -> bool {
+    let target_params: Vec<u32> = [g for g in extra_generics(c, decl_id)]
+    let max_count = target_params.len()
+    for d in decls {
+        let count: u64 = 0
+        for p in node_children(checker_tree(c), d) {
+            if c_kind(c, p) == .TypeParameter { count += 1 }
+        }
+        if count > max_count { max_count = count }
+    }
+    if max_count == 0 { return true }
+    let has_default: Vec<bool> = Vec.filled(max_count, false)
+    for k in 0..target_params.len() {
+        if lookup_default(c, target_params[k]).is_some() { has_default[k] = true }
+    }
+    for d in decls {
+        let k: u64 = 0
+        for p in node_children(checker_tree(c), d) {
+            if c_kind(c, p) != .TypeParameter { continue }
+            if type_param_default_node(c, p).is_some() { has_default[k] = true }
+            k += 1
+        }
+    }
+    let min_count: u64 = 0
+    for k in 0..max_count {
+        if !has_default[k] { min_count = k + 1 }
+    }
+    let names: Vec<str> = [if k < target_params.len() { type_at(c, target_params[k]).name.clone() } else { "" } for k in 0..max_count]
+    let constraints: Vec<u32> = [if k < target_params.len() { type_at(c, target_params[k]).base } else { BAD } for k in 0..max_count]
+    let defaults: Vec<u32> = [if k < target_params.len() { lookup_default(c, target_params[k]) ?? BAD } else { BAD } for k in 0..max_count]
+    for d in decls {
+        let params: Vec<NodeId> = [p for p in node_children(checker_tree(c), d) if c_kind(c, p) == .TypeParameter]
+        if params.len() < min_count || params.len() > max_count { return false }
+        for k in 0..params.len() {
+            let sp = params[k]
+            let si = c_name_index(c, sp)
+            if si >= c_child_count(c, sp) { return false }
+            let sname = c_spelling(c, c_child(c, sp, si))
+            if names[k].is_empty() {
+                names[k] = sname
+            } else if sname != names[k] {
+                return false
+            }
+            if type_param_constraint_node(c, sp) is .Some(cnode) {
+                let sc = read_type(mut c, cnode)
+                if constraints[k] == BAD {
+                    constraints[k] = sc
+                    if k < target_params.len() && sc != BAD && type_at(c, target_params[k]).base == BAD {
+                        with_type_mut(mut c, target_params[k]) { mut _t => _t.base = sc }
+                    }
+                } else if sc != BAD && !same_constraint(c, sc, constraints[k], 0) {
+                    return false
+                }
+            }
+            if type_param_default_node(c, sp) is .Some(dnode) {
+                let sd = read_type(mut c, dnode)
+                if defaults[k] == BAD {
+                    defaults[k] = sd
+                } else if sd != BAD && !same_constraint(c, sd, defaults[k], 0) {
+                    return false
+                }
+            }
+        }
+    }
+    true
+}
+
+// Reopened declarations share one symbol. Check export-visibility consistency
+// across all declaration spaces (value, type, namespace) before resolving
+// bodies, matching TypeScript's checkExportsOnMergedDeclarations.
+priv fn check_merged_declarations(mut c: Checker, block_node: NodeId) {
+    check_internal_import_equals_cycles(mut c, block_node)
+    let implicit_export = block_is_ambient_export_context(c, block_node)
+    let groups: Map<str,Vec<MergedDeclEntry>> = Map.new()
+    let order: Vec<str> = []
+    for i in 0..c_child_count(c, block_node) {
+        let item = c_child(c, block_node, i)
+        let ik = c_kind(c, item)
+        if ik == .VariableStatement {
+            let explicit_exp = c_has_child(c, item, .ExportKeyword)
+            let is_decl = c_has_child(c, item, .DeclareKeyword)
+            let exported = explicit_exp || (implicit_export && !is_decl)
+            for li in 0..c_child_count(c, item) {
+                let list = c_child(c, item, li)
+                if c_kind(c, list) != .VariableDeclarationList { continue }
+                for di in 0..c_child_count(c, list) {
+                    let decl = c_child(c, list, di)
+                    if !c_has_children(c, decl) { continue }
+                    let pat = c_first_child(c, decl)
+                    let prev_len = groups.len()
+                    collect_binding_merged_entries(c, pat, exported, mut groups)
+                    if groups.len() > prev_len {
+                        // Record any newly seen names in declaration order.
+                        if c_kind(c, pat) == .Identifier {
+                            order.push(c_spelling(c, pat))
+                        } else {
+                            for k in groups.keys_view() {
+                                if !order.contains(k) { order.push(k.clone()) }
+                            }
+                        }
+                    }
+                }
+            }
+            continue
+        }
+        if ik == .ImportDeclaration {
+            if c_child_count(c, item) < 2 { continue }
+            let clause = c_first_child(c, item)
+            if c_kind(c, clause) != .ImportClause { continue }
+            for gi in 0..c_child_count(c, clause) {
+                let group = c_child(c, clause, gi)
+                let gk = c_kind(c, group)
+                if gk == .Identifier {
+                    let name = c_spelling(c, group)
+                    let tspaces = import_target_spaces(c, symbol_at(c, group), false)
+                    if !groups.contains(name) { order.push(name.clone()) }
+                    push_merged_entry(mut groups, move name, MergedDeclEntry {
+                        key: group,
+                        error_node: group,
+                        spaces: if tspaces != 0 { tspaces } else { alias_decl_spaces(c, symbol_at(c, group)) },
+                        target_spaces: tspaces,
+                        exported: false,
+                        default_export: false,
+                        is_import: true,
+                        is_import_equals: false,
+                        triggers_export_check: false,
+                        is_instantiated_non_ambient_ns: false,
+                        is_non_ambient_fn: false,
+                        is_non_ambient_cls: false,
+                    })
+                } else if gk == .NamespaceImport && c_has_children(c, group) {
+                    let key = c_first_child(c, group)
+                    if c_kind(c, key) == .Identifier {
+                        let name = c_spelling(c, key)
+                        let tspaces = import_target_spaces(c, symbol_at(c, key), true)
+                        if !groups.contains(name) { order.push(name.clone()) }
+                        push_merged_entry(mut groups, move name, MergedDeclEntry {
+                            key,
+                            error_node: key,
+                            spaces: DS_SPACE_VALUE | DS_SPACE_NAMESPACE,
+                            target_spaces: tspaces,
+                            exported: false,
+                            default_export: false,
+                            is_import: true,
+                            is_import_equals: false,
+                            triggers_export_check: false,
+                            is_instantiated_non_ambient_ns: false,
+                            is_non_ambient_fn: false,
+                            is_non_ambient_cls: false,
+                        })
+                    }
+                } else if gk == .NamedImports {
+                    for si in 0..c_child_count(c, group) {
+                        let spec = c_child(c, group, si)
+                        if !c_has_children(c, spec) { continue }
+                        let key = c_last_child(c, spec)
+                        if c_kind(c, key) != .Identifier { continue }
+                        let name = c_spelling(c, key)
+                        let tspaces = import_target_spaces(c, symbol_at(c, key), false)
+                        if !groups.contains(name) { order.push(name.clone()) }
+                        push_merged_entry(mut groups, move name, MergedDeclEntry {
+                            key,
+                            error_node: spec,
+                            spaces: DS_SPACE_VALUE,
+                            target_spaces: tspaces,
+                            exported: false,
+                            default_export: false,
+                            is_import: true,
+                            is_import_equals: false,
+                            triggers_export_check: false,
+                            is_instantiated_non_ambient_ns: false,
+                            is_non_ambient_fn: false,
+                            is_non_ambient_cls: false,
+                        })
+                    }
+                }
+            }
+            continue
+        }
+        let is_instantiated_ns = false
+        let spaces: u8 = match ik {
+            .InterfaceDeclaration | .JSTypeAliasDeclaration => DS_SPACE_TYPE,
+            .TypeAliasDeclaration => {
+                if c_name_index(c, item) + 1 >= c_child_count(c, item) { continue }
+                DS_SPACE_TYPE
+            },
+            .ClassDeclaration | .EnumDeclaration => DS_SPACE_TYPE | DS_SPACE_VALUE,
+            .FunctionDeclaration => DS_SPACE_VALUE,
+            .ModuleDeclaration => {
+                if c_op(c, item) == .Global { continue }
+                let idx = c_name_index(c, item)
+                if idx >= c_child_count(c, item) || c_kind(c, c_child(c, item, idx)) != .Identifier { continue }
+                if module_value_in(checker_text(c), checker_tree(c), item, true) {
+                    is_instantiated_ns = true
+                    DS_SPACE_NAMESPACE | DS_SPACE_VALUE
+                } else { DS_SPACE_NAMESPACE }
+            },
+            .ImportEqualsDeclaration => {
+                let idx = c_name_index(c, item)
+                if idx >= c_child_count(c, item) { continue }
+                import_target_spaces(c, symbol_at(c, c_child(c, item, idx)), false)
+            },
+            _ => { continue },
+        }
+        let .Some((key, name)) = decl_ident_name(c, item) else { continue }
+        let explicit_exp = c_has_child(c, item, .ExportKeyword)
+        let explicit_def = explicit_exp && c_has_child(c, item, .DefaultKeyword)
+        let is_decl = c_has_child(c, item, .DeclareKeyword)
+        let exported = explicit_exp || (implicit_export && !is_decl && ik != .ImportEqualsDeclaration)
+        let triggers_export_check = !(ik is .FunctionDeclaration | .ImportEqualsDeclaration)
+        let is_import_eq = ik == .ImportEqualsDeclaration
+        let tspaces: u8 = if is_import_eq { import_target_spaces(c, symbol_at(c, key), false) } else { 0u8 }
+        if !groups.contains(name) { order.push(name.clone()) }
+        push_merged_entry(mut groups, move name, MergedDeclEntry {
+            key,
+            error_node: if is_import_eq { item } else { key },
+            spaces,
+            target_spaces: tspaces,
+            exported,
+            default_export: explicit_def,
+            is_import: is_import_eq,
+            is_import_equals: is_import_eq,
+            triggers_export_check,
+            is_instantiated_non_ambient_ns: is_instantiated_ns && !is_ambient(c) && !is_decl,
+            is_non_ambient_fn: ik == .FunctionDeclaration && !is_ambient(c) && !is_decl && c_has_child(c, item, .Block),
+            is_non_ambient_cls: ik == .ClassDeclaration && !is_ambient(c) && !is_decl,
+        })
+    }
+    for name in order {
+        let .Some(entries) = groups.remove(name) else { continue }
+        if entries.len() < 2 { continue }
+        // TS2434: non-ambient instantiated namespace declared before the first
+        // non-ambient class or function declaration with a body.
+        let has_fn = false
+        let has_non_ambient_cls = false
+        let has_trigger = false
+        let non_import_spaces: u8 = 0
+        for e in entries {
+            if e.is_non_ambient_fn { has_fn = true }
+            if e.is_non_ambient_cls { has_non_ambient_cls = true }
+            if e.triggers_export_check { has_trigger = true }
+            if !e.is_import { non_import_spaces |= e.spaces }
+        }
+        if (has_fn || has_non_ambient_cls) && !is_ambient(c) {
+            let seen_owner = false
+            for e in entries {
+                if e.is_non_ambient_fn || e.is_non_ambient_cls { seen_owner = true }
+                else if e.is_instantiated_non_ambient_ns && !seen_owner && lookup_runtime_owner(c, symbol_at(c, e.key)).is_none() {
+                    problem(mut c, e.key, 2434, "A namespace declaration cannot be located prior to a class or function with which it is merged.")
+                }
+            }
+        }
+        // TS2440: import declaration conflicts with local declaration in the same space.
+        if non_import_spaces != 0 {
+            for e in entries {
+                if !e.is_import || e.is_import_equals || e.target_spaces == 0 { continue }
+                let overlap = e.target_spaces & non_import_spaces
+                if overlap == 0 { continue }
+                problem(mut c, e.error_node, 2440, "Import declaration conflicts with local declaration of '$name'.")
+            }
+        }
+        if !has_trigger { continue }
+        let def_spaces: u8 = 0
+        let non_def_spaces: u8 = 0
+        let exp_by_sym: Map<u64,u8> = Map.new()
+        let local_by_sym: Map<u64,u8> = Map.new()
+        for e in entries {
+            let sym = symbol_at(c, e.key)
+            if e.exported {
+                if e.default_export {
+                    def_spaces |= e.spaces
+                } else {
+                    non_def_spaces |= e.spaces
+                    let prev = exp_by_sym.lookup(sym) ?? 0u8
+                    exp_by_sym.insert(sym, prev | e.spaces)
+                }
+            } else {
+                non_def_spaces |= e.spaces
+                let prev = local_by_sym.lookup(sym) ?? 0u8
+                local_by_sym.insert(sym, prev | e.spaces)
+            }
+        }
+        let common_def = def_spaces & non_def_spaces
+        for e in entries {
+            let sym = symbol_at(c, e.key)
+            let common_exp_local = (exp_by_sym.lookup(sym) ?? 0u8) & (local_by_sym.lookup(sym) ?? 0u8)
+            if (e.spaces & common_def) != 0 {
+                problem(mut c, e.key, 2652, "Merged declaration '$name' cannot include a default export declaration. Consider adding a separate 'export default $name' declaration instead.")
+            } else if (e.spaces & common_exp_local) != 0 {
+                problem(mut c, e.key, 2395, "Individual declarations in merged declaration '$name' must be all exported or all local.")
+            }
+        }
     }
 }
 

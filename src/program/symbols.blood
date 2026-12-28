@@ -7,6 +7,26 @@ priv struct GlobalBinding {
     name: Span
     // Exported by a specifier alone, which doesn't put the name in scope.
     specifier: bool = false
+    // Introduced solely by a UMD `export as namespace` declaration.
+    umd: bool = false
+}
+
+@derive(Copy)
+priv struct UmdGlobalEntry {
+    file: u64
+    symbol: u64
+    target_id: u64
+}
+
+priv fn combined_exclusions(flags: u64) -> u64 {
+    let base = flags & (~(OPTIONAL | CONST_ENUM_ONLY_MODULE))
+    if base == 0 { return 0 }
+    if (base & (base - 1)) == 0 { return exclusions(base, false) }
+    let mask: u64 = 0
+    for bit in [VAR, BLOCK_VAR, FUNCTION, CLASS, INTERFACE, TYPE_ALIAS, TYPE_PARAM, ENUM, CONST_ENUM, ENUM_MEMBER, MODULE, PROPERTY, METHOD, GETTER, SETTER, ALIAS] {
+        if (base & bit) != 0 { mask |= exclusions(bit, false) }
+    }
+    mask
 }
 
 priv fn init_linked_file_flags(mut lf: LinkedFile, file: SourceFile, skip_lib_check: bool) {
@@ -101,38 +121,105 @@ priv fn merge_global_table(mut c: Checker, b: Bindings, i: u64, names: Names,
             continue
         }
         let flags = decl_flags(c, prior.id)
-        if (flags & exclusions(sym_flags, false)) != 0 {
-            let block_var = ((flags | sym_flags) & BLOCK_VAR) != 0
+        let eff_flags = if prior.umd { flags | MODULE } else { flags }
+        if (eff_flags & combined_exclusions(sym_flags)) != 0 {
+            let block_var = ((eff_flags | sym_flags) & BLOCK_VAR) != 0
             let code: u64 = if block_var { 2451 } else { 2300 }
             let message = if block_var { "Cannot redeclare block-scoped variable '${symbol.name}'." }
                 else { "Duplicate identifier '${symbol.name}'." }
             outputs[prior.file].errors.push(Diagnostic { span: prior.name, code, message: message.clone() })
             outputs[i].errors.push(Diagnostic { span, code, message: move message })
+            if prior.umd {
+                globals.insert(symbol.name.clone(), GlobalBinding { id, file: i, name: span, specifier: only_export_specifier(b, symbol), umd: false })
+            }
             continue
         }
         files[i].ids[local] = prior.id.to_u32()
         c.store.declarations[prior.id].flags = (flags | sym_flags).to_u32()
         c.store.declarations[prior.id].merged = true
-        if prior.specifier {
+        if prior.specifier || prior.umd {
             globals.insert(symbol.name.clone(), GlobalBinding { id: prior.id, file: prior.file, name: prior.name })
         }
     }
 }
 
-priv fn merge_globals(mut c: Checker, program: Program, mut files: Vec<LinkedFile>, mut outputs: Vec<FileCheckOutput>) -> Map<str,GlobalBinding> {
+priv fn register_umd_globals(
+    mut c: Checker,
+    program: Program,
+    i: u64,
+    files: [LinkedFile],
+    mut outputs: Vec<FileCheckOutput>,
+    mut globals: Map<str,GlobalBinding>,
+    mut umd_exports: Vec<UmdGlobalEntry>,
+) {
+    let file = program.files[i]
+    let tree = file.tree.tree
+    let b = file.bindings
+    for stmt in node_children(tree, file.tree.root) {
+        if node_kind(tree, stmt) != .NamespaceExportDeclaration { continue }
+        let idx = name_index(tree, stmt)
+        if idx >= node_child_count(tree, stmt) { continue }
+        let key = node_child(tree, stmt, idx)
+        if node_kind(tree, key) != .Identifier { continue }
+        let name = spelling(file.text, tree, key)
+        if name.is_empty() || globals.contains(name) { continue }
+        let span = name_span(tree, key)
+        let export_eq = find_name(b, scope_exports(b, b.scopes[0]), "export=")
+        let target_id: u64 = 0
+        if export_eq != 0 {
+            let eq_span = b.symbols[export_eq].first[0].name
+            let eq_name = file.text[eq_span.start.to_u64()..eq_span.end.to_u64()]
+            let dest = find_name(b, b.scopes[0].locals, eq_name)
+            if dest != 0 {
+                target_id = files[i].ids[dest].to_u64()
+            } else if eq_name == name {
+                // `export = N; export as namespace N;` with no local `N` is circular.
+                let eq_node_span = to_span(b.symbols[export_eq].first[0].span)
+                for s in node_children(tree, file.tree.root) {
+                    if node_kind(tree, s) == .ExportAssignment && node_op(tree, s) == .ExportEquals {
+                        eq_node_span = Span { start: node_start(tree, s), end: node_end(tree, s) }
+                        break
+                    }
+                }
+                let msg = "Circular definition of import alias '$name'."
+                outputs[i].errors.push(Diagnostic { span: eq_node_span, code: 2303, message: msg.clone() })
+                outputs[i].errors.push(Diagnostic { span: Span { start: node_start(tree, stmt), end: node_end(tree, stmt) }, code: 2303, message: move msg })
+            }
+        }
+        let umd_sym = if target_id != 0 {
+            target_id
+        } else {
+            let id = decl_len(c)
+            c.store.declarations.push(DeclarationInfo { standard: file.library, flags: MODULE.to_u32() })
+            c.store.values.push(UNSET_VALUE)
+            id
+        }
+        globals.insert(move name, GlobalBinding { id: umd_sym, file: i, name: span, umd: true })
+        umd_exports.push(UmdGlobalEntry { file: i, symbol: umd_sym, target_id })
+    }
+}
+
+priv fn merge_globals(mut c: Checker, program: Program, mut files: Vec<LinkedFile>, mut outputs: Vec<FileCheckOutput>) -> (Map<str,GlobalBinding>, Vec<UmdGlobalEntry>) {
     let est_globals: u64 = 0
     for file in program.files {
         if !file.bindings.module_file { est_globals += file.bindings.scopes[0].locals.count.to_u64() }
     }
     let globals: Map<str,GlobalBinding> = Map.with_capacity(est_globals)
+    let umd_exports: Vec<UmdGlobalEntry> = []
+    // Pass 1: script globals and UMD `export as namespace` (first-in-wins),
+    // matching TypeScript's global initialization order before global augmentations.
     for i in 0..program.files.len() {
         let b = program.files[i].bindings
         if !b.module_file {
             merge_global_table(mut c, b, i, b.scopes[0].locals, mut files, mut outputs, mut globals)
+        } else {
+            register_umd_globals(mut c, program, i, files.view_of(), mut outputs, mut globals, mut umd_exports)
         }
-        // Global augmentations (top-level `declare global { ... }` or nested
-        // `global { ... }` inside `declare module "..."`) contribute their
-        // exports to the shared global table.
+    }
+    // Pass 2: global augmentations (`declare global { ... }` or `global { ... }`
+    // inside `declare module "..."`) merge into the shared global table.
+    for i in 0..program.files.len() {
+        let b = program.files[i].bindings
         let visited: Set<u64> = Set.new()
         for scope in b.scopes {
             if scope.owner.kind != .ModuleDeclaration || scope.owner_symbol == 0 ||
@@ -144,7 +231,7 @@ priv fn merge_globals(mut c: Checker, program: Program, mut files: Vec<LinkedFil
             alias_exported_locals(b, scope, mut files[i])
         }
     }
-    move globals
+    (move globals, move umd_exports)
 }
 
 priv fn alias_exported_locals(b: Bindings, scope: Scope, mut lf: LinkedFile) {
@@ -249,6 +336,10 @@ priv fn index_range_symbols(mut c: Checker, b: Bindings, mut lf: LinkedFile, ran
     }
 }
 
+priv fn is_compiler_intrinsic_type_name(name: str) -> bool {
+    name == "Uppercase" || name == "Lowercase" || name == "Capitalize" || name == "Uncapitalize" || name == "NoInfer"
+}
+
 priv fn finish_reference_index(
     mut c: Checker,
     text: str,
@@ -263,13 +354,14 @@ priv fn finish_reference_index(
     let id = initial_id
     if id == 0 && resolved is .Some(binding) {
         let flags = decl_flags(c, binding.id)
-        if (flags & meaning) != 0 || (meaning == VALUES && (flags & NAMESPACE) != 0) {
+        if (flags & (meaning | ALIAS)) != 0 || (meaning == VALUES && (flags & NAMESPACE) != 0) {
             id = binding.id
             if decl_at(c, binding.id).standard && binding.file != current_file_index(c) &&
                 (lf.depends.is_empty() || lf.depends[lf.depends.len()-1] != binding.file) {
                 lf.depends.push(binding.file)
             }
         } else if meaning == VALUES && (flags & TYPES) != 0 { lf.type_only.insert(start) }
+        else if (meaning & NAMESPACE) != 0 && (meaning & INTERFACE) == 0 && (flags & TYPES) != 0 { lf.type_only.insert(start) }
     }
     if id == 0 && meaning == VALUES {
         let other = resolve_reference(b, text, r, TYPES | NAMESPACE)
@@ -277,6 +369,20 @@ priv fn finish_reference_index(
             if (b.symbols[other].flags.to_u64() & NAMESPACE) != 0 { id = ensure_symbol(mut c, b, mut lf, other, true) }
             else { lf.type_only.insert(start) }
         }
+    } else if id == 0 && meaning == TYPES {
+        let other = resolve_reference(b, text, r, VALUES)
+        if other != 0 && (b.symbols[other].flags.to_u64() & (NAMESPACE | MODULE)) == 0 {
+            let raw = text[start..r.span.end.to_u64()]
+            if !is_compiler_intrinsic_type_name(raw) { id = ensure_symbol(mut c, b, mut lf, other, true) }
+        } else if resolved is .Some(binding) {
+            let flags = decl_flags(c, binding.id)
+            if (flags & VALUES) != 0 && (flags & (NAMESPACE | MODULE)) == 0 {
+                let raw = text[start..r.span.end.to_u64()]
+                if !is_compiler_intrinsic_type_name(raw) { id = binding.id }
+            }
+        }
+    } else if id == 0 && (meaning & NAMESPACE) != 0 && (meaning & INTERFACE) == 0 {
+        if resolve_reference(b, text, r, TYPES) != 0 { lf.type_only.insert(start) }
     }
     index_position(mut lf.symbols, start, id)
 }
@@ -442,18 +548,19 @@ priv fn apply_resolved_binding(
     mut lf: LinkedFile,
 ) -> u64 {
     let flags = decls[binding.id].flags.to_u64()
-    if (flags & meaning) != 0 || (meaning == VALUES && (flags & NAMESPACE) != 0) {
+    if (flags & (meaning | ALIAS)) != 0 || (meaning == VALUES && (flags & NAMESPACE) != 0) {
         if lf.depends.is_empty() || lf.depends[lf.depends.len()-1] != binding.file {
             lf.depends.push(binding.file)
         }
         return binding.id
     }
     if record_type_only && meaning == VALUES && (flags & TYPES) != 0 { lf.type_only.insert(start) }
+    else if record_type_only && (meaning & NAMESPACE) != 0 && (meaning & INTERFACE) == 0 && (flags & TYPES) != 0 { lf.type_only.insert(start) }
     0
 }
 
 priv fn index_source_decls(decls: [DeclarationInfo], file: SourceFile, mut lf: LinkedFile, globals: Map<str,GlobalBinding>,
-    namespaces: Map<u64,Map<str,GlobalBinding>>) {
+    namespaces: Map<u64,Map<str,GlobalBinding>>, check_umd_access: bool, mut umd_errors: Vec<Diagnostic>) {
     let b = file.bindings
     lf.symbols = position_index(b.symbols.len() + b.references.len())
     for i in 1..b.symbols.len() {
@@ -476,10 +583,21 @@ priv fn index_source_decls(decls: [DeclarationInfo], file: SourceFile, mut lf: L
                 }
             }
         }
+        let resolved: Option<GlobalBinding> = .None
         if id == 0 && (in_namespace || !globals.is_empty()) {
-            let resolved = lookup_scoped_global(file.text, b, lf, r, globals, namespaces, in_namespace)
+            resolved = lookup_scoped_global(file.text, b, lf, r, globals, namespaces, in_namespace)
             if resolved is .Some(binding) {
                 id = apply_resolved_binding(decls, binding, meaning, start, true, mut lf)
+                if id != 0 && check_umd_access && binding.umd && meaning == VALUES && !in_global_block(b, r.scope.to_u64()) &&
+                    resolve_reference(b, file.text, r, TYPES | NAMESPACE) == 0 {
+                    let raw = file.text[start..end]
+                    let name = if raw.contains("\\") { identifier(file.text, start).0 } else { raw.clone() }
+                    umd_errors.push(Diagnostic {
+                        span: to_span(r.span),
+                        code: 2686,
+                        message: "'$name' refers to a UMD global, but the current file is a module. Consider adding an import instead.",
+                    })
+                }
             }
         }
         if id == 0 && meaning == VALUES {
@@ -488,12 +606,31 @@ priv fn index_source_decls(decls: [DeclarationInfo], file: SourceFile, mut lf: L
                 if (b.symbols[other].flags.to_u64() & NAMESPACE) != 0 { id = lf.ids[other].to_u64() }
                 else { lf.type_only.insert(start) }
             }
+        } else if id == 0 && meaning == TYPES {
+            let other = resolve_reference(b, file.text, r, VALUES)
+            if other != 0 && (b.symbols[other].flags.to_u64() & (NAMESPACE | MODULE)) == 0 {
+                let raw = file.text[start..end]
+                if !is_compiler_intrinsic_type_name(raw) { id = lf.ids[other].to_u64() }
+            } else if resolved is .Some(binding) {
+                let flags = decls[binding.id].flags.to_u64()
+                if (flags & VALUES) != 0 && (flags & (NAMESPACE | MODULE)) == 0 {
+                    let raw = file.text[start..end]
+                    if !is_compiler_intrinsic_type_name(raw) {
+                        id = binding.id
+                        if lf.depends.is_empty() || lf.depends[lf.depends.len()-1] != binding.file {
+                            lf.depends.push(binding.file)
+                        }
+                    }
+                }
+            }
+        } else if id == 0 && (meaning & NAMESPACE) != 0 && (meaning & INTERFACE) == 0 {
+            if resolve_reference(b, file.text, r, TYPES) != 0 { lf.type_only.insert(start) }
         }
         index_position(mut lf.symbols, start, id)
     }
 }
 
-priv fn prepare_symbol_states(mut c: Checker, program: Program) -> (Vec<LinkedFile>, Vec<FileCheckOutput>, Map<str,GlobalBinding>, Map<u64,Map<str,GlobalBinding>>, Vec<u64>) {
+priv fn prepare_symbol_states(mut c: Checker, program: Program) -> (Vec<LinkedFile>, Vec<FileCheckOutput>, Map<str,GlobalBinding>, Map<u64,Map<str,GlobalBinding>>, Vec<u64>, Vec<UmdGlobalEntry>) {
     let files: Vec<LinkedFile> = Vec.with_capacity(program.files.len())
     let outputs: Vec<FileCheckOutput> = Vec.with_capacity(program.files.len())
     for i in 0..program.files.len() {
@@ -505,7 +642,7 @@ priv fn prepare_symbol_states(mut c: Checker, program: Program) -> (Vec<LinkedFi
         }
         outputs.push(FileCheckOutput { file_index: i })
     }
-    let globals = merge_globals(mut c, program, mut files, mut outputs)
+    let (globals, umd_exports) = merge_globals(mut c, program, mut files, mut outputs)
     let namespaces = namespace_bindings(mut c, program, mut files, mut outputs)
     // JSX tags implicitly reference the global JSX namespace. A component
     // may sort before the declaration file that supplies its intrinsic tags.
@@ -516,7 +653,7 @@ priv fn prepare_symbol_states(mut c: Checker, program: Program) -> (Vec<LinkedFi
             if !b.module_file && find_name(b, b.scopes[0].locals, "JSX") != 0 { jsx_files.push(i) }
         }
     }
-    (move files, move outputs, move globals, move namespaces, move jsx_files)
+    (move files, move outputs, move globals, move namespaces, move jsx_files, move umd_exports)
 }
 
 priv fn index_one_file_symbols(
@@ -524,23 +661,27 @@ priv fn index_one_file_symbols(
     file: SourceFile,
     i: u64,
     skip_lib: bool,
+    allow_umd: bool,
     jsx_files: Vec<u64>,
     globals: Map<str,GlobalBinding>,
     namespaces: Map<u64,Map<str,GlobalBinding>>,
     mut lf: LinkedFile,
+    mut umd_errors: Vec<Diagnostic>,
 ) {
     if !jsx_files.is_empty() && jsx_source(file.path) {
         for decl in jsx_files { if decl != i { lf.depends.push(decl) } }
     }
     if !splittable_library(file, skip_lib) {
-        index_source_decls(decls, file, mut lf, globals, namespaces)
+        let check_umd = file.bindings.module_file && !allow_umd && !file.library
+        index_source_decls(decls, file, mut lf, globals, namespaces, check_umd, mut umd_errors)
     }
 }
 
 priv fn link_symbols_parallel(mut c: Checker, program: Program) -> (Vec<LinkedFile>, Vec<FileCheckOutput>, Vec<u64>, Map<u64,Map<str,GlobalBinding>>) needs { std.tasks.Tasks } {
-    let (linked_files, outputs, globals, namespaces, jsx_files) = prepare_symbol_states(mut c, program)
+    let (linked_files, outputs, globals, namespaces, jsx_files, umd_exports) = prepare_symbol_states(mut c, program)
     let decls = c.store.declarations.view_of()
     let skip_lib = c.prog.options.skip_lib_check
+    let allow_umd = c.prog.options.allow_umd_global_access
     if linked_files.len() >= 128 {
         let files = program.files.view_of()
         let chunk = std.num.max(linked_files.len() / 12, 16)
@@ -548,28 +689,103 @@ priv fn link_symbols_parallel(mut c: Checker, program: Program) -> (Vec<LinkedFi
             let base = chunk_idx * chunk
             for k in 0..slice.len() {
                 let i = base + k
-                index_one_file_symbols(decls, files[i], i, skip_lib, jsx_files, globals, namespaces, mut slice[k])
+                let errs: Vec<Diagnostic> = []
+                index_one_file_symbols(decls, files[i], i, skip_lib, true, jsx_files, globals, namespaces, mut slice[k], mut errs)
+            }
+        }
+        // Check UMD global access errors for module files when any UMD globals exist.
+        if !umd_exports.is_empty() && !allow_umd {
+            for i in 0..program.files.len() {
+                if program.files[i].bindings.module_file && !program.files[i].library {
+                    let errs: Vec<Diagnostic> = []
+                    collect_umd_access_errors(decls, program.files[i], linked_files[i], globals, namespaces, mut errs)
+                    for e in move errs { outputs[i].errors.push(move e) }
+                }
             }
         }
     } else {
-        for i in 0..program.files.len() {
-            index_one_file_symbols(decls, program.files[i], i, skip_lib, jsx_files, globals, namespaces, mut linked_files[i])
-        }
+        index_all_file_symbols_seq(decls, program, skip_lib, allow_umd, jsx_files, globals, namespaces, mut linked_files, mut outputs)
     }
     c.prog.globals = move globals
+    index_program_runtime_owners(mut c, program, linked_files.view_of())
     let order = link_modules_parallel(mut c, program, mut linked_files, mut outputs)
+    finalize_linked_modules(mut c, program, linked_files.view_of(), umd_exports.view_of(), mut outputs)
     (move linked_files, move outputs, move order, move namespaces)
 }
 
+priv fn index_all_file_symbols_seq(
+    decls: [DeclarationInfo],
+    program: Program,
+    skip_lib: bool,
+    allow_umd: bool,
+    jsx_files: Vec<u64>,
+    globals: Map<str,GlobalBinding>,
+    namespaces: Map<u64,Map<str,GlobalBinding>>,
+    mut linked_files: Vec<LinkedFile>,
+    mut outputs: Vec<FileCheckOutput>,
+) {
+    for i in 0..program.files.len() {
+        let errs: Vec<Diagnostic> = []
+        index_one_file_symbols(decls, program.files[i], i, skip_lib, allow_umd, jsx_files, globals, namespaces, mut linked_files[i], mut errs)
+        for e in move errs { outputs[i].errors.push(move e) }
+    }
+}
+
+priv fn finalize_linked_modules(
+    mut c: Checker,
+    program: Program,
+    files: [LinkedFile],
+    umd_exports: [UmdGlobalEntry],
+    mut outputs: Vec<FileCheckOutput>,
+) {
+    if !umd_exports.is_empty() {
+        finalize_umd_namespaces(mut c, program, files, umd_exports, mut outputs)
+    }
+    check_module_augmentation_conflicts(c, program, files, mut outputs)
+    check_export_assignment_cycles(program, mut outputs)
+}
+
+priv fn collect_umd_access_errors(
+    decls: [DeclarationInfo],
+    file: SourceFile,
+    lf: LinkedFile,
+    globals: Map<str,GlobalBinding>,
+    namespaces: Map<u64,Map<str,GlobalBinding>>,
+    mut out: Vec<Diagnostic>,
+) {
+    let b = file.bindings
+    let in_namespace = !namespaces.is_empty() && has_child(file.tree.tree, file.tree.root, .ModuleDeclaration)
+    for r in b.references {
+        if r.symbol != 0 || r.meaning.to_u64() != VALUES { continue }
+        if in_global_block(b, r.scope.to_u64()) { continue }
+        let start = r.span.start.to_u64()
+        let end = r.span.end.to_u64()
+        if lookup_scoped_global(file.text, b, lf, r, globals, namespaces, in_namespace) is .Some(binding) && binding.umd &&
+            resolve_reference(b, file.text, r, TYPES | NAMESPACE) == 0 {
+            let flags = decls[binding.id].flags.to_u64()
+            if (flags & (VALUES | ALIAS | NAMESPACE)) != 0 {
+                let raw = file.text[start..end]
+                let name = if raw.contains("\\") { identifier(file.text, start).0 } else { raw.clone() }
+                out.push(Diagnostic {
+                    span: to_span(r.span),
+                    code: 2686,
+                    message: "'$name' refers to a UMD global, but the current file is a module. Consider adding an import instead.",
+                })
+            }
+        }
+    }
+}
+
 priv fn link_symbols(mut c: Checker, program: Program) -> (Vec<LinkedFile>, Vec<FileCheckOutput>, Vec<u64>, Map<u64,Map<str,GlobalBinding>>) {
-    let (linked_files, outputs, globals, namespaces, jsx_files) = prepare_symbol_states(mut c, program)
+    let (linked_files, outputs, globals, namespaces, jsx_files, umd_exports) = prepare_symbol_states(mut c, program)
     let decls = c.store.declarations.view_of()
     let skip_lib = c.prog.options.skip_lib_check
-    for i in 0..program.files.len() {
-        index_one_file_symbols(decls, program.files[i], i, skip_lib, jsx_files, globals, namespaces, mut linked_files[i])
-    }
+    let allow_umd = c.prog.options.allow_umd_global_access
+    index_all_file_symbols_seq(decls, program, skip_lib, allow_umd, jsx_files, globals, namespaces, mut linked_files, mut outputs)
     c.prog.globals = move globals
+    index_program_runtime_owners(mut c, program, linked_files.view_of())
     let order = link_modules(mut c, program, mut linked_files, mut outputs)
+    finalize_linked_modules(mut c, program, linked_files.view_of(), umd_exports.view_of(), mut outputs)
     (move linked_files, move outputs, move order, move namespaces)
 }
 

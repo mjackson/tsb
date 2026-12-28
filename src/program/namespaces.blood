@@ -60,16 +60,40 @@ priv fn merge_ambient_namespace(mut c: Checker, owner: u64, prev_ns: u32, member
     c.prog.ambient_module_files.insert(key, move files)
 }
 
+priv fn fn_scope_has_body(tree: SyntaxTree, span: SmallSpan) -> bool {
+    for idx in 0..tree.nodes.len() {
+        let d = tree.nodes[idx]
+        if d.kind == .FunctionDeclaration && d.span_start == span.start && d.span_end == span.end {
+            return has_child(tree, NodeId { raw: idx.to_u32() }, .Block)
+        }
+    }
+    false
+}
+
+priv fn record_file_runtime_owners(mut c: Checker, tree: SyntaxTree, b: Bindings, ids: [u32], file: u64) {
+    for scope in b.scopes {
+        if scope.owner_symbol == 0 || scope.ambient { continue }
+        if !(scope.owner.kind is .ClassDeclaration | .FunctionDeclaration) { continue }
+        let owner = namespace_id(b, ids, scope.owner_symbol.to_u64())
+        if (decl_flags(c, owner) & MODULE) == 0 || c.prog.runtime_owners.lookup(owner).is_some() { continue }
+        if scope.owner.kind == .FunctionDeclaration && !fn_scope_has_body(tree, scope.owner.span) { continue }
+        c.prog.runtime_owners.insert(owner, RuntimeOwner { file, start: scope.owner.span.start.to_u64() })
+    }
+}
+
+priv fn index_program_runtime_owners(mut c: Checker, program: Program, files: [LinkedFile]) {
+    for i in 0..program.files.len() {
+        record_file_runtime_owners(mut c, program.files[i].tree.tree, program.files[i].bindings, files[i].ids.view_of(), i)
+    }
+}
+
 priv fn index_namespaces(mut c: Checker, text: str, b: Bindings, ids: [u32], file: u64 = 0) {
+    if file < c.prog.files.len() && !c.prog.files[file].tree.nodes.is_empty() {
+        record_file_runtime_owners(mut c, c.prog.files[file].tree, b, ids, file)
+    }
     for scope in b.scopes {
         if scope.owner_symbol == 0 { continue }
         let owner_sym = scope.owner_symbol.to_u64()
-        if !scope.ambient && scope.owner.kind is .ClassDeclaration | .FunctionDeclaration {
-            let owner = namespace_id(b, ids, owner_sym)
-            if (decl_flags(c, owner) & MODULE) != 0 {
-                c.prog.runtime_owners.insert(owner, RuntimeOwner { file, start: scope.owner.span.start.to_u64() })
-            }
-        }
         if scope.owner.kind != .ModuleDeclaration { continue }
         if scope.has_import_attributes && b.symbols[owner_sym].name.starts_with("@") { continue }
         let owner = namespace_id(b, ids, owner_sym)
@@ -110,7 +134,7 @@ priv fn index_namespaces(mut c: Checker, text: str, b: Bindings, ids: [u32], fil
 
 priv fn module_name(path: str) -> str {
     let end = path.len()
-    for suffix in [".d.ts", ".d.mts", ".d.cts", ".ts", ".mts", ".cts"] {
+    for suffix in [".d.ts", ".d.mts", ".d.cts", ".tsx", ".ts", ".mts", ".cts", ".jsx", ".js", ".mjs", ".cjs"] {
         if path.ends_with(suffix) {
             end -= suffix.len()
             break
@@ -145,6 +169,259 @@ priv fn source_namespace(mut c: Checker, program: Program, tables: Vec<ModuleTab
     for entry in move split { c.prog.member_types.insert((id, move entry.0), entry.1) }
     namespaces.insert(dest, id)
     id
+}
+
+priv fn find_module_namespace(c: Checker, mod_name: str) -> Option<u32> {
+    let want = "typeof import(\"$mod_name\")"
+    for ns_id in c.prog.module_members.keys_view() {
+        if type_at(c, ns_id).name == want { return .Some(ns_id) }
+    }
+    .None
+}
+
+// Wire UMD `export as namespace` globals that expose a module's named exports
+// (when no `export =` target was reused directly) and merge with any
+// `declare global { namespace X { ... } }` augmentation.
+priv fn finalize_umd_namespaces(
+    mut c: Checker,
+    program: Program,
+    files: [LinkedFile],
+    umd_exports: [UmdGlobalEntry],
+    mut outputs: Vec<FileCheckOutput>,
+) {
+    for entry in umd_exports {
+        if entry.target_id != 0 { continue }
+        let i = entry.file
+        let b = program.files[i].bindings
+        let mod_name = module_name(program.files[i].path)
+        let mod_ns = find_module_namespace(c, mod_name)
+        let members: Map<str,u64> = Map.new()
+        collect_scope_export_members(c, program.files[i].text, b, files[i].ids.view_of(), b.scopes[0], mut members)
+        if mod_ns is .Some(mns) {
+            if c.prog.module_members.get_view(mns) is .Some(mm) {
+                for key in mm.keys_view() {
+                    if !members.contains(key) {
+                        if mm.lookup(key) is .Some(val) { members.insert(key.clone(), val) }
+                    }
+                }
+            }
+        }
+        if lookup_namespace_type(c, entry.symbol) is .Some(existing_ns) {
+            let merged = c.prog.module_members.remove(existing_ns) ?? Map.new()
+            let extra_for_mod: Vec<(str, u64)> = []
+            for key in merged.keys_view() {
+                if merged.lookup(key) is .Some(val) { extra_for_mod.push((key.clone(), val)) }
+            }
+            for key in members.keys_view() {
+                if members.lookup(key) is .Some(val) {
+                    if merged.lookup(key) is .Some(prior_sym) && prior_sym != val {
+                        let pflags = decl_flags(c, prior_sym)
+                        let vflags = decl_flags(c, val)
+                        if (pflags & combined_exclusions(vflags)) != 0 {
+                            let block_var = ((pflags | vflags) & BLOCK_VAR) != 0
+                            let code: u64 = if block_var { 2451 } else { 2300 }
+                            let message = if block_var { "Cannot redeclare block-scoped variable '$key'." }
+                                else { "Duplicate identifier '$key'." }
+                            let local = find_name(b, scope_exports(b, b.scopes[0]), key)
+                            if local != 0 {
+                                outputs[i].errors.push(Diagnostic { span: to_span(b.symbols[local].first[0].name), code, message: message.clone() })
+                            }
+                            report_symbol_name_error(program, files, prior_sym, code, move message, mut outputs)
+                            continue
+                        }
+                    }
+                    merged.insert(key.clone(), val)
+                }
+            }
+            c.prog.module_members.insert(existing_ns, move merged)
+            if mod_ns is .Some(mns) && mns != existing_ns {
+                let mod_map = c.prog.module_members.remove(mns) ?? Map.new()
+                for pair in move extra_for_mod {
+                    if !mod_map.contains(pair.0) { mod_map.insert(move pair.0, pair.1) }
+                }
+                c.prog.module_members.insert(mns, move mod_map)
+            }
+            set_value(mut c, entry.symbol, existing_ns)
+            continue
+        }
+        if mod_ns is .Some(mns) {
+            insert_namespace_type(mut c, entry.symbol, mns)
+            set_value(mut c, entry.symbol, mns)
+            continue
+        }
+        let id = new_namespace(mut c, mod_name, move members)
+        insert_namespace_type(mut c, entry.symbol, id)
+        record_namespace_owner(mut c, id, entry.symbol)
+        set_value(mut c, entry.symbol, id)
+    }
+}
+
+priv fn has_diag_at(errors: [Diagnostic], start: u64, code: u64) -> bool {
+    for d in errors {
+        if d.code == code && d.span.start == start { return true }
+    }
+    false
+}
+
+priv fn push_diag_unique(mut errors: Vec<Diagnostic>, span: Span, code: u64, move message: str) {
+    if has_diag_at(errors.view_of(), span.start, code) { return }
+    errors.push(Diagnostic { span, code, message: move message })
+}
+
+priv fn effective_export_flags(c: Checker, program: Program, files: [LinkedFile], sym_id: u64, raw_flags: u64, aug_file: u64) -> u64 {
+    if (raw_flags & ALIAS) == 0 || sym_id == 0 { return raw_flags }
+    let cur = sym_id
+    for _ in 0..8 {
+        let .Some(next) = c.prog.alias_targets.lookup(cur) else { break }
+        if next == 0 || next == cur { break }
+        cur = next
+    }
+    if cur == sym_id { return raw_flags }
+    let orig: u64 = 0
+    for fi in 0..program.files.len() {
+        if fi == aug_file { continue }
+        let ids = files[fi].ids.view_of()
+        let b = program.files[fi].bindings
+        for li in 1..ids.len() {
+            if ids[li].to_u64() == cur {
+                orig |= b.symbols[li].flags.to_u64()
+            }
+        }
+    }
+    if orig != 0 { orig } else { raw_flags }
+}
+
+// Check export-name collisions between module augmentations (`declare module "./a" { ... }`)
+// and the augmented target module's exports, matching TypeScript's mergeSymbol conflict rules.
+priv fn check_module_augmentation_conflicts(
+    c: Checker,
+    program: Program,
+    files: [LinkedFile],
+    mut outputs: Vec<FileCheckOutput>,
+) {
+    for i in 0..program.files.len() {
+        let file = program.files[i]
+        let b = file.bindings
+        for scope in b.scopes {
+            if scope.owner.kind != .ModuleDeclaration || scope.owner_symbol == 0 { continue }
+            if !is_module_augmentation_external(b, scope.parent.to_u64()) { continue }
+            let raw_name = b.symbols[scope.owner_symbol.to_u64()].name
+            if raw_name.len() < 2 || !(raw_name.starts_with("\"") || raw_name.starts_with("'")) { continue }
+            let spec = unquoted(raw_name).to_owned()
+            let .Some(dest) = loaded_module(program, file, spec, to_span(scope.owner.span)) else { continue }
+            if dest >= program.files.len() || dest == i { continue }
+            let dest_b = program.files[dest].bindings
+            let dest_exports = scope_exports(dest_b, dest_b.scopes[0])
+            let aug_exports = scope_exports(b, b.scopes[scope.tables.to_u64()])
+            for local_id in symbol_ids(b, aug_exports) {
+                let local = local_id.to_u64()
+                let aug_sym = b.symbols[local]
+                if aug_sym.name == "default" || aug_sym.name == "export=" { continue }
+                let dest_local = find_name(dest_b, dest_exports, aug_sym.name)
+                if dest_local == 0 { continue }
+                let dest_sym = dest_b.symbols[dest_local]
+                let aug_flags = aug_sym.flags.to_u64()
+                let dest_prog_id = files[dest].ids[dest_local].to_u64()
+                let dest_flags = effective_export_flags(c, program, files, dest_prog_id, dest_sym.flags.to_u64(), i)
+                if (dest_flags & combined_exclusions(aug_flags)) == 0 { continue }
+                let block_var = ((dest_flags | aug_flags) & BLOCK_VAR) != 0
+                let code: u64 = if block_var { 2451 } else { 2300 }
+                let message = if block_var { "Cannot redeclare block-scoped variable '${aug_sym.name}'." }
+                    else { "Duplicate identifier '${aug_sym.name}'." }
+                push_diag_unique(mut outputs[dest].errors, to_span(dest_sym.first[0].name), code, message.clone())
+                push_diag_unique(mut outputs[i].errors, to_span(aug_sym.first[0].name), code, move message)
+            }
+        }
+    }
+}
+
+priv struct ExportEqCycleEdge {
+    target: u64
+    imp_span: Span
+    exp_span: Span
+    name: str
+}
+
+// Detect circular `import X = require("./..."); export = X;` chains across files.
+priv fn check_export_assignment_cycles(program: Program, mut outputs: Vec<FileCheckOutput>) {
+    let edges: Map<u64,ExportEqCycleEdge> = Map.new()
+    for fi in 0..program.files.len() {
+        let file = program.files[fi]
+        let b = file.bindings
+        if !b.module_file || find_name(b, scope_exports(b, b.scopes[0]), "export=") == 0 { continue }
+        let tree = file.tree.tree
+        let exp_name = ""
+        let exp_span = Span { start: 0, end: 0 }
+        for stmt in node_children(tree, file.tree.root) {
+            if node_kind(tree, stmt) == .ExportAssignment && node_op(tree, stmt) == .ExportEquals {
+                let ci = node_child_count(tree, stmt)
+                if ci > 0 {
+                    let expr = node_last_child(tree, stmt)
+                    if node_kind(tree, expr) == .Identifier {
+                        exp_name = spelling(file.text, tree, expr)
+                        exp_span = Span { start: node_start(tree, stmt), end: node_end(tree, stmt) }
+                        break
+                    }
+                }
+            }
+        }
+        if exp_name.is_empty() { continue }
+        for stmt in node_children(tree, file.tree.root) {
+            if node_kind(tree, stmt) != .ImportEqualsDeclaration { continue }
+            let idx = name_index(tree, stmt)
+            if idx + 1 >= node_child_count(tree, stmt) { continue }
+            let key = node_child(tree, stmt, idx)
+            if node_kind(tree, key) != .Identifier || spelling(file.text, tree, key) != exp_name { continue }
+            let rhs = node_child(tree, stmt, idx + 1)
+            if node_kind(tree, rhs) != .ExternalModuleReference || !node_has_children(tree, rhs) { continue }
+            let lit = node_first_child(tree, rhs)
+            if node_kind(tree, lit) != .StringLiteral { continue }
+            let raw = node_text(file.text, tree, lit)
+            if raw.len() < 2 { continue }
+            let spec = unquoted(raw).to_owned()
+            let .Some(dest) = loaded_module(program, file, spec, Span { start: node_start(tree, lit), end: node_end(tree, lit) }) else { continue }
+            edges.insert(fi, ExportEqCycleEdge {
+                target: dest,
+                imp_span: Span { start: node_start(tree, stmt), end: node_end(tree, stmt) },
+                exp_span,
+                name: move exp_name,
+            })
+            break
+        }
+    }
+    if edges.is_empty() { return }
+    let limit = program.files.len() + 1
+    for fi in edges.keys_view() {
+        let .Some(edge) = edges.lookup(fi) else { continue }
+        let cur = edge.target
+        let cyclic = false
+        for _ in 0..limit {
+            if cur == fi { cyclic = true; break }
+            let .Some(next) = edges.lookup(cur) else { break }
+            cur = next.target
+        }
+        if !cyclic { continue }
+        let already = for d in outputs[fi].errors {
+            if d.code == 2303 { break true }
+        } else { false }
+        if already { continue }
+        let msg = "Circular definition of import alias '${edge.name}'."
+        outputs[fi].errors.push(Diagnostic { span: edge.imp_span, code: 2303, message: msg.clone() })
+        outputs[fi].errors.push(Diagnostic { span: edge.exp_span, code: 2303, message: move msg })
+    }
+}
+
+priv fn report_symbol_name_error(program: Program, files: [LinkedFile], target: u64, code: u64, move message: str, mut outputs: Vec<FileCheckOutput>) {
+    for fi in 0..program.files.len() {
+        let ids = files[fi].ids.view_of()
+        let b = program.files[fi].bindings
+        for li in 1..ids.len() {
+            if ids[li].to_u64() == target {
+                outputs[fi].errors.push(Diagnostic { span: to_span(b.symbols[li].first[0].name), code, message: move message })
+                return
+            }
+        }
+    }
 }
 
 // A merged declaration retains its callable or constructable value.
