@@ -923,6 +923,55 @@ priv fn mutable_array_like_context(c: Checker, id: u32, depth: u64 = 0) -> bool 
     false
 }
 
+priv fn resolve_entity_symbol(c: Checker, n: NodeId, depth: u64 = 0) -> u64 {
+    if depth >= 32 { return 0 }
+    let cur = n
+    while c_kind(c, cur) == .ParenthesizedExpression && c_has_children(c, cur) {
+        cur = c_first_child(c, cur)
+    }
+    let ck = c_kind(c, cur)
+    if ck == .Identifier {
+        let sym = symbol_at(c, cur)
+        return if sym != 0 { follow_alias_chain(c, sym).0 } else { 0 }
+    }
+    if ck == .PropertyAccessExpression && c_child_count(c, cur) >= 2 {
+        let lhs_sym = resolve_entity_symbol(c, c_first_child(c, cur), depth + 1)
+        if lhs_sym == 0 || (decl_flags(c, lhs_sym) & (NAMESPACE | MODULE | ALIAS)) == 0 { return 0 }
+        let lhs_val = value_at(c, lhs_sym) ?? BAD
+        let ns = lookup_merged_namespace(c, lhs_val) ?? lhs_val
+        let exports = module_members_view(c, ns) ?? { return 0 }
+        let member_sym = exports.lookup(c_spelling(c, c_last_child(c, cur))) ?? { return 0 }
+        return follow_alias_chain(c, member_sym).0
+    }
+    0
+}
+
+priv fn is_valid_const_assertion_arg(c: Checker, expr: NodeId) -> bool {
+    let cur = expr
+    while c_kind(c, cur) == .ParenthesizedExpression && c_has_children(c, cur) {
+        cur = c_first_child(c, cur)
+    }
+    let ck = c_kind(c, cur)
+    match ck {
+        .StringLiteral | .NoSubstitutionTemplateLiteral | .NumericLiteral | .BigIntLiteral |
+        .TrueKeyword | .FalseKeyword | .ArrayLiteralExpression | .ObjectLiteralExpression |
+        .TemplateExpression => true,
+        .PrefixUnaryExpression => {
+            if !c_has_children(c, cur) { return false }
+            let op = c_op(c, cur)
+            let arg_k = c_kind(c, c_first_child(c, cur))
+            (op == .Minus && (arg_k is .NumericLiteral | .BigIntLiteral)) ||
+                (op == .Plus && arg_k == .NumericLiteral)
+        },
+        .PropertyAccessExpression | .ElementAccessExpression => {
+            if !c_has_children(c, cur) { return false }
+            let sym = resolve_entity_symbol(c, c_first_child(c, cur), 0)
+            sym != 0 && (decl_flags(c, sym) & ENUM) != 0
+        },
+        _ => false,
+    }
+}
+
 priv fn infer_type_assertion(mut c: Checker, n: NodeId, expected: u32) -> u32 {
     let n_kind = c_kind(c, n)
     let i: u64 = if n_kind == .TypeAssertionExpression { 0 } else { 1 }
@@ -936,6 +985,9 @@ priv fn infer_type_assertion(mut c: Checker, n: NodeId, expected: u32) -> u32 {
             else if ek == .ArrayLiteralExpression { infer_tuple_literal(mut c, expr, true, !mutable_array_like_context(c, expected)) }
             else { regular_literal(mut c, infer(mut c, expr, BAD)) }
         c.body.eval.const_context = prev_const
+        if !is_valid_const_assertion_arg(c, expr) {
+            problem(mut c, expr, 1355, "A 'const' assertion can only be applied to references to enum members, or string, number, boolean, array, or object literals.")
+        }
         return result
     }
     c.body.eval.const_context = false
@@ -1164,7 +1216,69 @@ priv fn infer_node(mut c: Checker, n: NodeId, expected: u32) -> u32 {
             c.body.eval.this_type
         },
         .SuperKeyword => super_reference(mut c,n,false),
-        .MetaProperty => ANY,
+        .MetaProperty => {
+            let nd = c_data(c, n)
+            let s = nd.start.to_u64()
+            let e = nd.span_end.to_u64()
+            let text = checker_text(c)
+            if s < e && e <= text.len() && c_has_children(c, n) {
+                let prop = c_first_child(c, n)
+                let prop_name = c_spelling(c, prop)
+                if text[s..e].starts_with("import") {
+                    if prop_name == "meta" {
+                        if c.prog.options.module_kind is .CommonJS | .ES2015 {
+                            problem(mut c, n, 1343, "The 'import.meta' meta-property is only allowed when the '--module' option is 'es2020', 'es2022', 'esnext', 'system', 'node16', 'node18', 'node20', or 'nodenext'.")
+                        }
+                    } else if prop_name is "defer" | "source" {
+                        let p = find_parent_node(c, n)
+                        let is_callee = p != NODE_NONE && c_kind(c, p) == .CallExpression && c_has_children(c, p) && c_first_child(c, p) == n
+                        if !is_callee {
+                            grammar_error_at(mut c, Span { start: e, end: e }, 1005, "'(' expected.")
+                        }
+                    } else {
+                        let p = find_parent_node(c, n)
+                        let is_callee = p != NODE_NONE && c_kind(c, p) == .CallExpression && c_has_children(c, p) && c_first_child(c, p) == n
+                        if is_callee {
+                            grammar_error(mut c, prop, 17012, "'$prop_name' is not a valid meta-property for keyword 'import'. Did you mean 'meta', 'defer', or 'source'?")
+                        } else {
+                            grammar_error(mut c, prop, 17012, "'$prop_name' is not a valid meta-property for keyword 'import'. Did you mean 'meta'?")
+                        }
+                    }
+                } else if text[s..e].starts_with("new") {
+                    if prop_name != "target" {
+                        grammar_error(mut c, prop, 17012, "'$prop_name' is not a valid meta-property for keyword 'new'. Did you mean 'target'?")
+                    } else {
+                        let path = find_node_ancestors(checker_tree(c), current_file_root(c), n)
+                        let valid_container = false
+                        let idx = if path.len() > 0 { path.len() - 1 } else { 0 }
+                        while idx > 0 {
+                            idx -= 1
+                            let ak = c_kind(c, path[idx])
+                            if ak == .ComputedPropertyName {
+                                if idx > 0 { idx -= 1 }
+                                if idx > 0 && (c_kind(c, path[idx - 1]) is .ClassDeclaration | .ClassExpression) {
+                                    idx -= 1
+                                }
+                                continue
+                            }
+                            if ak == .ArrowFunction { continue }
+                            if ak is .FunctionDeclaration | .FunctionExpression | .Constructor {
+                                valid_container = true
+                                break
+                            }
+                            if ak is .MethodDeclaration | .GetAccessor | .SetAccessor | .ClassStaticBlockDeclaration |
+                                .PropertyDeclaration | .ModuleDeclaration | .EnumDeclaration | .SourceFile {
+                                break
+                            }
+                        }
+                        if !valid_container {
+                            problem(mut c, n, 17013, "Meta-property 'new.target' is only allowed in the body of a function declaration, function expression, or constructor.")
+                        }
+                    }
+                }
+            }
+            ANY
+        },
         .ParenthesizedExpression => infer(mut c, c_first_child(c, n), expected),
         .ConditionalExpression => infer_conditional(mut c, n, expected),
         .BinaryExpression if c_kind(c, c_child(c, n, 1)) == .PlusToken => addition_chain(mut c, n),
@@ -1321,7 +1435,56 @@ priv fn infer_node(mut c: Checker, n: NodeId, expected: u32) -> u32 {
         .CallExpression | .NewExpression => {
             let prev_const = c.body.eval.const_context
             c.body.eval.const_context = false
+            let callee_id = if c_has_children(c, n) { c_first_child(c, n) } else { NODE_NONE }
+            let is_import_call = n_kind == .CallExpression && callee_id != NODE_NONE && c_kind(c, callee_id) == .ImportKeyword
+            let is_defer_call = n_kind == .CallExpression && callee_id != NODE_NONE && c_kind(c, callee_id) == .MetaProperty &&
+                c_has_children(c, callee_id) && c_spelling(c, c_first_child(c, callee_id)) == "defer" && {
+                let cd = c_data(c, callee_id)
+                let cs = cd.start.to_u64()
+                let ce = cd.span_end.to_u64()
+                cs < ce && ce <= checker_text(c).len() && checker_text(c)[cs..ce].starts_with("import")
+            }
+            let err_mark = c.body.out.errors.len()
             let r = call_type(mut c, n, expected)
+            if is_defer_call {
+                let mk = c.prog.options.module_kind
+                if !(mk is .ESNext | .Preserve | .Unspecified) {
+                    grammar_error(mut c, n, 18060, "Deferred imports are only supported when the '--module' flag is set to 'esnext' or 'preserve'.")
+                }
+            }
+            if is_import_call {
+                let mk = c.prog.options.module_kind
+                if mk == .ES2015 {
+                    let kept: Vec<Diagnostic> = Vec.with_capacity(c.body.out.errors.len())
+                    for ei in 0..c.body.out.errors.len() {
+                        if ei >= err_mark && (c.body.out.errors[ei].code is 1325 | 1326 | 1450) { continue }
+                        kept.push(c.body.out.errors[ei].clone())
+                    }
+                    c.body.out.errors = move kept
+                    grammar_error(mut c, n, 1323, "Dynamic imports are only supported when the '--module' flag is set to 'es2020', 'es2022', 'esnext', 'commonjs', 'amd', 'system', 'umd', 'node16', 'node18', 'node20', or 'nodenext'.")
+                } else if !(mk is .Node16 | .Node18 | .Node20 | .NodeNext | .ESNext | .Preserve | .Unspecified) {
+                    let cc = c_child_count(c, n)
+                    let arg_start: u64 = 1
+                    while arg_start < cc && annotation_node(c_kind(c, c_child(c, n, arg_start))) { arg_start += 1 }
+                    if arg_start == 1 && cc > 1 {
+                        let tok = scan_next_token(checker_text(c), c_end(c, c_last_child(c, n)))
+                        if tok.value == "," {
+                            grammar_error_at(mut c, tok.span, 1009, "Trailing comma not allowed.")
+                        }
+                        if cc - arg_start > 1 {
+                            if cc - arg_start > 2 {
+                                let kept: Vec<Diagnostic> = Vec.with_capacity(c.body.out.errors.len())
+                                for ei in 0..c.body.out.errors.len() {
+                                    if ei >= err_mark && c.body.out.errors[ei].code == 1450 { continue }
+                                    kept.push(c.body.out.errors[ei].clone())
+                                }
+                                c.body.out.errors = move kept
+                            }
+                            grammar_error(mut c, c_child(c, n, arg_start + 1), 1324, "Dynamic imports only support a second argument when the '--module' option is set to 'esnext', 'node16', 'node18', 'node20', 'nodenext', or 'preserve'.")
+                        }
+                    }
+                }
+            }
             c.body.eval.const_context = prev_const
             r
         },
@@ -1986,19 +2149,43 @@ priv fn infer_object_member(mut c: Checker, n: NodeId, p: NodeId, position: u64,
     infer(mut c, last, want)
 }
 
+priv fn object_member_kind_bit(pk: Syntax) -> u8 {
+    match pk {
+        .GetAccessor => 4u8,
+        .SetAccessor => 8u8,
+        .MethodDeclaration => 2u8,
+        _ => 1u8,
+    }
+}
+
 priv fn check_object_member_duplicate(mut c: Checker, n: NodeId, p: NodeId, key: NodeId, name: str,
-    dynamic: bool, prior_index: u64) -> bool {
-    let prior = c_child(c, n, prior_index)
+    static_key: bool, prior_index: u64, prev_mask: u8) -> bool {
+    if !static_key { return false }
     let pk = c_kind(c, p)
-    let prk = c_kind(c, prior)
-    if pk == .GetAccessor && prk == .GetAccessor {
-        grammar_error(mut c, key, 1118, "An object literal cannot have multiple get/set accessors with the same name.")
-    } else if pk == .GetAccessor && prk == .SetAccessor {
-        return true
-    } else if pk == .MethodDeclaration && prk == .MethodDeclaration {
-        problem(mut c, c_child(c, prior, c_name_index(c, prior)), 2300, "Duplicate identifier '$name'.")
-        problem(mut c, key, 2300, "Duplicate identifier '$name'.")
-    } else if !dynamic && !function_like(pk) && !function_like(prk) {
+    let cur = object_member_kind_bit(pk)
+    if (cur & 12u8) != 0 {
+        if (prev_mask & cur) != 0 {
+            grammar_error(mut c, key, 1118, "An object literal cannot have multiple get/set accessors with the same name.")
+        } else if (prev_mask & 3u8) != 0 {
+            grammar_error(mut c, key, 1119, "An object literal cannot have property and accessor with the same name.")
+        } else {
+            return true
+        }
+        return false
+    }
+    if cur == 2u8 {
+        if (prev_mask & 13u8) != 0 {
+            grammar_error(mut c, key, 1119, "An object literal cannot have property and accessor with the same name.")
+        } else if (prev_mask & 2u8) != 0 {
+            let prior = c_child(c, n, prior_index)
+            problem(mut c, c_child(c, prior, c_name_index(c, prior)), 2300, "Duplicate identifier '$name'.")
+            problem(mut c, key, 2300, "Duplicate identifier '$name'.")
+        }
+        return false
+    }
+    if (prev_mask & 14u8) != 0 {
+        grammar_error(mut c, key, 1119, "An object literal cannot have property and accessor with the same name.")
+    } else if (prev_mask & 1u8) != 0 {
         grammar_error(mut c, key, 1117, "An object literal cannot have multiple properties with the same name.")
     }
     false
@@ -2154,6 +2341,7 @@ priv fn object_type(mut c: Checker, n: NodeId, expected: u32, init_sym: u64 = 0)
     let objects: Vec<Type> = [Type { form: .Record, flags: TF_OBJECT_LITERAL }]
     let invalid = false
     let seen: Map<str,u64> = Map.new()
+    let seen_kinds: Map<str,u8> = Map.new()
     let spread_object = c_has_child(c, n, .SpreadAssignment)
     let bodies: Vec<(u64,u32)> = []
     let displays: Vec<(str,str)> = []
@@ -2173,13 +2361,31 @@ priv fn object_type(mut c: Checker, n: NodeId, expected: u32, init_sym: u64 = 0)
         if i >= c_child_count(c, p) { continue }
         let key = c_child(c, p, i)
         if c_kind(c, key) == .PrivateIdentifier { private_outside(mut c,key); continue }
+        if pk is .PropertyAssignment | .ShorthandPropertyAssignment && i > 0 {
+            for mi in 0..i {
+                let m = c_child(c, p, mi)
+                let mk = c_kind(c, m)
+                if mk != .Decorator && is_modifier(mk) {
+                    grammar_error(mut c, m, 1042, "'${c_spelling(c, m)}' modifier cannot be used here.")
+                }
+            }
+        }
+        if c_kind(c, key) == .BigIntLiteral {
+            problem(mut c, key, 1539, "A 'bigint' literal cannot be used as a property name.")
+        }
         for pi in 0..c_child_count(c, p) {
             let part = c_child(c, p, pi)
-            if c_kind(c, part) == .QuestionToken { grammar_error(mut c, part, 1162, "An object member cannot be declared optional.") }
-            if c_kind(c, part) == .ExclamationToken { grammar_error(mut c, part, 1255, "A definite assignment assertion '!' is not permitted in this context.") }
+            let part_k = c_kind(c, part)
+            if part_k == .QuestionToken { grammar_error(mut c, part, 1162, "An object member cannot be declared optional.") }
+            if part_k == .ExclamationToken { grammar_error(mut c, part, 1255, "A definite assignment assertion '!' is not permitted in this context.") }
+            if pk == .ShorthandPropertyAssignment && part_k == .EqualsToken {
+                grammar_error(mut c, part, 1312, "Did you mean to use a ':'? An '=' can only follow a property name when the containing object literal is part of a destructuring pattern.")
+            }
         }
         let name = property_key(mut c, key, false, true)
+        let dynamic = c_kind(c, key) == .ComputedPropertyName && (name == "[string]" || name == "[number]" || name == "[symbol]")
         let symbol_key = c.body.eval.last_computed_key_symbol
+        let static_key = !dynamic
         let prop_key_ty = c.body.eval.last_computed_key_type
         c.body.eval.last_computed_key_type = BAD
         if c.prog.libraries_ready && eff_expected != BAD { request_member(mut c, eff_expected, name) }
@@ -2194,17 +2400,16 @@ priv fn object_type(mut c: Checker, n: NodeId, expected: u32, init_sym: u64 = 0)
         }
         if pk == .GetAccessor { mut_type = type_at(c, mut_type).base }
         if pk == .SetAccessor {
-            if seen.lookup(name) is .Some(index) {
-                let prior = c_child(c, n, index)
-                if c_kind(c, prior) == .SetAccessor {
-                    grammar_error(mut c, key, 1118, "An object literal cannot have multiple get/set accessors with the same name.")
-                } else if c_kind(c, prior) == .GetAccessor {
+            if !dynamic && seen.lookup(name) is .Some(index) {
+                let prev_mask = seen_kinds.lookup(name) ?? object_member_kind_bit(c_kind(c, c_child(c, n, index)))
+                if check_object_member_duplicate(mut c, n, p, key, name, static_key, index, prev_mask) {
                     for obj in mut objects {
                         for f in mut obj.fields {
                             if f.name == name { f.readonly = false }
                         }
                     }
                 }
+                if static_key { seen_kinds.insert(name.clone(), prev_mask | 8u8) }
                 continue
             }
             if !type_params(c, mut_type).is_empty() { mut_type = type_params(c, mut_type)[0].ty }
@@ -2215,7 +2420,6 @@ priv fn object_type(mut c: Checker, n: NodeId, expected: u32, init_sym: u64 = 0)
             let id = symbol_at(c,key)
             if id != 0 { set_value(mut c,id,ty) }
         }
-        let dynamic = c_kind(c, key) == .ComputedPropertyName && (name == "[string]" || name == "[number]" || name == "[symbol]")
         // A spread merges named properties. A computed key without a literal
         // name contributes an index signature only to an unspread object.
         if dynamic && spread_object { continue }
@@ -2227,10 +2431,13 @@ priv fn object_type(mut c: Checker, n: NodeId, expected: u32, init_sym: u64 = 0)
             }
         }
         let replaced = seen.lookup(name)
+        let prev_mask = if static_key { seen_kinds.lookup(name) ?? 0u8 } else { 0u8 }
         let accessor_pair = if replaced is .Some(index) {
-            check_object_member_duplicate(mut c, n, p, key, name, dynamic, index)
+            let eff_prev = if prev_mask != 0u8 { prev_mask } else { object_member_kind_bit(c_kind(c, c_child(c, n, index))) }
+            check_object_member_duplicate(mut c, n, p, key, name, static_key, index, eff_prev)
         } else { false }
         seen.insert(name.clone(), position)
+        if static_key { seen_kinds.insert(name.clone(), prev_mask | object_member_kind_bit(pk)) }
         if !display.is_empty() || spread_object || replaced.is_some() { displays.push((name.clone(), move display)) }
         if prop_key_ty != BAD {
             key_types.push((name.clone(), prop_key_ty))

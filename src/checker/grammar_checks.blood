@@ -1,0 +1,361 @@
+namespace tsb
+
+priv fn scan_next_token(text: str, pos: u64) -> Token {
+    let s = Scanner { pos }
+    scan(mut s, text)
+}
+
+priv fn token_span_of(tree: SyntaxTree, n: NodeId) -> Span {
+    let nd = node_data(tree, n)
+    Span { start: nd.start.to_u64(), end: nd.span_end.to_u64() }
+}
+
+priv fn offset_in_comments(comments: [Span], pos: u64) -> bool {
+    for sp in comments {
+        if sp.start > pos { return false }
+        if pos < sp.end { return true }
+    }
+    false
+}
+
+priv fn push_cjs_top_level_await(mut errors: Vec<Diagnostic>, span: Span) {
+    errors.push(Diagnostic {
+        code: 1309,
+        span,
+        message: "The current file is a CommonJS module and cannot use 'await' at the top level.",
+    })
+}
+
+priv fn dedup_cjs_top_level_await(mut errors: Vec<Diagnostic>) {
+    let has_1309 = for d in errors { if d.code == 1309 { break true } } else { false }
+    if !has_1309 { return }
+    let spans: Set<u64> = Set.new()
+    for d in errors {
+        if d.code == 1309 { let _ = spans.insert(d.span.start) }
+    }
+    let old = std.mem.take(mut errors)
+    let kept: Vec<Diagnostic> = Vec.with_capacity(old.len())
+    for d in move old {
+        if !((d.code is 1375 | 1378 | 1431 | 1432) && spans.contains(d.span.start)) {
+            kept.push(move d)
+        }
+    }
+    errors = move kept
+}
+
+priv fn walk_cjs_top_level_await(text: str, tree: SyntaxTree, n: NodeId, mut errors: Vec<Diagnostic>) {
+    let nd = node_data(tree, n)
+    match nd.kind {
+        .FunctionDeclaration | .FunctionExpression | .ArrowFunction | .MethodDeclaration |
+        .Constructor | .GetAccessor | .SetAccessor | .ClassStaticBlockDeclaration |
+        .InterfaceDeclaration | .TypeAliasDeclaration | .EnumDeclaration | .ModuleDeclaration => return,
+        .PropertyDeclaration => {
+            let ni = name_index(tree, n)
+            if ni < node_child_count(tree, n) && node_kind(tree, node_child(tree, n, ni)) == .ComputedPropertyName {
+                walk_cjs_top_level_await(text, tree, node_child(tree, n, ni), mut errors)
+            }
+            return
+        },
+        .AwaitExpression => {
+            let s = nd.start.to_u64()
+            let kw_end = std.num.min(s + 5, nd.span_end.to_u64())
+            // Match tsc/tsgo parser's possibleAwaitSpans reparse, which stamps
+            // NodeFlagsAwaitContext on top-level `await (...)` forms.
+            if scan_next_token(text, kw_end).value != "(" {
+                push_cjs_top_level_await(mut errors, Span { start: s, end: kw_end })
+            }
+        },
+        .ForOfStatement => {
+            if node_has_children(tree, n) {
+                let first = node_first_child(tree, n)
+                if node_kind(tree, first) == .AwaitKeyword {
+                    push_cjs_top_level_await(mut errors, token_span_of(tree, first))
+                }
+            }
+        },
+        .VariableDeclarationList => {
+            if nd.operator == .AwaitUsing {
+                let tok = scan_next_token(text, nd.span_start.to_u64())
+                push_cjs_top_level_await(mut errors, tok.span)
+            }
+        },
+        _ => {},
+    }
+    for ch in node_children(tree, n) { walk_cjs_top_level_await(text, tree, ch, mut errors) }
+}
+
+priv fn walk_cjs_import_meta(text: str, tree: SyntaxTree, n: NodeId, ambient: bool, mut errors: Vec<Diagnostic>) {
+    let is_amb = ambient || has_child(tree, n, .DeclareKeyword)
+    if is_amb { return }
+    let nd = node_data(tree, n)
+    if nd.kind is .InterfaceDeclaration | .TypeAliasDeclaration { return }
+    if nd.kind == .MetaProperty {
+        let s = nd.start.to_u64()
+        let e = nd.span_end.to_u64()
+        if s < e && e <= text.len() && text[s..e].starts_with("import") &&
+            node_has_children(tree, n) && spelling(text, tree, node_first_child(tree, n)) == "meta" {
+            errors.push(Diagnostic {
+                code: 1470,
+                span: Span { start: s, end: e },
+                message: "The 'import.meta' meta-property is not allowed in files which will build into CommonJS output.",
+            })
+        }
+        return
+    }
+    for ch in node_children(tree, n) { walk_cjs_import_meta(text, tree, ch, is_amb, mut errors) }
+}
+
+priv fn check_module_format_grammar(program: Program, files: [LinkedFile], mut outputs: Vec<FileCheckOutput>, options: CheckOptions) {
+    if !(options.module_kind is .Node16 | .Node18 | .Node20 | .NodeNext) { return }
+    for i in 0..program.files.len() {
+        let file = program.files[i]
+        if file.library || declaration_file(file.path) || file.path.ends_with(".json") { continue }
+        if !resolve_require_mode(file.path, .None, program.resolution, program.manifests) { continue }
+        let tree = files[i].tree
+        let text = files[i].text
+        if file.tree.errors.is_empty() {
+            walk_cjs_top_level_await(text, tree, file.tree.root, mut outputs[i].errors)
+        }
+        walk_cjs_import_meta(text, tree, file.tree.root, false, mut outputs[i].errors)
+    }
+}
+
+priv fn check_trailing_comma_after(text: str, pos: u64, code: u64, move msg: str, mut errors: Vec<Diagnostic>) {
+    let tok = scan_next_token(text, pos)
+    if tok.value == "," {
+        errors.push(Diagnostic { code, span: tok.span, message: move msg })
+    }
+}
+
+priv fn check_type_arg_list_grammar(text: str, tree: SyntaxTree, after_pos: u64, last_ta: NodeId, mut errors: Vec<Diagnostic>) {
+    let t1 = scan_next_token(text, after_pos)
+    if t1.value != "<" { return }
+    if last_ta == NODE_NONE {
+        let t2 = scan_next_token(text, t1.span.end)
+        if t2.value.starts_with(">") {
+            errors.push(Diagnostic {
+                code: 1099,
+                span: Span { start: t1.span.start, end: t2.span.start + 1 },
+                message: "Type argument list cannot be empty.",
+            })
+        }
+        return
+    }
+    let comma = scan_next_token(text, node_end(tree, last_ta))
+    if comma.value == "," {
+        let after = scan_next_token(text, comma.span.end)
+        if after.value.starts_with(">") {
+            errors.push(Diagnostic { code: 1009, span: comma.span, message: "Trailing comma not allowed." })
+        }
+    }
+}
+
+priv fn check_leading_type_args(text: str, tree: SyntaxTree, n: NodeId, after_pos: u64, start_idx: u64, cc: u64, mut errors: Vec<Diagnostic>) {
+    if scan_next_token(text, after_pos).value != "<" { return }
+    let last_ta = NODE_NONE
+    let idx = start_idx
+    while idx < cc && annotation_node(node_kind(tree, node_child(tree, n, idx))) {
+        last_ta = node_child(tree, n, idx)
+        idx += 1
+    }
+    check_type_arg_list_grammar(text, tree, after_pos, last_ta, mut errors)
+}
+
+priv fn check_destructuring_rest_comma(text: str, tree: SyntaxTree, lhs: NodeId, mut errors: Vec<Diagnostic>) {
+    let lk = node_kind(tree, lhs)
+    if lk == .ParenthesizedExpression && node_has_children(tree, lhs) {
+        check_destructuring_rest_comma(text, tree, node_first_child(tree, lhs), mut errors)
+        return
+    }
+    if lk is .ArrayLiteralExpression | .ObjectLiteralExpression && node_has_children(tree, lhs) {
+        let last = node_last_child(tree, lhs)
+        if node_kind(tree, last) is .SpreadElement | .SpreadAssignment {
+            check_trailing_comma_after(text, node_end(tree, last), 1013,
+                "A rest parameter or binding pattern may not have a trailing comma.", mut errors)
+        }
+        for ch in node_children(tree, lhs) {
+            let ck = node_kind(tree, ch)
+            if ck == .PropertyAssignment && node_child_count(tree, ch) >= 2 {
+                check_destructuring_rest_comma(text, tree, node_last_child(tree, ch), mut errors)
+            } else if ck == .BinaryExpression && node_child_count(tree, ch) >= 3 &&
+                node_kind(tree, node_child(tree, ch, 1)) == .EqualsToken {
+                check_destructuring_rest_comma(text, tree, node_first_child(tree, ch), mut errors)
+            } else if ck is .ArrayLiteralExpression | .ObjectLiteralExpression {
+                check_destructuring_rest_comma(text, tree, ch, mut errors)
+            }
+        }
+    }
+}
+
+priv fn check_syntax_grammar_pass(text: str, tree: SyntaxTree, n: NodeId, ambient: bool, is_js: bool, strict_nulls: bool, comments: [Span], mut errors: Vec<Diagnostic>) {
+    let is_amb = ambient || has_child(tree, n, .DeclareKeyword)
+    let nd = node_data(tree, n)
+    let cc = nd.child_len.to_u64()
+    match nd.kind {
+        .FunctionDeclaration | .FunctionExpression | .ArrowFunction | .MethodDeclaration |
+        .Constructor | .SetAccessor | .FunctionType | .ConstructorType |
+        .CallSignature | .ConstructSignature | .MethodSignature => {
+            if !is_amb {
+                let last_param = NODE_NONE
+                for ci in 0..cc {
+                    let ch = node_child(tree, n, ci)
+                    if node_kind(tree, ch) == .Parameter { last_param = ch }
+                }
+                if last_param != NODE_NONE && has_child(tree, last_param, .DotDotDotToken) {
+                    check_trailing_comma_after(text, node_end(tree, last_param), 1013,
+                        "A rest parameter or binding pattern may not have a trailing comma.", mut errors)
+                }
+            }
+            if nd.kind == .ArrowFunction {
+                for ci in 0..cc {
+                    let ch = node_child(tree, n, ci)
+                    if node_kind(tree, ch) != .EqualsGreaterThanToken { continue }
+                    let eq_start = node_start(tree, ch)
+                    let eq_end = node_end(tree, ch)
+                    if eq_start < eq_end {
+                        let from = if ci > 0 { node_end(tree, node_child(tree, n, ci - 1)) } else { nd.start.to_u64() }
+                        let s = Scanner { pos: from }
+                        loop {
+                            let tok = scan(mut s, text)
+                            if tok.kind == .EndOfFile || tok.span.start > eq_start { break }
+                            if tok.span.start == eq_start {
+                                if tok.line_break {
+                                    errors.push(Diagnostic {
+                                        code: 1200,
+                                        span: Span { start: eq_start, end: eq_end },
+                                        message: "Line terminator not permitted before arrow.",
+                                    })
+                                }
+                                break
+                            }
+                        }
+                    }
+                    break
+                }
+            }
+        },
+        .ArrayBindingPattern | .ObjectBindingPattern => {
+            if !is_amb && cc > 0 {
+                let last = node_last_child(tree, n)
+                if node_kind(tree, last) == .BindingElement && has_child(tree, last, .DotDotDotToken) {
+                    check_trailing_comma_after(text, node_end(tree, last), 1013,
+                        "A rest parameter or binding pattern may not have a trailing comma.", mut errors)
+                }
+            }
+        },
+        .BinaryExpression => {
+            if !is_amb && cc >= 3 && node_kind(tree, node_child(tree, n, 1)) == .EqualsToken {
+                check_destructuring_rest_comma(text, tree, node_first_child(tree, n), mut errors)
+            }
+        },
+        .ForOfStatement | .ForInStatement => {
+            if !is_amb && cc >= 1 {
+                let init_idx: u64 = if nd.kind == .ForOfStatement && node_kind(tree, node_first_child(tree, n)) == .AwaitKeyword { 1 } else { 0 }
+                if init_idx < cc {
+                    check_destructuring_rest_comma(text, tree, node_child(tree, n, init_idx), mut errors)
+                }
+            }
+        },
+        .TypeReference | .ExpressionWithTypeArguments => {
+            if cc >= 1 {
+                let last_ta = if cc > 1 { node_last_child(tree, n) } else { NODE_NONE }
+                check_type_arg_list_grammar(text, tree, node_end(tree, node_first_child(tree, n)), last_ta, mut errors)
+            }
+        },
+        .CallExpression | .NewExpression | .TaggedTemplateExpression => {
+            if cc >= 1 {
+                let start_idx: u64 = 1
+                let after_pos = node_end(tree, node_first_child(tree, n))
+                if start_idx < cc && node_kind(tree, node_child(tree, n, start_idx)) == .QuestionDotToken {
+                    after_pos = node_end(tree, node_child(tree, n, start_idx))
+                    start_idx += 1
+                }
+                check_leading_type_args(text, tree, n, after_pos, start_idx, cc, mut errors)
+            }
+        },
+        .JsxOpeningElement | .JsxSelfClosingElement => {
+            if cc >= 1 {
+                check_leading_type_args(text, tree, n, node_end(tree, node_first_child(tree, n)), 1, cc, mut errors)
+            }
+        },
+        .HeritageClause => {
+            if cc > 0 {
+                check_trailing_comma_after(text, node_end(tree, node_last_child(tree, n)), 1009,
+                    "Trailing comma not allowed.", mut errors)
+            }
+        },
+        .CaseBlock => {
+            let saw_default = false
+            for ci in 0..cc {
+                let cl = node_child(tree, n, ci)
+                if node_kind(tree, cl) == .DefaultClause {
+                    if saw_default {
+                        errors.push(Diagnostic {
+                            code: 1113,
+                            span: token_span_of(tree, cl),
+                            message: "A 'default' clause cannot appear more than once in a 'switch' statement.",
+                        })
+                        break
+                    }
+                    saw_default = true
+                }
+            }
+        },
+        .IfStatement => {
+            if !is_amb && cc >= 2 && node_kind(tree, node_child(tree, n, 1)) == .EmptyStatement {
+                errors.push(Diagnostic {
+                    code: 1313,
+                    span: token_span_of(tree, node_child(tree, n, 1)),
+                    message: "The body of an 'if' statement cannot be the empty statement.",
+                })
+            }
+        },
+        .ThrowStatement => {
+            if !is_amb && cc >= 1 {
+                for ci in 0..cc {
+                    let ch = node_child(tree, n, ci)
+                    let cd = node_data(tree, ch)
+                    if is_modifier(cd.kind) { continue }
+                    if cd.kind == .Identifier && cd.span_start == cd.span_end {
+                        let p = cd.span_start.to_u64()
+                        errors.push(Diagnostic {
+                            code: 1142,
+                            span: Span { start: p, end: p },
+                            message: "Line break not permitted here.",
+                        })
+                    }
+                    break
+                }
+            }
+        },
+        .JSDocNullableType | .JSDocNonNullableType => {
+            if !is_js && cc >= 1 && !offset_in_comments(comments, nd.start.to_u64()) {
+                let inner = node_first_child(tree, n)
+                let id = node_data(tree, inner)
+                let postfix = nd.start == id.start
+                let tok = if nd.kind == .JSDocNonNullableType { "!" } else { "?" }
+                let inner_txt = if id.start <= id.span_end && id.span_end.to_u64() <= text.len() {
+                    text[id.start.to_u64()..id.span_end.to_u64()]
+                } else { "any" }
+                let omit_null = !strict_nulls || (inner_txt is "never" | "void" | "any" | "unknown")
+                let suggestion = if nd.kind == .JSDocNonNullableType || omit_null { inner_txt.clone() }
+                    else if postfix { "$inner_txt | undefined" } else { "$inner_txt | null | undefined" }
+                if postfix {
+                    errors.push(Diagnostic {
+                        code: 17019,
+                        span: token_span_of(tree, n),
+                        message: "'$tok' at the end of a type is not valid TypeScript syntax. Did you mean to write '$suggestion'?",
+                    })
+                } else {
+                    errors.push(Diagnostic {
+                        code: 17020,
+                        span: token_span_of(tree, n),
+                        message: "'$tok' at the start of a type is not valid TypeScript syntax. Did you mean to write '$suggestion'?",
+                    })
+                }
+            }
+        },
+        _ => {},
+    }
+    for ch in node_children(tree, n) { check_syntax_grammar_pass(text, tree, ch, is_amb, is_js, strict_nulls, comments, mut errors) }
+}
