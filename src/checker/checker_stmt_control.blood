@@ -105,6 +105,95 @@ priv fn check_if(mut c: Checker, n: NodeId) {
     c.body.flow.unassigned = Set.union(move missing, move rest)
 }
 
+priv fn in_prop_known(mut c: Checker, ty: u32, prop: str, is_sym: bool, depth: u64 = 0) -> bool {
+    if depth > 8 || ty == BAD || ty == ANY || ty == UNKNOWN { return false }
+    let u = identity_type(c, ty)
+    if u == BAD || u == ANY || u == UNKNOWN || nullable(u) { return false }
+    let form = type_at(c, u).form
+    if form == .Union {
+        for part in type_parts_owned(c, u) {
+            if in_prop_known(mut c, part, prop, is_sym, depth + 1) { return true }
+        }
+        return false
+    }
+    if form == .Parameter {
+        let base = resolve_constraint(c, u)
+        return base != BAD && base != u && in_prop_known(mut c, base, prop, is_sym, depth + 1)
+    }
+    if form == .Intersection {
+        if member_type(mut c, u, prop).is_some() { return true }
+        for part in type_parts_owned(c, u) {
+            if in_prop_known(mut c, part, prop, is_sym, depth + 1) { return true }
+        }
+        return false
+    }
+    member_type(mut c, u, prop).is_some() || (!is_sym && field_of(c, u, "[string]").is_some())
+}
+
+priv fn filter_type_by_in(mut c: Checker, ty: u32, prop: str, is_sym: bool, truth: bool, depth: u64 = 0) -> u32 {
+    if depth > 8 || ty == BAD { return ty }
+    let u = identity_type(c, ty)
+    if u == ANY || u == BAD || u == UNKNOWN { return if truth { NEVER } else { ty } }
+    if nullable(u) { return if truth { NEVER } else { ty } }
+    let form = type_at(c, u).form
+    if form == .Union {
+        let parts = type_parts_owned(c, u)
+        let kept: Vec<u32> = []
+        let changed = false
+        for part in parts {
+            let next = filter_type_by_in(mut c, part, prop, is_sym, truth, depth + 1)
+            if next != part { changed = true }
+            if next != NEVER { kept.push(next) }
+        }
+        if !changed { return ty }
+        return if kept.is_empty() { NEVER } else { union_of(mut c, kept) }
+    }
+    if form == .Parameter {
+        let base = resolve_constraint(c, u)
+        if base != BAD && base != u {
+            let bu = identity_type(c, base)
+            if type_at(c, bu).form == .Union {
+                let next = filter_type_by_in(mut c, base, prop, is_sym, truth, depth + 1)
+                if next == NEVER { return NEVER }
+                if next != base { return intersection_of(mut c, [ty, next]) }
+            }
+        }
+    }
+    if form == .Intersection {
+        let parts = type_parts_owned(c, u)
+        for part in parts {
+            if nullable(identity_type(c, part)) { return if truth { NEVER } else { ty } }
+        }
+        if member_type(mut c, u, prop) is .Some(f) {
+            return if truth || f.optional { ty } else { NEVER }
+        }
+        let changed = false
+        let next_parts: Vec<u32> = []
+        for part in parts {
+            let pu = identity_type(c, part)
+            if type_at(c, pu).form is .Parameter | .Union | .Intersection {
+                let next = filter_type_by_in(mut c, part, prop, is_sym, truth, depth + 1)
+                if next == NEVER { return NEVER }
+                if next != part { changed = true }
+                next_parts.push(next)
+            } else {
+                next_parts.push(part)
+            }
+        }
+        if changed { return intersection_of(mut c, next_parts) }
+        return if truth { NEVER } else { ty }
+    }
+    let has = member_type(mut c, ty, prop)
+    let indexed_presence = has.is_none() && !is_sym && field_of(c, ty, "[string]").is_some()
+    if truth {
+        if has.is_some() || indexed_presence { ty } else { NEVER }
+    } else if has is .Some(f) && !f.optional {
+        NEVER
+    } else {
+        ty
+    }
+}
+
 priv fn narrow_in_expression(mut c: Checker, condition_node: NodeId, truth: bool) {
     let lhs = c_first_child(c, condition_node)
     let rhs = c_child(c, condition_node, 2)
@@ -121,8 +210,18 @@ priv fn narrow_in_expression(mut c: Checker, condition_node: NodeId, truth: bool
     let is_this = rtk == .ThisKeyword
     let is_access = rtk is .PropertyAccessExpression | .ElementAccessExpression
     if !is_this && rtk != .Identifier && !is_access { return }
+    let is_sym = false
     let prop_opt: Option<str> = if lk is .StringLiteral | .NoSubstitutionTemplateLiteral {
         .Some(c_spelling(c, lhs))
+    } else if declared_unique_key(c, lhs) is .Some(uk) {
+        is_sym = true
+        .Some(uk)
+    } else if lk == .PropertyAccessExpression && c_child_count(c, lhs) >= 2 &&
+        c_kind(c, c_first_child(c, lhs)) == .Identifier && c_spelling(c, c_first_child(c, lhs)) == "Symbol" {
+        is_sym = true
+        .Some("[Symbol.${c_spelling(c, c_child(c, lhs, 1))}]")
+    } else if constant_key_name(c, lhs) is .Some(ck) {
+        .Some(ck)
     } else if lk == .Identifier {
         let lt = identity_type(c, value_at(c, symbol_at(c, lhs)) ?? BAD)
         if type_at(c, lt).form == .Literal && type_at(c, lt).base == STRING && type_at(c, lt).name.len() >= 2 {
@@ -145,37 +244,19 @@ priv fn narrow_in_expression(mut c: Checker, condition_node: NodeId, truth: bool
     }
     if raw_old == BAD { return }
     let old = identity_type(c, raw_old)
-    if type_at(c, old).form != .Union {
-        if truth && (old == OBJECT ||
-            (type_at(c, old).form is .Record | .Intersection | .Parameter && member_type(mut c, old, prop).is_none())) {
-            let record = add_type(mut c, Type { form: .Record, fields: [Field { name: move prop, ty: UNKNOWN }] })
-            let merged = intersection_of(mut c, [old, record])
-            if is_this { c.body.eval.this_type = merged } else { set_value(mut c, sym, merged) }
+    let known = in_prop_known(mut c, old, prop, is_sym)
+    if known {
+        let next = filter_type_by_in(mut c, old, prop, is_sym, truth)
+        if next != old {
+            if is_this { c.body.eval.this_type = next } else {
+                set_value(mut c, sym, next)
+                if !is_access { propagate_dependent_narrowing(mut c, sym, next) }
+            }
         }
         return
     }
-    let parts = type_parts_owned(c, old)
-    let kept: Vec<u32> = []
-    let any_known = false
-    for part in parts {
-        let has: Option<Field> = if part == ANY || part == BAD || part == UNKNOWN { .None } else { member_type(mut c, part, prop) }
-        let indexed_presence = has.is_none() && part != ANY && part != BAD && part != UNKNOWN &&
-            field_of(c, part, "[string]").is_some()
-        if has.is_some() || indexed_presence { any_known = true }
-        if truth {
-            if has.is_some() || indexed_presence { kept.push(part) }
-        } else {
-            if has is .Some(f) && !f.optional { continue }
-            kept.push(part)
-        }
-    }
-    if any_known && kept.len() != parts.len() {
-        let next = if kept.is_empty() { NEVER } else { union_of(mut c, kept) }
-        if is_this { c.body.eval.this_type = next } else {
-            set_value(mut c, sym, next)
-            if !is_access { propagate_dependent_narrowing(mut c, sym, next) }
-        }
-    } else if truth && !any_known {
+    if truth && (old == OBJECT ||
+        (type_at(c, old).form is .Union | .Record | .Intersection | .Parameter && member_type(mut c, old, prop).is_none())) {
         let record = add_type(mut c, Type { form: .Record, fields: [Field { name: move prop, ty: UNKNOWN }] })
         let merged = intersection_of(mut c, [old, record])
         if is_this { c.body.eval.this_type = merged } else { set_value(mut c, sym, merged) }
@@ -590,13 +671,47 @@ priv fn declare_clause_enums(mut c: Checker, cases: NodeId) {
     }
 }
 
+priv fn narrow_switch_typeof(mut c: Checker, typeof_subject: NodeId, label: u32, truth: bool) {
+    let target = typeof_tag_from_type(c, label)
+    if target == BAD { return }
+    if c.prog.options.strict_nulls && optional_chain(checker_tree(c), typeof_subject) && truth == (target != UNDEFINED) {
+        narrow_optional_chain(mut c, typeof_subject)
+    }
+    let sk = c_kind(c, typeof_subject)
+    if sk == .Identifier {
+        let sym = symbol_at(c, typeof_subject)
+        if sym != 0 { apply_guard(mut c, TypeofGuard { subject: sym, target, equal: true }, truth) }
+        return
+    }
+    if sk is .PropertyAccessExpression | .ElementAccessExpression {
+        let _ = apply_access_typeof_target(mut c, typeof_subject, target, truth, false)
+    }
+}
+
+priv fn switch_subject_merge_slot(mut c: Checker, node: NodeId) -> (u64, bool) {
+    let k = c_kind(c, node)
+    if k == .Identifier { return (symbol_at(c, node), true) }
+    if k is .PropertyAccessExpression | .ElementAccessExpression {
+        let recv = unwrap_target(checker_tree(c), c_first_child(c, node))
+        let target_sym = if c_kind(c, recv) == .Identifier { symbol_at(c, recv) } else { 0 }
+        if target_sym != 0 && (type_at(c, underlying(c, value_at(c, target_sym) ?? BAD)).form is .Union | .Intersection) {
+            return (target_sym, true)
+        }
+        if current_access_type(mut c, node) is .Some((slot, _)) { return (slot, false) }
+        return (target_sym, true)
+    }
+    (0, false)
+}
+
 priv fn check_switch(mut c: Checker, n: NodeId) {
     let disc = c_first_child(c, n)
     let cases = c_child(c, n, 1)
     let subject = disc
     while c_kind(c, subject) == .ParenthesizedExpression && c_has_children(c, subject) { subject = c_first_child(c, subject) }
     let typeof_operand: Option<u32> = .None
+    let typeof_subject = NODE_NONE
     let value = if c_kind(c, subject) == .TypeOfExpression && c_has_children(c, subject) {
+        typeof_subject = unwrap_target(checker_tree(c), c_first_child(c, subject))
         typeof_operand = .Some(infer(mut c, c_first_child(c, subject), BAD))
         let ty = typeof_result(mut c)
         if c.prog.record_expression_types {
@@ -620,23 +735,32 @@ priv fn check_switch(mut c: Checker, n: NodeId) {
         else { labels.push(BAD) }
     }
     let n_start = c_start(c, n)
-    if switch_is_exhaustive(mut c, typeof_operand, value, cases, labels) { c.body.out.exhaustive_switches.insert(n_start) }
+    let is_exhaustive = switch_is_exhaustive(mut c, typeof_operand, value, cases, labels)
+    if is_exhaustive { c.body.out.exhaustive_switches.insert(n_start) }
     else { c.body.out.exhaustive_switches.remove(n_start) }
+    let has_default = c_has_child(c, cases, .DefaultClause)
+    let covers_all = has_default || is_exhaustive
+    let active_target = if typeof_subject != NODE_NONE { typeof_subject } else { unwrap_target(checker_tree(c), disc) }
+    let extra_sym: u64 = if c_kind(c, active_target) == .Identifier { symbol_at(c, active_target) } else { 0 }
     c.body.eval.switch_depth += 1
-    enter_break_target(mut c, n, "")
-    if !c_has_child(c, cases, .DefaultClause) { record_break(mut c, "") }
+    let (tracked, already_assigned) = enter_switch_break_target(mut c, n, cases, extra_sym)
+    let entry_vals = snapshot_tracked(c, tracked)
     let entry_u = c.body.flow.unassigned.clone()
     let entry_this = c.body.eval.this_type
     let fallthrough = false
+    let prev_had_stmts = false
+    let fall_vals: Map<u64,u32> = Map.new()
+    let fall_subject_ty: u32 = BAD
     let fallthrough_labels: Vec<u32> = []
-    let disc_kind = c_kind(c, disc)
     for index in 0..case_count {
         let clause = c_child(c, cases, index)
         let saved = mark_values(mut c)
         c.body.eval.this_type = entry_this
+        c.body.flow.unassigned = entry_u.clone()
         if !fallthrough {
-            c.body.flow.unassigned = entry_u.clone()
             fallthrough_labels = []
+            prev_had_stmts = false
+            fall_subject_ty = BAD
         }
         let start: u64 = 0
         let other = labels[index]
@@ -644,51 +768,54 @@ priv fn check_switch(mut c: Checker, n: NodeId) {
             if !nullable(other) && !overlaps(c, value, other, 0) {
                 problem(mut c, c_first_child(c, clause), 2678, "Type '${type_name(c, other)}' is not comparable to type '${type_name(c, value)}'.")
             }
-            fallthrough_labels.push(other)
-            if fallthrough_labels.len() == 1 {
-                narrow_tag(mut c, disc, other, true)
-            } else if disc_kind == .Identifier {
-                let sym = symbol_at(c, disc)
-                let gathered: Vec<u32> = []
-                for lbl in fallthrough_labels.clone() {
-                    let probe = mark_values(mut c)
-                    narrow_tag(mut c, disc, lbl, true)
-                    let narrowed = value_at(c, sym) ?? BAD
-                    restore_values(mut c, probe)
-                    if narrowed != BAD && narrowed != NEVER { gathered.push(narrowed) }
-                }
-                if !gathered.is_empty() {
-                    let merged = union_of(mut c, gathered)
-                    set_value(mut c, sym, merged)
-                    propagate_dependent_narrowing(mut c, sym, merged)
-                }
-            } else if disc_kind == .PropertyAccessExpression {
-                let recv = unwrap_target(checker_tree(c), c_first_child(c, disc))
-                let target_sym = if c_kind(c, recv) == .Identifier { symbol_at(c, recv) } else { 0 }
-                let slot_opt: Option<(u64,u32)> = if target_sym == 0 || !(type_at(c, underlying(c, value_at(c, target_sym) ?? BAD)).form is .Union | .Intersection) {
-                    current_access_type(mut c, disc)
-                } else { .None }
-                let merge_sym = if slot_opt is .Some((slot, _)) { slot } else { target_sym }
-                if merge_sym != 0 {
-                    let gathered: Vec<u32> = []
-                    for lbl in fallthrough_labels.clone() {
-                        let probe = mark_values(mut c)
-                        narrow_tag(mut c, disc, lbl, true)
-                        let narrowed = value_at(c, merge_sym) ?? BAD
-                        restore_values(mut c, probe)
-                        if narrowed != BAD && narrowed != NEVER { gathered.push(narrowed) }
-                    }
-                    if !gathered.is_empty() {
-                        let merged = union_of(mut c, gathered)
-                        set_value(mut c, merge_sym, merged)
-                        if slot_opt.is_none() { propagate_dependent_narrowing(mut c, merge_sym, merged) }
+            if prev_had_stmts {
+                if typeof_subject != NODE_NONE { narrow_switch_typeof(mut c, typeof_subject, other, true) }
+                else { narrow_tag(mut c, disc, other, true) }
+            } else {
+                fallthrough_labels.push(other)
+                if fallthrough_labels.len() == 1 {
+                    if typeof_subject != NODE_NONE { narrow_switch_typeof(mut c, typeof_subject, other, true) }
+                    else { narrow_tag(mut c, disc, other, true) }
+                } else {
+                    let (merge_sym, propagate) = switch_subject_merge_slot(mut c, active_target)
+                    if merge_sym != 0 {
+                        let gathered: Vec<u32> = []
+                        for lbl in fallthrough_labels.clone() {
+                            let probe = mark_values(mut c)
+                            if typeof_subject != NODE_NONE { narrow_switch_typeof(mut c, typeof_subject, lbl, true) }
+                            else { narrow_tag(mut c, disc, lbl, true) }
+                            let narrowed = value_at(c, merge_sym) ?? BAD
+                            restore_values(mut c, probe)
+                            if narrowed != BAD && narrowed != NEVER { gathered.push(narrowed) }
+                        }
+                        if !gathered.is_empty() {
+                            let merged = union_of(mut c, gathered)
+                            set_value(mut c, merge_sym, merged)
+                            if propagate { propagate_dependent_narrowing(mut c, merge_sym, merged) }
+                        }
                     }
                 }
             }
             start = 1
-        } else if !fallthrough {
+        } else if !fallthrough || prev_had_stmts {
             for label in labels {
-                if type_at(c, label).form == .Literal || nullable(label) { narrow_tag(mut c, disc, label, false) }
+                if type_at(c, label).form == .Literal || nullable(label) {
+                    if typeof_subject != NODE_NONE { narrow_switch_typeof(mut c, typeof_subject, label, false) }
+                    else { narrow_tag(mut c, disc, label, false) }
+                }
+            }
+        }
+        if prev_had_stmts {
+            let direct_vals = snapshot_tracked(c, tracked)
+            apply_tracked_values(mut c, tracked, merge_tracked_maps(mut c, direct_vals, fall_vals, tracked))
+            let (merge_sym, propagate) = switch_subject_merge_slot(mut c, active_target)
+            if merge_sym != 0 && !tracked.contains(merge_sym) && fall_subject_ty != BAD {
+                let cur_sub = value_at(c, merge_sym) ?? BAD
+                if cur_sub != BAD && cur_sub != fall_subject_ty {
+                    let merged = union_of(mut c, [cur_sub, fall_subject_ty])
+                    set_value(mut c, merge_sym, merged)
+                    if propagate { propagate_dependent_narrowing(mut c, merge_sym, merged) }
+                }
             }
         }
         if c.prog.options.allow_unreachable == .Some(false) && !is_ambient(c) && !is_skip_decl_checks(c) {
@@ -696,7 +823,15 @@ priv fn check_switch(mut c: Checker, n: NodeId) {
         }
         let clause_len = c_child_count(c, clause)
         for i in start..clause_len { check_statement_type(mut c, c_child(c, clause, i)) }
-        if clause_len > start && !branches_out(checker_tree(c), c_last_child(c, clause)) { record_break(mut c, "") }
+        let falls_out = clause_len == start || !branches_out(checker_tree(c), c_last_child(c, clause))
+        if index + 1 == case_count && falls_out { record_break(mut c, "") }
+        if (clause_len > start || prev_had_stmts) && falls_out {
+            fall_vals = snapshot_tracked(c, tracked)
+            let (merge_sym, _) = switch_subject_merge_slot(mut c, active_target)
+            fall_subject_ty = if merge_sym != 0 && !tracked.contains(merge_sym) { value_at(c, merge_sym) ?? BAD } else { BAD }
+            prev_had_stmts = true
+            fallthrough_labels = []
+        }
         restore_values(mut c, saved)
         c.body.eval.this_type = entry_this
         fallthrough = true
@@ -709,16 +844,21 @@ priv fn check_switch(mut c: Checker, n: NodeId) {
             if c_kind(c, tail) is .ReturnStatement | .ThrowStatement {
                 for lbl in fallthrough_labels.clone() {
                     if type_at(c, lbl).form == .Literal || nullable(lbl) {
-                        narrow_tag(mut c, disc, lbl, false)
+                        if typeof_subject != NODE_NONE { narrow_switch_typeof(mut c, typeof_subject, lbl, false) }
+                        else { narrow_tag(mut c, disc, lbl, false) }
                     }
                 }
             }
             if !fallthrough { fallthrough_labels = [] }
         }
     }
-    leave_break_target(mut c, false)
+    if !covers_all {
+        c.body.flow.unassigned = entry_u.clone()
+        record_break(mut c, "")
+    }
+    let keep_alias_sym: u64 = if already_assigned { 0 } else { extra_sym }
+    leave_switch_break_target(mut c, entry_vals, move entry_u, covers_all, keep_alias_sym)
     c.body.eval.this_type = entry_this
-    c.body.flow.unassigned = move entry_u
     c.body.eval.switch_depth -= 1
 }
 
