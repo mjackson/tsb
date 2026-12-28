@@ -305,9 +305,106 @@ priv fn mapped_text_matches(c: Checker, id: u32, value: str) -> bool {
     false
 }
 
+priv fn round_trip_bigint(value: str) -> bool {
+    if value == "0" { return true }
+    let start: u64 = if value.starts_with("-") { 1 } else { 0 }
+    if start >= value.len() { return false }
+    let first = value.byte(start)
+    if first < '1' || first > '9' { return false }
+    for i in start+1..value.len() {
+        if !digit(value.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn collect_template_bound_members(c: Checker, id: u32, mut out: Vec<u32>, depth: u64 = 0) {
+    if depth > 8 || id == BAD { return }
+    let u = underlying(c, id)
+    if u == BAD || u == NEVER { return }
+    let t = type_at(c, u)
+    if t.form == .Parameter && t.base != BAD && t.base != u {
+        collect_template_bound_members(c, t.base, mut out, depth + 1)
+        return
+    }
+    if t.form == .Union {
+        for part in type_parts(c, u) {
+            collect_template_bound_members(c, part, mut out, depth + 1)
+        }
+        return
+    }
+    out.push(u)
+}
+
+// Match a captured template-literal string fragment against a constrained `infer`
+// parameter's union constituents using TypeScript's `inferToTemplateLiteralType`
+// priority order: string > template > string-mapping > string literal > number >
+// numeric enum > numeric literal > bigint > bigint literal > boolean >
+// boolean literal > undefined > null.
+priv fn infer_template_constrained_literal(mut c: Checker, bound: u32, value: str) -> u32 {
+    if bound == BAD || bound == ANY || bound == UNKNOWN {
+        return literal_type(mut c, STRING, std.json.encode(value))
+    }
+    let members: Vec<u32> = []
+    collect_template_bound_members(c, bound, mut members, 0)
+    if members.is_empty() {
+        return literal_type(mut c, STRING, std.json.encode(value))
+    }
+    for m in members {
+        if m == STRING || m == ANY || m == UNKNOWN {
+            return literal_type(mut c, STRING, std.json.encode(value))
+        }
+    }
+    let valid_num = numeric_text(value, false) && numeric_key(value)
+    let valid_big = round_trip_bigint(value)
+    let best_rank: u64 = 100
+    let best_ty: u32 = BAD
+    for m in members {
+        let form = type_at(c, m).form
+        let base = type_at(c, m).base
+        if form == .Template && best_rank > 1 && template_matches(c, m, value) {
+            best_rank = 1
+            best_ty = literal_type(mut c, STRING, std.json.encode(value))
+        } else if is_mapping(form) && best_rank > 2 && mapped_text_matches(c, m, value) {
+            best_rank = 2
+            best_ty = literal_type(mut c, STRING, std.json.encode(value))
+        } else if form == .Literal && base == STRING && best_rank > 3 && literal_text(c, m) == value {
+            best_rank = 3
+            best_ty = m
+        } else if m == NUMBER && valid_num && best_rank > 4 {
+            best_rank = 4
+            best_ty = literal_type(mut c, NUMBER, value.clone())
+        } else if form == .Enum && base == NUMBER && valid_num && best_rank > 5 {
+            best_rank = 5
+            best_ty = literal_type(mut c, NUMBER, value.clone())
+        } else if form == .Literal && base == NUMBER && valid_num && best_rank > 6 && literal_text(c, m) == value {
+            best_rank = 6
+            best_ty = m
+        } else if m == BIGINT && valid_big && best_rank > 7 {
+            best_rank = 7
+            best_ty = literal_type(mut c, BIGINT, "${value}n")
+        } else if form == .Literal && base == BIGINT && valid_big && best_rank > 8 && literal_text(c, m) == value {
+            best_rank = 8
+            best_ty = m
+        } else if m == BOOLEAN && (value == "true" || value == "false") && best_rank > 9 {
+            best_rank = 9
+            best_ty = literal_type(mut c, BOOLEAN, value.clone())
+        } else if form == .Literal && base == BOOLEAN && best_rank > 10 && literal_text(c, m) == value {
+            best_rank = 10
+            best_ty = m
+        } else if m == UNDEFINED && value == "undefined" && best_rank > 11 {
+            best_rank = 11
+            best_ty = UNDEFINED
+        } else if m == NULL && value == "null" && best_rank > 12 {
+            best_rank = 12
+            best_ty = NULL
+        }
+    }
+    if best_ty != BAD { best_ty } else { literal_type(mut c, STRING, std.json.encode(value)) }
+}
+
 // Infer from the fragments between delimiters. An exact decimal spelling
 // can become a numeric literal. Other valid spellings infer the base number.
-priv fn infer_template(mut c: Checker, param: u32, actual: u32, generics: Vec<u32>, mut env: Map<u32,u32>) {
+priv fn infer_template(mut c: Checker, param: u32, actual: u32, generics: Vec<u32>, mut env: Map<u32,u32>, args: TypeMapper = mapper_empty()) {
     let pattern = underlying(c, param)
     let source = underlying(c, actual)
     if type_at(c, pattern).form != .Template || type_at(c, source).form != .Literal || type_at(c, source).base != STRING { return }
@@ -316,15 +413,17 @@ priv fn infer_template(mut c: Checker, param: u32, actual: u32, generics: Vec<u3
     for i in 0..captures.len() {
         let slot = type_parts(c, pattern)[2*i+1]
         if !generics.contains(slot) || env.contains(slot) { continue }
-        let bound = underlying(c, type_at(c, slot).base)
-        let value = captures[i]
-        let lit = if bound == NUMBER && text_matches(c, NUMBER, value) {
-            if numeric_key(value) { literal_type(mut c, NUMBER, value.clone()) } else { NUMBER }
-        } else if bound == BOOLEAN && (value == "true" || value == "false") {
-            literal_type(mut c, BOOLEAN, value.clone())
-        } else if bound == BIGINT && text_matches(c, BIGINT, value) {
-            literal_type(mut c, BIGINT, "${value}n")
-        } else { literal_type(mut c, STRING, std.json.encode(value)) }
+        let raw_bound = type_at(c, slot).base
+        let bound = if raw_bound > OBJECT && !mapper_is_empty(args) {
+            let smark = mapper_mark(c)
+            let (stripped, _) = mapper_without_keys(mut c, args, generics)
+            let sub = if mapper_is_empty(stripped) { raw_bound } else { instantiate_fresh(mut c, raw_bound, stripped, 1) }
+            mapper_restore(mut c, smark)
+            underlying(c, sub)
+        } else {
+            underlying(c, raw_bound)
+        }
+        let lit = infer_template_constrained_literal(mut c, bound, captures[i])
         let inferred = regular_literal(mut c, lit)
         env.insert(slot, inferred)
     }
