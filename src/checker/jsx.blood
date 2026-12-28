@@ -196,7 +196,47 @@ priv fn jsx_instantiate_type(mut c: Checker, id: u32, move init_args: Vec<u32>) 
     substitute_map(mut c, body, env, 0)
 }
 
-priv fn jsx_attr_container_kind(mut c: Checker, ns: u32, container_name: str) -> JsxAttrPropKind {
+priv fn jsx_find_container_in_block(c: Checker, parent: NodeId, container_name: str, in_jsx: bool, depth: u64 = 0) -> Option<Span> {
+    if depth > 8 || parent == NODE_NONE { return .None }
+    for i in 0..c_child_count(c, parent) {
+        let stmt = c_child(c, parent, i)
+        let sk = c_kind(c, stmt)
+        if in_jsx && sk is .InterfaceDeclaration | .TypeAliasDeclaration {
+            let ni = c_name_index(c, stmt)
+            if ni < c_child_count(c, stmt) {
+                let id_node = c_child(c, stmt, ni)
+                if c_spelling(c, id_node) == container_name {
+                    return .Some(diagnostic_span(c, id_node))
+                }
+            }
+        } else if sk == .ModuleDeclaration {
+            let is_jsx = false
+            for ci in 0..c_child_count(c, stmt) {
+                let ch = c_child(c, stmt, ci)
+                if c_kind(c, ch) == .Identifier && c_spelling(c, ch) == "JSX" { is_jsx = true }
+                if c_kind(c, ch) == .ModuleBlock {
+                    if jsx_find_container_in_block(c, ch, container_name, in_jsx || is_jsx, depth + 1) is .Some(sp) {
+                        return .Some(sp)
+                    }
+                } else if c_kind(c, ch) == .ModuleDeclaration {
+                    if jsx_find_container_in_block(c, stmt, container_name, in_jsx || is_jsx, depth + 1) is .Some(sp) {
+                        return .Some(sp)
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn jsx_find_container_decl_span(c: Checker, container_name: str) -> Option<Span> {
+    let idx = current_file_index(c)
+    if idx >= linked_file_count(c) { return .None }
+    let root = linked_prog(c).files[idx].root
+    jsx_find_container_in_block(c, root, container_name, false, 0)
+}
+
+priv fn jsx_attr_container_kind(mut c: Checker, ns: u32, container_name: str, report_multi: bool = false, fallback_node: NodeId = NODE_NONE) -> JsxAttrPropKind {
     let iface = jsx_type_in(mut c, ns, container_name)
     if iface == BAD { return .Missing }
     let u = underlying(c, iface)
@@ -206,6 +246,23 @@ priv fn jsx_attr_container_kind(mut c: Checker, ns: u32, container_name: str) ->
     let field_names = [f.name.clone() for f in type_fields(c, u) if !f.name.is_empty() && !f.index_signature]
     if field_names.is_empty() { return .Empty }
     if field_names.len() == 1 { return .Named(field_names[0].clone()) }
+    if report_multi {
+        let target_span: Option<Span> = if jsx_find_container_decl_span(c, container_name) is .Some(sp) {
+            .Some(sp)
+        } else if fallback_node != NODE_NONE {
+            .Some(diagnostic_span(c, fallback_node))
+        } else {
+            .None
+        }
+        if target_span is .Some(sp) {
+            let already = for e in c.body.out.errors {
+                if e.code == 2608 && e.span.start == sp.start && e.span.end == sp.end { break true }
+            } else { false }
+            if !already {
+                problem_at(mut c, sp, 2608, "The global type 'JSX.$container_name' may not have more than one property.")
+            }
+        }
+    }
     .Missing
 }
 
@@ -421,7 +478,7 @@ priv fn jsx_candidate_props_and_return(mut c: Checker, ns: u32, opening: NodeId,
             else if csig != BAD { type_at(c, csig).base }
             else { BAD }
         let inst = if base_inst != BAD && !env.is_empty() { substitute_map(mut c, base_inst, env, 0) } else { base_inst }
-        let raw_props = match jsx_attr_container_kind(mut c, ns, "ElementAttributesProperty") {
+        let raw_props = match jsx_attr_container_kind(mut c, ns, "ElementAttributesProperty", report_missing_props_prop, opening) {
             .Missing => {
                 if csig != BAD && !type_params(c, csig).is_empty() {
                     let p0 = type_params(c, csig)[0].ty
@@ -682,11 +739,7 @@ priv fn jsx_prop_slot_disc(mut c: Checker, props: u32, name: str, disc: Vec<(str
                 if !slot.optional { all_opt = false }
             }
         }
-        if !tys.is_empty() {
-            let combined = if tys.len() == 1 { tys[0] } else { intersection_of(mut c, tys) }
-            return .Some(FieldMeta { ty: combined, optional: all_opt })
-        }
-        return .None
+        return combine_intersection_field_meta(mut c, move tys, all_opt)
     }
     if member_type(mut c, props, name) is .Some(mf) { return .Some(field_to_meta(mf)) }
     if form == .Record {
@@ -701,7 +754,7 @@ priv fn jsx_prop_slot_disc(mut c: Checker, props: u32, name: str, disc: Vec<(str
             return .Some(FieldMeta { ty, optional: true })
         }
     }
-    if field_meta_of(c, u, "[string]") is .Some(f) { return .Some(f) }
+    if !name.contains("-") && field_meta_of(c, u, "[string]") is .Some(f) { return .Some(f) }
     .None
 }
 
@@ -710,13 +763,13 @@ priv fn jsx_prop_slot(mut c: Checker, props: u32, name: str) -> Option<FieldMeta
     jsx_prop_slot_disc(mut c, props, name, [], empty, true, false, "", 0)
 }
 
-// Whether `props` allows arbitrary extra properties (e.g. `any`, `unknown`, `object`, `[string]`).
+// Whether `props` allows arbitrary extra properties (e.g. `any`, `unknown`, `object`, `[string]`, or a type parameter).
 priv fn jsx_allows_excess_props(mut c: Checker, props: u32, depth: u64 = 0) -> bool {
     if depth > 6 { return true }
     let u = underlying(c, props)
     if u == BAD || u == ANY || u == UNKNOWN || u == OBJECT { return true }
     let t = type_at(c, u)
-    if t.form == .Parameter { return t.base == BAD || jsx_allows_excess_props(mut c, t.base, depth + 1) }
+    if t.form == .Parameter { return true }
     if t.form == .Record {
         if c.prog.libraries_ready { load_all_members(mut c, u) }
         if type_flag(type_at(c, u), TF_MAPPED_SHELL) { materialize_mapped_shell(mut c, u) }
@@ -728,8 +781,9 @@ priv fn jsx_allows_excess_props(mut c: Checker, props: u32, depth: u64 = 0) -> b
         let parts = type_parts_owned(c, u)
         for p in parts {
             let pu = underlying(c, p)
+            if pu == BAD || pu == ANY || pu == UNKNOWN || pu == OBJECT { return true }
+            if type_at(c, pu).form == .Parameter { return true }
             if field_meta_of(c, pu, "[string]").is_some() { return true }
-            if type_at(c, pu).form == .Parameter && type_at(c, pu).base == BAD { return true }
         }
         return false
     }
@@ -1332,7 +1386,11 @@ priv fn check_jsx_attributes(mut c: Checker, n: NodeId, opening: NodeId, props: 
                 res.has_spread_any = true
                 continue
             }
-            if spread == NEVER { continue }
+            if spread == NEVER {
+                problem(mut c, key, 2698, "Spread types may only be created from object types.")
+                res.has_invalid_spread = true
+                continue
+            }
             let concrete: Vec<u32> = []
             let def_parts: Vec<u32> = []
             let constrained: Vec<u32> = []
@@ -1361,15 +1419,15 @@ priv fn check_jsx_attributes(mut c: Checker, n: NodeId, opening: NodeId, props: 
                     }
                 }
             }
-            if c.prog.options.strict_nulls {
-                let keys = [k.clone() for k in explicit_nodes.keys_view()]
-                for k in keys {
-                    if jsx_spread_has_definite_prop(mut c, sources, constrained, k) {
-                        if explicit_nodes.lookup(k) is .Some(prev_attr) {
+            let keys = [k.clone() for k in explicit_nodes.keys_view()]
+            for k in keys {
+                if jsx_spread_has_definite_prop(mut c, sources, constrained, k) {
+                    if explicit_nodes.lookup(k) is .Some(prev_attr) {
+                        if c.prog.options.strict_nulls {
                             problem(mut c, prev_attr, 2783, "'$k' is specified more than once, so this usage will be overwritten.")
-                            explicit_nodes.remove(k)
-                            res.explicit_overwritten.insert(k.clone())
                         }
+                        explicit_nodes.remove(k)
+                        res.explicit_overwritten.insert(k.clone())
                     }
                 }
             }
@@ -1574,7 +1632,7 @@ priv fn jsx_candidate_props_and_failing_attr(mut c: Checker, ns: u32, opening: N
             if !env.is_empty() { props = substitute_map(mut c, props, env, 0) }
         }
     }
-    let allows_excess = jsx_allows_excess_props(mut c, props)
+    let allows_excess = jsx_allows_excess_props(mut c, props) || !attr_res.deferred_spreads.is_empty()
     let bad_attr: Option<NodeId> = for entry in attr_res.explicit_attrs {
         if attr_res.explicit_overwritten.contains(entry.0) { continue }
         let slot_opt = jsx_prop_slot(mut c, props, entry.0)
@@ -1595,7 +1653,7 @@ priv fn jsx_candidate_matches_final(mut c: Checker, ns: u32, opening: NodeId, ta
     cand: JsxSigCandidate, explicit: Vec<u32>, attr_res: JsxAttrResult, attrs_ty: u32,
     has_children: bool, children_prop: str) -> bool {
     if !cand.is_construct && cand.sig != BAD && type_params(c, cand.sig).is_empty() {
-        return attr_res.explicit_attrs.is_empty() && !attr_res.has_spread && !has_children
+        return !jsx_objects_have_fields(attr_res.objects) && attr_res.deferred_spreads.is_empty() && !has_children
     }
     let (props, owner, allows_excess, bad_attr) = jsx_candidate_props_and_failing_attr(mut c, ns, opening, tag_ty, cand, explicit, attr_res, attrs_ty)
     if !explicit.is_empty() && owner != BAD {
@@ -1699,7 +1757,7 @@ priv fn jsx_finalize_attributes_check(mut c: Checker, ns: u32, n: NodeId, openin
         return
     }
     let has_union = jsx_has_union_part(c, props)
-    let allows_excess = jsx_allows_excess_props(mut c, props)
+    let allows_excess = jsx_allows_excess_props(mut c, props) || !attr_res.deferred_spreads.is_empty()
     let reported_explicit = false
     for entry in attr_res.explicit_attrs {
         let name = entry.0
