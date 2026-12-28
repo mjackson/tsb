@@ -8,12 +8,34 @@ priv fn annotation_id(mut c: Checker, n: NodeId) -> u32 {
     BAD
 }
 
+// Unwrap instantiable types (type parameters, conditional types, indexed access
+// types) to their base constraint for contextual/call signature lookup, matching
+// tsgo's `getApparentTypeOfContextualType` and `getSignaturesOfType`.
+priv fn apparent_contextual_type(mut c: Checker, id: u32, depth: u64 = 0) -> u32 {
+    if id == BAD || depth > 8 { return id }
+    let u = underlying(c, id)
+    let form = type_at(c, u).form
+    if form == .Parameter {
+        let base = type_at(c, u).base
+        return if base != BAD { apparent_contextual_type(mut c, base, depth + 1) } else { u }
+    }
+    if form == .Conditional {
+        let bc = conditional_base_constraint(mut c, u)
+        if bc != BAD && bc != u { return apparent_contextual_type(mut c, bc, depth + 1) }
+    }
+    if form == .Indexed {
+        let bc = resolve_indexed_base_constraint(mut c, u)
+        if bc != BAD && bc != u { return apparent_contextual_type(mut c, bc, depth + 1) }
+    }
+    u
+}
+
 // The call signatures of a type. An intersection has those of every part, and a union
 // has them only when every member is callable.
 priv fn call_signatures(mut c: Checker, id: u32, depth: u64 = 0) -> Vec<u32> {
     if id == BAD || depth > 8 { return [] }
     if c.prog.libraries_ready { load_all_members(mut c, id) }
-    let u = underlying(c, id)
+    let u = apparent_contextual_type(mut c, id)
     let t = type_at(c, u)
     let found: Vec<u32> = []
     if t.form is .Intersection | .Union {
@@ -143,7 +165,7 @@ priv fn contextual_call_signature(mut c: Checker, signatures: Vec<u32>, n: NodeI
 
 priv fn collect_contextual_signatures(mut c: Checker, ty: u32, n: NodeId, depth: u64, mut out: Vec<u32>) {
     if ty == BAD || depth > 8 { return }
-    let u = underlying(c, ty)
+    let u = apparent_contextual_type(mut c, ty)
     if nullable(u) { return }
     if type_at(c, u).form == .Union {
         for p in type_parts_owned(c, u) {
@@ -158,7 +180,7 @@ priv fn collect_contextual_signatures(mut c: Checker, ty: u32, n: NodeId, depth:
 
 priv fn contextual_signature(mut c: Checker, expected: u32, n: NodeId) -> u32 {
     if c.prog.libraries_ready && expected != BAD { load_all_members(mut c, expected) }
-    let contextual = underlying(c, expected)
+    let contextual = apparent_contextual_type(mut c, expected)
     if type_at(c, contextual).form != .Union {
         let signatures = call_signatures(mut c, contextual)
         return if signatures.is_empty() { contextual } else { contextual_call_signature(mut c, signatures, n) }
@@ -626,8 +648,99 @@ priv fn check_grammar_accessor_node(mut c: Checker, n: NodeId, ambient_member: b
     }
 }
 
+priv fn ambient_private_member(c: Checker, n: NodeId, ambient_member: bool) -> bool {
+    if !(ambient_member || c_has_child(c, n, .DeclareKeyword)) { return false }
+    if c_has_child(c, n, .PrivateKeyword) { return true }
+    let ni = c_name_index(c, n)
+    ni < c_child_count(c, n) && c_kind(c, c_child(c, n, ni)) == .PrivateIdentifier
+}
+
+priv fn enclosing_initializing_vars(c: Checker, n: NodeId) -> Vec<u64> {
+    let vars: Vec<u64> = []
+    let cur = find_parent_node(c, n)
+    while cur != NODE_NONE {
+        if c_kind(c, cur) == .VariableDeclaration {
+            let ni = c_name_index(c, cur)
+            if ni < c_child_count(c, cur) {
+                let sym = symbol_at(c, c_child(c, cur, ni))
+                if sym != 0 && sym < decl_len(c) && decl_at(c, sym).initializing && !decl_at(c, sym).circular && !vars.contains(sym) {
+                    vars.push(sym)
+                }
+            }
+        }
+        cur = find_parent_node(c, cur)
+    }
+    for entry in c.store.resolution_stack {
+        if entry.kind == .ValueType {
+            let sym = entry.sym
+            if sym != 0 && sym < decl_len(c) && decl_at(c, sym).initializing && !decl_at(c, sym).circular && !vars.contains(sym) {
+                vars.push(sym)
+            }
+        }
+    }
+    move vars
+}
+
+priv fn find_sibling_accessor(c: Checker, n: NodeId, want_kind: Syntax, name: str) -> NodeId {
+    let parent = find_parent_node(c, n)
+    if parent == NODE_NONE { return NODE_NONE }
+    let is_static = c_has_child(c, n, .StaticKeyword)
+    for ci in 0..c_child_count(c, parent) {
+        let sib = c_child(c, parent, ci)
+        if sib == n || c_kind(c, sib) != want_kind { continue }
+        if c_has_child(c, sib, .StaticKeyword) != is_static { continue }
+        let si = c_name_index(c, sib)
+        if si >= c_child_count(c, sib) { continue }
+        let sname = c_key_name(c, c_child(c, sib, si)) ?? c_spelling(c, c_child(c, sib, si))
+        if sname == name { return sib }
+    }
+    NODE_NONE
+}
+
+priv fn sym_in_slice(syms: [u64], target: u64) -> bool {
+    if target == 0 { return false }
+    for s in syms { if s == target { return true } }
+    false
+}
+
+priv fn is_nested_body_boundary(k: Syntax) -> bool {
+    k is .FunctionDeclaration | .FunctionExpression | .ArrowFunction |
+        .ClassDeclaration | .ClassExpression | .MethodDeclaration |
+        .GetAccessor | .SetAccessor | .Constructor
+}
+
+priv fn getter_returns_self_property(c: Checker, n: NodeId, getter_name: str, enclosing_init: [u64], in_return: bool = false, depth: u64 = 0) -> bool {
+    if depth >= 32 { return false }
+    let k = c_kind(c, n)
+    if is_nested_body_boundary(k) { return false }
+    let next_ret = in_return || k == .ReturnStatement
+    if next_ret && k == .PropertyAccessExpression && c_child_count(c, n) >= 2 {
+        let obj = c_first_child(c, n)
+        let prop = c_last_child(c, n)
+        if c_spelling(c, prop) == getter_name {
+            let ok = c_kind(c, obj)
+            if ok == .ThisKeyword || (ok == .Identifier && sym_in_slice(enclosing_init, symbol_at(c, obj))) { return true }
+        }
+    }
+    if next_ret && k == .ElementAccessExpression && c_child_count(c, n) >= 2 {
+        let obj = c_first_child(c, n)
+        let idx = c_child(c, n, 1)
+        if c_kind(c, idx) is .StringLiteral | .NumericLiteral | .NoSubstitutionTemplateLiteral &&
+            c_key_name(c, idx) == .Some(getter_name.clone()) {
+            let ok = c_kind(c, obj)
+            if ok == .ThisKeyword || (ok == .Identifier && sym_in_slice(enclosing_init, symbol_at(c, obj))) { return true }
+        }
+    }
+    for ci in 0..c_child_count(c, n) {
+        if getter_returns_self_property(c, c_child(c, n, ci), getter_name, enclosing_init, next_ret, depth + 1) {
+            return true
+        }
+    }
+    false
+}
+
 priv fn check_signature_parameter(mut c: Checker, n: NodeId, child: NodeId, contextual: u32, full: bool, body: bool, ambient_member: bool,
-    defer_body: bool, mut t: Type, mut te: TypeExtra, mut has_extra: bool, mut required_after_optional: bool) {
+    defer_body: bool, mut t: Type, mut te: TypeExtra, mut has_extra: bool, mut required_after_optional: bool, mut setter_implicit_any: bool) {
     let nk = c_kind(c, n)
     let cd = c_data(c, child)
     let index = c_name_index(c, child)
@@ -706,8 +819,26 @@ priv fn check_signature_parameter(mut c: Checker, n: NodeId, child: NodeId, cont
     if ty == BAD && nk == .SetAccessor {
         let idx = c_name_index(c, n)
         if idx < c_child_count(c, n) {
-            let prop = c_spelling(c, c_child(c, n, idx))
-            if field_meta_of(c, c.body.eval.this_type, prop) is .Some(f) { ty = f.ty }
+            let skey = c_child(c, n, idx)
+            let prop = c_key_name(c, skey) ?? c_spelling(c, skey)
+            let sib_get = find_sibling_accessor(c, n, .GetAccessor, prop)
+            if sib_get != NODE_NONE {
+                let getter_provides_type = annotated_member(checker_tree(c), sib_get) || c_has_child(c, sib_get, .Block)
+                if !getter_provides_type {
+                    ty = ANY
+                    setter_implicit_any = true
+                } else {
+                    let own_ty = for f in type_fields(c, underlying(c, c.body.eval.this_type)) {
+                        if f.name == prop { break f.ty }
+                    } else { BAD }
+                    if own_ty != BAD {
+                        ty = own_ty
+                    } else {
+                        let gann = annotation_id(mut c, sib_get)
+                        ty = if gann != BAD { gann } else { ANY }
+                    }
+                }
+            }
         }
     }
     let accessor_this = name == "this" && (nk is .GetAccessor | .SetAccessor)
@@ -718,7 +849,8 @@ priv fn check_signature_parameter(mut c: Checker, n: NodeId, child: NodeId, cont
     let inferred_pattern = ty == BAD && !ann_child && kk is .ArrayBindingPattern | .ObjectBindingPattern
     if inferred_pattern { ty = binding_context(mut c, key, true) }
     if ty == BAD {
-        if c.prog.options.implicit_any && !ann_child && !accessor_this && !(ambient_member && c_has_child(c, n, .PrivateKeyword)) {
+        if c.prog.options.implicit_any && !ann_child && !accessor_this && !ambient_private_member(c, n, ambient_member) {
+            if nk == .SetAccessor { setter_implicit_any = true }
             let err: u64 = if rest { 7019 } else { 7006 }
             problem(mut c, child, err, "Parameter '$name' implicitly has an 'any' type.")
         }
@@ -887,10 +1019,25 @@ priv fn signature_type(mut c: Checker, n: NodeId, expected: u32, defer_body: boo
     if arity != 0 { t.parameters.reserve(arity) }
     set_builder_flag(mut t, TF_UNTYPED_ARITY, untyped_arity(c, n, expected))
     let required_after_optional = false
+    let setter_implicit_any = false
     for ci in 0..nd.child_len.to_u64() {
         let child = c_child(c, n, ci)
         if c_kind(c, child) != .Parameter { continue }
-        check_signature_parameter(mut c, n, child, contextual, full != BAD, body, ambient_member, defer_body, mut t, mut te, mut has_extra, mut required_after_optional)
+        check_signature_parameter(mut c, n, child, contextual, full != BAD, body, ambient_member, defer_body, mut t, mut te, mut has_extra, mut required_after_optional, mut setter_implicit_any)
+    }
+    if nd.kind == .SetAccessor && c.prog.options.implicit_any && !is_skip_decl_checks(c) &&
+        !ambient_private_member(c, n, ambient_member) && setter_implicit_any {
+        let idx = c_name_index(c, n)
+        if idx < nd.child_len.to_u64() {
+            let skey = c_child(c, n, idx)
+            let sname = c_key_name(c, skey) ?? c_spelling(c, skey)
+            let sib_get = find_sibling_accessor(c, n, .GetAccessor, sname)
+            let getter_provides_type = sib_get != NODE_NONE &&
+                (annotated_member(checker_tree(c), sib_get) || c_has_child(c, sib_get, .Block))
+            if !getter_provides_type {
+                problem(mut c, skey, 7032, "Property '$sname' implicitly has type 'any', because its set accessor lacks a parameter type annotation.")
+            }
+        }
     }
     if context_sensitive && nd.kind != .ArrowFunction && te.receiver == BAD && extra_of(c, contextual).receiver != BAD {
         te.receiver = extra_of(c, contextual).receiver
@@ -900,7 +1047,13 @@ priv fn signature_type(mut c: Checker, n: NodeId, expected: u32, defer_body: boo
         use_full_signature(c, full, mut t, mut te)
         has_extra = true
     }
-    let result = if full == BAD { annotation_id(mut c, n) } else { returned }
+    let result = if full == BAD {
+        let prev_struct = c.body.eval.in_structural_annotation
+        if nd.kind == .GetAccessor { c.body.eval.in_structural_annotation = true }
+        let r = annotation_id(mut c, n)
+        c.body.eval.in_structural_annotation = prev_struct
+        r
+    } else { returned }
     for ci in 0..nd.child_len.to_u64() {
         let child = c_child(c, n, ci)
         if c_kind(c, child) == .TypePredicate && c_child_count(c, child) > 1 {
@@ -933,14 +1086,37 @@ priv fn signature_type(mut c: Checker, n: NodeId, expected: u32, defer_body: boo
         }
     }
     if !body {
-        if result == BAD && !ann_n && c.prog.options.implicit_any && nd.kind is .MethodSignature | .FunctionDeclaration {
-            let idx = c_name_index(c, n)
-            if idx < nd.child_len.to_u64() && c_kind(c, c_child(c, n, idx)) == .Identifier {
-                if nd.kind == .MethodSignature {
+        if result == BAD && !ann_n && c.prog.options.implicit_any && !is_skip_decl_checks(c) {
+            let ambient_private = ambient_private_member(c, n, ambient_member)
+            let in_obj_lit = nd.kind == .MethodDeclaration && {
+                let p = find_parent_node(c, n)
+                p != NODE_NONE && c_kind(c, p) == .ObjectLiteralExpression
+            }
+            if nd.kind == .ConstructSignature {
+                problem(mut c, n, 7013, "Construct signature, which lacks return-type annotation, implicitly has an 'any' return type.")
+            } else if nd.kind == .CallSignature {
+                problem(mut c, n, 7020, "Call signature, which lacks return-type annotation, implicitly has an 'any' return type.")
+            } else if nd.kind == .IndexSignature {
+                problem(mut c, n, 7062, "Index signature, which lacks type annotation, implicitly has an 'any' type.")
+            } else if nd.kind == .MethodSignature {
+                let idx = c_name_index(c, n)
+                if idx < nd.child_len.to_u64() && name_syntax(checker_tree(c), c_child(c, n, idx)) {
                     problem(mut c, n, 7010, "Missing return-type annotation implicitly has an 'any' return type.")
-                    return id
                 }
-                problem(mut c, c_child(c, n, idx), 7010, "Missing return-type annotation implicitly has an 'any' return type.")
+            } else if nd.kind is .FunctionDeclaration | .MethodDeclaration && !ambient_private && !in_obj_lit {
+                let idx = c_name_index(c, n)
+                if idx < nd.child_len.to_u64() && name_syntax(checker_tree(c), c_child(c, n, idx)) {
+                    problem(mut c, c_child(c, n, idx), 7010, "Missing return-type annotation implicitly has an 'any' return type.")
+                }
+            } else if nd.kind == .GetAccessor && !ambient_private {
+                let idx = c_name_index(c, n)
+                if idx < nd.child_len.to_u64() && name_syntax(checker_tree(c), c_child(c, n, idx)) {
+                    let gkey = c_child(c, n, idx)
+                    let gname = c_key_name(c, gkey) ?? c_spelling(c, gkey)
+                    if find_sibling_accessor(c, n, .SetAccessor, gname) == NODE_NONE {
+                        problem(mut c, gkey, 7033, "Property '$gname' implicitly has type 'any', because its get accessor lacks a return type annotation.")
+                    }
+                }
             }
         }
         return id
@@ -1198,6 +1374,18 @@ priv fn check_body(mut c: Checker, n: NodeId, id: u32, retryable: bool = false, 
     c.body.eval.return_context = if result == BAD && (contextual != VOID || c.body.eval.async_body) { contextual } else { result }
     let last = c_last_child(c, n)
     let ld = c_data(c, last)
+    // Bodies that cannot participate in a variable-initializer circularity
+    // (explicitly annotated return type, setters, object literal getters,
+    // concise `void` arrows, or non-generator blocks without return expressions)
+    // must not mark an enclosing initializing variable as circular (TS7022),
+    // while still reporting TS7022 on local circular variables inside the body.
+    let suppress_init_cycle = nd.kind == .SetAccessor ||
+        (nd.kind == .GetAccessor && is_obj_method) ||
+        (result != BAD && nd.kind is .ArrowFunction | .FunctionExpression | .MethodDeclaration | .GetAccessor) ||
+        (nd.kind == .ArrowFunction && ld.kind == .VoidExpression) ||
+        (result == BAD && ld.kind == .Block && !generator && !returns_value(checker_tree(c), last))
+    let saved_pending_reads = c.body.flow.pending_reads
+    let enclosing_init = if suppress_init_cycle { enclosing_initializing_vars(c, n) } else { Vec.new<u64>() }
     if ld.kind == .Block {
         check_block(mut c, last)
     } else if nd.kind == .ArrowFunction {
@@ -1205,12 +1393,32 @@ priv fn check_body(mut c: Checker, n: NodeId, id: u32, retryable: bool = false, 
         if result != BAD { assignment(mut c, result, ty, last) }
         else { c.body.eval.returns.push(ty) }
     }
+    if !enclosing_init.is_empty() {
+        if !c.body.eval.in_attempt_initializer { c.body.flow.pending_reads = saved_pending_reads }
+        for sym in enclosing_init { set_decl_circular(mut c, sym, false) }
+    }
+    if nd.kind == .GetAccessor && result == BAD && c.prog.options.implicit_any && !is_skip_decl_checks(c) {
+        let ni = c_name_index(c, n)
+        if ni < nd.child_len.to_u64() {
+            let gkey = c_child(c, n, ni)
+            let gname = c_key_name(c, gkey) ?? c_spelling(c, gkey)
+            let sib_set = if !gname.is_empty() { find_sibling_accessor(c, n, .SetAccessor, gname) } else { NODE_NONE }
+            let setter_annotated = sib_set != NODE_NONE && for pi in 0..c_child_count(c, sib_set) {
+                let p = c_child(c, sib_set, pi)
+                if c_kind(c, p) == .Parameter && annotated_member(checker_tree(c), p) { break true }
+            } else { false }
+            if !gname.is_empty() && !setter_annotated && getter_returns_self_property(c, last, gname, enclosing_init, false, 0) {
+                problem(mut c, gkey, 7023, "'$gname' implicitly has return type 'any' because it does not have a return type annotation and is referenced directly or indirectly in one of its return expressions.")
+                c.body.eval.returns = [ANY]
+            }
+        }
+    }
     let missing_body = ld.kind == .Block && ld.span_start == ld.span_end
     let falls_through = ld.kind == .Block && !missing_body && reaches_end(c, last)
     // Until the functions it calls have types, the end may still turn out to
     // be unreachable. A class member is checked again once they do.
     let undecided = retryable && falls_through && !c.body.eval.returns.is_empty() && calls_unpublished_function(c, last)
-    if undecided || (result == BAD && c.body.eval.returns.contains(ANY)) { c.body.flow.pending_reads += 1 }
+    if undecided || (enclosing_init.is_empty() && result == BAD && c.body.eval.returns.contains(ANY)) { c.body.flow.pending_reads += 1 }
     check_body_return_diagnostics(mut c, n, last, result, generator, falls_through)
     if pushed_fn_ret {
         pop_resolution(mut c)
