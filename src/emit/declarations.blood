@@ -34,6 +34,230 @@ priv struct DeclarationWriter {
     declared_classes: Set<u32> = Set.new()
     top_scope_names: Set<str> = Set.new()
     file_top_names: Set<str> = Set.new()
+    local_aliases: Set<str> = Set.new()
+    expando_by_key: Map<u64, Vec<(str, NodeId)>> = Map.new()
+    expando_ref_names: Set<str> = Set.new()
+    expando_temp_idx: u64 = 0
+    scope_names: Vec<Set<str>> = []
+    emittable_scopes: Vec<Map<str, u64>> = []
+    tp_renames: Map<u32, str> = Map.new()
+    infer_params: Set<u32> = Set.new()
+    prop_overrides: Map<str, str> = Map.new()
+}
+
+priv fn in_current_scope_names(w: DeclarationWriter, name: str) -> bool {
+    for sn in w.scope_names {
+        if sn.contains(name) { return true }
+    }
+    false
+}
+
+priv fn resolve_alias_sym(c: Checker, sym: u64) -> u64 {
+    let cur = sym
+    let prog = linked_prog(c)
+    for _ in 0..8 {
+        if prog.alias_targets.lookup(cur) is .Some(next) && next != 0 && next != cur {
+            cur = next
+        } else { break }
+    }
+    cur
+}
+
+priv fn in_emittable_scopes(w: DeclarationWriter, c: Checker, name: str, sym: u64) -> bool {
+    let target = resolve_alias_sym(c, sym)
+    let i = w.emittable_scopes.len()
+    while i > 0 {
+        i -= 1
+        if w.emittable_scopes[i].lookup(name) is .Some(decl_sym) {
+            if sym == 0 || decl_sym == 0 || sym == decl_sym { return true }
+            return target == resolve_alias_sym(c, decl_sym)
+        }
+    }
+    false
+}
+
+priv fn collect_emittable_binding_syms(text: view str, tree: SyntaxTree, c: Checker, key: NodeId, mut out: Map<str, u64>) {
+    match node_kind(tree, key) {
+        .Identifier => {
+            let name = spelling(text, tree, key)
+            if !name.is_empty() { out.insert(move name, symbol_at(c, key)) }
+        },
+        .ObjectBindingPattern | .ArrayBindingPattern => {
+            for child in node_children(tree, key) {
+                if node_kind(tree, child) != .BindingElement { continue }
+                if binding_element_target(tree, child) is .Some(target) {
+                    collect_emittable_binding_syms(text, tree, c, target, mut out)
+                }
+            }
+        },
+        _ => {},
+    }
+}
+
+priv fn insert_emittable_ident(w: DeclarationWriter, c: Checker, node: NodeId, mut emittable: Map<str, u64>) {
+    let tree = checker_tree(c)
+    if node_kind(tree, node) != .Identifier { return }
+    let name = spelling(checker_text(c), tree, node)
+    if !name.is_empty() && !is_omitted_name(w, name) {
+        emittable.insert(move name, symbol_at(c, node))
+    }
+}
+
+priv fn insert_emittable_named_decl(w: DeclarationWriter, c: Checker, n: NodeId, mut emittable: Map<str, u64>) {
+    let tree = checker_tree(c)
+    let idx = name_index(tree, n)
+    if idx < node_child_count(tree, n) {
+        insert_emittable_ident(w, c, node_child(tree, n, idx), mut emittable)
+    }
+}
+
+priv fn collect_emittable_block_value_names(w: DeclarationWriter, c: Checker, root: NodeId, module_file: bool,
+    exported: Set<str>, expando_refs: Set<str>, obj_fn_refs: Set<str>) -> (Map<str, u64>, bool) {
+    let emittable: Map<str, u64> = Map.new()
+    let retains_private = false
+    let tree = checker_tree(c)
+    let text = checker_text(c)
+    let is_source_file = node_kind(tree, root) == .SourceFile
+    for n in node_children(tree, root) {
+        if omit_declaration(w, c, n) || (w.strip_internal && is_internal_node(text, tree, n)) { continue }
+        let visible = !module_file || has_child(tree, n, .ExportKeyword)
+        match node_kind(tree, n) {
+            .ImportDeclaration => {
+                for child in node_children(tree, n) {
+                    if node_kind(tree, child) != .ImportClause || node_op(tree, child) == .Type { continue }
+                    for part in node_children(tree, child) {
+                        match node_kind(tree, part) {
+                            .Identifier => insert_emittable_ident(w, c, part, mut emittable),
+                            .NamespaceImport => insert_emittable_ident(w, c, node_last_child(tree, part), mut emittable),
+                            .NamedImports => {
+                                for spec in node_children(tree, part) {
+                                    if node_kind(tree, spec) == .ImportSpecifier && node_op(tree, spec) != .Type {
+                                        insert_emittable_ident(w, c, node_last_child(tree, spec), mut emittable)
+                                    }
+                                }
+                            },
+                            _ => {},
+                        }
+                    }
+                }
+            },
+            .ImportEqualsDeclaration | .ClassDeclaration | .EnumDeclaration => {
+                insert_emittable_named_decl(w, c, n, mut emittable)
+            },
+            .ModuleDeclaration => {
+                if !is_ambient_module(tree, n) { insert_emittable_named_decl(w, c, n, mut emittable) }
+            },
+            .FunctionDeclaration => {
+                let idx = name_index(tree, n)
+                if idx < node_child_count(tree, n) && node_kind(tree, node_child(tree, n, idx)) == .Identifier {
+                    let key = node_child(tree, n, idx)
+                    let fn_ident = spelling(text, tree, key)
+                    if !fn_ident.is_empty() && !is_omitted_name(w, fn_ident) {
+                        let by_ref = expando_refs.contains(fn_ident) || obj_fn_refs.contains(fn_ident)
+                        let kept = visible || private_self_naming(c, n) || retained_function(w, c, n) ||
+                            exported.contains(fn_ident) || by_ref
+                        if kept {
+                            emittable.insert(fn_ident.clone(), symbol_at(c, key))
+                            if !visible && !exported.contains(fn_ident) && !private_self_naming(c, n) && !retained_function(w, c, n) && by_ref {
+                                retains_private = true
+                            }
+                        }
+                    }
+                }
+            },
+            .VariableStatement => {
+                let public = visible || declaration_variable_exported(c, n, exported)
+                let is_exported_stmt = has_child(tree, n, .ExportKeyword)
+                for list in node_children(tree, n) {
+                    if node_kind(tree, list) != .VariableDeclarationList { continue }
+                    let is_const = node_op(tree, list) == .Const
+                    for decl in node_children(tree, list) {
+                        if !node_has_children(tree, decl) { continue }
+                        let k = node_first_child(tree, decl)
+                        let kk = node_kind(tree, k)
+                        if kk == .Identifier {
+                            let kname = spelling(text, tree, k)
+                            if kname.is_empty() || (!is_exported_stmt && is_omitted_name(w, kname)) { continue }
+                            if public {
+                                emittable.insert(move kname, symbol_at(c, k))
+                            } else {
+                                let by_expando = expando_refs.contains(kname)
+                                let by_obj_fn = is_const && obj_fn_refs.contains(kname) && {
+                                    let sv = value_at(c, symbol_at(c, k)) ?? BAD
+                                    sv != BAD && type_at(c, sv).form == .Function
+                                }
+                                let by_sym = is_source_file && retained_symbol(w, c, decl)
+                                if by_expando || by_obj_fn || by_sym {
+                                    emittable.insert(move kname, symbol_at(c, k))
+                                }
+                                if by_expando || by_obj_fn {
+                                    retains_private = true
+                                }
+                            }
+                        } else if public && kk is .ObjectBindingPattern | .ArrayBindingPattern {
+                            collect_emittable_binding_syms(text, tree, c, k, mut emittable)
+                        }
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    (move emittable, retains_private)
+}
+
+priv fn collect_block_decl_names(text: view str, tree: SyntaxTree, root: NodeId) -> Set<str> {
+    let names: Set<str> = Set.new()
+    for ch in node_children(tree, root) {
+        let kind = node_kind(tree, ch)
+        if kind is .EnumDeclaration | .InterfaceDeclaration | .TypeAliasDeclaration |
+            .ClassDeclaration | .ModuleDeclaration | .FunctionDeclaration {
+            let idx = name_index(tree, ch)
+            if idx < node_child_count(tree, ch) && node_kind(tree, node_child(tree, ch, idx)) == .Identifier {
+                names.insert(spelling(text, tree, node_child(tree, ch, idx)))
+            }
+        } else if kind == .VariableStatement {
+            for list in node_children(tree, ch) {
+                if node_kind(tree, list) != .VariableDeclarationList { continue }
+                for decl in node_children(tree, list) {
+                    if node_has_children(tree, decl) && node_kind(tree, node_first_child(tree, decl)) == .Identifier {
+                        names.insert(spelling(text, tree, node_first_child(tree, decl)))
+                    }
+                }
+            }
+        }
+    }
+    move names
+}
+
+priv fn collect_obj_fn_ref_names(text: view str, tree: SyntaxTree, root: NodeId, module_file: bool, exported: Set<str>, mut refs: Set<str>) {
+    for ch in node_children(tree, root) {
+        if node_kind(tree, ch) != .VariableStatement { continue }
+        let is_exp = !module_file || has_child(tree, ch, .ExportKeyword)
+        for list in node_children(tree, ch) {
+            if node_kind(tree, list) != .VariableDeclarationList { continue }
+            for decl in node_children(tree, list) {
+                if !node_has_children(tree, decl) || node_op(tree, decl) != .Equals || annotated_member(tree, decl) { continue }
+                let key = node_first_child(tree, decl)
+                let visible = is_exp || (node_kind(tree, key) == .Identifier && exported.contains(spelling(text, tree, key)))
+                if !visible { continue }
+                let rhs = unwrap_isolated_parens(tree, node_last_child(tree, decl))
+                if node_kind(tree, rhs) != .ObjectLiteralExpression { continue }
+                for prop in node_children(tree, rhs) {
+                    let pk = node_kind(tree, prop)
+                    if pk == .ShorthandPropertyAssignment && node_has_children(tree, prop) &&
+                        node_kind(tree, node_first_child(tree, prop)) == .Identifier {
+                        refs.insert(spelling(text, tree, node_first_child(tree, prop)))
+                    } else if pk == .PropertyAssignment && node_child_count(tree, prop) >= 2 {
+                        let val = unwrap_isolated_parens(tree, node_last_child(tree, prop))
+                        if node_kind(tree, val) == .Identifier {
+                            refs.insert(spelling(text, tree, val))
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 priv struct DeclarationPass {
@@ -154,12 +378,23 @@ priv fn is_nocheck_file(c: Checker) -> bool {
     c.prog.options.no_check || check_directive(checker_text(c)) == .Some(false)
 }
 
+priv fn is_valid_dts_type_syntax(rendered: str) -> bool {
+    let parsed = parse("type _ = $rendered;") ?? { return false }
+    parsed.errors.is_empty()
+}
+
 priv fn declared_type(mut w: DeclarationWriter, c: Checker, n: NodeId, inferred: u32, strip_internal: bool = false) -> Option<str> {
     let tree = checker_tree(c)
     for child in node_children(tree, n) {
-        if annotation_node(node_kind(tree, child)) { return .Some(render_declaration_node(c, child, strip_internal)) }
+        if annotation_node(node_kind(tree, child)) {
+            let rendered = render_declaration_node(c, child, strip_internal)
+            if !is_javascript(c) || is_valid_dts_type_syntax(rendered) {
+                return .Some(move rendered)
+            }
+            break
+        }
     }
-    if inferred == BAD { return if is_nocheck_file(c) { .Some("any") } else { .None } }
+    if inferred == BAD { return .Some("any") }
     // A class expression's display name refers to the variable itself.
     // Its public declaration instead describes the constructor and instance.
     if node_kind(tree, n) == .VariableDeclaration && has_child(tree, n, .ClassExpression) &&
@@ -256,9 +491,11 @@ priv fn declaration_namespace(mut w: DeclarationWriter, mut c: Checker, n: NodeI
             w.indent.push("    ")
             w.scope = next_scope.clone()
             w.prunable.insert(next_scope.clone())
+            w.scope_names.push(collect_block_decl_names(checker_text(c), checker_tree(c), body))
             let saved = swap_scope_labels(mut c, w.scoped_labels, next_scope)
             let ok = declaration_block(mut w, mut c, body, true)
             restore_scope_labels(mut c, move saved)
+            if (try w.scope_names.pop()) is .Err(_) {}
             if !ok { return false }
             w.indent = move indent
             w.scope = move prev_scope
@@ -446,6 +683,83 @@ priv fn collect_all_file_top_names(b: Bindings) -> Set<str> {
     move names
 }
 
+priv fn collect_local_aliases(b: Bindings) -> Set<str> {
+    let out: Set<str> = Set.new()
+    if b.scopes.is_empty() { return move out }
+    for id in symbol_ids(b, b.scopes[0].locals) {
+        let sym = b.symbols[id.to_u64()]
+        if (sym.flags.to_u64() & ALIAS) != 0 && !sym.name.is_empty() {
+            out.insert(sym.name.clone())
+        }
+    }
+    move out
+}
+
+priv fn collect_assign_nodes(tree: SyntaxTree, n: NodeId, mut out: Map<u64, NodeId>) {
+    let k = node_kind(tree, n)
+    if k == .BinaryExpression {
+        let cc = node_child_count(tree, n)
+        let op_idx: u64 = if cc == 4 { 2 } else { 1 }
+        if cc >= op_idx + 2 && node_kind(tree, node_child(tree, n, op_idx)) == .EqualsToken {
+            out.insert(node_span_of(tree, n).start, n)
+        }
+    }
+    for ch in node_children(tree, n) {
+        collect_assign_nodes(tree, ch, mut out)
+    }
+}
+
+priv fn collect_file_expandos(text: view str, tree: SyntaxTree, root: NodeId, b: Bindings) -> (Map<u64, Vec<(str, NodeId)>>, Set<str>) {
+    let by_key: Map<u64, Vec<(str, NodeId)>> = Map.new()
+    let refs: Set<str> = Set.new()
+    let has_any = for si in 1..b.symbols.len() {
+        let exp_scope = expando_target_scope(b, si)
+        if exp_scope != 0 && exp_scope < b.scopes.len() {
+            break true
+        }
+    } else { false }
+    if !has_any { return (move by_key, move refs) }
+    let assign_nodes: Map<u64, NodeId> = Map.new()
+    collect_assign_nodes(tree, root, mut assign_nodes)
+    if assign_nodes.is_empty() { return (move by_key, move refs) }
+    for si in 1..b.symbols.len() {
+        let exp_scope = expando_target_scope(b, si)
+        if exp_scope == 0 || exp_scope >= b.scopes.len() { continue }
+        let table = scope_exports(b, b.scopes[exp_scope])
+        let props: Vec<(str, NodeId)> = []
+        for pid in symbol_ids(b, table) {
+            let psym = b.symbols[pid.to_u64()]
+            if psym.name == "@assignment" {
+                for site in declarations(b, psym) {
+                    let .Some(bin) = assign_nodes.lookup(site.span.start.to_u64()) else { continue }
+                    props.push(("@assignment", bin))
+                    let rhs = node_last_child(tree, bin)
+                    if node_kind(tree, rhs) == .Identifier {
+                        let rname = spelling(text, tree, rhs)
+                        if !rname.is_empty() { refs.insert(move rname) }
+                    }
+                }
+                continue
+            }
+            if (psym.flags.to_u64() & ASSIGNMENT) == 0 { continue }
+            if !is_valid_qualifier_ident(psym.name) { continue }
+            let .Some(bin) = assign_nodes.lookup(psym.first[0].span.start.to_u64()) else { continue }
+            props.push((psym.name.clone(), bin))
+            let rhs = node_last_child(tree, bin)
+            if node_kind(tree, rhs) == .Identifier {
+                let rname = spelling(text, tree, rhs)
+                if !rname.is_empty() { refs.insert(move rname) }
+            }
+        }
+        if props.is_empty() { continue }
+        for dsite in declarations(b, b.symbols[si]) {
+            let ks = dsite.name.start.to_u64()
+            by_key.insert(ks, props.clone())
+        }
+    }
+    (move by_key, move refs)
+}
+
 // Only public overloads belong in the surface. Body-local declarations and
 // initializers have already contributed their types to the shared checker.
 priv fn declaration_output_with_types(
@@ -468,11 +782,14 @@ priv fn declaration_output_with_types(
     collect_declaration_class_scopes(c, root, false, b.module_file, exported_names, mut local_classes, mut local_instances, mut declared_classes)
     let top_scope_names = collect_top_scope_names(c, root, b, exported_names)
     let file_top_names = collect_all_file_top_names(b)
+    let local_aliases = collect_local_aliases(b)
+    let (expando_by_key, expando_ref_names) = collect_file_expandos(checker_text(c), checker_tree(c), root, b)
     let w = DeclarationWriter {
         maps, strip_internal, defer_import_check, scoped_labels: scoped_labels.clone(),
         local_classes: local_classes.clone(), local_instances: local_instances.clone(),
         declared_classes: declared_classes.clone(), top_scope_names: top_scope_names.clone(),
-        file_top_names: file_top_names.clone(),
+        file_top_names: file_top_names.clone(), local_aliases: local_aliases.clone(),
+        expando_by_key: expando_by_key.clone(), expando_ref_names: expando_ref_names.clone(),
     }
     if b.module_file { w.prunable.insert("") }
     if !declaration_block(mut w, mut c, root, b.module_file) {
@@ -497,7 +814,8 @@ priv fn declaration_output_with_types(
                 maps, strip_internal, defer_import_check, omitted: move omitted, scoped_labels: scoped_labels.clone(),
                 local_classes: move local_classes, local_instances: move local_instances,
                 declared_classes: move declared_classes, top_scope_names: move top_scope_names,
-                file_top_names: move file_top_names,
+                file_top_names: move file_top_names, local_aliases: move local_aliases,
+                expando_by_key: move expando_by_key, expando_ref_names: move expando_ref_names,
             }
             if !declaration_block(mut w, mut c, root, b.module_file) {
                 restore_scope_labels(mut c, move saved_root)
@@ -585,7 +903,7 @@ priv fn declaration_export_assignment(mut w: DeclarationWriter, mut c: Checker, 
             let sbases = extra_bases(c, ty_id)
             let needs_synth_base = expression_base(tree, unwrapped) || (!sbases.is_empty() && w.local_classes.contains(sbases[0]))
             let base_name = if needs_synth_base {
-                declaration_class_base(mut w, c, unwrapped, ty_id, true, ci) ?? { return false }
+                declaration_class_base(mut w, mut c, unwrapped, ty_id, true, ci) ?? { return false }
             } else { "" }
             mark_declaration(mut w, c, n)
             declaration_text(mut w, "$kw$name;\n")
@@ -759,7 +1077,21 @@ priv fn scan_declaration_block(w: DeclarationWriter, c: Checker, root: NodeId, m
 priv fn declaration_block(mut w: DeclarationWriter, mut c: Checker, root: NodeId, module_file: bool) -> bool {
     let overloads: Set<u64> = Set.new()
     let exported: Set<str> = Set.new()
+    let expando_refs = w.expando_ref_names.clone()
     w.explicit = scan_declaration_block(w, c, root, module_file, mut overloads, mut exported)
+    let obj_fn_refs: Set<str> = Set.new()
+    collect_obj_fn_ref_names(checker_text(c), checker_tree(c), root, module_file, exported, mut obj_fn_refs)
+    let (emittable, retains_private) = collect_emittable_block_value_names(w, c, root, module_file, exported, expando_refs, obj_fn_refs)
+    if module_file && !w.explicit && retains_private { w.explicit = true }
+    w.emittable_scopes.push(move emittable)
+    let ok = declaration_block_body(mut w, mut c, root, module_file, overloads, exported, expando_refs, obj_fn_refs)
+    if (try w.emittable_scopes.pop()) is .Err(_) {}
+    ok
+}
+
+priv fn declaration_block_body(mut w: DeclarationWriter, mut c: Checker, root: NodeId, module_file: bool,
+    overloads: Set<u64>, exported: Set<str>, expando_refs: Set<str>, obj_fn_refs: Set<str>) -> bool {
+    let emitted_expandos: Set<str> = Set.new()
     let has_ext_indicator = false
     let has_scope_marker = false
     let needs_marker = false
@@ -831,9 +1163,32 @@ priv fn declaration_block(mut w: DeclarationWriter, mut c: Checker, root: NodeId
             },
             .VariableStatement => {
                 let public = visible || declaration_variable_exported(c, n, exported)
-                if !public && !(node_kind(checker_tree(c), root) == .SourceFile && declares_symbols(w, c, n)) { continue }
+                let retained_names: Set<str> = Set.new()
+                if !public && (!expando_refs.is_empty() || !obj_fn_refs.is_empty()) {
+                    let tree = checker_tree(c)
+                    for list in node_children(tree, n) {
+                        if node_kind(tree, list) != .VariableDeclarationList { continue }
+                        let is_const = node_op(tree, list) == .Const
+                        for decl in node_children(tree, list) {
+                            if !node_has_children(tree, decl) { continue }
+                            let k = node_first_child(tree, decl)
+                            if node_kind(tree, k) != .Identifier { continue }
+                            let kname = spelling(checker_text(c), tree, k)
+                            if expando_refs.contains(kname) {
+                                retained_names.insert(move kname)
+                            } else if is_const && obj_fn_refs.contains(kname) {
+                                let sv = value_at(c, symbol_at(c, k)) ?? BAD
+                                if sv != BAD && type_at(c, sv).form == .Function {
+                                    retained_names.insert(move kname)
+                                }
+                            }
+                        }
+                    }
+                }
+                let keep_syms = !public && node_kind(checker_tree(c), root) == .SourceFile && declares_symbols(w, c, n)
+                if !public && retained_names.is_empty() && !keep_syms { continue }
                 let before_len = w.out.js.len()
-                if !declaration_variables(mut w, mut c, n, !public) { return false }
+                if !declaration_variables(mut w, mut c, n, !public, keep_syms, retained_names) { return false }
                 if w.out.js.len() > before_len {
                     if has_child(checker_tree(c), n, .ExportKeyword) { has_ext_indicator = true }
                     else { needs_marker = true }
@@ -841,11 +1196,18 @@ priv fn declaration_block(mut w: DeclarationWriter, mut c: Checker, root: NodeId
             },
             .FunctionDeclaration => {
                 let tree = checker_tree(c)
-                if !visible && !private_self_naming(c, n) && !retained_function(w, c, n) && (name_index(tree, n) >= node_child_count(tree, n) ||
-                    !exported.contains(spelling(checker_text(c), tree, node_child(tree, n, name_index(tree, n))))) { continue }
+                let fn_ident = if name_index(tree, n) < node_child_count(tree, n) {
+                    spelling(checker_text(c), tree, node_child(tree, n, name_index(tree, n)))
+                } else { "" }
+                if !visible && !private_self_naming(c, n) && !retained_function(w, c, n) &&
+                    (fn_ident.is_empty() || (!exported.contains(fn_ident) && !expando_refs.contains(fn_ident) && !obj_fn_refs.contains(fn_ident))) { continue }
                 if has_child(tree, n, .Block) && overloads.contains(function_symbol(c, n)) { continue }
-                if !declaration_function(mut w, c, n) { return false }
-                if has_child(checker_tree(c), n, .ExportKeyword) { has_ext_indicator = true }
+                let had_default_expando = has_child(tree, n, .DefaultKeyword)
+                if !declaration_function(mut w, mut c, n, mut emitted_expandos) { return false }
+                if had_default_expando && !fn_ident.is_empty() && emitted_expandos.contains(fn_ident) {
+                    has_scope_marker = true
+                    has_ext_indicator = true
+                } else if has_child(checker_tree(c), n, .ExportKeyword) { has_ext_indicator = true }
                 else { needs_marker = true }
             },
             .ExpressionStatement => {
