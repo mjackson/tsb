@@ -1,0 +1,1 @@
+Fix control-flow narrowing for `typeof` guards on generics and `Object`, `Array.isArray` and type predicates over unions and index-signature records, union properties backed by string index signatures, deferred conditional and generic discriminant checks, optional-chain predicate calls, and `never`-returning branch exits.

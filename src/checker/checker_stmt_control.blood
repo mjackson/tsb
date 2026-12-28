@@ -50,6 +50,41 @@ priv fn branches_out(tree: SyntaxTree, n: NodeId) -> bool {
     nd.kind == .IfStatement && nd.child_len == 3 && branches_out(tree, node_child(tree, n, 1)) && branches_out(tree, node_child(tree, n, 2))
 }
 
+priv fn branches_out_checked(c: Checker, n: NodeId, include_jumps: bool = true) -> bool {
+    let nd = c_data(c, n)
+    if nd.kind is .ThrowStatement | .ReturnStatement { return true }
+    if include_jumps && (nd.kind is .BreakStatement | .ContinueStatement) { return true }
+    if nd.kind == .ExpressionStatement && nd.child_len > 0 {
+        return never_returns(c, c_first_child(c, n))
+    }
+    if nd.kind == .LabeledStatement && nd.child_len >= 2 { return branches_out_checked(c, c_child(c, n, 1), include_jumps) }
+    if nd.kind == .Block && nd.child_len > 0 {
+        for i in 0..nd.child_len.to_u64() {
+            if branches_out_checked(c, c_child(c, n, i), include_jumps) { return true }
+        }
+        return false
+    }
+    if nd.kind == .TryStatement && nd.child_len > 0 {
+        let try_exits = branches_out_checked(c, c_first_child(c, n), include_jumps)
+        let has_catch = false
+        let catch_exits = false
+        let finally_exits = false
+        for i in 1..nd.child_len.to_u64() {
+            let ch = c_child(c, n, i)
+            let ck = c_kind(c, ch)
+            if ck == .CatchClause {
+                has_catch = true
+                if c_has_children(c, ch) { catch_exits = branches_out_checked(c, c_last_child(c, ch), include_jumps) }
+            } else if ck == .Block {
+                finally_exits = branches_out_checked(c, ch, include_jumps)
+            }
+        }
+        return finally_exits || (try_exits && (!has_catch || catch_exits))
+    }
+    nd.kind == .IfStatement && nd.child_len == 3 &&
+        branches_out_checked(c, c_child(c, n, 1), include_jumps) && branches_out_checked(c, c_child(c, n, 2), include_jumps)
+}
+
 priv fn check_if(mut c: Checker, n: NodeId) {
     let cond = c_first_child(c, n)
     let then_node = c_child(c, n, 1)
@@ -68,12 +103,11 @@ priv fn check_if(mut c: Checker, n: NodeId) {
     c.body.eval.super_context.before_call = before_super
     let yes_truth = std.mem.replace(mut c.body.flow.truthy, move prior_truth)
     c.body.eval.this_type = old_this
-    let then_exits = branches_out(checker_tree(c), then_node)
-    let keep_then = !then_exits && has_else && branches_out(checker_tree(c), c_child(c, n, 2))
+    let then_exits = branches_out_checked(c, then_node)
     // When only the else arm exits, replay the then arm after checking
     // else. Evaluate both in source order for diagnostics and inference.
     let yes: Vec<ValueChange> = []
-    if keep_then {
+    if !then_exits && has_else {
         for i in old..c.body.flow.changes.len() { yes.push(c.body.flow.changes[i]) }
     }
     let (yes_vals, yes_touched) = branch_value_changes(c, old, yes_body_mark)
@@ -86,6 +120,7 @@ priv fn check_if(mut c: Checker, n: NodeId) {
     let no_body_mark = c.body.flow.changes.len()
     if has_else { check_statement_type(mut c, c_child(c, n, 2)) }
     if then_exits { return }
+    let keep_then = has_else && branches_out_checked(c, c_child(c, n, 2))
     c.body.eval.super_context.before_call = yes_before_super || (!keep_then && c.body.eval.super_context.before_call)
     let (no_vals, no_touched) = branch_value_changes(c, other, no_body_mark)
     restore_values(mut c, other)
@@ -235,7 +270,7 @@ priv fn narrow_in_expression(mut c: Checker, condition_node: NodeId, truth: bool
     if is_this {
         raw_old = c.body.eval.this_type
     } else if is_access {
-        let .Some((slot, ty)) = current_access_type(mut c, rhs_target) else { return }
+        let .Some((slot, ty)) = narrowable_access_type(mut c, rhs_target) else { return }
         sym = slot
         raw_old = ty
     } else {
@@ -314,13 +349,20 @@ priv fn narrow_nullish_equality(mut c: Checker, left: NodeId, right: NodeId, op:
         let owner_sym = property_receiver(c, unwrap_target(checker_tree(c), c_first_child(c, tested))) ?? 0
         let owner = receiver_type(c, owner_sym)
         if !(type_at(c, owner).form is .Union | .Intersection) || access_discriminant_key(c, tested).is_none() {
-            if current_access_type(mut c, tested) is .Some((slot, old)) {
+            if narrowable_access_type(mut c, tested) is .Some((slot, old)) {
                 let memo: Map<u32,u32> = Map.new()
                 let result = nullish_branch(mut c, old, tag, loose, eq == truth, mut memo)
                 set_value(mut c, slot, result)
             }
             return true
         }
+        narrow_tag(mut c, tested, tag, eq == truth, loose, true)
+        if narrowable_access_type(mut c, tested) is .Some((slot, old)) {
+            let memo: Map<u32,u32> = Map.new()
+            let result = nullish_branch(mut c, old, tag, loose, eq == truth, mut memo)
+            if result != old { set_value(mut c, slot, result) }
+        }
+        return true
     }
     false
 }
@@ -491,7 +533,7 @@ priv fn narrow_non_nullish(mut c: Checker, expr: NodeId) {
     }
     if tk is .PropertyAccessExpression | .ElementAccessExpression {
         if c_has_child(c, target, .QuestionDotToken) { narrow_non_nullish(mut c, c_first_child(c, target)) }
-        if current_access_type(mut c, target) is .Some((slot, ty)) {
+        if narrowable_access_type(mut c, target) is .Some((slot, ty)) {
             let filtered = without_null(mut c, ty)
             if filtered != ty { set_value(mut c, slot, filtered) }
         }
@@ -516,7 +558,7 @@ priv fn narrow(mut c: Checker, condition_node: NodeId, truth: bool) {
         let before_owner = receiver_type(c, owner_sym)
         narrow_property(mut c, condition_node, truth)
         if !c.body.flow.property_slots.is_empty() || !truth {
-            if current_access_type(mut c, condition_node) is .Some((slot, ty)) {
+            if narrowable_access_type(mut c, condition_node) is .Some((slot, ty)) {
                 let owner = receiver_type(c, owner_sym)
                 if type_at(c, owner).form != .Union || owner == before_owner {
                     let filtered = truth_filter(mut c, ty, truth)
@@ -530,7 +572,7 @@ priv fn narrow(mut c: Checker, condition_node: NodeId, truth: bool) {
         if truth && c.prog.options.strict_nulls && optional_chain(checker_tree(c), condition_node) {
             narrow_optional_chain(mut c, condition_node)
         }
-        if current_access_type(mut c, condition_node) is .Some((slot, ty)) {
+        if narrowable_access_type(mut c, condition_node) is .Some((slot, ty)) {
             let filtered = truth_filter(mut c, ty, truth)
             if filtered != ty { set_value(mut c, slot, filtered) }
         }
@@ -548,10 +590,11 @@ priv fn narrow(mut c: Checker, condition_node: NodeId, truth: bool) {
         if filtered != ty { propagate_dependent_narrowing(mut c, id, filtered) }
     }
     if cd.kind == .CallExpression {
-        if truth && c.prog.options.strict_nulls && optional_chain(checker_tree(c), condition_node) {
+        let is_opt = optional_chain(checker_tree(c), condition_node)
+        if truth && c.prog.options.strict_nulls && is_opt {
             narrow_optional_chain(mut c, condition_node)
         }
-        if c.body.out.predicates.lookup(cd.start.to_u64()) is .Some(guard_info) {
+        if (truth || !is_opt) && c.body.out.predicates.lookup(cd.start.to_u64()) is .Some(guard_info) {
             if predicate_subject(checker_tree(c), condition_node, guard_info.argument) is .Some(key) {
                 if c_kind(c, key) == .ThisKeyword && truth { refine(mut c, key, guard_info.ty) }
                 else { filter_value(mut c, key, guard_info.ty, truth) }
@@ -589,7 +632,7 @@ priv fn check_try(mut c: Checker, n: NodeId) {
             saw_try = true
             check_block(mut c, part)
             try_this = c.body.eval.this_type
-            try_exits = branches_out(checker_tree(c), part)
+            try_exits = branches_out_checked(c, part)
         } else if pk == .Block {
             let before_finally_this = c.body.eval.this_type
             c.body.eval.this_type = entry_this
@@ -597,21 +640,20 @@ priv fn check_try(mut c: Checker, n: NodeId) {
             if c.body.eval.this_type == entry_this { c.body.eval.this_type = before_finally_this }
         }
         if pk == .CatchClause {
-            let catch_exits = false
-            for ci in 0..c_child_count(c, part) {
-                let child = c_child(c, part, ci)
-                if c_kind(c, child) == .Block { catch_exits = branches_out(checker_tree(c), child) }
-            }
-            let after_try = if catch_exits { mark_values(mut c) } else { 0 }
-            let after_try_unassigned = if catch_exits { c.body.flow.unassigned.clone() } else { Set.new() }
+            let after_try = mark_values(mut c)
+            let after_try_unassigned = c.body.flow.unassigned.clone()
             let after_try_vals = snapshot_tracked(c, tracked)
             // The try block can throw before or after any of its writes.
             apply_tracked_values(mut c, tracked, merge_tracked_maps(mut c, before_try, after_try_vals, tracked))
             c.body.eval.this_type = entry_this
+            let catch_block = NODE_NONE
             for ci in 0..c_child_count(c, part) {
                 let child = c_child(c, part, ci)
                 let cd = c_data(c, child)
-                if cd.kind == .Block { check_block(mut c, child) }
+                if cd.kind == .Block {
+                    catch_block = child
+                    check_block(mut c, child)
+                }
                 if cd.kind == .VariableDeclaration {
                     let key = c_first_child(c, child)
                     let annotated = cd.child_len > 1 && annotation_node(c_kind(c, c_child(c, child, 1)))
@@ -637,6 +679,7 @@ priv fn check_try(mut c: Checker, n: NodeId) {
                     record_observation(mut c, c_name_span(c, key), !annotated, ty)
                 }
             }
+            let catch_exits = catch_block != NODE_NONE && branches_out_checked(c, catch_block)
             let catch_this = c.body.eval.this_type
             if catch_exits {
                 restore_values(mut c, after_try)
@@ -644,6 +687,7 @@ priv fn check_try(mut c: Checker, n: NodeId) {
                 c.body.eval.this_type = try_this
             } else {
                 let after_catch = snapshot_tracked(c, tracked)
+                keep_values(mut c)
                 apply_tracked_values(mut c, tracked, merge_tracked_maps(mut c, after_try_vals, after_catch, tracked))
                 c.body.eval.this_type = if try_exits { catch_this }
                     else if try_this == catch_this { try_this }
@@ -823,7 +867,10 @@ priv fn check_switch(mut c: Checker, n: NodeId) {
         }
         let clause_len = c_child_count(c, clause)
         for i in start..clause_len { check_statement_type(mut c, c_child(c, clause, i)) }
-        let falls_out = clause_len == start || !branches_out(checker_tree(c), c_last_child(c, clause))
+        let clause_exits = for i in start..clause_len {
+            if branches_out_checked(c, c_child(c, clause, i)) { break true }
+        } else { false }
+        let falls_out = !clause_exits
         if index + 1 == case_count && falls_out { record_break(mut c, "") }
         if (clause_len > start || prev_had_stmts) && falls_out {
             fall_vals = snapshot_tracked(c, tracked)
@@ -836,12 +883,14 @@ priv fn check_switch(mut c: Checker, n: NodeId) {
         c.body.eval.this_type = entry_this
         fallthrough = true
         if clause_len > start {
-            let tail = c_last_child(c, clause)
-            if branches_out(checker_tree(c), tail) { fallthrough = false }
+            if clause_exits { fallthrough = false }
             if fallthrough && c.prog.options.no_fallthrough_cases && index + 1 < case_count {
                 problem(mut c, clause, 7029, "Fallthrough case in switch.")
             }
-            if c_kind(c, tail) is .ReturnStatement | .ThrowStatement {
+            let clause_returns = for i in start..clause_len {
+                if branches_out_checked(c, c_child(c, clause, i), false) { break true }
+            } else { false }
+            if clause_returns {
                 for lbl in fallthrough_labels.clone() {
                     if type_at(c, lbl).form == .Literal || nullable(lbl) {
                         if typeof_subject != NODE_NONE { narrow_switch_typeof(mut c, typeof_subject, lbl, false) }
