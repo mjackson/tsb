@@ -1,1 +1,0 @@
-Fix parsing, type checking, and binding for JSDoc type expressions (`?T`, `T?`, `!T`, `T!`, `T=`, `...T`, `*=`, `??T`, and `Array.<T>`), dangling modifier and decorator recovery, optional-chaining tagged template expressions, hyphenated JSDoc `@property`/`@param` names, top-level `await` error recovery, and mapped-type member binding.

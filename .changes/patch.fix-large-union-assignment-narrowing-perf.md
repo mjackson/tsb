@@ -1,1 +1,0 @@
-Avoid quadratic assignment narrowing on large union types (such as multi-thousand-member template literal unions assigned an intersection type), eliminating multi-second stalls and timeouts during type checking.

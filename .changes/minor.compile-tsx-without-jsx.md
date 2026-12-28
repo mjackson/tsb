@@ -1,1 +1,0 @@
-Compile `.tsx` and `.jsx` files without a `jsx` setting as TypeScript does: report importing them (TS6142) and using JSX (TS17004), and keep the JSX in the output. `.tsx` files are now also found through `paths`, `rootDirs` and packages, `.jsx` files through extensionless and `.js` imports with `allowJs`, and unknown JSX elements are reported on the closing tag too.

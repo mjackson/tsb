@@ -1,1 +1,0 @@
-Align assignability error elaboration and destructuring diagnostic spans with TypeScript so TS2322, TS2345, TS2739, TS2740, TS2339, TS2537, and TS2538 anchor on the failing object property, array element, concise arrow body, callable expression, function/class header, or computed destructuring index expression rather than an enclosing declaration or literal.

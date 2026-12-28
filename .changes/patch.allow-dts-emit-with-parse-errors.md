@@ -1,1 +1,0 @@
-Emit recovered `.d.ts` declaration files when source files contain parse errors (unless `noEmitOnError` is enabled), matching TypeScript's error-recovery declaration output while preserving the strict re-parse guard for syntactically valid inputs.

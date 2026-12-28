@@ -1,1 +1,0 @@
-Downlevel exponentiation (`**`) and exponentiation assignment (`**=`) expressions to `Math.pow(...)` when targeting ECMAScript versions earlier than ES2016, hoisting temporary variables to preserve single evaluation for property and element access targets while leaving ES2016 and later targets unchanged.

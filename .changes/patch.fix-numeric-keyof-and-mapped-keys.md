@@ -1,1 +1,0 @@
-Preserve numeric literal keys in `keyof` and mapped types (`Pick`, `Omit`, `Partial`, `Readonly`, `Record`, and `as`-remapped object types) while keeping quoted and non-canonical numeric property names (such as `"0"`, `"01"`, `"-0"`, `"1.0"`, and `"NaN"`) as string literals, and include fixed tuple element indices and full union key intersections in `keyof`.

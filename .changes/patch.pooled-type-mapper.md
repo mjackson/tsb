@@ -1,1 +1,0 @@
-Replace per-instantiation `Map<u32, u32>` substitution environments, memoization maps, and visited sets with a pooled inline `TypeMapper` and stack-scoped scratch buffers in `EvalCursor`, reducing checker heap allocations and memory churn on generic-heavy TypeScript codebases.

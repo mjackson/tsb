@@ -1,1 +1,0 @@
-Assigning `this` inside a covariant generic class to a widened instantiation of the same class (such as assigning `this` inside `_Parser<ParserOutput, RendererOutput>` to `_Parser<unknown, RendererOutput>`) no longer fails with a false TS2322, including when the class participates in mutually recursive generic interfaces or inherits through `Pick`/`Omit` mapped bases.

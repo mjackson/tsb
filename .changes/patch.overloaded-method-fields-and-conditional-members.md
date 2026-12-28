@@ -1,3 +1,0 @@
-Fix overloaded method assignability, overloaded indexed access, deferred conditional member destructuring, and `typeof globalThis` class filtering.
-
-Comparing a callable property or overloaded method against a record, derived interface, or intersection now checks all overloaded source method signatures rather than only the first declaration. Indexing a type literal, generic interface shell, or class by a method name now preserves all method overloads instead of dropping secondary signatures. Destructuring or reading members on deferred conditional types now resolves their base constraint safely, and `typeof globalThis` excludes block-scoped `class` declarations even when merged with a global namespace.

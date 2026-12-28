@@ -1,1 +1,0 @@
-Reduce memory usage and improve single-worker and multi-worker type-checking consistency by unifying both paths around a frozen shared type arena and disposable per-file body arenas, trimming eager Tier 1 settlement of unused barrel re-exports and file-local namespaces, and resolving lazy demand misses incrementally instead of re-checking completed files.

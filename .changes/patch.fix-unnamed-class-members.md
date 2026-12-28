@@ -1,1 +1,0 @@
-Give an unnamed `export default class` in an ES module a name when lowering moves its decorators, static fields, static blocks or private members out of the class, instead of dropping them or writing invalid code

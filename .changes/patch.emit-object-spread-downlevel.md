@@ -1,1 +1,0 @@
-Downlevel ES2018 object literal spreads (`{ ...a, b }`) and JSX spread attributes (`<Comp {...props} />`) to `Object.assign` when targeting below ES2018, and flatten first-level inline object literal spreads in JSX attributes when `__proto__` is absent to match TypeScript 7.1.2 emit.
