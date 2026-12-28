@@ -179,6 +179,91 @@ function countOutputs(dir) {
   return { js, dts };
 }
 
+function parseJsonc(text) {
+  let noComments = '';
+  let inString = false;
+  let escape = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    const next = text[i + 1];
+    if (inString) {
+      noComments += ch;
+      if (escape) escape = false;
+      else if (ch === '\\') escape = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      noComments += ch;
+    } else if (ch === '/' && next === '/') {
+      while (i < text.length && text[i] !== '\n') i++;
+      if (i < text.length) noComments += '\n';
+    } else if (ch === '/' && next === '*') {
+      i += 2;
+      while (i < text.length && !(text[i] === '*' && text[i + 1] === '/')) i++;
+      i++;
+    } else {
+      noComments += ch;
+    }
+  }
+  let out = '';
+  inString = false;
+  escape = false;
+  for (let i = 0; i < noComments.length; i++) {
+    const ch = noComments[i];
+    if (inString) {
+      out += ch;
+      if (escape) escape = false;
+      else if (ch === '\\') escape = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      out += ch;
+    } else if (ch === ',') {
+      let j = i + 1;
+      while (j < noComments.length && /\s/.test(noComments[j])) j++;
+      if (noComments[j] === '}' || noComments[j] === ']') continue;
+      out += ch;
+    } else {
+      out += ch;
+    }
+  }
+  return JSON.parse(out);
+}
+
+function readTsconfigCustomConditions(tsconfigPath, seen = new Set()) {
+  const abs = path.resolve(tsconfigPath);
+  if (seen.has(abs) || !fs.existsSync(abs)) return null;
+  seen.add(abs);
+  let cfg;
+  try {
+    cfg = parseJsonc(fs.readFileSync(abs, 'utf8'));
+  } catch {
+    return null;
+  }
+  const own = cfg?.compilerOptions?.customConditions;
+  if (Array.isArray(own) && own.length > 0) return own;
+  const exts = typeof cfg?.extends === 'string' ? [cfg.extends] : Array.isArray(cfg?.extends) ? cfg.extends : [];
+  for (let i = exts.length - 1; i >= 0; i--) {
+    const ext = exts[i];
+    if (typeof ext !== 'string') continue;
+    const base = path.resolve(path.dirname(abs), ext);
+    const candidate = fs.existsSync(base) && fs.statSync(base).isFile()
+      ? base
+      : fs.existsSync(base + '.json')
+        ? base + '.json'
+        : null;
+    if (candidate) {
+      const inherited = readTsconfigCustomConditions(candidate, seen);
+      if (inherited) return inherited;
+    }
+  }
+  return null;
+}
+
 function verifyEmit(entry, tsconfig, tsbBin, tsgoBin, timeoutMs) {
   if (!entry.emit) return null;
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), `tsb-rw-${entry.name}-`));
@@ -220,17 +305,20 @@ function verifyEmit(entry, tsconfig, tsbBin, tsgoBin, timeoutMs) {
             path.join(consumerDir, 'consumer.ts'),
             `import * as Mod from ${JSON.stringify(importPath)};\nexport type ExportKeys = keyof typeof Mod;\n`,
           );
+          const customConditions = entry.emit.customConditions || readTsconfigCustomConditions(tsconfig);
+          const consumerCompilerOptions = {
+            target: 'esnext',
+            module: 'esnext',
+            moduleResolution: 'bundler',
+            strict: true,
+            skipLibCheck: false,
+            noEmit: true,
+            ...(customConditions ? { customConditions } : {}),
+          };
           fs.writeFileSync(
             path.join(consumerDir, 'tsconfig.json'),
             JSON.stringify({
-              compilerOptions: {
-                target: 'es2022',
-                module: 'esnext',
-                moduleResolution: 'bundler',
-                strict: true,
-                skipLibCheck: false,
-                noEmit: true,
-              },
+              compilerOptions: consumerCompilerOptions,
               include: ['consumer.ts'],
             }),
           );

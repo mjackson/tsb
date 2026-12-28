@@ -43,6 +43,9 @@ priv struct DeclarationWriter {
     tp_renames: Map<u32, str> = Map.new()
     infer_params: Set<u32> = Set.new()
     prop_overrides: Map<str, str> = Map.new()
+    key_overrides: Map<str, str> = Map.new()
+    setter_overrides: Map<str, (str, str)> = Map.new()
+    class_setter_params: Map<(u32, str), str> = Map.new()
 }
 
 priv fn in_current_scope_names(w: DeclarationWriter, name: str) -> bool {
@@ -230,7 +233,39 @@ priv fn collect_block_decl_names(text: view str, tree: SyntaxTree, root: NodeId)
     move names
 }
 
+priv fn collect_obj_literal_fn_refs_from(text: view str, tree: SyntaxTree, rhs: NodeId, mut refs: Set<str>) {
+    if node_kind(tree, rhs) != .ObjectLiteralExpression { return }
+    for prop in node_children(tree, rhs) {
+        let pk = node_kind(tree, prop)
+        if pk == .ShorthandPropertyAssignment && node_has_children(tree, prop) &&
+            node_kind(tree, node_first_child(tree, prop)) == .Identifier {
+            refs.insert(spelling(text, tree, node_first_child(tree, prop)))
+        } else if pk == .PropertyAssignment && node_child_count(tree, prop) >= 2 {
+            let val = unwrap_isolated_parens(tree, node_last_child(tree, prop))
+            if node_kind(tree, val) == .Identifier {
+                refs.insert(spelling(text, tree, val))
+            }
+        }
+    }
+}
+
 priv fn collect_obj_fn_ref_names(text: view str, tree: SyntaxTree, root: NodeId, module_file: bool, exported: Set<str>, mut refs: Set<str>) {
+    let private_objs: Map<str, NodeId> = Map.new()
+    for ch in node_children(tree, root) {
+        if node_kind(tree, ch) != .VariableStatement { continue }
+        for list in node_children(tree, ch) {
+            if node_kind(tree, list) != .VariableDeclarationList || node_op(tree, list) != .Const { continue }
+            for decl in node_children(tree, list) {
+                if !node_has_children(tree, decl) || node_op(tree, decl) != .Equals || annotated_member(tree, decl) { continue }
+                let key = node_first_child(tree, decl)
+                if node_kind(tree, key) != .Identifier { continue }
+                let rhs = unwrap_isolated_parens(tree, node_last_child(tree, decl))
+                if node_kind(tree, rhs) == .ObjectLiteralExpression {
+                    private_objs.insert(spelling(text, tree, key), rhs)
+                }
+            }
+        }
+    }
     for ch in node_children(tree, root) {
         if node_kind(tree, ch) != .VariableStatement { continue }
         let is_exp = !module_file || has_child(tree, ch, .ExportKeyword)
@@ -242,17 +277,11 @@ priv fn collect_obj_fn_ref_names(text: view str, tree: SyntaxTree, root: NodeId,
                 let visible = is_exp || (node_kind(tree, key) == .Identifier && exported.contains(spelling(text, tree, key)))
                 if !visible { continue }
                 let rhs = unwrap_isolated_parens(tree, node_last_child(tree, decl))
-                if node_kind(tree, rhs) != .ObjectLiteralExpression { continue }
-                for prop in node_children(tree, rhs) {
-                    let pk = node_kind(tree, prop)
-                    if pk == .ShorthandPropertyAssignment && node_has_children(tree, prop) &&
-                        node_kind(tree, node_first_child(tree, prop)) == .Identifier {
-                        refs.insert(spelling(text, tree, node_first_child(tree, prop)))
-                    } else if pk == .PropertyAssignment && node_child_count(tree, prop) >= 2 {
-                        let val = unwrap_isolated_parens(tree, node_last_child(tree, prop))
-                        if node_kind(tree, val) == .Identifier {
-                            refs.insert(spelling(text, tree, val))
-                        }
+                if node_kind(tree, rhs) == .ObjectLiteralExpression {
+                    collect_obj_literal_fn_refs_from(text, tree, rhs, mut refs)
+                } else if node_kind(tree, rhs) == .Identifier {
+                    if private_objs.lookup(spelling(text, tree, rhs)) is .Some(obj_node) {
+                        collect_obj_literal_fn_refs_from(text, tree, obj_node, mut refs)
                     }
                 }
             }
@@ -515,18 +544,45 @@ priv fn record_local_class(c: Checker, v: u32, mut local_classes: Set<u32>, mut 
     if inst != BAD && inst > OBJECT { let _ = local_instances.insert(inst) }
 }
 
+priv fn record_class_setter_params(c: Checker, class_node: NodeId, cls_val: u32, inst: u32, mut setter_params: Map<(u32, str), str>) {
+    let tree = checker_tree(c)
+    let text = checker_text(c)
+    for part in node_children(tree, class_node) {
+        if node_kind(tree, part) != .SetAccessor { continue }
+        let owner = if has_child(tree, part, .StaticKeyword) { cls_val } else { inst }
+        if owner == BAD || owner <= OBJECT { continue }
+        let idx = name_index(tree, part)
+        if idx >= node_child_count(tree, part) { continue }
+        let mname = spelling(text, tree, node_child(tree, part, idx))
+        if mname.is_empty() { continue }
+        for ch in node_children(tree, part) {
+            if node_kind(tree, ch) != .Parameter { continue }
+            let pi = name_index(tree, ch)
+            if pi < node_child_count(tree, ch) {
+                let pname = binding_label(text, tree, node_child(tree, ch, pi))
+                if !pname.is_empty() && pname != "this" {
+                    setter_params.insert((owner, move mname), move pname)
+                    break
+                }
+            }
+        }
+    }
+}
+
 priv fn collect_declaration_class_scopes(c: Checker, n: NodeId, in_body: bool, module_file: bool,
-    exported: Set<str>, mut local_classes: Set<u32>, mut local_instances: Set<u32>, mut declared_classes: Set<u32>) {
+    exported: Set<str>, mut local_classes: Set<u32>, mut local_instances: Set<u32>, mut declared_classes: Set<u32>,
+    mut class_setter_params: Map<(u32, str), str>) {
     let tree = checker_tree(c)
     let kind = node_kind(tree, n)
     if kind == .ClassDeclaration {
         let sym = symbol_at(c, declared_name(tree, n))
         if sym != 0 && value_at(c, sym) is .Some(v) && type_at(c, v).form == .ClassValue {
+            record_class_setter_params(c, n, v, type_at(c, v).base, mut class_setter_params)
             if in_body { record_local_class(c, v, mut local_classes, mut local_instances) }
             else { declared_classes.insert(v) }
         }
         for child in node_children(tree, n) {
-            collect_declaration_class_scopes(c, child, true, module_file, exported, mut local_classes, mut local_instances, mut declared_classes)
+            collect_declaration_class_scopes(c, child, true, module_file, exported, mut local_classes, mut local_instances, mut declared_classes, mut class_setter_params)
         }
         return
     }
@@ -535,29 +591,29 @@ priv fn collect_declaration_class_scopes(c: Checker, n: NodeId, in_body: bool, m
         if idx < node_child_count(tree, n) && node_kind(tree, node_child(tree, n, idx)) == .Identifier {
             let sym = symbol_at(c, node_child(tree, n, idx))
             if sym != 0 && value_at(c, sym) is .Some(v) && type_at(c, v).form == .ClassValue {
+                record_class_setter_params(c, n, v, type_at(c, v).base, mut class_setter_params)
                 record_local_class(c, v, mut local_classes, mut local_instances)
             }
         }
         for child in node_children(tree, n) {
-            collect_declaration_class_scopes(c, child, true, module_file, exported, mut local_classes, mut local_instances, mut declared_classes)
+            collect_declaration_class_scopes(c, child, true, module_file, exported, mut local_classes, mut local_instances, mut declared_classes, mut class_setter_params)
         }
         return
     }
-    if kind == .VariableStatement && !in_body && module_file {
-        let public = has_child(tree, n, .ExportKeyword) || declaration_variable_exported(c, n, exported)
-        if !public {
-            for list in node_children(tree, n) {
-                if node_kind(tree, list) != .VariableDeclarationList { continue }
-                for decl in node_children(tree, list) {
-                    if node_kind(tree, decl) != .VariableDeclaration || node_op(tree, decl) != .Equals { continue }
-                    let init = unwrap_isolated_parens(tree, node_last_child(tree, decl))
-                    if node_kind(tree, init) != .ClassExpression { continue }
-                    let key = node_first_child(tree, decl)
-                    if node_kind(tree, key) != .Identifier { continue }
-                    let sym = symbol_at(c, key)
-                    if sym != 0 && value_at(c, sym) is .Some(v) && type_at(c, v).form == .ClassValue {
-                        record_local_class(c, v, mut local_classes, mut local_instances)
-                    }
+    if kind == .VariableStatement && !in_body {
+        let public = !module_file || has_child(tree, n, .ExportKeyword) || declaration_variable_exported(c, n, exported)
+        for list in node_children(tree, n) {
+            if node_kind(tree, list) != .VariableDeclarationList { continue }
+            for decl in node_children(tree, list) {
+                if node_kind(tree, decl) != .VariableDeclaration || node_op(tree, decl) != .Equals { continue }
+                let init = unwrap_isolated_parens(tree, node_last_child(tree, decl))
+                if node_kind(tree, init) != .ClassExpression { continue }
+                let key = node_first_child(tree, decl)
+                if node_kind(tree, key) != .Identifier { continue }
+                let sym = symbol_at(c, key)
+                if sym != 0 && value_at(c, sym) is .Some(v) && type_at(c, v).form == .ClassValue {
+                    record_class_setter_params(c, init, v, type_at(c, v).base, mut class_setter_params)
+                    if !public { record_local_class(c, v, mut local_classes, mut local_instances) }
                 }
             }
         }
@@ -565,7 +621,7 @@ priv fn collect_declaration_class_scopes(c: Checker, n: NodeId, in_body: bool, m
     let child_in_body = if in_body { true }
         else { !(kind is .SourceFile | .ModuleDeclaration | .ModuleBlock) }
     for child in node_children(tree, n) {
-        collect_declaration_class_scopes(c, child, child_in_body, module_file, exported, mut local_classes, mut local_instances, mut declared_classes)
+        collect_declaration_class_scopes(c, child, child_in_body, module_file, exported, mut local_classes, mut local_instances, mut declared_classes, mut class_setter_params)
     }
 }
 
@@ -779,7 +835,8 @@ priv fn declaration_output_with_types(
     let local_classes: Set<u32> = Set.new()
     let local_instances: Set<u32> = Set.new()
     let declared_classes: Set<u32> = Set.new()
-    collect_declaration_class_scopes(c, root, false, b.module_file, exported_names, mut local_classes, mut local_instances, mut declared_classes)
+    let class_setter_params: Map<(u32, str), str> = Map.new()
+    collect_declaration_class_scopes(c, root, false, b.module_file, exported_names, mut local_classes, mut local_instances, mut declared_classes, mut class_setter_params)
     let top_scope_names = collect_top_scope_names(c, root, b, exported_names)
     let file_top_names = collect_all_file_top_names(b)
     let local_aliases = collect_local_aliases(b)
@@ -790,6 +847,7 @@ priv fn declaration_output_with_types(
         declared_classes: declared_classes.clone(), top_scope_names: top_scope_names.clone(),
         file_top_names: file_top_names.clone(), local_aliases: local_aliases.clone(),
         expando_by_key: expando_by_key.clone(), expando_ref_names: expando_ref_names.clone(),
+        class_setter_params: class_setter_params.clone(),
     }
     if b.module_file { w.prunable.insert("") }
     if !declaration_block(mut w, mut c, root, b.module_file) {
@@ -816,6 +874,7 @@ priv fn declaration_output_with_types(
                 declared_classes: move declared_classes, top_scope_names: move top_scope_names,
                 file_top_names: move file_top_names, local_aliases: move local_aliases,
                 expando_by_key: move expando_by_key, expando_ref_names: move expando_ref_names,
+                class_setter_params: move class_setter_params,
             }
             if !declaration_block(mut w, mut c, root, b.module_file) {
                 restore_scope_labels(mut c, move saved_root)
