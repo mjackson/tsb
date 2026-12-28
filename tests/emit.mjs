@@ -4,7 +4,7 @@
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { availableParallelism, tmpdir } from 'node:os'
 import { dirname, join, relative, resolve } from 'node:path'
 import { buildReference, countReason, emitRegressions, git, incompleteReason, printReasons, revision, writeLedger } from './upstream.mjs'
@@ -95,6 +95,23 @@ function parseOptions(settings) {
   return options
 }
 
+function normalizeTempDir(text, tempDir) {
+  let out = text
+  if (tempDir) {
+    const dirs = new Set([tempDir])
+    try { dirs.add(realpathSync(tempDir)) } catch {}
+    for (const d of [...dirs].sort((a, b) => b.length - a.length)) {
+      out = out.replaceAll(d, '<TEMP>')
+      const posix = d.replaceAll('\\', '/')
+      if (posix !== d) out = out.replaceAll(posix, '<TEMP>')
+    }
+  }
+  // Cached oracle outputs may contain a temp dir prefix from an earlier run
+  // or another OS (e.g. /tmp/tsb-emit-XXXXXX/o-YYYYYY or
+  // /private/var/folders/.../tsb-emit-XXXXXX/o-YYYYYY).
+  return out.replace(/(["'])(?:\/|[A-Za-z]:[\\/])[^"'\r\n]*?\/tsb-emit-[^/"'\\\r\n]+\/[oc]-[^/"'\\\r\n]+(?=\/)/g, '$1<TEMP>')
+}
+
 function normalizeJs(text) {
   return text
     .replaceAll('\r\n', '\n')
@@ -148,6 +165,7 @@ async function runOracleProject(project, workRoot) {
     writeProject(dir, project)
     const res = await runCompiler(tsgoBin, dir)
     const outputs = collectOutputs(join(dir, 'out'))
+    for (const k of Object.keys(outputs)) outputs[k] = normalizeTempDir(outputs[k], dir)
     const result = { code: res.code, signal: res.signal, outputs }
     writeFileSync(cacheFile, JSON.stringify(result))
     return result
@@ -257,8 +275,8 @@ try {
         let allExact = true
         let allNorm = true
         for (const k of wantKeys) {
-          const w = want.outputs[k].replaceAll('\r\n', '\n').trimEnd()
-          const g = gotOutputs[k].replaceAll('\r\n', '\n').trimEnd()
+          const w = normalizeTempDir(want.outputs[k]).replaceAll('\r\n', '\n').trimEnd()
+          const g = normalizeTempDir(gotOutputs[k], dir).replaceAll('\r\n', '\n').trimEnd()
           if (w !== g) allExact = false
           if (normalizeJs(w) !== normalizeJs(g)) {
             allNorm = false

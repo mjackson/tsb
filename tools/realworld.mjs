@@ -201,30 +201,47 @@ function verifyEmit(entry, tsconfig, tsbBin, tsgoBin, timeoutMs) {
       if (fs.existsSync(dtsPath)) {
         const consumerDir = path.join(tmpDir, 'consumer');
         fs.mkdirSync(consumerDir, { recursive: true });
-        const importPath = dtsPath.replace(/\.d\.ts$/, '.js');
-        fs.writeFileSync(
-          path.join(consumerDir, 'consumer.ts'),
-          `import * as Mod from ${JSON.stringify(importPath)};\nexport type ExportKeys = keyof typeof Mod;\n`,
-        );
-        fs.writeFileSync(
-          path.join(consumerDir, 'tsconfig.json'),
-          JSON.stringify({
-            compilerOptions: {
-              target: 'es2022',
-              module: 'esnext',
-              moduleResolution: 'bundler',
-              strict: true,
-              skipLibCheck: false,
-              noEmit: true,
-            },
-            include: ['consumer.ts'],
-          }),
-        );
-        const c = runCmd(tsgoBin, ['-p', path.join(consumerDir, 'tsconfig.json')], { timeout: timeoutMs });
-        const { errs, out } = parseDiagSummary(c);
-        result.consumerPass = c.status === 0;
-        result.consumerErrors = errs;
-        if (c.status !== 0) result.consumerSample = out.split('\n').find(l => /error TS\d+:/.test(l)) || out.slice(0, 120);
+        const repoDir = path.join(cacheDir, entry.dir);
+        const tsconfigDir = path.dirname(tsconfig);
+        const nodeModulesSrc = fs.existsSync(path.join(tsconfigDir, 'node_modules'))
+          ? path.join(tsconfigDir, 'node_modules')
+          : fs.existsSync(path.join(repoDir, 'node_modules'))
+            ? path.join(repoDir, 'node_modules')
+            : null;
+        const linkedNodeModules = path.join(tmpDir, 'node_modules');
+        let createdNodeModulesLink = false;
+        if (nodeModulesSrc && !fs.existsSync(linkedNodeModules)) {
+          fs.symlinkSync(nodeModulesSrc, linkedNodeModules, process.platform === 'win32' ? 'junction' : 'dir');
+          createdNodeModulesLink = true;
+        }
+        try {
+          const importPath = dtsPath.replace(/\.d\.ts$/, '.js');
+          fs.writeFileSync(
+            path.join(consumerDir, 'consumer.ts'),
+            `import * as Mod from ${JSON.stringify(importPath)};\nexport type ExportKeys = keyof typeof Mod;\n`,
+          );
+          fs.writeFileSync(
+            path.join(consumerDir, 'tsconfig.json'),
+            JSON.stringify({
+              compilerOptions: {
+                target: 'es2022',
+                module: 'esnext',
+                moduleResolution: 'bundler',
+                strict: true,
+                skipLibCheck: false,
+                noEmit: true,
+              },
+              include: ['consumer.ts'],
+            }),
+          );
+          const c = runCmd(tsgoBin, ['-p', path.join(consumerDir, 'tsconfig.json')], { timeout: timeoutMs });
+          const { errs, out } = parseDiagSummary(c);
+          result.consumerPass = c.status === 0;
+          result.consumerErrors = errs;
+          if (c.status !== 0) result.consumerSample = out.split('\n').find(l => /error TS\d+:/.test(l)) || out.slice(0, 120);
+        } finally {
+          if (createdNodeModulesLink) fs.unlinkSync(linkedNodeModules);
+        }
       } else {
         result.consumerPass = false;
         result.consumerErrors = -1;
