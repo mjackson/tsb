@@ -1429,6 +1429,7 @@ priv fn check_module_policy(file: SourceFile, c: Checker, options: CheckOptions,
     let tree = checker_tree(c)
     check_export_assignment_conflicts(checker_text(c), tree, file.bindings, file.tree.root, mut errors)
     if declaration_file(file.path) { return }
+    check_jsx_factory_references(file, c, options, mut errors)
     if options.erasable_syntax_only {
         check_erasable_syntax(tree, file.tree.root, false, mut errors)
     }
@@ -1638,7 +1639,7 @@ priv fn request_import_helper(mut st: HelperCheckState, mut errors: Vec<Diagnost
     if !st.requested.insert(name.clone()) { return false }
     if !st.exports.contains(name) {
         errors.push(Diagnostic {
-            code: 2354,
+            code: 2343,
             span,
             message: "This syntax requires an imported helper named '$name' which does not exist in 'tslib'. Consider upgrading your version of 'tslib'.",
         })
@@ -1858,7 +1859,311 @@ priv fn find_missing_import_helper(tree: SyntaxTree, n: NodeId, text: str, optio
     false
 }
 
+priv fn first_jsx_tag_span(tree: SyntaxTree, n: NodeId) -> Option<Span> {
+    let nd = node_data(tree, n)
+    if nd.kind is .JsxElement | .JsxSelfClosingElement {
+        return .Some(Span { start: nd.start.to_u64(), end: nd.span_end.to_u64() })
+    }
+    if nd.kind == .JsxFragment {
+        let target = if node_has_children(tree, n) { node_first_child(tree, n) } else { n }
+        let td = node_data(tree, target)
+        return .Some(Span { start: td.start.to_u64(), end: td.span_end.to_u64() })
+    }
+    for ch in node_children(tree, n) {
+        if first_jsx_tag_span(tree, ch) is .Some(sp) { return .Some(sp) }
+    }
+    .None
+}
+
+priv fn collect_ambient_module_specs(program: Program, files: [LinkedFile]) -> (Set<str>, Vec<str>) {
+    let exact: Set<str> = Set.new()
+    let patterns: Vec<str> = []
+    for i in 0..program.files.len() {
+        let f = program.files[i]
+        if f.path.ends_with(".json") { continue }
+        let text = files[i].text
+        if !text.contains("module") { continue }
+        let tree = files[i].tree
+        for stmt in node_children(tree, f.tree.root) {
+            if node_kind(tree, stmt) != .ModuleDeclaration { continue }
+            let idx = name_index(tree, stmt)
+            if idx >= node_child_count(tree, stmt) || node_kind(tree, node_child(tree, stmt, idx)) != .StringLiteral { continue }
+            let name = spelling(text, tree, node_child(tree, stmt, idx))
+            if name.contains("*") { patterns.push(move name) } else { exact.insert(move name) }
+        }
+    }
+    (move exact, move patterns)
+}
+
+priv fn ambient_module_matches(exact: Set<str>, patterns: [str], spec: str) -> bool {
+    if exact.contains(spec) { return true }
+    for pat in patterns {
+        let star = pat.find("*") ?? { continue }
+        let prefix = pat[0..star]
+        let suffix = pat[star + 1..pat.len()]
+        if spec.len() >= prefix.len() + suffix.len() && spec.starts_with(prefix) && spec.ends_with(suffix) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn check_jsx_runtime_imports(program: Program, files: [LinkedFile], mut outputs: Vec<FileCheckOutput>, options: CheckOptions) {
+    let ambient_ready = false
+    let ambient_exact: Set<str> = Set.new()
+    let ambient_patterns: Vec<str> = []
+    for i in 0..program.files.len() {
+        let file = program.files[i]
+        if file.library || declaration_file(file.path) || file.path.ends_with(".json") { continue }
+        if !jsx_source(file.path) && !file.bindings.javascript { continue }
+        let pragmas = parse_jsx_pragmas(files[i].text)
+        let computed_spec = jsx_implicit_import_specifier(pragmas, program.resolution.jsx_import_source, options)
+        let runtime_spec = if !pragmas.has_jsx_import_source && !(pragmas.has_jsx_runtime && pragmas.jsx_runtime == "classic") &&
+            !program.resolution.jsx_runtime.is_empty() {
+            program.resolution.jsx_runtime
+        } else {
+            computed_spec
+        }
+        if runtime_spec.is_empty() { continue }
+        let .Some(tag_span) = first_jsx_tag_span(files[i].tree, file.tree.root) else { continue }
+        if resolve_specifier_id(program, file.path, runtime_spec).is_some() { continue }
+        if !ambient_ready {
+            let (ex, pats) = collect_ambient_module_specs(program, files)
+            ambient_exact = move ex
+            ambient_patterns = move pats
+            ambient_ready = true
+        }
+        if ambient_module_matches(ambient_exact, ambient_patterns.view_of(), runtime_spec) { continue }
+        outputs[i].errors.push(Diagnostic {
+            code: 2875,
+            span: tag_span,
+            message: "This JSX tag requires the module path '$runtime_spec' to exist, but none could be found. Make sure you have types for the appropriate package installed.",
+        })
+    }
+}
+
+@derive(Copy, Eq)
+priv enum JsxFactoryStatus {
+    Found,
+    Missing,
+    TypeOnlyImport,
+    UmdGlobal,
+    NamespaceOnly,
+    TypeOnly,
+}
+
+priv fn innermost_scope_at(b: Bindings, pos: u64) -> u64 {
+    let best: u64 = 0
+    let best_len: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+    for i in 0..b.scopes.len() {
+        let sp = b.scopes[i].owner.span
+        let s = sp.start.to_u64()
+        let e = sp.end.to_u64()
+        if pos >= s && pos <= e {
+            let len = e - s
+            if len <= best_len {
+                best = i
+                best_len = len
+            }
+        }
+    }
+    best
+}
+
+priv fn is_type_only_import_name(tree: SyntaxTree, text: view str, root: NodeId, name: str) -> bool {
+    for stmt in node_children(tree, root) {
+        let sd = node_data(tree, stmt)
+        if sd.kind == .ImportEqualsDeclaration && sd.operator == .Type && node_has_children(tree, stmt) {
+            if spelling(text, tree, node_first_child(tree, stmt)) == name { return true }
+        } else if sd.kind == .ImportDeclaration {
+            for ch in node_children(tree, stmt) {
+                let cd = node_data(tree, ch)
+                if cd.kind != .ImportClause { continue }
+                let clause_type = cd.operator == .Type
+                for part in node_children(tree, ch) {
+                    let pk = node_kind(tree, part)
+                    if pk == .Identifier && clause_type && spelling(text, tree, part) == name { return true }
+                    if pk == .NamespaceImport && clause_type && node_has_children(tree, part) &&
+                        spelling(text, tree, node_last_child(tree, part)) == name { return true }
+                    if pk == .NamedImports {
+                        for spec in node_children(tree, part) {
+                            let spd = node_data(tree, spec)
+                            if spd.kind == .ImportSpecifier && (clause_type || spd.operator == .Type) &&
+                                node_has_children(tree, spec) && spelling(text, tree, node_last_child(tree, spec)) == name {
+                                return true
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn resolve_jsx_factory_status(file: SourceFile, c: Checker, options: CheckOptions, scope: u64, name: str) -> JsxFactoryStatus {
+    let b = file.bindings
+    let fidx = current_file_index(c)
+    let lp = linked_prog(c)
+    let has_lf = fidx < lp.files.len()
+    let local_val = resolve(b, scope, name, VALUES)
+    if local_val != 0 {
+        let prog_sym = if has_lf && local_val < lp.files[fidx].ids.len() {
+            lp.files[fidx].ids[local_val].to_u64()
+        } else { local_val }
+        let lflags = b.symbols[local_val].flags.to_u64()
+        if (lflags & ALIAS) != 0 && (lflags & VALUES) == 0 {
+            if is_type_only_import_name(checker_tree(c), checker_text(c), file.tree.root, name) {
+                return .TypeOnlyImport
+            }
+            let target = follow_alias_chain(c, prog_sym).0
+            if target == prog_sym { return .Found }
+            let tf = decl_flags(c, target)
+            if (tf & VALUES) != 0 { return .Found }
+            if (tf & NAMESPACE) != 0 && (tf & TYPES) == 0 { return .NamespaceOnly }
+            if (tf & TYPES) != 0 { return .TypeOnly }
+            return .Found
+        }
+        return .Found
+    }
+    if lookup_global(c, name) is .Some(gb) {
+        let target = follow_alias_chain(c, gb.id).0
+        let gf = decl_flags(c, target)
+        if (gf & VALUES) != 0 {
+            if gb.umd && b.module_file && !options.allow_umd_global_access { return .UmdGlobal }
+            return .Found
+        }
+    }
+    let local_nonval = resolve(b, scope, name, TYPES | NAMESPACE)
+    if local_nonval != 0 {
+        let nf = b.symbols[local_nonval].flags.to_u64()
+        if (nf & NAMESPACE) != 0 && (nf & TYPES) == 0 { return .NamespaceOnly }
+        return .TypeOnly
+    }
+    if lookup_global(c, name) is .Some(gb) {
+        let gf = decl_flags(c, follow_alias_chain(c, gb.id).0)
+        if (gf & NAMESPACE) != 0 && (gf & TYPES) == 0 { return .NamespaceOnly }
+        if (gf & TYPES) != 0 { return .TypeOnly }
+    }
+    .Missing
+}
+
+priv fn report_jsx_factory_status(mut errors: Vec<Diagnostic>, span: Span, name: str, status: JsxFactoryStatus, missing_code: u64, missing_only: bool) {
+    match status {
+        .Found => {},
+        .Missing => {
+            let msg = if missing_code == 2879 {
+                "Using JSX fragments requires fragment factory '$name' to be in scope, but it could not be found."
+            } else {
+                "This JSX tag requires '$name' to be in scope, but it could not be found."
+            }
+            errors.push(Diagnostic { code: missing_code, span, message: move msg })
+        },
+        .TypeOnlyImport => if !missing_only {
+            errors.push(Diagnostic { code: 1361, span, message: "'$name' cannot be used as a value because it was imported using 'import type'." })
+        },
+        .UmdGlobal => if !missing_only {
+            errors.push(Diagnostic { code: 2686, span, message: "'$name' refers to a UMD global, but the current file is a module. Consider adding an import instead." })
+        },
+        .NamespaceOnly => if !missing_only {
+            errors.push(Diagnostic { code: 2708, span, message: "Cannot use namespace '$name' as a value." })
+        },
+        .TypeOnly => if !missing_only {
+            errors.push(Diagnostic { code: 2693, span, message: "'$name' only refers to a type, but is being used as a value here." })
+        },
+    }
+}
+
+priv fn walk_jsx_factory_refs(file: SourceFile, c: Checker, tree: SyntaxTree, n: NodeId, options: CheckOptions,
+    elem_root: str, frag_root: str, has_opt_factory: bool, implicit_ok: bool, need_frag_ref: bool, need_frag_missing: bool,
+    mut frag_type_checked: bool, mut errors: Vec<Diagnostic>) {
+    let nd = node_data(tree, n)
+    if nd.kind is .JsxElement | .JsxSelfClosingElement {
+        if options.jsx_mode == .React && !implicit_ok {
+            let opening = if nd.kind == .JsxSelfClosingElement { n }
+                else if node_has_children(tree, n) { node_first_child(tree, n) }
+                else { NODE_NONE }
+            if opening != NODE_NONE && node_has_children(tree, opening) {
+                let tag = node_first_child(tree, opening)
+                let td = node_data(tree, tag)
+                let span = Span { start: td.start.to_u64(), end: td.span_end.to_u64() }
+                let scope = innermost_scope_at(file.bindings, span.start)
+                let st = resolve_jsx_factory_status(file, c, options, scope, elem_root)
+                report_jsx_factory_status(mut errors, span, elem_root, st, 2874, false)
+            }
+        }
+    } else if nd.kind == .JsxFragment {
+        let opening = if node_has_children(tree, n) { node_first_child(tree, n) } else { n }
+        let od = node_data(tree, opening)
+        let ospan = Span { start: od.start.to_u64(), end: od.span_end.to_u64() }
+        if !implicit_ok {
+            let scope = innermost_scope_at(file.bindings, ospan.start)
+            let checked_frag = false
+            if options.jsx_mode == .React {
+                if frag_root != "null" {
+                    let st = resolve_jsx_factory_status(file, c, options, scope, frag_root)
+                    report_jsx_factory_status(mut errors, ospan, frag_root, st, 2874, false)
+                    checked_frag = true
+                }
+                if elem_root != frag_root {
+                    let st = resolve_jsx_factory_status(file, c, options, scope, elem_root)
+                    report_jsx_factory_status(mut errors, ospan, elem_root, st, 2874, false)
+                }
+            }
+            if !frag_type_checked && need_frag_ref && frag_root != "null" {
+                frag_type_checked = true
+                let st = resolve_jsx_factory_status(file, c, options, scope, frag_root)
+                report_jsx_factory_status(mut errors, ospan, frag_root, st, 2879, checked_frag)
+            }
+        }
+        if need_frag_missing {
+            let fspan = Span { start: nd.start.to_u64(), end: nd.span_end.to_u64() }
+            if has_opt_factory {
+                errors.push(Diagnostic {
+                    code: 17016,
+                    span: fspan,
+                    message: "The 'jsxFragmentFactory' compiler option must be provided to use JSX fragments with the 'jsxFactory' compiler option.",
+                })
+            } else {
+                errors.push(Diagnostic {
+                    code: 17017,
+                    span: fspan,
+                    message: "An @jsxFrag pragma is required when using an @jsx pragma with JSX fragments.",
+                })
+            }
+        }
+    }
+    for ch in node_children(tree, n) {
+        walk_jsx_factory_refs(file, c, tree, ch, options, elem_root, frag_root, has_opt_factory, implicit_ok, need_frag_ref, need_frag_missing, mut frag_type_checked, mut errors)
+    }
+}
+
+priv fn check_jsx_factory_references(file: SourceFile, c: Checker, options: CheckOptions, mut errors: Vec<Diagnostic>) {
+    if !options.jsx || (!jsx_source(file.path) && !file.bindings.javascript) { return }
+    let pragmas = parse_jsx_pragmas(checker_text(c))
+    let lp = linked_prog(c)
+    let has_opt_factory = !lp.jsx_factory.is_empty()
+    let has_opt_frag = options.jsx_fragment_factory_given || !lp.jsx_fragment_factory.is_empty()
+    let need_react_ref = options.jsx_mode == .React
+    let need_frag_ref = options.jsx_mode == .React || has_opt_frag
+    let need_frag_missing = (options.jsx_mode is .React | .ReactJsx | .ReactJsxDev) &&
+        (has_opt_factory || pragmas.has_jsx) &&
+        !has_opt_frag && !pragmas.has_jsx_frag
+    if !need_react_ref && !need_frag_ref && !need_frag_missing { return }
+    let tree = checker_tree(c)
+    if !file_has_jsx_syntax(tree, file.tree.root) { return }
+    let runtime_spec = jsx_implicit_import_specifier(pragmas, lp.jsx_import_source, options)
+    let has_2875 = for d in errors { if d.code == 2875 { break true } } else { false }
+    let implicit_ok = !runtime_spec.is_empty() && !has_2875
+    if implicit_ok && !need_frag_missing { return }
+    let elem_root = jsx_element_factory_root(pragmas, lp.jsx_factory, lp.react_namespace)
+    let frag_root = jsx_fragment_factory_root(pragmas, lp.jsx_factory, lp.jsx_fragment_factory, lp.react_namespace)
+    let frag_type_checked = false
+    walk_jsx_factory_refs(file, c, tree, file.tree.root, options, elem_root, frag_root, has_opt_factory, implicit_ok, need_frag_ref, need_frag_missing, mut frag_type_checked, mut errors)
+}
+
 priv fn check_import_helpers(program: Program, files: [LinkedFile], mut outputs: Vec<FileCheckOutput>, options: CheckOptions) {
+    check_jsx_runtime_imports(program, files, mut outputs, options)
     if !options.import_helpers { return }
     for i in 0..program.files.len() {
         let file = program.files[i]
