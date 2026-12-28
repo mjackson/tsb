@@ -284,21 +284,43 @@ priv fn overload_access_hint(mut c: Checker, arg: NodeId, depth: u64 = 0) -> u32
     } else { BAD }
     if receiver == BAD { return BAD }
     if c_has_child(c, arg, .QuestionDotToken) { receiver = without_null(mut c, receiver) }
-    let key = if c_kind(c, arg) == .ElementAccessExpression {
+    if c_kind(c, arg) == .ElementAccessExpression {
         if c_child_count(c, arg) < 2 { return BAD }
         let idx = c_last_child(c, arg)
         let ik = c_kind(c, idx)
-        if ik is .StringLiteral | .NumericLiteral | .NoSubstitutionTemplateLiteral {
-            c_spelling(c, idx)
-        } else if ik == .Identifier {
+        if ik == .NumericLiteral {
+            let key = c_spelling(c, idx)
+            if member_type(mut c, receiver, key) is .Some(f) { return specialize_this(mut c, f.ty, receiver) }
+            let ru = underlying(c, receiver)
+            if type_at(c, ru).form == .Tuple {
+                let pos_opt: Option<u64> = try std.num.parse_u64(key)
+                if pos_opt is .Some(pos) {
+                    let elem = tuple_element(mut c, ru, pos)
+                    if elem != BAD { return elem }
+                }
+            }
+            return index_type(mut c, receiver, NUMBER, 0, c.prog.options.unchecked_indexed_access)
+        }
+        if ik is .StringLiteral | .NoSubstitutionTemplateLiteral {
+            let key = c_spelling(c, idx)
+            return if member_type(mut c, receiver, key) is .Some(f) { specialize_this(mut c, f.ty, receiver) } else { BAD }
+        }
+        if ik == .Identifier {
             let kt = underlying(c, value_at(c, symbol_at(c, idx)) ?? BAD)
             if type_at(c, kt).form == .Literal && type_at(c, kt).base == STRING {
-                type_at(c, kt).name.replace("\"", "")
-            } else { return BAD }
-        } else { return BAD }
-    } else {
-        c_spelling(c, c_last_child(c, arg))
+                let key = type_at(c, kt).name.replace("\"", "")
+                return if member_type(mut c, receiver, key) is .Some(f) { specialize_this(mut c, f.ty, receiver) } else { BAD }
+            }
+            if kt == NUMBER || (type_at(c, kt).form == .Literal && type_at(c, kt).base == NUMBER) {
+                return index_type(mut c, receiver, NUMBER, 0, c.prog.options.unchecked_indexed_access)
+            }
+            if kt == STRING {
+                return index_type(mut c, receiver, STRING, 0, c.prog.options.unchecked_indexed_access)
+            }
+        }
+        return BAD
     }
+    let key = c_spelling(c, c_last_child(c, arg))
     if member_type(mut c, receiver, key) is .Some(f) { specialize_this(mut c, f.ty, receiver) } else { BAD }
 }
 
@@ -798,16 +820,38 @@ priv fn object_literal_fits_target(mut c: Checker, target: u32, node: NodeId, si
     }
     if form != .Record { return true }
     ensure_record_members_loaded(mut c, id)
+    for f in type_fields(c, id) {
+        if f.name.is_empty() && type_at(c, underlying(c, f.ty)).form == .Function { return false }
+    }
     let has_spread_or_dynamic = false
     let prop_names: Vec<str> = []
     let prop_nodes: Vec<(str, NodeId)> = []
+    let spread_props: Map<str, u32> = Map.new()
     for pi in 0..c_child_count(c, cur) {
         let prop = c_child(c, cur, pi)
         if c_kind(c, prop) == .SpreadAssignment {
-            has_spread_or_dynamic = true
+            let spread_ty = if c_has_children(c, prop) { overload_arg_hint(mut c, c_first_child(c, prop), 1) } else { BAD }
+            let su = if spread_ty != BAD { underlying(c, spread_ty) } else { BAD }
+            if su != BAD && type_at(c, su).form == .Record && !type_flag(type_at(c, su), TF_IS_SHELL | TF_MAPPED_SHELL) &&
+                extra_bases(c, su).is_empty() {
+                ensure_record_members_loaded(mut c, su)
+                let sfields = type_fields_owned(c, su)
+                let has_index = for sf in sfields {
+                    if sf.index_signature { break true }
+                    if !sf.name.is_empty() {
+                        if !sf.optional { prop_names.push(sf.name.clone()) }
+                        let sty = if sf.optional && c.prog.options.strict_nulls { union_of(mut c, [sf.ty, UNDEFINED]) } else { sf.ty }
+                        spread_props.insert(sf.name.clone(), sty)
+                    }
+                } else { false }
+                if has_index { has_spread_or_dynamic = true }
+            } else {
+                has_spread_or_dynamic = true
+            }
             continue
         }
         if object_prop_name(c, prop) is .Some(pname) {
+            spread_props.remove(pname)
             prop_names.push(pname.clone())
             prop_nodes.push((move pname, prop))
         } else {
@@ -818,6 +862,15 @@ priv fn object_literal_fits_target(mut c: Checker, target: u32, node: NodeId, si
         return false
     }
     let can_check_excess = check_excess && !has_spread_or_dynamic && !record_allows_arbitrary_props(c, id, sig_generics.view_of(), env)
+    for sname in spread_props.keys_view() {
+        let .Some(sty) = spread_props.lookup(sname) else { continue }
+        let .Some(f) = field_meta_of(c, id, sname) else { continue }
+        let target_fty = if !env.is_empty() { substitute_map(mut c, f.ty, env, 0) } else { f.ty }
+        let eff_target = if f.optional && c.prog.options.strict_nulls { union_of(mut c, [target_fty, UNDEFINED]) } else { target_fty }
+        if sig_generics.is_empty() || !mentions_unbound_generic(c, eff_target, sig_generics, env) {
+            if !accepts_demand(mut c, eff_target, sty) { return false }
+        }
+    }
     for entry in prop_nodes {
         let pname = entry.0
         let prop = entry.1
@@ -979,7 +1032,15 @@ priv fn candidate_matches_args(mut c: Checker, id: u32, n: NodeId, first: u64,
                     // A constraint may refer to the other type parameters, as in
                     // `<U extends string, T extends [U, ...U[]]>`.
                     if mentions_unbound_generic(c, bound, sig_generics, env) {
+                        if expected != BAD && sig_base != BAD {
+                            infer_return_generics(mut c, sig_base, expected, id, mut env)
+                        }
                         bound = inferred_constraint(mut c, id, sig_generics.len(), slot.ty, env)
+                        if mentions_unbound_generic(c, bound, sig_generics, env) {
+                            let check_env = env.clone()
+                            fill_default_generics(mut c, id, sig_generics.len(), mut check_env)
+                            bound = substitute_map(mut c, type_at(c, slot.ty).base, check_env, 0)
+                        }
                     }
                     if !meets_constraint(mut c, bound, value) {
                         failing = i
@@ -1024,6 +1085,11 @@ priv fn candidate_matches_args(mut c: Checker, id: u32, n: NodeId, first: u64,
                 let probe_env = env.clone()
                 if expected != BAD && expected != ANY && expected != UNKNOWN && sig_base != BAD {
                     infer_arguments_demand(mut c, sig_base, expected, sig_generics, mut probe_env, true)
+                    for g in sig_generics {
+                        if probe_env.lookup(g) is .Some(v) && mentions_unbound_outer(c, v) {
+                            probe_env.remove(g)
+                        }
+                    }
                 }
                 for g in sig_generics {
                     if !probe_env.contains(g) {
@@ -1368,7 +1434,7 @@ priv fn call_anchor(tree: SyntaxTree, n: NodeId) -> NodeId {
 
 // Every alternative of a callable union must accept the arguments. Infer
 // each argument once, then combine the result types of the selected signatures.
-priv fn union_call(mut c: Checker, n: NodeId, id: u32, first: u64, explicit: Vec<u32>) -> u32 {
+priv fn union_call(mut c: Checker, n: NodeId, id: u32, first: u64, explicit: Vec<u32>, expected: u32 = BAD) -> u32 {
     let child_count = c_child_count(c, n)
     let count = child_count - first
     let alternatives = type_parts_owned(c, id)
@@ -1518,6 +1584,12 @@ priv fn union_call(mut c: Checker, n: NodeId, id: u32, first: u64, explicit: Vec
             if !accepts_demand(mut c, param, value) && !(slot.optional && value == UNDEFINED) && failed.insert(arg_idx) {
                 assignment(mut c, param, value, c_child(c, n, arg_idx), 2345)
             }
+        }
+        if expected != BAD && explicit.is_empty() && !t_generics.is_empty() && env.len() < t_generics.len() && t_base != BAD {
+            infer_return_generics(mut c, t_base, expected, sig, mut env)
+        }
+        if !t_generics.is_empty() && env.len() < t_generics.len() {
+            fill_default_generics(mut c, sig, t_generics.len(), mut env)
         }
         if t_is_bind {
             returns.push(bound_function(mut c, t_base, expanded.len(), env))

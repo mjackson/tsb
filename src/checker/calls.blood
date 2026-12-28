@@ -66,7 +66,74 @@ priv fn open_constraint_context(mut c: Checker, context: u32, owner: u32, generi
 priv fn meets_constraint(mut c: Checker, constraint: u32, ty: u32) -> bool {
     if c.prog.libraries_ready { request_for_relation(mut c, constraint, ty) }
     materialize_for_relation(mut c, constraint, ty)
-    accepts_demand(mut c, constraint, ty)
+    if accepts_demand(mut c, constraint, ty) { return true }
+    conditional_meets_constraint(mut c, constraint, ty, 0)
+}
+
+priv fn same_conditional_check(c: Checker, check: u32, branch: u32, depth: u64 = 0) -> bool {
+    if depth > 4 { return false }
+    if same_type(c, check, branch) { return true }
+    let cu = underlying(c, check)
+    let bu = underlying(c, branch)
+    if cu == bu { return true }
+    if type_at(c, cu).form == .Indexed && type_at(c, bu).form == .Indexed {
+        let cp = type_parts(c, cu)
+        let bp = type_parts(c, bu)
+        return cp.len() == 2 && bp.len() == 2 &&
+            same_conditional_check(c, cp[0], bp[0], depth + 1) && same_type(c, cp[1], bp[1])
+    }
+    false
+}
+
+priv fn conditional_meets_constraint(mut c: Checker, constraint: u32, ty: u32, depth: u64) -> bool {
+    if depth > 4 || ty == BAD || constraint == BAD { return false }
+    let u = identity_type(c, ty)
+    let form = type_at(c, u).form
+    if form == .Union {
+        let parts = type_parts_owned(c, u)
+        if parts.is_empty() { return false }
+        return for part in parts {
+            if !accepts_demand(mut c, constraint, part) && !conditional_meets_constraint(mut c, constraint, part, depth + 1) {
+                break false
+            }
+        } else { true }
+    }
+    if form != .Conditional { return false }
+    let parts = type_parts_owned(c, u)
+    if parts.len() != 4 { return false }
+    let check = parts[0]
+    let ext = parts[1]
+    let true_br = parts[2]
+    let false_br = parts[3]
+    let cu = underlying(c, check)
+    let narrowed_true = if type_at(c, cu).form == .Parameter {
+        let narrowed = intersection_of(mut c, [cu, ext])
+        substitute(mut c, true_br, mapper_single(cu, narrowed), 0)
+    } else if same_conditional_check(c, check, true_br) {
+        if accepts_demand(mut c, constraint, ext) { ext } else { intersection_of(mut c, [true_br, ext]) }
+    } else { true_br }
+    if narrowed_true == true_br && type_at(c, true_br).form == .Parameter && type_at(c, true_br).base == BAD {
+        let ext_u = underlying(c, ext)
+        let ext_origin = extra_of(c, ext_u).generic_origin
+        if ext_origin != BAD {
+            let ext_args = extra_arguments_owned(c, ext_u)
+            let orig_gens = extra_generics_owned(c, ext_origin)
+            for k in 0..std.num.min(ext_args.len(), orig_gens.len()) {
+                if ext_args[k] == true_br && type_at(c, orig_gens[k]).base != BAD {
+                    let bmap: Map<u32, u32> = Map.new()
+                    for j in 0..std.num.min(ext_args.len(), orig_gens.len()) {
+                        bmap.insert(orig_gens[j], ext_args[j])
+                    }
+                    narrowed_true = substitute_map(mut c, type_at(c, orig_gens[k]).base, bmap, 0)
+                    break
+                }
+            }
+        }
+    }
+    if !accepts_demand(mut c, constraint, narrowed_true) && !conditional_meets_constraint(mut c, constraint, narrowed_true, depth + 1) {
+        return false
+    }
+    accepts_demand(mut c, constraint, false_br) || conditional_meets_constraint(mut c, constraint, false_br, depth + 1)
 }
 // Whether a parameter's type holds a type parameter itself, rather than a
 // mapped, conditional or index type over it. Those only give a guess.
@@ -556,6 +623,131 @@ priv fn is_context_sensitive_for_pass(tree: SyntaxTree, n: NodeId) -> bool {
     false
 }
 
+priv fn is_call_like_arg(c: Checker, arg: NodeId) -> bool {
+    let unwrapped = arg
+    while c_kind(c, unwrapped) == .ParenthesizedExpression && c_has_children(c, unwrapped) {
+        unwrapped = c_first_child(c, unwrapped)
+    }
+    c_kind(c, unwrapped) is .CallExpression | .NewExpression
+}
+
+priv fn substitute_call_arg_env(mut c: Checker, arg: NodeId, context: u32, explicit_empty: bool, env: Map<u32, u32>) -> u32 {
+    if !explicit_empty || env.is_empty() || context <= OBJECT || !is_call_like_arg(c, arg) { return context }
+    let known_keys: Vec<u32> = []
+    for k in env.keys_view() {
+        if env.lookup(k) is .Some(v) && v != NEVER { known_keys.push(k) }
+    }
+    if known_keys.is_empty() { return context }
+    let empty_env: Map<u32, u32> = Map.new()
+    if !mentions_unbound_generic(c, context, known_keys.view_of(), empty_env) { return context }
+    let known: Map<u32, u32> = Map.new()
+    for k in known_keys {
+        if env.lookup(k) is .Some(v) { known.insert(k, v) }
+    }
+    substitute_map(mut c, context, known, 0)
+}
+
+priv const UNBOUND_OUTER_SENTINEL: str = "__tsb_unbound_outer__"
+
+// Single-pass classification of `id` with respect to `unbound`:
+// 0 = mentions no unbound generic, 1 = purely unbound (no concrete info), 2 = mixed concrete + unbound.
+priv fn classify_unbound_context(c: Checker, id: u32, unbound: [u32], depth: u64 = 0) -> u8 {
+    if id <= OBJECT || depth > 5 { return 0u8 }
+    if slice_contains_id(unbound, id) { return 1u8 }
+    let u = underlying(c, id)
+    if u <= OBJECT { return 0u8 }
+    if slice_contains_id(unbound, u) { return 1u8 }
+    let t = type_at(c, u)
+    if t.form == .Parameter { return 0u8 }
+    if t.form == .Array { return classify_unbound_context(c, t.base, unbound, depth + 1) }
+    if t.form is .Union | .Intersection | .Tuple {
+        let saw_unbound = false
+        let saw_concrete = false
+        for p in type_parts(c, u) {
+            let k = classify_unbound_context(c, p, unbound, depth + 1)
+            if k == 2u8 { return 2u8 }
+            if k == 1u8 { saw_unbound = true } else { saw_concrete = true }
+            if saw_unbound && saw_concrete { return 2u8 }
+        }
+        return if saw_unbound { 1u8 } else { 0u8 }
+    }
+    if t.form == .Record {
+        let te = type_extra(c, t)
+        if te.generic_origin != BAD {
+            let saw_unbound = false
+            let saw_concrete = false
+            for arg in extra_arguments(c, u) {
+                let k = classify_unbound_context(c, arg, unbound, depth + 1)
+                if k == 2u8 { return 2u8 }
+                if k == 1u8 { saw_unbound = true } else { saw_concrete = true }
+                if saw_unbound && saw_concrete { return 2u8 }
+            }
+            return if saw_unbound { 1u8 } else { 0u8 }
+        }
+        if !type_flag(t, TF_CAPTURES_OUTER) && !t.name.is_empty() && extra_generics(c, u).is_empty() { return 0u8 }
+        if !type_flag(t, TF_IS_SHELL | TF_MAPPED_SHELL) && type_fields(c, u).len() <= 16 {
+            let saw_unbound = false
+            let saw_concrete = false
+            for f in type_fields(c, u) {
+                let k = classify_unbound_context(c, f.ty, unbound, depth + 1)
+                if k == 2u8 { return 2u8 }
+                if k == 1u8 { saw_unbound = true } else { saw_concrete = true }
+                if saw_unbound && saw_concrete { return 2u8 }
+            }
+            return if saw_unbound { 1u8 } else { 0u8 }
+        }
+        return 0u8
+    }
+    if t.form == .Function {
+        let saw_unbound = false
+        let saw_concrete = false
+        if t.base != BAD {
+            let k = classify_unbound_context(c, t.base, unbound, depth + 1)
+            if k == 2u8 { return 2u8 }
+            if k == 1u8 { saw_unbound = true } else { saw_concrete = true }
+        }
+        for p in type_params(c, u) {
+            let k = classify_unbound_context(c, p.ty, unbound, depth + 1)
+            if k == 2u8 { return 2u8 }
+            if k == 1u8 { saw_unbound = true } else { saw_concrete = true }
+            if saw_unbound && saw_concrete { return 2u8 }
+        }
+        return if saw_unbound { 1u8 } else { 0u8 }
+    }
+    if t.base != BAD {
+        let k = classify_unbound_context(c, t.base, unbound, depth + 1)
+        if k != 0u8 { return k }
+    }
+    for p in type_parts(c, u) {
+        let k = classify_unbound_context(c, p, unbound, depth + 1)
+        if k != 0u8 { return k }
+    }
+    for a in extra_arguments(c, u) {
+        let k = classify_unbound_context(c, a, unbound, depth + 1)
+        if k != 0u8 { return k }
+    }
+    0u8
+}
+
+priv fn strip_unbound_call_context(mut c: Checker, arg: NodeId, context: u32, explicit_empty: bool, owner: u32, env: Map<u32, u32>) -> u32 {
+    if !explicit_empty || context <= OBJECT || !is_call_like_arg(c, arg) { return context }
+    let raw_gens = extra_generics(c, owner)
+    if raw_gens.is_empty() { return context }
+    let unbound: Vec<u32> = []
+    for g in raw_gens {
+        if !env.contains(g) || env.lookup(g) == .Some(NEVER) { unbound.push(g) }
+    }
+    if unbound.is_empty() { return context }
+    if unbound.contains(context) { return BAD }
+    let cls = classify_unbound_context(c, context, unbound.view_of())
+    if cls == 0u8 { return context }
+    if cls == 1u8 { return BAD }
+    let sentinel = add_type(mut c, Type { form: .Parameter, name: UNBOUND_OUTER_SENTINEL })
+    let smap: Map<u32, u32> = Map.new()
+    for g in unbound { smap.insert(g, sentinel) }
+    substitute_map(mut c, context, smap, 0)
+}
+
 priv fn precheck_non_context_sensitive_args(mut c: Checker, n: NodeId, id: u32, owner: u32, first: u64,
     count: u64, parameters: u64, rest_parameter: bool, generic_count: u64, owner_has_const: bool,
     output: u32, expected: u32, mut env: Map<u32, u32>, mut prechecked: Map<u64, u32>) {
@@ -579,10 +771,11 @@ priv fn precheck_non_context_sensitive_args(mut c: Checker, n: NodeId, id: u32, 
         if is_context_sensitive_for_pass(checker_tree(c), arg) { continue }
         let want = call_parameter_want(mut c, id, j, parameters, rest_parameter, env)
         if want == BAD || !mentions_unbound_generic(c, want, cs_gens, initial_env) { continue }
-        let ctx = call_arg_context(mut c, arg, want, true, env)
+        let ctx = substitute_call_arg_env(mut c, arg, call_arg_context(mut c, arg, want, true, env), true, env)
         if expected != BAD {
             ctx = contextual_argument(mut c, arg, ctx, output, expected, owner)
         }
+        ctx = strip_unbound_call_context(mut c, arg, ctx, true, owner, env)
         if generic_count > 1 && c_kind(c, arg) == .ObjectLiteralExpression {
             ctx = open_constraint_context(mut c, ctx, owner, generic_count, env)
         }
@@ -909,7 +1102,7 @@ priv fn check_call(mut c: Checker, n: NodeId, super_call: bool, expected: u32) -
         let shared = if !construct { array_union_method(mut c, callee, actual_receiver) } else { BAD }
         if shared == BAD {
             if explicit.is_empty() { let _ = c.body.eval.open_calls.insert((c.body.out.file_index, c_end(c, n))) }
-            return union_call(mut c, n, id, first, explicit)
+            return union_call(mut c, n, id, first, explicit, expected)
         }
         id = shared
     }
@@ -967,7 +1160,10 @@ priv fn check_call(mut c: Checker, n: NodeId, super_call: bool, expected: u32) -
     let promise = n_kind == .NewExpression && generic_count == 1 && global_promise(c, callee)
     let promised = BAD
     if promise {
-        promised = if !explicit.is_empty() { explicit[0] } else { promise_payload(c, expected, true) ?? UNKNOWN }
+        let payload = promise_payload(c, expected, true) ?? BAD
+        promised = if !explicit.is_empty() { explicit[0] }
+            else if payload != BAD && !mentions_unbound_outer(c, payload) { payload }
+            else { UNKNOWN }
         env.insert(extra_generics(c, owner)[0], promised)
     }
     if has_this_receiver && !promise && explicit.is_empty() && generic_count > 0 {
@@ -1065,10 +1261,11 @@ priv fn check_call(mut c: Checker, n: NodeId, super_call: bool, expected: u32) -
             }
             m
         } else { env }
-        let context = call_arg_context(mut c, arg, want, explicit.is_empty(), ctx_env)
+        let context = substitute_call_arg_env(mut c, arg, call_arg_context(mut c, arg, want, explicit.is_empty(), ctx_env), explicit.is_empty(), ctx_env)
         if expected != BAD && generic_count != 0 && explicit.is_empty() {
             context = contextual_argument(mut c, arg, context, output, expected, owner)
         }
+        context = strip_unbound_call_context(mut c, arg, context, explicit.is_empty(), owner, ctx_env)
         let arg_unwrapped = arg
         while c_kind(c, arg_unwrapped) == .ParenthesizedExpression && c_has_children(c, arg_unwrapped) {
             arg_unwrapped = c_first_child(c, arg_unwrapped)
@@ -1196,7 +1393,10 @@ priv fn check_call(mut c: Checker, n: NodeId, super_call: bool, expected: u32) -
             mapper_restore(mut c, amark)
         }
         if !promise && explicit.is_empty() && env.len() < generic_count { given.push((want, got)) }
-        let should_defer = !deferred_checks.is_empty() || (
+        let want_constraint_unbound = explicit.is_empty() && generic_count > 0 && env.len() < generic_count &&
+            slice_contains_id(extra_generics(c, owner), want) && type_at(c, want).base != BAD &&
+            mentions_unbound_generic(c, type_at(c, want).base, extra_generics(c, owner), env)
+        let should_defer = !deferred_checks.is_empty() || want_constraint_unbound || (
             explicit.is_empty() && generic_count > 0 && env.len() < generic_count &&
             (i + 1 < count || (expected != BAD && arg_kind is .ObjectLiteralExpression | .ArrayLiteralExpression)) &&
             mentions_unbound_generic(c, want, extra_generics(c, owner), env)

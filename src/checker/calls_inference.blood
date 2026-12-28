@@ -21,7 +21,10 @@ priv fn fill_inference_pair(mut c: Checker, s_param: u32, s_actual: u32) {
     let ao_raw = extra_of(c, s_actual).generic_origin
     let po = if !sp_mapped && extra_of(c, s_param).mapped_kind == 0u8 { po_raw } else { BAD }
     let ao = if !sa_mapped && extra_of(c, s_actual).mapped_kind == 0u8 { ao_raw } else { BAD }
-    if po == BAD || po != ao { ensure_shell_bases(mut c, s_actual) }
+    if po == BAD || po != ao {
+        ensure_shell_bases(mut c, s_actual)
+        if ao != BAD && type_flag(type_at(c, s_param), TF_IS_SHELL) { ensure_shell_bases(mut c, s_param) }
+    }
     if (type_flag(type_at(c, s_actual), TF_IS_SHELL) || type_flag(type_at(c, s_param), TF_IS_SHELL)) && type_at(c, s_param).form == .Record && type_at(c, s_actual).form == .Record {
         let actual_derived = po != BAD && (derived_from(c, s_actual, po, 0) || (ao != BAD && derived_from(c, ao, po, 0)))
         if po == BAD || (po != ao && type_fields(c, po).len() <= 16 && !actual_derived) {
@@ -85,6 +88,7 @@ priv fn infer_call_argument(mut c: Checker, param: u32, actual: u32, generics: V
         let parts = type_parts_owned(c, u_actual)
         let collected: Map<u32,Vec<u32>> = Map.new()
         for part in parts {
+            fill_inference_members(mut c, param, part, generics)
             let local_env: Map<u32,u32> = Map.new()
             infer_arguments_demand(mut c, param, part, generics, mut local_env, widening)
             let needs_any_probe = false
@@ -156,10 +160,77 @@ priv fn erase_generic_sources(mut c: Checker, sources: Vec<u32>, generics: Vec<u
     }
 }
 
+priv fn instantiate_generic_source_sig(mut c: Checker, target: u32, source: u32, outer_generics: [u32], outer_env: Map<u32, u32>, depth: u64) -> u32 {
+    let a_id = underlying(c, target)
+    let b_id = underlying(c, source)
+    if a_id == BAD || b_id == BAD { return source }
+    if type_at(c, a_id).form != .Function || type_at(c, b_id).form != .Function { return source }
+    if type_at(c, a_id).rest || type_at(c, b_id).rest { return source }
+    if !extra_generics(c, a_id).is_empty() { return source }
+    let raw_b_gens = extra_generics_owned(c, b_id)
+    let b_gens: Vec<u32> = [g for g in raw_b_gens if !slice_contains_id(outer_generics, g)]
+    if b_gens.is_empty() { return source }
+    let a_params = type_params_owned(c, a_id)
+    let b_params = type_params_owned(c, b_id)
+    let b_env: Map<u32, u32> = Map.new()
+    let b_cache: Map<u32, u32> = Map.new()
+    let a_recv = extra_of(c, a_id).receiver
+    let b_recv = extra_of(c, b_id).receiver
+    if a_recv != BAD && b_recv != BAD {
+        let a_r = if !outer_env.is_empty() { substitute_map(mut c, a_recv, outer_env, 0) } else { a_recv }
+        if !mentions_unbound_generic(c, a_r, outer_generics, outer_env) && !mentions_any_generic(c, a_r, b_gens, mut b_cache) {
+            fill_inference_members(mut c, b_recv, a_r, b_gens)
+            infer_arguments(mut c, b_recv, a_r, b_gens, mut b_env, true, depth + 1)
+        }
+    }
+    for i in 0..std.num.min(a_params.len(), b_params.len()) {
+        let a_pty = if !outer_env.is_empty() { substitute_map(mut c, a_params[i].ty, outer_env, 0) } else { a_params[i].ty }
+        if mentions_unbound_generic(c, a_pty, outer_generics, outer_env) || mentions_any_generic(c, a_pty, b_gens, mut b_cache) { continue }
+        fill_inference_members(mut c, b_params[i].ty, a_pty, b_gens)
+        infer_arguments(mut c, b_params[i].ty, a_pty, b_gens, mut b_env, true, depth + 1)
+    }
+    if b_env.is_empty() { return source }
+    for g in b_gens {
+        let .Some(val) = b_env.lookup(g) else { continue }
+        let bound = type_at(c, g).base
+        if bound == BAD || unsettled_constraint(c, g) { continue }
+        let resolved = substitute_map(mut c, bound, b_env, 0)
+        if !unevaluated(c, resolved) && !mentions_unbound_generic(c, resolved, raw_b_gens, b_env) &&
+            !meets_constraint(mut c, resolved, val) {
+            b_env.insert(g, resolved)
+        }
+    }
+    fill_default_generics(mut c, b_id, raw_b_gens.len(), mut b_env)
+    let inst = clone_type(mut c, b_id)
+    if inst.extra != 0 { set_extra_generics(mut c, inst.extra, []) }
+    for p in mut inst.parameters { p.ty = substitute_map(mut c, p.ty, b_env, 0) }
+    inst.base = substitute_map(mut c, inst.base, b_env, 0)
+    let pred = extra_of(c, b_id).predicate
+    let recv = extra_of(c, b_id).receiver
+    let out = add_type(mut c, move inst)
+    if pred != BAD || recv != BAD {
+        let new_pred = if pred != BAD { substitute_map(mut c, pred, b_env, 0) } else { BAD }
+        let new_recv = if recv != BAD { substitute_map(mut c, recv, b_env, 0) } else { BAD }
+        let ex = ensure_extra(mut c, out)
+        with_extra_mut(mut c, ex) { mut e =>
+            e.predicate = new_pred
+            e.receiver = new_recv
+        }
+    }
+    out
+}
+
 priv fn infer_arguments(mut c: Checker, param: u32, actual: u32, generics: Vec<u32>,
     mut env: Map<u32,u32>, widening: bool, depth: u64, single: bool = false) {
+    let source = if depth == 0 && param != BAD && actual != BAD {
+        let pu = underlying(c, param)
+        let au = underlying(c, actual)
+        if type_at(c, pu).form == .Function && type_at(c, au).form == .Function && !extra_generics(c, au).is_empty() {
+            instantiate_generic_source_sig(mut c, param, actual, generics.view_of(), env, depth)
+        } else { actual }
+    } else { actual }
     let state = InferenceState { seen: Map.new(), has_generic: Map.new(), budget: INFER_PAIR_BUDGET, inferences: 0, unions: [], leftovers: [], rests: [], literals: [], generic_sources: [], parameters: 0, templates: 0 }
-    infer_pair(c, mut state, param, actual, generics, mut env, widening, depth)
+    infer_pair(c, mut state, param, source, generics, mut env, widening, depth)
     for pair in std.mem.take(mut state.rests) {
         infer_rest_tuple(mut c, pair.0, pair.1, generics, mut env)
         // A generic callback's own parameters mean nothing outside it, so
@@ -606,6 +677,32 @@ priv fn has_top_any(c: Checker, id: u32) -> bool {
     }
 }
 
+priv fn tuple_has_optional_slot(c: Checker, b_id: u32) -> bool {
+    if !c.prog.options.strict_nulls { return false }
+    for s in extra_tuple_slots(c, b_id) {
+        if s.optional { return true }
+    }
+    false
+}
+
+priv fn infer_tuple_elements_to_generic(c: Checker, mut state: InferenceState, target: u32, b_id: u32, mut env: Map<u32, u32>) {
+    let b_len = type_parts(c, b_id).len()
+    let b_slots = extra_tuple_slots(c, b_id)
+    let parts: Vec<u32> = []
+    for i in 0..b_len {
+        let tp = tuple_part(c, b_id, i)
+        if tp != BAD { parts.push(inference_candidate(c, target, tp, true, true)) }
+        if c.prog.options.strict_nulls && i < b_slots.len() && b_slots[i].optional {
+            parts.push(UNDEFINED)
+        }
+    }
+    if !parts.is_empty() {
+        state.inferences += 1
+        if (env.lookup(target) ?? NEVER) == NEVER { env.insert(target, parts[0]) }
+        state.unions.push((target, move parts))
+    }
+}
+
 priv fn infer_pair(c: Checker, mut state: InferenceState, param: u32, actual: u32, generics: Vec<u32>,
     mut env: Map<u32,u32>, widening: bool, depth: u64) {
     if depth > 12 || state.budget == 0 || param == BAD || actual == BAD || param == actual { return }
@@ -641,6 +738,14 @@ priv fn infer_pair(c: Checker, mut state: InferenceState, param: u32, actual: u3
         }
         return
     }
+    if raw_ae.generic_origin == BAD && raw_be.generic_origin == param && !extra_generics(c, param).is_empty() {
+        let p_gens = extra_generics(c, param)
+        let a_args = extra_arguments(c, actual)
+        for i in 0..std.num.min(p_gens.len(), a_args.len()) {
+            infer_pair(c, mut state, p_gens[i], a_args[i], generics, mut env, widening, depth + 1)
+        }
+        return
+    }
     let a_id = underlying(c, param)
     let b_id = underlying(c, actual)
     if generics.contains(a_id) && a_id != actual {
@@ -661,11 +766,27 @@ priv fn infer_pair(c: Checker, mut state: InferenceState, param: u32, actual: u3
         }
         return
     }
+    if ae.generic_origin == BAD && be.generic_origin == a_id && !extra_generics(c, a_id).is_empty() {
+        let p_gens = extra_generics(c, a_id)
+        for i in 0..std.num.min(p_gens.len(), b_args.len()) {
+            infer_pair(c, mut state, p_gens[i], b_args[i], generics, mut env, widening, depth + 1)
+        }
+        return
+    }
     if ae.generic_origin != BAD && !extra_bases(c, b_id).is_empty() {
         for base_id in extra_bases(c, b_id) {
             let bu = underlying(c, base_id)
             if extra_of(c, bu).generic_origin == ae.generic_origin {
                 infer_pair(c, mut state, param, bu, generics, mut env, widening, depth + 1)
+                return
+            }
+        }
+    }
+    if be.generic_origin != BAD && !extra_bases(c, a_id).is_empty() {
+        for base_id in extra_bases(c, a_id) {
+            let bu = underlying(c, base_id)
+            if extra_of(c, bu).generic_origin == be.generic_origin {
+                infer_pair(c, mut state, bu, actual, generics, mut env, widening, depth + 1)
                 return
             }
         }
@@ -676,8 +797,14 @@ priv fn infer_pair(c: Checker, mut state: InferenceState, param: u32, actual: u3
             if b.form == .Array {
                 infer_pair(c, mut state, a_args[0], b.base, generics, mut env, true, depth + 1)
             } else {
-                for i in 0..type_parts(c, b_id).len() {
-                    infer_pair(c, mut state, a_args[0], tuple_part(c, b_id, i), generics, mut env, true, depth + 1)
+                let target = a_args[0]
+                let b_len = type_parts(c, b_id).len()
+                if generics.contains(target) && (b_len > 1 || tuple_has_optional_slot(c, b_id)) {
+                    infer_tuple_elements_to_generic(c, mut state, target, b_id, mut env)
+                } else {
+                    for i in 0..b_len {
+                        infer_pair(c, mut state, target, tuple_part(c, b_id, i), generics, mut env, true, depth + 1)
+                    }
                 }
             }
             return
@@ -727,15 +854,20 @@ priv fn infer_pair(c: Checker, mut state: InferenceState, param: u32, actual: u3
     } else if a.form == .Array && b.form == .Array {
         infer_pair(c, mut state, a.base, b.base, generics, mut env, true, depth + 1)
     } else if a.form == .Array && b.form == .Tuple && !type_parts(c, b_id).is_empty() {
-        let uniform = BAD
-        let ok = for part in type_parts(c, b_id) {
-            if part == BAD { continue }
-            let w = widen(c, part)
-            if uniform == BAD { uniform = w }
-            else if uniform != w { break false }
-        } else { true }
-        if ok && uniform != BAD {
-            infer_pair(c, mut state, a.base, uniform, generics, mut env, true, depth + 1)
+        let b_len = type_parts(c, b_id).len()
+        if generics.contains(a.base) && (b_len > 1 || tuple_has_optional_slot(c, b_id)) {
+            infer_tuple_elements_to_generic(c, mut state, a.base, b_id, mut env)
+        } else {
+            let uniform = BAD
+            let ok = for part in type_parts(c, b_id) {
+                if part == BAD { continue }
+                let w = widen(c, part)
+                if uniform == BAD { uniform = w }
+                else if uniform != w { break false }
+            } else { true }
+            if ok && uniform != BAD {
+                infer_pair(c, mut state, a.base, uniform, generics, mut env, true, depth + 1)
+            }
         }
     } else if a.form == .Function && b.form == .Function {
         let a_params = type_params(c, a_id)
@@ -797,6 +929,19 @@ priv fn infer_pair(c: Checker, mut state: InferenceState, param: u32, actual: u3
             for f in b_fields { infer_pair(c, mut state, template, f.ty, generics, mut env, widening, depth + 1) }
             state.templates -= 1
         }
+    } else if a.form == .Conditional {
+        let a_parts = type_parts(c, a_id)
+        if a_parts.len() == 4 {
+            if b.form == .Conditional && type_parts(c, b_id).len() == 4 {
+                let b_parts = type_parts(c, b_id)
+                for i in 0..4 {
+                    infer_pair(c, mut state, a_parts[i], b_parts[i], generics, mut env, widening, depth + 1)
+                }
+            } else {
+                infer_pair(c, mut state, a_parts[2], actual, generics, mut env, widening, depth + 1)
+                infer_pair(c, mut state, a_parts[3], actual, generics, mut env, widening, depth + 1)
+            }
+        }
     } else if a.form == .Record && b.form is .Record | .Intersection {
         infer_record_pair(c, mut state, a_id, b_id, actual, generics, mut env, depth)
     }
@@ -847,24 +992,73 @@ priv fn expected_iterable_element(c: Checker, expected: u32, depth: u64 = 0) -> 
     BAD
 }
 
+priv fn mentions_unbound_outer(c: Checker, id: u32, depth: u64 = 0) -> bool {
+    if id <= OBJECT || depth > 6 { return false }
+    let t0 = type_at(c, id)
+    if t0.form == .Parameter && t0.name == UNBOUND_OUTER_SENTINEL { return true }
+    let u = underlying(c, id)
+    if u <= OBJECT { return false }
+    let t = type_at(c, u)
+    if t.form == .Parameter && t.name == UNBOUND_OUTER_SENTINEL { return true }
+    let te = type_extra(c, t)
+    if t.form == .Record {
+        if te.generic_origin != BAD {
+            for arg in extra_arguments(c, u) {
+                if mentions_unbound_outer(c, arg, depth + 1) { return true }
+            }
+            return false
+        }
+        if !type_flag(t, TF_CAPTURES_OUTER) && !t.name.is_empty() && extra_generics(c, u).is_empty() { return false }
+    }
+    if t.base != BAD && mentions_unbound_outer(c, t.base, depth + 1) { return true }
+    for p in type_parts(c, u) {
+        if mentions_unbound_outer(c, p, depth + 1) { return true }
+    }
+    for p in type_params(c, u) {
+        if mentions_unbound_outer(c, p.ty, depth + 1) { return true }
+    }
+    for arg in extra_arguments(c, u) {
+        if mentions_unbound_outer(c, arg, depth + 1) { return true }
+    }
+    if t.form == .Record && !type_flag(t, TF_IS_SHELL | TF_MAPPED_SHELL) && type_fields(c, u).len() <= 16 {
+        for f in type_fields(c, u) {
+            if mentions_unbound_outer(c, f.ty, depth + 1) { return true }
+        }
+    }
+    false
+}
+
+priv fn sanitize_unbound_outer_tuple(mut c: Checker, elem: u32) -> u32 {
+    if !mentions_unbound_outer(c, elem) { return elem }
+    let u = underlying(c, elem)
+    if type_at(c, u).form != .Tuple { return BAD }
+    let copy = clone_type(mut c, u)
+    for p in mut copy.parts {
+        if mentions_unbound_outer(c, p) { p = UNKNOWN }
+    }
+    add_type(mut c, move copy)
+}
+
 priv fn contextual_argument(mut c: Checker, arg: NodeId, context: u32, output: u32, expected: u32, owner: u32) -> u32 {
     let ak = c_kind(c, arg)
     if ak is .ObjectLiteralExpression | .ArrayLiteralExpression && type_at(c, context).form == .Parameter &&
         promise_payload(c,output,true) is .Some(result) && type_at(c, result).form == .Awaited && type_at(c, result).base == context {
-        return promise_payload(c,expected,true) ?? expected
+        let out = promise_payload(c,expected,true) ?? expected
+        return if mentions_unbound_outer(c, out) { context } else { out }
     }
     if ak == .CallExpression && tuple_context(c,context) {
         let mapped = promise_payload(c,output,true) ?? BAD
         if type_at(c, mapped).form == .Mapped && extra_of(c, mapped).mapped_source == context {
             let inner = promise_payload(c,expected,true) ?? expected
-            if type_at(c, inner).form == .Array { return inner }
+            if type_at(c, inner).form == .Array && !mentions_unbound_outer(c, inner) { return inner }
         }
     }
     if ak is .ArrowFunction | .FunctionExpression && type_at(c, context).form == .Function &&
         type_at(c, output).form == .Array {
         let param = type_at(c, output).base
         if type_at(c, param).form == .Parameter && type_at(c, context).base == param {
-            let elem = expected_iterable_element(c, expected)
+            let raw_elem = expected_iterable_element(c, expected)
+            let elem = if raw_elem != BAD { sanitize_unbound_outer_tuple(mut c, raw_elem) } else { BAD }
             if elem != BAD {
                 return substitute(mut c, context, mapper_single(param, elem), 0)
             }
@@ -885,7 +1079,13 @@ priv fn contextual_argument(mut c: Checker, arg: NodeId, context: u32, output: u
                 concrete_env = next_c
             }
             if !mapper_is_empty(concrete_env) {
-                let out = substitute(mut c, context, concrete_env, 0)
+                let target_ctx = context
+                if ak is .ArrowFunction | .FunctionExpression | .ObjectLiteralExpression &&
+                    slice_contains_id(extra_generics(c, owner), context) &&
+                    !ret_env.contains(context) && type_at(c, context).base != BAD {
+                    target_ctx = type_at(c, context).base
+                }
+                let out = substitute(mut c, target_ctx, concrete_env, 0)
                 mapper_restore(mut c, cmark)
                 return out
             }
@@ -906,6 +1106,137 @@ priv fn infer_call_args(mut c: Checker, n: NodeId, first: u64) {
     }
 }
 
+priv fn infer_return_record_fields(mut c: Checker, ret_rec: u32, exp_rec: u32,
+    missing: Vec<u32>, mut ret_env: Map<u32, u32>) {
+    if ret_env.len() >= missing.len() { return }
+    let s_param = underlying(c, ret_rec)
+    let s_actual = underlying(c, exp_rec)
+    if type_at(c, s_param).form != .Record || type_at(c, s_actual).form != .Record { return }
+    let po = extra_of(c, s_param).generic_origin
+    let ao = extra_of(c, s_actual).generic_origin
+    if po != BAD && po == ao { return }
+    // Avoid materializing large lazy/shell class hierarchies (e.g., zod schemas);
+    // nominal shell inheritance is already handled by `extra_bases` in `infer_pair`.
+    if type_flag(type_at(c, s_param), TF_IS_SHELL | TF_MAPPED_SHELL) ||
+        type_flag(type_at(c, s_actual), TF_IS_SHELL | TF_MAPPED_SHELL) {
+        return
+    }
+    let field_source = if po != BAD { po } else { s_param }
+    if po == BAD && extra_generics(c, field_source).is_empty() { return }
+    let still_missing: Vec<u32> = [g for g in missing if !ret_env.contains(g)]
+    if still_missing.is_empty() { return }
+    let ret_cache: Map<u32, u32> = Map.new()
+    if !mentions_any_generic(c, ret_rec, still_missing, mut ret_cache) { return }
+    let orig_gens = extra_generics_owned(c, field_source)
+    let check_gens = if po != BAD && !orig_gens.is_empty() { orig_gens } else { still_missing.clone() }
+    let gen_cache: Map<u32, u32> = Map.new()
+    let fields = type_fields_owned(c, field_source)
+    if fields.len() > 64 { return }
+    let probed: u64 = 0
+    for f in fields {
+        if ret_env.len() >= missing.len() || probed >= 12 { break }
+        if f.name.is_empty() || f.private_owner != 0 { continue }
+        if !mentions_any_generic(c, f.ty, check_gens, mut gen_cache) { continue }
+        let .Some(af) = field_meta_of(c, s_actual, f.name) else { continue }
+        let .Some(pf) = field_meta_of(c, s_param, f.name) else { continue }
+        probed += 1
+        infer_call_argument(mut c, pf.ty, af.ty, missing, mut ret_env, false)
+    }
+}
+
+priv fn return_union_part_matches_origin(mut c: Checker, ret_u: u32, part: u32) -> bool {
+    let part_u = underlying(c, part)
+    let ret_origin = extra_of(c, ret_u).generic_origin
+    let part_origin = extra_of(c, part_u).generic_origin
+    if ret_origin != BAD && part_origin == ret_origin { return true }
+    if ret_origin == BAD && !extra_generics(c, ret_u).is_empty() && part_origin == ret_u { return true }
+    if part_origin != BAD {
+        if type_flag(type_at(c, ret_u), TF_IS_SHELL) { ensure_shell_bases(mut c, ret_u) }
+        for b in extra_bases(c, ret_u) {
+            if extra_of(c, underlying(c, b)).generic_origin == part_origin { return true }
+        }
+    }
+    if ret_origin != BAD {
+        if type_flag(type_at(c, part_u), TF_IS_SHELL) { ensure_shell_bases(mut c, part_u) }
+        for b in extra_bases(c, part_u) {
+            if extra_of(c, underlying(c, b)).generic_origin == ret_origin { return true }
+        }
+    }
+    false
+}
+
+priv fn expected_directly_mentions_any(c: Checker, ty: u32, missing: Vec<u32>, depth: u64 = 0) -> bool {
+    if ty <= OBJECT || depth > 4 { return false }
+    if missing.contains(ty) { return true }
+    let u = underlying(c, ty)
+    if u <= OBJECT { return false }
+    if missing.contains(u) { return true }
+    let t = type_at(c, u)
+    let te = type_extra(c, t)
+    if te.generic_origin != BAD && t.form == .Record {
+        for arg in extra_arguments(c, u) {
+            if expected_directly_mentions_any(c, arg, missing, depth + 1) { return true }
+        }
+        return false
+    }
+    if type_flag(t, TF_IS_SHELL | TF_MAPPED_SHELL) { return false }
+    if t.base != BAD && expected_directly_mentions_any(c, t.base, missing, depth + 1) { return true }
+    for p in type_parts(c, u) {
+        if expected_directly_mentions_any(c, p, missing, depth + 1) { return true }
+    }
+    for p in type_params(c, u) {
+        if expected_directly_mentions_any(c, p.ty, missing, depth + 1) { return true }
+    }
+    for arg in extra_arguments(c, u) {
+        if expected_directly_mentions_any(c, arg, missing, depth + 1) { return true }
+    }
+    false
+}
+
+priv fn return_candidate_meets_bound(mut c: Checker, g: u32, inferred: u32, generics: [u32], candidate_env: Map<u32, u32>) -> bool {
+    let bound = type_at(c, g).base
+    if bound == BAD || bound == ANY || bound == UNKNOWN || unsettled_constraint(c, g) { return true }
+    let resolved_bound = substitute_map(mut c, bound, candidate_env, 0)
+    if resolved_bound == ANY || resolved_bound == UNKNOWN || resolved_bound == inferred { return true }
+    if unevaluated(c, resolved_bound) || mentions_unbound_generic(c, resolved_bound, generics, candidate_env) { return true }
+    let rb_u = underlying(c, resolved_bound)
+    if extra_of(c, rb_u).generic_origin == BAD && !extra_generics(c, rb_u).is_empty() {
+        let own = extra_generics_owned(c, rb_u)
+        let (bases, bmark) = base_arguments(mut c, own)
+        resolved_bound = substitute(mut c, rb_u, bases, 0)
+        mapper_restore(mut c, bmark)
+    }
+    meets_constraint(mut c, resolved_bound, inferred)
+}
+
+priv fn accept_return_part(mut c: Checker, missing: Vec<u32>, infer_missing: Vec<u32>, generics: [u32],
+    env: Map<u32, u32>, part_env: Map<u32, u32>, has_outer_sentinel: bool, mut accepted: Map<u32, u32>) {
+    if part_env.is_empty() { return }
+    let candidate_env = env.clone()
+    for k in accepted.keys_view() {
+        if accepted.lookup(k) is .Some(v) { candidate_env.insert(k, v) }
+    }
+    for i in 0..missing.len() {
+        let g = missing[i]
+        if accepted.contains(g) { continue }
+        let key = infer_missing[i]
+        if part_env.lookup(key) is .Some(inferred) && inferred != BAD && inferred != NEVER &&
+            !(has_outer_sentinel && mentions_unbound_outer(c, inferred)) {
+            candidate_env.insert(g, inferred)
+        }
+    }
+    for i in 0..missing.len() {
+        let g = missing[i]
+        if accepted.contains(g) { continue }
+        let key = infer_missing[i]
+        let .Some(inferred) = part_env.lookup(key) else { continue }
+        if inferred == BAD || inferred == NEVER { continue }
+        if has_outer_sentinel && mentions_unbound_outer(c, inferred) { continue }
+        if !return_candidate_meets_bound(mut c, g, inferred, generics, candidate_env) { continue }
+        accepted.insert(g, inferred)
+    }
+}
+
 priv fn infer_return_generics(mut c: Checker, ret_ty: u32, expected: u32, owner: u32, mut env: Map<u32,u32>) {
     let generics = extra_generics_owned(c, owner)
     let missing: Vec<u32> = []
@@ -914,21 +1245,77 @@ priv fn infer_return_generics(mut c: Checker, ret_ty: u32, expected: u32, owner:
     }
     if missing.is_empty() { return }
     let exp_u = underlying(c, expected)
-    if exp_u == BAD || exp_u == ANY || exp_u == UNKNOWN || exp_u == NEVER || type_at(c, exp_u).form == .Parameter { return }
-    let ret_env: Map<u32,u32> = Map.new()
+    if exp_u == BAD || exp_u == ANY || exp_u == UNKNOWN || exp_u == NEVER { return }
+    if type_at(c, exp_u).form == .Parameter {
+        let rf = type_at(c, underlying(c, ret_ty)).form
+        if !(rf is .Parameter | .Conditional | .Union | .Intersection) { return }
+    }
+    let has_outer_sentinel = mentions_unbound_outer(c, expected)
+    // When inferring for a generic class declaration (e.g., `new C(...)` inside
+    // `class C<T>`) or when `expected` mentions one of `missing`, clone `missing`
+    // so return inference never collides on `param == actual`.
+    let is_uninstantiated_origin = extra_of(c, ret_ty).generic_origin == BAD && !extra_generics(c, ret_ty).is_empty()
+    let needs_fresh = is_uninstantiated_origin || ret_ty == expected || missing.contains(exp_u) ||
+        expected_directly_mentions_any(c, expected, missing)
+    let infer_ret = ret_ty
+    let infer_missing = missing.clone()
+    if needs_fresh {
+        let fresh_list: Vec<u32> = Vec.with_capacity(missing.len())
+        let subst_map = env.clone()
+        for g in missing {
+            let copy = clone_type(mut c, g)
+            let fresh = add_type(mut c, move copy)
+            fresh_list.push(fresh)
+            subst_map.insert(g, fresh)
+        }
+        infer_ret = substitute_map(mut c, ret_ty, subst_map, 0)
+        infer_missing = move fresh_list
+    }
+    let accepted: Map<u32,u32> = Map.new()
     if type_at(c, exp_u).form == .Union {
-        let parts = type_parts_owned(c, exp_u)
+        let parts = union_members(c, type_parts(c, exp_u), true)
+        let ret_u = underlying(c, infer_ret)
+        let has_concrete = for part in parts {
+            let pu = underlying(c, part)
+            if !nullable(pu) && pu != VOID && pu != NEVER && type_at(c, pu).form != .Parameter { break true }
+        } else { false }
+        let matched_any = false
         for part in parts {
             let pu = underlying(c, part)
-            if nullable(pu) || pu == VOID || pu == NEVER || type_at(c, pu).form == .Parameter { continue }
-            infer_call_argument(mut c, ret_ty, part, missing, mut ret_env, false)
-            if ret_env.len() == missing.len() { break }
+            if nullable(pu) || pu == VOID || pu == NEVER { continue }
+            if !return_union_part_matches_origin(mut c, ret_u, part) { continue }
+            matched_any = true
+            let part_env: Map<u32,u32> = Map.new()
+            infer_call_argument(mut c, infer_ret, part, infer_missing, mut part_env, false)
+            accept_return_part(mut c, missing, infer_missing, generics.view_of(), env, part_env, has_outer_sentinel, mut accepted)
+            if accepted.len() == missing.len() { break }
+        }
+        if !matched_any || accepted.is_empty() {
+            for part in parts {
+                let pu = underlying(c, part)
+                if nullable(pu) || pu == VOID || pu == NEVER { continue }
+                if has_concrete && type_at(c, pu).form == .Parameter { continue }
+                if matched_any && return_union_part_matches_origin(mut c, ret_u, part) { continue }
+                if conflicting_pair(c, infer_ret, part) { continue }
+                let part_env: Map<u32,u32> = Map.new()
+                infer_call_argument(mut c, infer_ret, part, infer_missing, mut part_env, false)
+                if part_env.len() < infer_missing.len() {
+                    infer_return_record_fields(mut c, infer_ret, part, infer_missing, mut part_env)
+                }
+                accept_return_part(mut c, missing, infer_missing, generics.view_of(), env, part_env, has_outer_sentinel, mut accepted)
+                if accepted.len() == missing.len() { break }
+            }
         }
     } else {
-        infer_call_argument(mut c, ret_ty, expected, missing, mut ret_env, false)
+        let part_env: Map<u32,u32> = Map.new()
+        infer_call_argument(mut c, infer_ret, expected, infer_missing, mut part_env, false)
+        if part_env.len() < infer_missing.len() {
+            infer_return_record_fields(mut c, infer_ret, expected, infer_missing, mut part_env)
+        }
+        accept_return_part(mut c, missing, infer_missing, generics.view_of(), env, part_env, has_outer_sentinel, mut accepted)
     }
     for g in missing {
-        if ret_env.lookup(g) is .Some(inferred) && inferred != BAD && inferred != NEVER {
+        if accepted.lookup(g) is .Some(inferred) {
             env.insert(g, inferred)
         }
     }
