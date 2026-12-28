@@ -471,20 +471,64 @@ priv fn preload_many_roots_and_libs(mut program: Program, paths: [str], library_
     register_loaded_sources(mut program, move root_part.root_items)
 }
 
+priv fn directive_mode_override(file: SourceFile, at: u64) -> Option<bool> {
+    let d = file.directives[at]
+    let (line_start, line_end) = directive_line_bounds(file.text, d.span)
+    let line = file.text[line_start..line_end]
+    if directive_attr(line, "resolution-mode") is .Some((s, e)) {
+        let val = line[s..e]
+        if val == "require" { return .Some(true) }
+        if val == "import" { return .Some(false) }
+    }
+    .None
+}
+
+priv fn type_folder_available(mut program: Program, type_root: str) -> bool
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    if type_root.is_empty() { return true }
+    if !std.sys.Fs.exists(type_root)? {
+        if program.track_probes { program.absent.insert(type_root.clone()) }
+        return false
+    }
+    stat_is_dir(type_root, true)
+}
+
+priv fn resolve_type_package_for_mode(mut program: Program, from_file: str, name: str, require_mode: bool) -> Option<str>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    for folder in type_reference_roots(program.resolution, from_file, name, false) {
+        if !type_folder_available(mut program, folder.type_root)? { continue }
+        read_manifest(mut program, folder.path)
+        if folder.subpath != "." { read_manifest(mut program, project_path(folder.path, folder.subpath)) }
+        let found = first_file(mut program, type_entry_paths(folder, program.manifests, require_mode, program.resolution))?
+        if found.is_some() { return move found }
+    }
+    .None
+}
+
 priv fn resolve_types_directive(mut program: Program, index: u64, importer: str, at: u64, name: str,
     mut wave: Vec<str>, mut type_pkg_cache: Map<str,str>, mut probes: ProbeCache)
     needs { std.sys.Fs } fails { std.sys.IoError } {
     let real_importer = if !program.resolution.preserve_symlinks && in_node_modules_path(importer) {
         if (try std.sys.Fs.resolve(importer)) is .Ok(canon) { move canon } else { importer.clone() }
     } else { importer.clone() }
+    if is_node_module_kind(program.resolution.mode) {
+        read_nearest_manifest(mut program, real_importer)
+    }
+    let mode_override = directive_mode_override(program.files[index], at)
+    let req_mode = resolve_require_mode(real_importer, mode_override, program.resolution, program.manifests)
+    let mode_tag = if req_mode { "r" } else { "i" }
     let dir_anchor = resolution_anchor(std.path.parent(real_importer) ?? ".", mut probes)
-    let tkey = "$dir_anchor\0$name"
+    let tkey = "$dir_anchor\0$mode_tag\0$name"
     let resolved_type = if type_pkg_cache.lookup(tkey) is .Some(hit) {
         move hit
     } else {
-        let raw = resolve_type_package(mut program, real_importer, name)? ?? ""
+        let raw = resolve_type_package_for_mode(mut program, real_importer, name, req_mode)? ?? ""
         if raw.is_empty() && real_importer != importer {
-            raw = resolve_type_package(mut program, importer, name)? ?? ""
+            if is_node_module_kind(program.resolution.mode) {
+                read_nearest_manifest(mut program, importer)
+            }
+            let imp_mode = resolve_require_mode(importer, mode_override, program.resolution, program.manifests)
+            raw = resolve_type_package_for_mode(mut program, importer, name, imp_mode)? ?? ""
         }
         let found = dedup_symlink_target(move raw, program.resolution.preserve_symlinks, mut probes)
         type_pkg_cache.insert(move tkey, found.clone())
@@ -671,6 +715,66 @@ priv fn register_virtual_dts(mut program: Program, shared_dts: Map<str,SharedDts
     move canon_dts
 }
 
+priv fn collect_call_module_specifiers(text: str, tree: SyntaxTree, n: NodeId, check_req: bool, check_defer: bool, mut out: Vec<(str, Option<bool>)>) {
+    if node_kind(tree, n) == .CallExpression && node_child_count(tree, n) >= 2 {
+        if check_req && is_require_call(text, tree, n, true) {
+            out.push((key_spelling(text, tree, node_last_child(tree, n)), .Some(true)))
+        } else if check_defer && import_defer_specifier_node(text, tree, n) is .Some(arg) {
+            out.push((key_spelling(text, tree, arg), .Some(false)))
+        }
+    }
+    for ch in node_children(tree, n) {
+        collect_call_module_specifiers(text, tree, ch, check_req, check_defer, mut out)
+    }
+}
+
+priv fn load_call_module_targets(mut program: Program, index: u64, mut cache: Map<str,str>, mut probes: ProbeCache, mut wave: Vec<str>)
+    needs { std.sys.Fs } {
+    let check_req = program.files[index].bindings.javascript && program.files[index].text.contains("require")
+    let check_defer = program.files[index].text.contains("import") && program.files[index].text.contains("defer")
+    if !check_req && !check_defer { return }
+    let specs: Vec<(str, Option<bool>)> = []
+    collect_call_module_specifiers(program.files[index].text, program.files[index].tree.tree, program.files[index].tree.root, check_req, check_defer, mut specs)
+    if specs.is_empty() { return }
+    let path = program.files[index].path.clone()
+    let dir = std.path.parent(path) ?? "."
+    let anchor = resolution_anchor(dir, mut probes)
+    for (spec, req_mode_raw) in move specs {
+        let req_mode: Option<bool> = if req_mode_raw == .Some(false) && !is_node_module_kind(program.resolution.mode) { .None } else { req_mode_raw }
+        let cands = module_candidates(path, spec, program.resolution)
+        let target = if !cands.is_empty() {
+            let found = disk_target(program.paths, cands, program.track_probes, mut program.absent, mut probes, program.virtual_files)
+            if found.is_empty() && relative_specifier(spec) {
+                let fb = relative_js_fallback_candidates(path, spec, program.manifests, program.resolution)
+                if !fb.is_empty() {
+                    found = disk_target(program.paths, fb, program.track_probes, mut program.absent, mut probes, program.virtual_files)
+                }
+            }
+            dedup_symlink_target(move found, program.resolution.preserve_symlinks, mut probes)
+        } else {
+            resolve_bare_specifier(
+                program.resolution,
+                mut program.manifests,
+                mut program.searched,
+                program.paths,
+                program.track_probes,
+                mut program.absent,
+                program.virtual_files,
+                path,
+                spec,
+                req_mode,
+                anchor,
+                mut cache,
+                mut probes,
+                true,
+            )
+        }
+        if !target.is_empty() && !program.paths.contains(norm_fast(target)) {
+            wave.push(move target)
+        }
+    }
+}
+
 priv fn scan_frontier_file(mut program: Program, index: u64, library_dir: str, use_indexes: bool, no_lib: bool,
     override_anchor: str, shared_libs: Map<str,SharedLibEntry>,
     mut indexes: Vec<IndexedLibrary>, mut wave: Vec<str>, mut deferred_relative: Vec<(u64, u64)>,
@@ -682,6 +786,9 @@ priv fn scan_frontier_file(mut program: Program, index: u64, library_dir: str, u
     if !program.files[index].library && !program.files[index].directives.is_empty() {
         let dstatus = process_file_directives(mut program, index, importer, library_dir, use_indexes, no_lib, override_anchor, shared_libs, mut indexes, mut wave, mut type_pkg_cache, mut probes, slab_cache_dir)?
         if dstatus != 0 { return dstatus }
+    }
+    if !program.files[index].library {
+        load_call_module_targets(mut program, index, mut cache, mut probes, mut wave)
     }
     let before_def = deferred_relative.len()
     let missing = missing_sources(mut program, index, mut cache, mut probes, mut deferred_relative)
