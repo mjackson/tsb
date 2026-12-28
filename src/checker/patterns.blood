@@ -16,9 +16,50 @@ priv fn valid_pattern_index(c: Checker, id: u32, depth: u64 = 0) -> bool {
     false
 }
 
-priv fn is_iterable_part(mut c: Checker, p: u32, asynchronous: bool) -> bool {
-    p == ANY || p == BAD || p == STRING || (type_at(c, p).form is .Tuple | .Array) ||
-        extra_of(c, p).array_element != BAD || iterator_parts(mut c, p, asynchronous).is_some()
+priv fn any_iterator_member(mut c: Checker, id: u32, asynchronous: bool) -> bool {
+    let sym = if asynchronous { "[Symbol.asyncIterator]" } else { "[Symbol.iterator]" }
+    if member_type(mut c, id, sym) is .Some(f) {
+        let ft = underlying(c, f.ty)
+        if ft == ANY || (type_at(c, ft).form == .Function && underlying(c, type_at(c, ft).base) == ANY) {
+            return true
+        }
+    }
+    if asynchronous {
+        if member_type(mut c, id, "[Symbol.iterator]") is .Some(f) {
+            let ft = underlying(c, f.ty)
+            if ft == ANY || (type_at(c, ft).form == .Function && underlying(c, type_at(c, ft).base) == ANY) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn is_iterable_part(mut c: Checker, p: u32, asynchronous: bool, depth: u64 = 0) -> bool {
+    if depth > 8 { return true }
+    let u = underlying(c, p)
+    if u == ANY || u == BAD || u == STRING || (type_at(c, u).form is .Tuple | .Array) ||
+        extra_of(c, u).array_element != BAD || iterator_parts(mut c, u, asynchronous).is_some() ||
+        any_iterator_member(mut c, u, asynchronous) {
+        return true
+    }
+    if type_at(c, u).form == .Union && !type_parts(c, u).is_empty() {
+        let parts = type_parts_owned(c, u)
+        return for part in parts {
+            if !is_iterable_part(mut c, part, asynchronous, depth + 1) { break false }
+        } else { true }
+    }
+    if type_at(c, u).form == .Intersection {
+        let parts = type_parts_owned(c, u)
+        return for part in parts {
+            if is_iterable_part(mut c, part, asynchronous, depth + 1) { break true }
+        } else { false }
+    }
+    if type_at(c, u).form is .Parameter | .Indexed {
+        let con = constraint_for_iteration(mut c, u)
+        if con != BAD && con != u { return is_iterable_part(mut c, con, asynchronous, depth + 1) }
+    }
+    false
 }
 
 priv fn iterable_intersection_part(mut c: Checker, id: u32, asynchronous: bool) -> u32 {
@@ -32,8 +73,14 @@ priv fn iterable_intersection_part(mut c: Checker, id: u32, asynchronous: bool) 
 
 priv fn normalize_array_pattern_source(mut c: Checker, pattern: NodeId, input: u32) -> u32 {
     let id = underlying(c, input)
-    if type_at(c, id).form == .Parameter && type_at(c, id).base != BAD {
-        id = underlying(c, type_at(c, id).base)
+    if type_at(c, id).form is .Parameter | .Indexed {
+        let con = constraint_for_iteration(mut c, id)
+        if con != BAD && con != id { id = underlying(c, con) }
+    }
+    if type_at(c, id).form == .Conditional && type_parts(c, id).len() >= 4 {
+        let parts = type_parts_owned(c, id)
+        let u = union_of(mut c, [parts[2], parts[3]])
+        id = underlying(c, u)
     }
     if type_at(c, id).form == .Intersection {
         let iter_part = iterable_intersection_part(mut c, id, false)
@@ -45,17 +92,14 @@ priv fn normalize_array_pattern_source(mut c: Checker, pattern: NodeId, input: u
             id = array_of(mut c, info.element)
         } else if extra_of(c, id).array_element != BAD {
             id = array_of(mut c, extra_of(c, id).array_element)
+        } else if any_iterator_member(mut c, id, false) {
+            id = array_of(mut c, ANY)
         }
     }
     if type_at(c, id).form == .Union {
         let check_parts = type_parts_owned(c, id)
         let all_iter = for part in check_parts {
-            let p = underlying(c, part)
-            if type_at(c, p).form == .Intersection {
-                let ip = iterable_intersection_part(mut c, p, false)
-                if ip != BAD { p = ip }
-            }
-            if is_iterable_part(mut c, p, false) { continue }
+            if is_iterable_part(mut c, part, false) { continue }
             break false
         } else { true }
         if !all_iter {
@@ -69,37 +113,80 @@ priv fn normalize_array_pattern_source(mut c: Checker, pattern: NodeId, input: u
     id
 }
 
-priv fn tuple_binding_element(mut c: Checker, tuple_id: u32, i: u64, rest: bool, key: NodeId) -> u32 {
-    let slots = extra_tuple_slots(c, tuple_id)
-    let tparts = type_parts(c, tuple_id)
-    if rest && i < slots.len() && slots[i].rest {
-        return tparts[i]
-    }
+priv fn tuple_binding_element(mut c: Checker, tuple_id: u32, i: u64, rest: bool, key: NodeId, has_default: bool = false) -> u32 {
+    let slots = extra_tuple_slots_owned(c, tuple_id)
+    let tparts = type_parts_owned(c, tuple_id)
+    let fixed_len = tuple_first_rest(c, tuple_id)
     if rest {
-        let start = std.num.min(i, tparts.len())
-        let parts = [tparts[j] for j in start..tparts.len()]
-        return add_type(mut c, Type { form: .Tuple, parts: move parts })
+        if i <= fixed_len && i < tparts.len() {
+            if i < slots.len() && slots[i].rest && i + 1 == tparts.len() {
+                return tparts[i]
+            }
+            let tail_parts = [tparts[j] for j in i..tparts.len()]
+            let tail_slots: Vec<TupleSlot> = []
+            for j in i..tparts.len() {
+                tail_slots.push(if j < slots.len() { slots[j].clone() } else { TupleSlot { label: "", optional: false, rest: false } })
+            }
+            return normalize_tuple_elements(mut c, tail_parts, tail_slots, 0)
+        }
+        if fixed_len < tparts.len() {
+            let elems: Vec<u32> = [tuple_slot_value(mut c, tuple_id, j, 0) for j in fixed_len..tparts.len()]
+            return array_of(mut c, union_of(mut c, elems))
+        }
+        return add_type(mut c, Type { form: .Tuple })
     }
-    if i < tparts.len() { return tparts[i] }
+    if i < fixed_len {
+        return tuple_slot_value(mut c, tuple_id, i, 0)
+    }
+    if fixed_len < tparts.len() {
+        let elems: Vec<u32> = [tuple_slot_value(mut c, tuple_id, j, 0) for j in fixed_len..tparts.len()]
+        return union_of(mut c, elems)
+    }
+    if has_default { return UNDEFINED }
     problem(mut c, key, 2493, "Tuple type has no element at index '$i'.")
     UNDEFINED
 }
 
-priv fn array_pattern_element(mut c: Checker, id: u32, i: u64, rest: bool, key: NodeId) -> u32 {
+priv fn flatten_union_iterable_parts(mut c: Checker, id: u32, mut out: Vec<u32>, depth: u64 = 0) {
+    if depth > 8 { out.push(ANY); return }
+    let u = underlying(c, id)
+    if type_at(c, u).form == .Union && !type_parts(c, u).is_empty() {
+        for part in type_parts_owned(c, u) {
+            flatten_union_iterable_parts(mut c, part, mut out, depth + 1)
+        }
+        return
+    }
+    if type_at(c, u).form == .Intersection {
+        let ip = iterable_intersection_part(mut c, u, false)
+        if ip != BAD { out.push(ip); return }
+    }
+    out.push(u)
+}
+
+priv fn tuple_has_index(c: Checker, tuple_id: u32, i: u64) -> bool {
+    let tparts = type_parts(c, tuple_id)
+    let fixed_len = tuple_first_rest(c, tuple_id)
+    i < fixed_len || fixed_len < tparts.len()
+}
+
+priv fn array_pattern_element(mut c: Checker, id: u32, i: u64, rest: bool, key: NodeId, has_default: bool = false) -> u32 {
     if type_at(c, id).form == .Tuple {
-        return tuple_binding_element(mut c, id, i, rest, key)
+        return tuple_binding_element(mut c, id, i, rest, key, has_default)
     }
     if type_at(c, id).form == .Union {
-        let union_parts = type_parts_owned(c, id)
+        let union_parts: Vec<u32> = []
+        flatten_union_iterable_parts(mut c, id, mut union_parts)
+        let any_has_idx = rest || has_default || for p in union_parts {
+            if type_at(c, p).form != .Tuple || tuple_has_index(c, p, i) { break true }
+        } else { false }
+        if !any_has_idx {
+            problem(mut c, key, 2339, "Property '$i' does not exist on type '${type_name(c, id)}'.")
+            return UNDEFINED
+        }
         let elems: Vec<u32> = []
-        for part in union_parts {
-            let p = underlying(c, part)
-            if type_at(c, p).form == .Intersection {
-                let ip = iterable_intersection_part(mut c, p, false)
-                if ip != BAD { p = ip }
-            }
+        for p in union_parts {
             let el = if type_at(c, p).form == .Tuple {
-                tuple_binding_element(mut c, p, i, rest, key)
+                tuple_binding_element(mut c, p, i, rest, key, true)
             } else if type_at(c, p).form == .Array {
                 if rest { p } else { type_at(c, p).base }
             } else if p == STRING {
@@ -121,8 +208,12 @@ priv fn array_pattern_element(mut c: Checker, id: u32, i: u64, rest: bool, key: 
     ANY
 }
 
-priv fn object_pattern_rest(mut c: Checker, id: u32, consumed: Set<str>, consumed_list: Vec<str>) -> u32 {
-    if id == ANY { return ANY }
+priv fn object_pattern_rest(mut c: Checker, key: NodeId, id: u32, consumed: Set<str>, consumed_list: Vec<str>) -> u32 {
+    if id == ANY || id == BAD { return ANY }
+    if id == UNKNOWN || spread_sources(mut c, id, 0).is_empty() {
+        problem(mut c, key, 2700, "Rest types may only be created from object types.")
+        return ANY
+    }
     if deferred(c, id) {
         let omitted: Vec<u32> = [member_key_type(mut c, ck, ck.starts_with("[") && !is_index_name(ck)) for ck in consumed_list]
         return select_keys(mut c, "Omit", id, union_of(mut c, omitted))
@@ -131,8 +222,10 @@ priv fn object_pattern_rest(mut c: Checker, id: u32, consumed: Set<str>, consume
     let result = Type { form: .Record }
     let fields = record_fields(c, id)
     for field in move fields {
+        if field.prototype || field.private_owner != 0 || field.protected_owner != 0 || field.name.is_empty() { continue }
         if !consumed.contains(field.name) {
             field.readonly = false
+            if field.setter_only { field.ty = UNDEFINED }
             result.fields.push(move field)
         }
     }
@@ -158,7 +251,8 @@ priv fn object_pattern_property(mut c: Checker, item: NodeId, id: u32, key_index
         let expression = c_first_child(c, prop)
         let index = infer(mut c, expression, BAD)
         let domain = underlying(c, index)
-        if type_at(c, domain).form == .Literal {
+        let domain_val = if extra_of(c, domain).enum_value != BAD { extra_of(c, domain).enum_value } else { domain }
+        if type_at(c, domain_val).form == .Literal {
             name = literal_text(c, domain)
         } else if domain == BAD || !valid_pattern_index(c, domain) {
             problem(mut c, expression, 2538, "Type '${type_name(c, index)}' cannot be used as an index type.")
@@ -189,17 +283,54 @@ priv fn object_pattern_property(mut c: Checker, item: NodeId, id: u32, key_index
                 value_at(c, pslot) is .Some(narrowed) && narrowed != BAD {
                 ty = narrowed
             }
-        } else if id != ANY && id != BAD && key_index + 1 == item_len {
+        } else if id != ANY && id != BAD && (key_index + 1 == item_len || !type_flag(type_at(c, id), TF_OBJECT_LITERAL)) {
             problem(mut c, prop, 2339, "Property '$name' does not exist on type '${type_name(c, id)}'.")
         }
     }
     ty
 }
 
-priv fn apply_binding_default(mut c: Checker, item: NodeId, key_index: u64, ty: u32, inferred_parameter: bool) -> u32 {
+priv fn pattern_has_annotation(c: Checker, pattern: NodeId) -> bool {
+    let scanner = Scanner { pos: c_end(c, pattern) }
+    let tok = scan(mut scanner, checker_text(c))
+    if tok.value == ":" { return true }
+    if tok.value == "?" {
+        let next = scan(mut scanner, checker_text(c))
+        return next.value == ":"
+    }
+    false
+}
+
+priv fn apply_binding_default(mut c: Checker, item: NodeId, key_index: u64, ty: u32, inferred_parameter: bool, annotated: bool) -> u32 {
     if inferred_parameter { return optional_argument(mut c, ty) }
+    let init_node = c_child(c, item, key_index + 1)
     let expected_init = if contains_undefined(c, ty) { without_undefined(mut c, ty) } else { ty }
-    let init = infer(mut c, c_child(c, item, key_index + 1), expected_init)
+    let init = infer(mut c, init_node, expected_init)
+    if annotated && ty != ANY && ty != BAD {
+        let target = if c.prog.options.strict_nulls && contains_undefined(c, ty) && !contains_undefined(c, init) {
+            without_undefined(mut c, ty)
+        } else { ty }
+        let dest_u = underlying(c, target)
+        if !accepts(c, target, init) && c_kind(c, init_node) == .ArrayLiteralExpression &&
+            !c_has_child(c, init_node, .SpreadElement) && type_at(c, dest_u).form == .Array {
+            let elem_target = type_at(c, dest_u).base
+            let any_reported = false
+            for ei in 0..c_child_count(c, init_node) {
+                let elem = c_child(c, init_node, ei)
+                let elem_ty = infer(mut c, elem, elem_target)
+                if !accepts(c, elem_target, elem_ty) {
+                    check_initializer(mut c, elem_target, elem_ty, elem, elem)
+                    any_reported = true
+                }
+            }
+            if !any_reported {
+                check_initializer(mut c, target, init, c_child(c, item, key_index), init_node)
+            }
+        } else {
+            check_initializer(mut c, target, init, c_child(c, item, key_index), init_node)
+        }
+        return target
+    }
     if ty == UNDEFINED || ty == BAD { return widen(c, init) }
     if contains_undefined(c, ty) {
         let base = without_undefined(mut c, ty)
@@ -208,9 +339,21 @@ priv fn apply_binding_default(mut c: Checker, item: NodeId, key_index: u64, ty: 
     ty
 }
 
+priv fn binding_equals_span(c: Checker, key: NodeId, init: NodeId) -> Span {
+    let scanner = Scanner { pos: c_end(c, key) }
+    let limit = c_start(c, init)
+    while scanner.pos < limit {
+        let tok = scan(mut scanner, checker_text(c))
+        if tok.value == "=" { return tok.span }
+        if tok.span.end <= tok.span.start { break }
+    }
+    Span { start: c_start(c, init), end: c_end(c, init) }
+}
+
 // Resolve each binding element against its source type. Rest bindings create
 // a new mutable container, even when the original fields were readonly.
-priv fn bind_pattern(mut c: Checker, pattern: NodeId, input: u32, constant: bool = false, inferred_parameter: bool = false, source_sym: u64 = 0) {
+priv fn bind_pattern(mut c: Checker, pattern: NodeId, input: u32, constant: bool = false, inferred_parameter: bool = false, source_sym: u64 = 0, annotated: bool = false) {
+    let is_annotated = annotated || (!inferred_parameter && pattern_has_annotation(c, pattern))
     request_members(mut c, input)
     let array = c_kind(c, pattern) == .ArrayBindingPattern
     let id = if array { normalize_array_pattern_source(mut c, pattern, input) } else { underlying(c, input) }
@@ -219,6 +362,9 @@ priv fn bind_pattern(mut c: Checker, pattern: NodeId, input: u32, constant: bool
     let consumed: Set<str> = Set.new()
     let consumed_list: Vec<str> = []
     let pat_len = c_child_count(c, pattern)
+    if !array && pat_len == 0 && c.prog.options.strict_nulls && !inferred_parameter {
+        let _ = check_present(mut c, pattern, if id == VOID { UNDEFINED } else { id })
+    }
     for i in 0..pat_len {
         let item = c_child(c, pattern, i)
         let key_index = c_name_index(c, item)
@@ -226,20 +372,25 @@ priv fn bind_pattern(mut c: Checker, pattern: NodeId, input: u32, constant: bool
         if key_index >= item_len { continue }
         let key = c_child(c, item, key_index)
         let rest = c_has_child(c, item, .DotDotDotToken)
+        let has_default = key_index + 1 < item_len
         let slot_prop = ""
         let slot_tuple: i64 = if array { i.to_i64() } else { -1 }
         if rest && i + 1 < pat_len {
             problem(mut c, key, 2462, "A rest element must be last in a destructuring pattern.")
         }
+        if rest && has_default {
+            let eq_span = binding_equals_span(c, key, c_child(c, item, key_index + 1))
+            grammar_error_at(mut c, eq_span, 1186, "A rest element cannot have an initializer.")
+        }
         let ty = if array {
-            array_pattern_element(mut c, id, i, rest, key)
+            array_pattern_element(mut c, id, i, rest, key, has_default)
         } else if rest {
-            object_pattern_rest(mut c, id, consumed, consumed_list)
+            object_pattern_rest(mut c, key, id, consumed, consumed_list)
         } else {
             object_pattern_property(mut c, item, id, key_index, inferred_parameter, mut consumed, mut consumed_list, mut slot_prop, source_sym)
         }
-        if key_index + 1 < item_len {
-            ty = apply_binding_default(mut c, item, key_index, ty, inferred_parameter)
+        if has_default && !rest {
+            ty = apply_binding_default(mut c, item, key_index, ty, inferred_parameter, is_annotated)
         }
         if c_kind(c, key) == .Identifier {
             if nullable(ty) && !c.prog.options.strict_nulls {
@@ -261,7 +412,7 @@ priv fn bind_pattern(mut c: Checker, pattern: NodeId, input: u32, constant: bool
                 (slot_tuple >= 0 || !slot_prop.is_empty()) {
                 group_slots.push(DestructuredSlot { symbol, prop: move slot_prop, tuple_index: slot_tuple })
             }
-        } else { bind_pattern(mut c, key, ty, constant, inferred_parameter) }
+        } else { bind_pattern(mut c, key, ty, constant, inferred_parameter, 0, is_annotated) }
     }
     if track_group && group_slots.len() >= 2 {
         let gi = c.store.destructured_groups.len()
@@ -289,6 +440,85 @@ priv fn mark_pattern_initializing(mut c: Checker, pattern: NodeId, active: bool)
             mark_pattern_initializing(mut c, key, active)
         }
     }
+}
+
+priv fn pattern_has_nested_array(c: Checker, pattern: NodeId) -> bool {
+    let pk = c_kind(c, pattern)
+    if pk == .ArrayBindingPattern { return true }
+    if pk != .ObjectBindingPattern { return false }
+    for ci in 0..c_child_count(c, pattern) {
+        let item = c_child(c, pattern, ci)
+        let ki = c_name_index(c, item)
+        if ki < c_child_count(c, item) && pattern_has_nested_array(c, c_child(c, item, ki)) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn infer_pattern_rhs(mut c: Checker, pattern: NodeId, rhs: NodeId) -> u32 {
+    let pk = c_kind(c, pattern)
+    let rk = c_kind(c, rhs)
+    if pk == .ArrayBindingPattern && rk == .ArrayLiteralExpression && !c_has_child(c, rhs, .SpreadElement) {
+        let pat_len = c_child_count(c, pattern)
+        let parts: Vec<u32> = []
+        for ri in 0..c_child_count(c, rhs) {
+            let elem = c_child(c, rhs, ri)
+            let part = BAD
+            if ri < pat_len {
+                let item = c_child(c, pattern, ri)
+                let ki = c_name_index(c, item)
+                if ki < c_child_count(c, item) && !c_has_child(c, item, .DotDotDotToken) {
+                    let sub_pat = c_child(c, item, ki)
+                    if c_kind(c, sub_pat) is .ArrayBindingPattern | .ObjectBindingPattern && pattern_has_nested_array(c, sub_pat) {
+                        part = infer_pattern_rhs(mut c, sub_pat, elem)
+                    }
+                }
+            }
+            if part == BAD {
+                let raw = infer(mut c, elem, BAD)
+                part = widen(c, raw)
+            }
+            parts.push(part)
+        }
+        return add_type(mut c, Type { form: .Tuple, parts: move parts })
+    }
+    if pk == .ObjectBindingPattern && rk == .ObjectLiteralExpression && !c_has_child(c, rhs, .SpreadAssignment) && pattern_has_nested_array(c, pattern) {
+        let sub_patterns: Map<str, NodeId> = Map.new()
+        for ci in 0..c_child_count(c, pattern) {
+            let item = c_child(c, pattern, ci)
+            let ki = c_name_index(c, item)
+            if ki >= c_child_count(c, item) || c_has_child(c, item, .DotDotDotToken) { continue }
+            if c_key_name(c, c_first_child(c, item)) is .Some(pname) {
+                let sub_pat = c_child(c, item, ki)
+                if c_kind(c, sub_pat) is .ArrayBindingPattern | .ObjectBindingPattern && pattern_has_nested_array(c, sub_pat) {
+                    sub_patterns.insert(move pname, sub_pat)
+                }
+            }
+        }
+        if !sub_patterns.is_empty() {
+            let fields: Vec<Field> = []
+            for ri in 0..c_child_count(c, rhs) {
+                let prop = c_child(c, rhs, ri)
+                let prk = c_kind(c, prop)
+                if !(prk is .PropertyAssignment | .ShorthandPropertyAssignment) || !c_has_children(c, prop) {
+                    return infer(mut c, rhs, BAD)
+                }
+                let pname = c_key_name(c, c_first_child(c, prop)) ?? { return infer(mut c, rhs, BAD) }
+                let pty = if prk == .PropertyAssignment && sub_patterns.lookup(pname) is .Some(sp) {
+                    infer_pattern_rhs(mut c, sp, c_last_child(c, prop))
+                } else {
+                    let raw = if prk == .ShorthandPropertyAssignment { value_of(mut c, c_first_child(c, prop), true) }
+                        else { infer(mut c, c_last_child(c, prop), BAD) }
+                    widen(c, raw)
+                }
+                fields.push(Field { name: move pname, ty: pty })
+            }
+            return add_type(mut c, Type { form: .Record, fields: move fields, flags: TF_OBJECT_LITERAL })
+        }
+    }
+    let raw = infer(mut c, rhs, BAD)
+    widen(c, raw)
 }
 
 priv fn pattern_initializer(mut c: Checker, decl: NodeId, constant: bool) {
@@ -323,21 +553,23 @@ priv fn pattern_initializer(mut c: Checker, decl: NodeId, constant: bool) {
         if expected == BAD && pat_kind == .ArrayBindingPattern && rk == .YieldExpression {
             let context = binding_context(mut c, pattern, false)
             ty = infer(mut c, rhs, context)
-        } else if expected == BAD && pat_kind == .ArrayBindingPattern && rk == .ArrayLiteralExpression && !c_has_child(c, rhs, .SpreadElement) {
-            let parts: Vec<u32> = []
-            for ri in 0..c_child_count(c, rhs) {
-                let part = infer(mut c, c_child(c, rhs, ri), BAD)
-                parts.push(widen(c, part))
-            }
-            ty = add_type(mut c, Type { form: .Tuple, parts: move parts })
+        } else if expected == BAD && ((pat_kind == .ArrayBindingPattern && rk == .ArrayLiteralExpression && !c_has_child(c, rhs, .SpreadElement)) ||
+            (pat_kind == .ObjectBindingPattern && rk == .ObjectLiteralExpression && !c_has_child(c, rhs, .SpreadAssignment) && pattern_has_nested_array(c, pattern))) {
+            ty = infer_pattern_rhs(mut c, pattern, rhs)
         } else {
             let actual = infer(mut c, rhs, expected)
-            if expected != BAD { check_initializer(mut c, expected, actual, pattern, rhs) }
+            if expected != BAD {
+                if c_child_count(c, pattern) == 0 && c.prog.options.strict_nulls {
+                    let _ = check_present(mut c, pattern, if actual == VOID { UNDEFINED } else { actual })
+                } else {
+                    check_initializer(mut c, expected, actual, pattern, rhs)
+                }
+            }
             else { ty = actual }
         }
         mark_pattern_initializing(mut c, pattern, false)
     }
-    bind_pattern(mut c, pattern, ty, constant, false, rhs_slot_sym)
+    bind_pattern(mut c, pattern, ty, constant, false, rhs_slot_sym, expected != BAD)
     if rhs_owner_sym != 0 && pat_kind == .ObjectBindingPattern {
         for ci in 0..c_child_count(c, pattern) {
             let item = c_child(c, pattern, ci)
@@ -367,34 +599,62 @@ priv fn object_write_property(mut c: Checker, part: NodeId, id: u32, mut consume
     if fk == .PrivateIdentifier {
         grammar_error(mut c, first, 18064, "Private identifiers cannot be used in destructuring patterns.")
     }
+    let name = ""
+    let dynamic = false
     if fk == .ComputedPropertyName && c_has_children(c, first) {
         let key_ty = infer(mut c, c_first_child(c, first), BAD)
-        let looked = index_type(mut c, id, key_ty, 0)
-        return if looked == BAD { ANY } else { looked }
+        let domain = underlying(c, key_ty)
+        let domain_val = if extra_of(c, domain).enum_value != BAD { extra_of(c, domain).enum_value } else { domain }
+        if type_at(c, domain_val).form == .Literal {
+            name = literal_text(c, domain)
+        } else {
+            dynamic = true
+            let looked = index_type(mut c, id, key_ty, 0)
+            return if looked == BAD { ANY } else { looked }
+        }
+    } else {
+        name = c_key_name(c, first) ?? c_spelling(c, first)
     }
-    let name = c_spelling(c, first)
-    consumed.insert(name.clone())
+    if !dynamic {
+        consumed.insert(name.clone())
+    }
     let rhs_target = c_last_child(c, part)
     let pk = c_kind(c, part)
     let has_default = (pk == .PropertyAssignment && c_kind(c, rhs_target) == .BinaryExpression &&
         c_child_count(c, rhs_target) >= 3 && c_kind(c, c_child(c, rhs_target, 1)) == .EqualsToken) ||
         (pk == .ShorthandPropertyAssignment && c_has_child(c, part, .EqualsToken))
-    let found_field = if type_flag(type_at(c, id), TF_IS_SHELL) { shell_member(mut c, id, name) } else { field_of(c, id, name) }
-    if found_field is .Some(f) { return f.ty }
+    let mf = member_type(mut c, id, name)
+    if mf.is_none() && numeric_key(name) { mf = member_type(mut c, id, "[number]") }
+    if mf.is_none() { mf = member_type(mut c, id, "[string]") }
+    if mf is .Some(f) {
+        if f.private_owner != 0 && !class_access(c, f.private_owner, false) {
+            problem(mut c, first, 2341, "Property '$name' is private and only accessible within class '${type_name(c, f.private_owner)}'.")
+        } else if f.protected_owner != 0 && !class_access(c, f.protected_owner, true) {
+            problem(mut c, first, 2445, "Property '$name' is protected and only accessible within class '${type_name(c, f.protected_owner)}' and its subclasses.")
+        }
+        let ty = f.ty
+        if f.optional && c.prog.options.strict_nulls {
+            ty = union_of(mut c, [ty, UNDEFINED])
+        }
+        return ty
+    }
     if has_default { return UNDEFINED }
     if id != ANY && id != BAD { problem(mut c, first, 2339, "Property '$name' does not exist on the source.") }
     ANY
 }
 
 priv fn pattern_write(mut c: Checker, lhs: NodeId, source: u32) {
-    let id = underlying(c, source)
     let lhs_kind = c_kind(c, lhs)
-    if lhs_kind == .ArrayLiteralExpression && type_at(c, id).form == .Record && iterator_parts(mut c, id, false) is .Some(info) {
-        validate_iteration(mut c, lhs, info, 2765)
-        id = array_of(mut c, info.element)
+    let id = if lhs_kind == .ArrayLiteralExpression {
+        normalize_array_pattern_source(mut c, lhs, source)
+    } else {
+        underlying(c, source)
     }
     let consumed: Set<str> = Set.new()
     let lhs_len = c_child_count(c, lhs)
+    if lhs_kind == .ObjectLiteralExpression && lhs_len == 0 && c.prog.options.strict_nulls {
+        let _ = check_present(mut c, lhs, if id == VOID { UNDEFINED } else { id })
+    }
     for i in 0..lhs_len {
         let part = c_child(c, lhs, i)
         let pk = c_kind(c, part)
@@ -407,8 +667,24 @@ priv fn pattern_write(mut c: Checker, lhs: NodeId, source: u32) {
         let value = ANY
         if lhs_kind == .ObjectLiteralExpression {
             if rest {
+                if c_has_children(c, part) {
+                    let rest_expr = c_last_child(c, part)
+                    let inner = unwrap_target(checker_tree(c), rest_expr)
+                    if c_kind(c, inner) is .ArrayLiteralExpression | .ObjectLiteralExpression {
+                        grammar_error(mut c, rest_expr, 2501, "A rest element cannot contain a binding pattern.")
+                    }
+                }
                 if type_flag(type_at(c, id), TF_IS_SHELL) { materialize_shell(mut c, id) }
-                let fields = [f.clone() for f in type_fields(c, id) if !consumed.contains(f.name)]
+                let fields: Vec<Field> = []
+                for f in record_fields(c, id) {
+                    if f.prototype || f.private_owner != 0 || f.protected_owner != 0 || f.name.is_empty() { continue }
+                    if !consumed.contains(f.name) {
+                        let item = f.clone()
+                        item.readonly = false
+                        if item.setter_only { item.ty = UNDEFINED }
+                        fields.push(move item)
+                    }
+                }
                 if id != ANY { value = add_type(mut c, Type { form: .Record, fields: move fields }) }
             } else if c_has_children(c, part) {
                 value = object_write_property(mut c, part, id, mut consumed)
@@ -420,16 +696,18 @@ priv fn pattern_write(mut c: Checker, lhs: NodeId, source: u32) {
                     continue
                 }
             }
-        } else if type_at(c, id).form == .Array {
-            value = if rest { id } else { type_at(c, id).base }
-        } else if type_at(c, id).form == .Tuple {
-            let tparts = type_parts(c, id)
-            if rest {
-                let tail = [widen(c, tparts[j]) for j in i..tparts.len()]
-                value = array_of(mut c, if tail.is_empty() { NEVER } else { common_type(mut c, tail) })
-            } else {
-                value = if i < tparts.len() { tparts[i] } else { UNDEFINED }
+        } else {
+            if rest && c_has_children(c, part) {
+                let rest_expr = c_last_child(c, part)
+                if c_kind(c, rest_expr) == .BinaryExpression && c_child_count(c, rest_expr) >= 3 &&
+                    c_kind(c, c_child(c, rest_expr, 1)) == .EqualsToken {
+                    grammar_error(mut c, c_child(c, rest_expr, 1), 1186, "A rest element cannot have an initializer.")
+                    continue
+                }
             }
+            let has_default = !rest && pk == .BinaryExpression && c_child_count(c, part) >= 3 &&
+                c_kind(c, c_child(c, part, 1)) == .EqualsToken
+            value = array_pattern_element(mut c, id, i, rest, part, has_default)
         }
         if rest || lhs_kind == .ObjectLiteralExpression {
             if c_has_children(c, part) { write_target(mut c, c_last_child(c, part), value, rest) }
@@ -437,21 +715,29 @@ priv fn pattern_write(mut c: Checker, lhs: NodeId, source: u32) {
     }
 }
 
-priv fn write_target(mut c: Checker, target: NodeId, value: u32, rest: bool) {
+priv fn write_target(mut c: Checker, target: NodeId, value: u32, rest: bool, invalid_lhs_code: u64 = 2364) {
     let tk = c_kind(c, target)
     if tk == .ParenthesizedExpression && c_has_children(c, target) {
-        write_target(mut c, c_first_child(c, target), value, rest)
+        if rest && c_kind(c, unwrap_target(checker_tree(c), target)) is .ObjectLiteralExpression | .ArrayLiteralExpression {
+            problem(mut c, target, 2701, "The target of an object rest assignment must be a variable or a property access.")
+            return
+        }
+        write_target(mut c, c_first_child(c, target), value, rest, invalid_lhs_code)
         return
     }
     if tk == .BinaryExpression && c_child_count(c, target) >= 3 && c_kind(c, c_child(c, target, 1)) == .EqualsToken {
         let next = apply_write_default(mut c, value, c_child(c, target, 2))
-        write_target(mut c, c_first_child(c, target), next, rest)
+        write_target(mut c, c_first_child(c, target), next, rest, invalid_lhs_code)
         return
     }
     if tk == .Identifier {
         let symbol = symbol_at(c, target)
         let ty = value_of(mut c, target, false)
-        assignment(mut c, ty, value, target)
+        if symbol != 0 && decl_at(c, symbol).constant {
+            problem(mut c, target, 2588, "Cannot assign to '${c_spelling(c, target)}' because it is a constant.")
+        } else {
+            assignment(mut c, ty, value, target)
+        }
         c.body.flow.unassigned.remove(symbol)
         c.body.flow.initialized.insert(symbol)
         if symbol != 0 {
@@ -467,6 +753,10 @@ priv fn write_target(mut c: Checker, target: NodeId, value: u32, rest: bool) {
         assignment(mut c, ty, value, target)
     } else if rest {
         problem(mut c, target, 2701, "The target of an object rest assignment must be a variable or a property access.")
+    } else if invalid_lhs_code == 2487 {
+        problem(mut c, target, 2487, "The left-hand side of a 'for...of' statement must be a variable or a property access.")
+    } else if invalid_lhs_code == 2406 {
+        problem(mut c, target, 2406, "The left-hand side of a 'for...in' statement must be a variable or a property access.")
     } else {
         problem(mut c, target, 2364, "The left-hand side of an assignment expression must be a variable or a property access.")
     }
@@ -513,20 +803,30 @@ priv fn check_iteration(mut c: Checker, n: NodeId) {
     let raw_src = infer(mut c, iterable, BAD)
     let source = underlying(c, raw_src)
     let element = STRING
-    if c_kind(c, n) == .ForOfStatement {
+    let is_for_of = c_kind(c, n) == .ForOfStatement
+    if is_for_of {
         if iterator_parts(mut c, source, offset != 0) is .Some(info) {
             validate_iteration(mut c, iterable, info, 2763)
             element = info.element
         } else { element = iteration_value(mut c, iterable, source, offset != 0) }
         if offset != 0 { element = awaited_type(mut c, element, .Operand, c_name_span(c, iterable)) }
-    } else if source == NEVER || nullable(source) || (source >= BOOLEAN && source <= SYMBOL) {
-        problem(mut c, iterable, 2407, "The right-hand side of a 'for...in' statement must be an object type.")
-    } else if deferred(c, source) {
-        let keys = key_set(mut c, source)
-        element = filter_union(mut c, keys, STRING, true)
+    } else {
+        let eff = if c.prog.options.strict_nulls && !nullable(source) { without_null(mut c, source) } else { source }
+        let w = widen(c, eff)
+        if eff == NEVER || nullable(eff) || (w >= BOOLEAN && w <= SYMBOL) {
+            problem(mut c, iterable, 2407, "The right-hand side of a 'for...in' statement must be an object type.")
+        } else if deferred(c, eff) {
+            let keys = key_set(mut c, eff)
+            element = filter_union(mut c, keys, STRING, true)
+        }
     }
     if bk == .PrivateIdentifier {
-        problem(mut c, binding, 2406, "The left-hand side of a 'for...in' statement must be a variable or a property access.")
+        let code: u64 = if is_for_of { 2487 } else { 2406 }
+        problem(mut c, binding, code, if is_for_of {
+            "The left-hand side of a 'for...of' statement must be a variable or a property access."
+        } else {
+            "The left-hand side of a 'for...in' statement must be a variable or a property access."
+        })
     }
     let outer_sym: u64 = 0
     let pre_loop: u32 = BAD
@@ -535,18 +835,28 @@ priv fn check_iteration(mut c: Checker, n: NodeId) {
         let decl = c_first_child(c, binding)
         let key = c_first_child(c, decl)
         if c_kind(c, key) == .Identifier {
+            if c_op(c, binding) != .Var && c_spelling(c, key) == "let" {
+                grammar_error(mut c, key, 2480, "'let' is not allowed to be used as a name in 'let' or 'const' declarations.")
+            }
             let sym = symbol_at(c, key)
             if sym != 0 && sym < decl_len(c) { set_decl_declared_type(mut c, sym, element) }
             set_value(mut c, sym, element)
             record_observation(mut c, c_name_span(c, key), true, element)
             if c_op(c, binding) == .Const && sym != 0 { set_decl_constant(mut c, sym, true) }
+        } else if !is_for_of {
+            problem(mut c, key, 2491, "The left-hand side of a 'for...in' statement cannot be a destructuring pattern.")
+            bind_pattern(mut c, key, element)
         } else { bind_pattern(mut c, key, element) }
     } else if !(bk is .PrivateIdentifier | .VariableDeclarationList) {
-        if bk == .Identifier {
-            outer_sym = symbol_at(c, binding)
-            pre_loop = value_at(c, outer_sym) ?? BAD
+        if !is_for_of && (bk is .ArrayLiteralExpression | .ObjectLiteralExpression) {
+            problem(mut c, binding, 2491, "The left-hand side of a 'for...in' statement cannot be a destructuring pattern.")
+        } else {
+            if bk == .Identifier {
+                outer_sym = symbol_at(c, binding)
+                pre_loop = value_at(c, outer_sym) ?? BAD
+            }
+            write_target(mut c, binding, element, false, if is_for_of { 2487 } else { 2406 })
         }
-        write_target(mut c, binding, element, false)
     }
     c.body.eval.loop_depth += 1
     let body = c_child(c, n, offset + 2)
@@ -625,6 +935,7 @@ priv fn try_iteration_value(mut c: Checker, iterable: NodeId, source: u32, async
     if c.prog.libraries_ready && type_flag(type_at(c, id), TF_DEFERRED_SHAPE) { ensure_bases(mut c, id) }
     require_shape(c, id)
     if extra_of(c, id).array_element != BAD { return .Some(extra_of(c, id).array_element) }
+    if any_iterator_member(mut c, id, asynchronous) { return .Some(ANY) }
     if type_at(c, id).form is .Parameter | .Indexed {
         let constraint = constraint_for_iteration(mut c, id)
         if constraint != BAD && constraint != id {
@@ -632,6 +943,14 @@ priv fn try_iteration_value(mut c: Checker, iterable: NodeId, source: u32, async
                 return .Some(el)
             }
         }
+    }
+    if type_at(c, id).form == .Conditional && type_parts(c, id).len() >= 4 {
+        let parts = type_parts_owned(c, id)
+        if try_iteration_value(mut c, iterable, parts[2], asynchronous, depth + 1) is .Some(t_el) &&
+            try_iteration_value(mut c, iterable, parts[3], asynchronous, depth + 1) is .Some(f_el) {
+            return .Some(union_of(mut c, [t_el, f_el]))
+        }
+        return .None
     }
     if type_at(c, id).form == .Intersection {
         let parts = type_parts_owned(c, id)
@@ -717,16 +1036,29 @@ priv fn binding_label(text: view str, tree: SyntaxTree, pattern: NodeId) -> str 
 // even though the default supplies a definite value inside the body.
 priv fn binding_context(mut c: Checker, pattern: NodeId, parameter: bool) -> u32 {
     let array = c_kind(c, pattern) == .ArrayBindingPattern
+    let pat_len = c_child_count(c, pattern)
+    let min_len: u64 = 0
+    if array {
+        for ci in 0..pat_len {
+            let item = c_child(c, pattern, ci)
+            let i = c_name_index(c, item)
+            let item_len = c_child_count(c, item)
+            if i < item_len && !c_has_child(c, item, .DotDotDotToken) && i + 1 == item_len {
+                min_len = ci + 1
+            }
+        }
+    }
     let shape = Type { form: if array { Form.Tuple } else { Form.Record } }
     let slots: Vec<TupleSlot> = []
-    for ci in 0..c_child_count(c, pattern) {
+    let has_obj_rest = false
+    for ci in 0..pat_len {
         let item = c_child(c, pattern, ci)
         let i = c_name_index(c, item)
         let item_len = c_child_count(c, item)
         if i >= item_len {
             if array {
                 shape.parts.push(ANY)
-                slots.push(TupleSlot { label: "", rest: false, optional: false })
+                slots.push(TupleSlot { label: "", rest: false, optional: ci >= min_len })
             }
             continue
         }
@@ -734,12 +1066,17 @@ priv fn binding_context(mut c: Checker, pattern: NodeId, parameter: bool) -> u32
         let kk = c_kind(c, key)
         let rest = c_has_child(c, item, .DotDotDotToken)
         let initialized = i + 1 < item_len
+        if !array && rest {
+            has_obj_rest = true
+            continue
+        }
         let label = if array || rest { "" } else { c_key_name(c, c_first_child(c, item)) ?? { continue } }
         let ty = ANY
         if initialized {
             let init = c_last_child(c, item)
             if parameter {
-                let raw_init = infer(mut c, init, BAD)
+                let ctx = if kk is .ArrayBindingPattern | .ObjectBindingPattern { binding_context(mut c, key, false) } else { BAD }
+                let raw_init = infer(mut c, init, ctx)
                 ty = widen(c, raw_init)
             } else {
                 ty = constant_tag(mut c, init)
@@ -758,10 +1095,13 @@ priv fn binding_context(mut c: Checker, pattern: NodeId, parameter: bool) -> u32
             if rest { ty = array_of(mut c, ty); shape.rest = true }
             if initialized && c.prog.options.strict_nulls { ty = union_of(mut c, [ty, UNDEFINED]) }
             shape.parts.push(ty)
-            slots.push(TupleSlot { label: "", optional: initialized, rest })
+            slots.push(TupleSlot { label: "", optional: !rest && ci >= min_len, rest })
         } else if !rest {
             shape.fields.push(Field { name: move label, ty, optional: initialized })
         }
+    }
+    if has_obj_rest {
+        shape.fields.push(Field { name: "[string]", ty: ANY })
     }
     if !slots.is_empty() { add_type_extra(mut c, move shape, TypeExtra { tuple_slots: move slots }) }
     else { add_type(mut c, move shape) }
